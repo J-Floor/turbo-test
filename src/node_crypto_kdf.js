@@ -18,3 +18,34 @@ const __cryptoPbkdf2Async = function pbkdf2(password, salt, iterations, keyLengt
   const derived = __cryptoPbkdf2(password, salt, iterations, keyLength, digest);
   __cryptoComplete(callback, [null, derived]);
 };
+
+function __cryptoHkdfSync(digest, ikm, salt, info, keylen) {
+  const algorithm = __cryptoHashAlgorithm(digest);
+  if (typeof keylen !== 'number' || !Number.isInteger(keylen) || keylen < 0) {
+    throw Object.assign(new RangeError('keylen must be a non-negative integer'), { code: 'ERR_OUT_OF_RANGE' });
+  }
+  const ikmBytes = __cryptoHashBytes(ikm && typeof ikm.export === 'function' ? ikm.export() : ikm);
+  const saltRaw = __cryptoHashBytes(salt);
+  const infoBytes = __cryptoHashBytes(info);
+  const hashLen = __crypto.createHash(algorithm).digest().length;
+  if (keylen > 255 * hashLen) {
+    throw Object.assign(new RangeError('keylen exceeds maximum for digest'), { code: 'ERR_OUT_OF_RANGE' });
+  }
+  const prk = __crypto.createHmac(algorithm, saltRaw.length ? saltRaw : Buffer.alloc(hashLen)).update(ikmBytes).digest();
+  const out = new Uint8Array(keylen);
+  let prev = Buffer.alloc(0);
+  let offset = 0;
+  for (let i = 1; offset < keylen; i++) {
+    prev = __crypto.createHmac(algorithm, prk).update(prev).update(infoBytes).update(Buffer.from([i])).digest();
+    const take = Math.min(prev.length, keylen - offset);
+    out.set(prev.subarray(0, take), offset);
+    offset += take;
+  }
+  return out.buffer;
+}
+
+const __cryptoHkdfAsync = function hkdf(digest, ikm, salt, info, keylen, callback) {
+  __cryptoCheckCallback(callback);
+  const derived = __cryptoHkdfSync(digest, ikm, salt, info, keylen);
+  __cryptoComplete(callback, [null, derived]);
+};
