@@ -47,6 +47,7 @@ pub mod mock_scope;
 pub mod napi_host;
 pub(crate) mod native_cancellation;
 pub mod node_compat;
+pub(crate) mod node_sqlite;
 pub mod parse_error;
 pub mod pnpm_ancestor;
 pub mod resolved_config;

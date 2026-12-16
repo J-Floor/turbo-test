@@ -12243,6 +12243,7 @@ fn reset_backend_transports() {
     crate::http_compat::reset();
     crate::async_process::reset();
     crate::tcp_compat::reset();
+    crate::node_sqlite::reset();
 }
 
 fn install_unhandled_frame_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
@@ -12264,6 +12265,7 @@ fn install_unhandled_frame_natives(scope: &mut v8::PinScope, global: v8::Local<v
 
 fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     reset_backend_transports();
+    crate::node_sqlite::install(scope, global);
     bind_fn(
         scope,
         global,
@@ -13140,7 +13142,7 @@ const NODE_BUILTINS: &[&str] = &[
     "console", "stream/consumers", "stream", "stream/promises", "assert", "assert/strict", "perf_hooks", "crypto", "buffer", "querystring",
     "string_decoder", "timers", "timers/promises", "http", "http2", "https", "net", "tls", "zlib",
     "dns", "dns/promises", "tty", "constants", "dgram", "readline", "v8", "diagnostics_channel",
-    "process", "async_hooks", "worker_threads", "vm", "inspector",
+    "process", "async_hooks", "worker_threads", "vm", "inspector", "sqlite",
 ];
 
 fn is_node_builtin(spec: &str) -> bool {

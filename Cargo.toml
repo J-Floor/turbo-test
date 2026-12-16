@@ -104,6 +104,8 @@ glob = "0.3.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "1"
+# Native `node:sqlite` (DatabaseSync/StatementSync) backed by bundled SQLite.
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 # `cargo tarpaulin` builds with `--cfg tarpaulin` (napi_host's coverage flush before an abort).
 [lints.rust]
