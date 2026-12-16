@@ -273,6 +273,10 @@ const __viteRunner = (() => {
     state.env = env;
     state.entry = entry;
     install(globalThis.vi);
+    // Vitest's transform reads `globalThis.__vitest_worker__?.metaEnv ?? import.meta.env`
+    // (its worker state's import.meta.env proxy over process.env).
+    const worker = globalThis.__vitest_worker__ || (globalThis.__vitest_worker__ = {});
+    worker.metaEnv = envProxy();
     for (const file of setupFiles) await runImport(file, undefined, []);
     await runImport(entry, undefined, []);
   }

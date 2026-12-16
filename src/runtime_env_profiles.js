@@ -49,6 +49,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
     Object.defineProperty(g, 'requestAnimationFrame', { value: (cb) => Number(__realTimers.setImmediate(() => cb(perf.now()))), writable: true, configurable: true, enumerable: true });
     Object.defineProperty(g, 'cancelAnimationFrame', { value: (id) => __realTimers.clearImmediate(id), writable: true, configurable: true, enumerable: true });
     __ttHappyDomResourceEvents(g);
+    __ttHappyDomStorageBinding(g);
   }
 };
 
@@ -146,5 +147,36 @@ function __ttVitestDomUrl(g) {
   }
   if (g.Document?.prototype && !Object.getOwnPropertyDescriptor(g.Document.prototype, 'location')?.get) {
     Object.defineProperty(g.Document.prototype, 'location', { get() { return this === g.document ? g.location : null; }, configurable: true, enumerable: true });
+  }
+}
+
+// happy-dom 21's Storage binds each Storage.prototype method to the instance the first time it is
+// read (ClassMethodBinder): a later spy on Storage.prototype no longer reaches localStorage.
+function __ttHappyDomStorageBinding(g) {
+  const proto = g.Storage?.prototype;
+  if (!proto) return;
+  for (const name of ['localStorage', 'sessionStorage']) {
+    let storage;
+    try { storage = g[name]; } catch { continue; }
+    if (!storage || storage.__ttBound) continue;
+    const bound = new Map();
+    const view = new Proxy(storage, {
+      get(target, prop) {
+        if (prop === '__ttBound') return true;
+        if (bound.has(prop)) return bound.get(prop);
+        if (typeof prop === 'string' && prop !== 'constructor') {
+          const descriptor = Object.getOwnPropertyDescriptor(proto, prop);
+          if (descriptor && typeof descriptor.value === 'function') {
+            const fn = descriptor.value.bind(target);
+            bound.set(prop, fn);
+            return fn;
+          }
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+      set(target, prop, value) { return Reflect.set(target, prop, value, target); },
+    });
+    Object.defineProperty(g, name, { get() { return view; }, configurable: true, enumerable: true });
   }
 }
