@@ -73,6 +73,7 @@ globalThis.process = {
   // version for a gnu build, '' for a musl build.
   report: { getReport: () => ({ header: { glibcVersionRuntime: globalThis.__ttGlibc || undefined } }) },
   version: 'v24.0.0',
+  release: { name: 'node' },
   // napi: the Node-API version the native host implements (src/napi_host.rs NAPI_VERSION)
   versions: { node: '24.0.0', v8: '12.0.0', modules: '127', napi: '10' },
   argv: ['node', 'turbo-test'],
@@ -88,6 +89,22 @@ globalThis.process = {
   off: () => globalThis.process,
   once: () => globalThis.process,
   emit: () => false,
+  stdin: {
+    isTTY: false,
+    on() { return this; },
+    once() { return this; },
+    off() { return this; },
+    addListener() { return this; },
+    removeListener() { return this; },
+    removeAllListeners() { return this; },
+    emit() { return false; },
+    resume() { return this; },
+    pause() { return this; },
+    setRawMode() { return this; },
+    unref() { return this; },
+    ref() { return this; },
+    read() { return null; },
+  },
   stdout: { write: (...a) => __streamWrite(1, a), isTTY: false },
   stderr: { write: (...a) => __streamWrite(2, a), isTTY: false },
 };
@@ -2018,7 +2035,36 @@ if (typeof globalThis.fetch === 'undefined') {
 }
 if (typeof globalThis.FormData === 'undefined') {
   globalThis.FormData = class FormData {
-    constructor() { this._ = []; }
+    constructor(form) {
+      this._ = [];
+      if (form && typeof form.querySelectorAll === 'function') {
+        const controls = form.querySelectorAll('input, select, textarea');
+        for (const el of controls) {
+          const name = el.getAttribute ? el.getAttribute('name') : el.name;
+          if (!name || el.disabled) continue;
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'SELECT') {
+            const opts = el.querySelectorAll ? el.querySelectorAll('option') : [];
+            const selected = [];
+            for (const opt of opts) {
+              if (opt.selected && !opt.disabled) selected.push(opt.value ?? opt.textContent ?? '');
+            }
+            if (selected.length > 0) {
+              for (const v of selected) this.append(name, v);
+            } else if (el.value !== undefined && el.value !== '') {
+              this.append(name, el.value);
+            }
+          } else if (tag === 'INPUT') {
+            const type = String(el.getAttribute?.('type') || el.type || 'text').toLowerCase();
+            if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+            if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+            this.append(name, el.value ?? ((type === 'checkbox' || type === 'radio') ? 'on' : ''));
+          } else if (tag === 'TEXTAREA') {
+            this.append(name, el.value ?? el.textContent ?? '');
+          }
+        }
+      }
+    }
     append(k, v) { this._.push([String(k), this._value(v)]); }
     _value(v) { return v instanceof Blob ? v : String(v); }
     get(k) { const e = this._.find((x) => x[0] === String(k)); return e ? e[1] : null; }
@@ -3196,6 +3242,10 @@ const __crypto = {
   randomInt: (min, max) => { if (max === undefined) { max = min; min = 0; } return min + (__pseudoRandomBytes(4).reduce((a, x) => a * 256 + x, 0) % (max - min)); },
   createHash: __createHash,
   createHmac: __cryptoCreateHmac,
+  hash: (algorithm, data, outputEncoding = 'hex') => {
+    const h = __createHash(algorithm).update(data);
+    return outputEncoding === 'buffer' ? h.digest() : h.digest(outputEncoding);
+  },
   // Backend-only capabilities stay explicit errors in the lean DOM profile.
   createCipheriv: __runtimeBackendUnavailable('crypto.createCipheriv'),
   createDecipheriv: __runtimeBackendUnavailable('crypto.createDecipheriv'),
@@ -4054,8 +4104,44 @@ function __utilPromisify(original) {
 }
 /* __TT_NODE_PARSE_ARGS__ */
 /* __TT_NODE_STYLE_TEXT__ */
+function __parseEnv(content) {
+  const result = Object.create(null);
+  const lines = String(content).replace(/\r\n?/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ') || line.startsWith('export\t')) line = line.slice(6).trim();
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!key) continue;
+    let val = line.slice(eq + 1).trim();
+    if (val.length >= 2 && (val[0] === '"' || val[0] === "'" || val[0] === '`')) {
+      const q = val[0];
+      let end = val.indexOf(q, 1);
+      while (end < 0 && i + 1 < lines.length) {
+        val += '\n' + lines[++i];
+        end = val.indexOf(q, 1);
+      }
+      val = end >= 0 ? val.slice(1, end) : val.slice(1);
+      if (q === '"') val = val.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    } else {
+      const hash = val.indexOf('#');
+      if (hash >= 0) val = val.slice(0, hash).trim();
+    }
+    result[key] = val;
+  }
+  return result;
+}
+const __vtControlRe = /[\u001b\u009b][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?(?:\u0007|\u001b\\|\u009c))|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
+function __stripVTControlCharacters(str) {
+  if (typeof str !== 'string') throw new TypeError('The "str" argument must be of type string.');
+  return str.replace(__vtControlRe, '');
+}
 const __util = {
   parseArgs: (config) => __parseArgs(config),
+  parseEnv: (content) => __parseEnv(content),
+  stripVTControlCharacters: (str) => __stripVTControlCharacters(str),
   styleText: (format, text, options) => __styleText(format, text, options),
   inherits(ctor, superCtor) { if (ctor && ctor.prototype && superCtor && superCtor.prototype) { ctor.super_ = superCtor; Object.setPrototypeOf(ctor.prototype, superCtor.prototype); } },
   promisify: (f) => f[Symbol.for('nodejs.util.promisify.custom')] || __utilPromisify(f),
@@ -8309,7 +8395,7 @@ function __inspectNumber(n, o) {
   if (Number.isNaN(n)) return 'NaN';
   if (n === Infinity) return 'Infinity';
   if (n === -Infinity) return '-Infinity';
-  if (n === 0) return 1 / n === Infinity ? '+0' : '-0';
+  if (n === 0) return 1 / n === Infinity ? (o.noPlusZero ? '0' : '+0') : '-0';
   return __inspectTrunc(String(n), o.truncate);
 }
 // loupe's `inspectList`: items joined with `sep`, cut with `…(n)` once `o.truncate` runs out.
@@ -9796,8 +9882,8 @@ const __FORMAT_ONE = {
   '%d': __formatOneD,
   '%i': __formatOneI,
   '%f': (v) => Number.parseFloat(String(v)).toString(),
-  '%o': (v) => __inspect(v),
-  '%O': (v) => __inspect(v),
+  '%o': (v) => __inspect(v, { truncate: 40, seen: [], noPlusZero: true }),
+  '%O': (v) => __inspect(v, { truncate: 40, seen: [], noPlusZero: true }),
   '%c': () => '',
   '%j': __formatOneJ,
 };

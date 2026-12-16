@@ -4,23 +4,48 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
+struct WatchSub {
+    sender: SyncSender<notify::Result<Event>>,
+    path: PathBuf,
+    directory: bool,
+    recursive: bool,
+    overflow: Arc<AtomicBool>,
+}
+
 struct Handle {
-    _watcher: notify::RecommendedWatcher,
     events: Receiver<notify::Result<Event>>,
     path: PathBuf,
     directory: bool,
+    recursive: bool,
     overflow: Arc<AtomicBool>,
 }
-#[derive(Default)]
+
 struct Table {
     next: u64,
+    watcher: Option<notify::RecommendedWatcher>,
+    router: Arc<Mutex<HashMap<u64, WatchSub>>>,
+    /// Per-path refcounts: `(non_recursive_count, recursive_count)`.
+    watched: HashMap<PathBuf, (usize, usize)>,
     handles: HashMap<u64, Handle>,
 }
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            watcher: None,
+            router: Arc::new(Mutex::new(HashMap::new())),
+            watched: HashMap::new(),
+            handles: HashMap::new(),
+        }
+    }
+}
+
 thread_local! { static TABLE: RefCell<Table> = RefCell::new(Table::default()); }
 
 pub fn has_pending_io() -> bool {
@@ -28,42 +53,163 @@ pub fn has_pending_io() -> bool {
 }
 
 pub fn reset() {
-    TABLE.with(|table| table.borrow_mut().handles.clear());
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        table.handles.clear();
+        table.watched.clear();
+        if let Ok(mut router) = table.router.lock() {
+            router.clear();
+        }
+        table.watcher = None;
+    });
+}
+
+fn sub_matches(sub: &WatchSub, path: &Path) -> bool {
+    if !sub.directory {
+        return path == sub.path;
+    }
+    if sub.recursive {
+        path.starts_with(&sub.path)
+    } else {
+        path == sub.path || path.parent() == Some(sub.path.as_path())
+    }
+}
+
+fn route_event(router: &Mutex<HashMap<u64, WatchSub>>, event: notify::Result<Event>) {
+    let Ok(guard) = router.lock() else { return };
+    match event {
+        Ok(ev) => {
+            for sub in guard.values() {
+                if ev.paths.is_empty() {
+                    publish(&sub.sender, &sub.overflow, Ok(ev.clone()));
+                } else {
+                    let matching: Vec<PathBuf> = ev
+                        .paths
+                        .iter()
+                        .filter(|p| sub_matches(sub, p))
+                        .cloned()
+                        .collect();
+                    if !matching.is_empty() {
+                        let mut filtered = ev.clone();
+                        filtered.paths = matching;
+                        publish(&sub.sender, &sub.overflow, Ok(filtered));
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for sub in guard.values() {
+                publish(
+                    &sub.sender,
+                    &sub.overflow,
+                    Err(notify::Error::generic(&msg)),
+                );
+            }
+        }
+    }
 }
 
 fn open(args: &Value) -> Result<Value, String> {
     let requested = PathBuf::from(args["path"].as_str().ok_or("Missing watch path")?);
     let path = crate::canon::canonicalize(&requested).map_err(|error| error.to_string())?;
     let directory = path.is_dir();
+    let recursive = args["recursive"].as_bool().unwrap_or(false);
     let (sender, events) = mpsc::sync_channel(1024);
     let overflow = Arc::new(AtomicBool::new(false));
-    let flag = overflow.clone();
-    let mut watcher = notify::recommended_watcher(move |event| publish(&sender, &flag, event))
-        .map_err(|error| error.to_string())?;
-    let mode = if args["recursive"].as_bool().unwrap_or(false) {
-        RecursiveMode::Recursive
-    } else {
-        RecursiveMode::NonRecursive
-    };
-    watcher
-        .watch(&path, mode)
-        .map_err(|error| error.to_string())?;
     TABLE.with(|table| {
         let mut table = table.borrow_mut();
+        if table.watcher.is_none() {
+            let router = Arc::clone(&table.router);
+            let watcher = notify::recommended_watcher(move |event| route_event(&router, event))
+                .map_err(|error| error.to_string())?;
+            table.watcher = Some(watcher);
+        }
+        let counts = table.watched.get(&path).copied().unwrap_or((0, 0));
+        let needs_watch = if recursive {
+            counts.1 == 0
+        } else {
+            counts.0 == 0 && counts.1 == 0
+        };
+        if needs_watch {
+            let mode = if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if let Some(watcher) = table.watcher.as_mut() {
+                watcher
+                    .watch(&path, mode)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let entry = table.watched.entry(path.clone()).or_insert((0, 0));
+        if recursive {
+            entry.1 += 1;
+        } else {
+            entry.0 += 1;
+        }
         table.next += 1;
         let id = table.next;
+        if let Ok(mut router) = table.router.lock() {
+            router.insert(
+                id,
+                WatchSub {
+                    sender,
+                    path: path.clone(),
+                    directory,
+                    recursive,
+                    overflow: Arc::clone(&overflow),
+                },
+            );
+        }
         table.handles.insert(
             id,
             Handle {
-                _watcher: watcher,
                 events,
                 path,
                 directory,
+                recursive,
                 overflow,
             },
         );
         Ok(json!(id))
     })
+}
+
+fn close_id(id: u64) {
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let Some(handle) = table.handles.remove(&id) else {
+            return;
+        };
+        if let Ok(mut router) = table.router.lock() {
+            router.remove(&id);
+        }
+        if let Some(counts) = table.watched.get_mut(&handle.path) {
+            if handle.recursive {
+                counts.1 = counts.1.saturating_sub(1);
+            } else {
+                counts.0 = counts.0.saturating_sub(1);
+            }
+            let (non_rec, rec) = *counts;
+            if non_rec == 0 && rec == 0 {
+                table.watched.remove(&handle.path);
+                if let Some(watcher) = table.watcher.as_mut() {
+                    let _ = watcher.unwatch(&handle.path);
+                }
+            } else if handle.recursive && rec == 0 && non_rec > 0 {
+                if let Some(watcher) = table.watcher.as_mut() {
+                    let _ = watcher.unwatch(&handle.path);
+                    let _ = watcher.watch(&handle.path, RecursiveMode::NonRecursive);
+                }
+            }
+        }
+        if table.handles.is_empty() {
+            table.watched.clear();
+            table.watcher = None;
+        }
+    });
 }
 
 fn publish(
@@ -140,7 +286,7 @@ fn operation(name: &str, args: &Value) -> Result<Value, String> {
         "poll" => poll(args),
         "close" => {
             let id = args["id"].as_u64().ok_or("Missing watch id")?;
-            TABLE.with(|table| table.borrow_mut().handles.remove(&id));
+            close_id(id);
             Ok(Value::Null)
         }
         _ => Err("Unknown fs.watch operation".into()),
@@ -220,13 +366,12 @@ mod tests {
     #[test]
     fn poll_reports_overflow_once_then_preserves_queued_events() {
         let (sender, events) = mpsc::sync_channel(2);
-        let watcher = notify::recommended_watcher(|_| {}).unwrap();
         let overflow = Arc::new(AtomicBool::new(true));
         let handle = Handle {
-            _watcher: watcher,
             events,
             path: PathBuf::from("/watched"),
             directory: true,
+            recursive: false,
             overflow,
         };
         sender.send(Ok(Event::new(EventKind::Any))).unwrap();

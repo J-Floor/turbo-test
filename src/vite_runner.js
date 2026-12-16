@@ -267,8 +267,7 @@ const __viteRunner = (() => {
     vi.resetModules = () => { resetModules(); return vi; };
   }
 
-  // Run one test file: its setup files, then the file itself, each through the module runner.
-  async function runFile(entry, project, env, setupFiles) {
+  function prepareRunner(project, env, entry) {
     state.project = project;
     state.env = env;
     state.entry = entry;
@@ -277,12 +276,28 @@ const __viteRunner = (() => {
     // (its worker state's import.meta.env proxy over process.env).
     const worker = globalThis.__vitest_worker__ || (globalThis.__vitest_worker__ = {});
     worker.metaEnv = envProxy();
+  }
+
+  // Run one test file: its setup files, then the file itself, each through the module runner.
+  async function runFile(entry, project, env, setupFiles) {
+    prepareRunner(project, env, entry);
     for (const file of setupFiles) await runImport(file, undefined, []);
+    await runImport(entry, undefined, []);
+  }
+
+  // Reused isolate: setup files run once per worker; each test file runs against the kept cache.
+  async function runSetup(project, env, setupFiles) {
+    prepareRunner(project, env, '');
+    for (const file of setupFiles) await runImport(file, undefined, []);
+  }
+
+  async function runEntry(entry, project, env) {
+    prepareRunner(project, env, entry);
     await runImport(entry, undefined, []);
   }
 
   function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); state.stack = []; }
 
-  return { runFile, reset, CODE_DEFINITION };
+  return { runFile, runSetup, runEntry, reset, CODE_DEFINITION };
 })();
 globalThis.__viteRunner = __viteRunner;
