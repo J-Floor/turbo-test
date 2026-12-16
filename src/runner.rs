@@ -6397,7 +6397,7 @@ fn legacy_esm_cache_tag() -> u64 {
 
 fn esm_coverage_cache_key(abs: &Path, raw: &str, legacy_decorators: bool) -> u64 {
     let mut key = cache_key(abs, raw);
-    if crate::coverage::enabled() {
+    if mapped_esm_transforms() {
         key ^= 0x7d13_88b4_4c29_aa03;
     }
     if legacy_decorators {
@@ -6453,8 +6453,14 @@ fn transform_esm_cached(abs: &Path, raw: &str, legacy_decorators: bool) -> Optio
     Some(out)
 }
 
+/// ES module transforms carry an inline source map when coverage is read from them (turbo-test's
+/// coverage or the J-OS run unit's raw coverage).
+fn mapped_esm_transforms() -> bool {
+    crate::coverage::enabled() || crate::jos_run::enabled()
+}
+
 fn transform_esm_output(abs: &Path, raw: &str, legacy: bool) -> Result<String, String> {
-    if !crate::coverage::enabled() {
+    if !mapped_esm_transforms() {
         return crate::transform::transform_with(abs, raw, legacy);
     }
     if legacy {
@@ -9943,6 +9949,11 @@ fn load_graph<'s>(
     let origin = module_origin(scope, name);
     let mut source = v8::script_compiler::Source::new(code, Some(&origin));
     let module = compile_graph_module(scope, abs, &mut source)?;
+    if crate::jos_run::enabled() && is_app_source_path(abs) {
+        if let Some(id) = module.script_id() {
+            record_jos_script(abs, id, &raw, 0);
+        }
+    }
     remember_graph_coverage(abs, module, coverage);
 
     let hash = module.get_identity_hash().get();
@@ -9995,6 +10006,9 @@ fn remember_coverage_script(
     prefix: usize,
     trace: crate::coverage::source::Trace,
 ) {
+    if crate::jos_run::enabled() && is_app_source_path(abs) {
+        record_jos_script(abs, id, code, prefix);
+    }
     if !crate::coverage::enabled() || !is_app_source_path(abs) {
         return;
     }
@@ -10011,6 +10025,25 @@ fn remember_coverage_script(
             .coverage_scripts
             .insert((abs.to_path_buf(), id), script)
     });
+}
+
+/// The run unit's copy of a compiled app module: the transformed code and its CJS wrapper.
+fn record_jos_script(abs: &Path, id: i32, code: &str, prefix: usize) {
+    if prefix == 0 {
+        return crate::jos_run::record_script(abs, id, code, "", "");
+    }
+    let open = [CJS_WRAPPER_OPEN_STRICT, CJS_WRAPPER_OPEN]
+        .into_iter()
+        .find(|open| code.starts_with(open));
+    match open {
+        Some(open) if code.ends_with("\n})") => {
+            crate::jos_run::record_script(abs, id, code, open, "\n})")
+        }
+        _ => panic!(
+            "turbo-test: {} compiled with an unknown wrapper; the run unit cannot describe it",
+            abs.display()
+        ),
+    }
 }
 
 /// Run `load_graph`'s source rewrites on an app module's raw text: the mock-default-reads guard
@@ -13923,8 +13956,8 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
     crate::error_stack::install(isolate);
     crate::heap_guard::arm();
     // Coverage: attach an inspector to this isolate BEFORE entering scopes (needs &mut isolate).
-    let mut collector =
-        crate::coverage::enabled().then(|| crate::coverage::Collector::new(isolate));
+    let mut collector = (crate::coverage::enabled() || crate::jos_run::enabled())
+        .then(|| crate::coverage::Collector::new(isolate));
 
     v8::scope!(let scope, isolate);
     let dom = needs_dom(entry_abs);
@@ -13962,10 +13995,16 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
     // byte ranges back to original source lines. Done before teardown (isolate still alive).
     if let Some(c) = collector.as_mut() {
         if let Some(json) = c.take() {
-            coverage_accumulate(&json);
+            if crate::jos_run::enabled() {
+                crate::jos_run::record_coverage(entry_abs, &json);
+            }
+            if crate::coverage::enabled() {
+                coverage_accumulate(&json);
+            }
         }
         c.stop(context);
     }
+    crate::jos_run::reset_scripts();
     drop(collector); // drop the inspector while the isolate + scope are still alive
 
     // drop all Globals while the isolate is still alive
@@ -14229,6 +14268,12 @@ fn select_reuse_environment(entry_abs: &Path) {
 /// Reuse path: run one file on this worker's persistent isolate+context. node_modules modules
 /// stay evaluated across files; per-file framework + app state is reset between files.
 fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport, String> {
+    if crate::jos_run::enabled() {
+        return Err(format!(
+            "{}: per-file coverage of a reused isolate (isolate: false) is not implemented for the run unit",
+            entry_abs.display()
+        ));
+    }
     let profile = runtime_profile(entry_abs);
     select_reuse_environment(entry_abs);
     select_reuse_profile(profile);

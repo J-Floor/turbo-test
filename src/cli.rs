@@ -2141,6 +2141,7 @@ pub fn run(opts: Options) -> i32 {
     // (turbo-test#457).
     write_incomplete_run_placeholder(&opts);
     let files = apply_shard(opts.files.clone(), opts.shard);
+    crate::jos_run::begin(&files, opts.shard);
     // An artifact printed to stdout must be the ONLY thing there: test console output goes to
     // stderr then (like the summary line below).
     let artifact_on_stdout = opts.reporter.is_artifact() && opts.output_file.is_none();
@@ -2216,8 +2217,14 @@ pub fn run(opts: Options) -> i32 {
     // Opt-out affects only run errors; assertion, load, hook and coverage failures still fail.
     let unhandled = render_unhandled_errors(&res, &names);
     eprint!("{unhandled}");
-    code.max(i32::from(teardown_failed))
-        .max(unhandled_exit_code(&opts, &files, !unhandled.is_empty()))
+    let code = code
+        .max(i32::from(teardown_failed))
+        .max(unhandled_exit_code(&opts, &files, !unhandled.is_empty()));
+    if crate::jos_run::enabled() {
+        let report = render_json_state(&files, &res, start_ms, false, true);
+        crate::jos_run::finish(&report, code, wall.elapsed().as_nanos());
+    }
+    code
 }
 
 #[allow(clippy::too_many_arguments)]
