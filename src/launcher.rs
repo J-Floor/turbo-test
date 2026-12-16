@@ -1913,6 +1913,7 @@ pub struct Plan {
 /// exits the process for the terminal cases. `raw` is argv WITHOUT the program name.
 pub fn prepare(raw: Vec<String>) -> Vec<String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_vite_host(&raw, &cwd);
     let plan = plan(raw, &cwd);
     if let Err(error) = crate::runner::configure_run_config(&plan.env) {
         eprintln!("turbo-test: {error}");
@@ -1928,6 +1929,139 @@ pub fn prepare(raw: Vec<String>) -> Vec<String> {
         Ok(argv) => argv,
         Err(code) => std::process::exit(code),
     }
+}
+
+/// `TURBO_VITE_HOST=1`: resolve the configuration through the project's Vite/Vitest host and
+/// run from it alone (`TURBO_RESOLVED_CONFIG`). An already named resolved config is used as is.
+fn run_vite_host(raw: &[String], cwd: &Path) {
+    if std::env::var("TURBO_VITE_HOST").as_deref() != Ok("1")
+        || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some()
+    {
+        return;
+    }
+    let config = raw
+        .iter()
+        .position(|a| a == "--config" || a == "-c")
+        .and_then(|i| raw.get(i + 1))
+        .map(|c| absolute_in(cwd, Path::new(c)));
+    let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let out = base.join(format!("vite-host-{}", std::process::id()));
+    match crate::vite_host::resolve(cwd, config.as_deref(), &out) {
+        Ok(path) => std::env::set_var("TURBO_RESOLVED_CONFIG", path),
+        Err(error) => {
+            eprintln!("turbo-test: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The settings every resolved project must share: the runner applies them run-wide.
+fn resolved_shared_number(
+    resolved: &crate::resolved_config::Resolved,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let values: std::collections::BTreeSet<String> = resolved
+        .projects
+        .iter()
+        .filter_map(|p| p.raw.get(key).map(|v| v.to_string()))
+        .collect();
+    if values.len() > 1 {
+        return Err(format!(
+            "resolved projects differ in {key} ({values:?}); unsupported"
+        ));
+    }
+    Ok(values.into_iter().next())
+}
+
+/// Plan env and runner flags from a resolved configuration (no static config reading).
+fn resolved_config_env(
+    resolved: &crate::resolved_config::Resolved,
+    env: &mut Vec<(&'static str, String)>,
+    forward: &mut Vec<String>,
+) -> Result<(), String> {
+    for key in ["testTimeout", "hookTimeout", "maxConcurrency"] {
+        let flag = format!("--{key}");
+        if has_flag(forward, &flag) {
+            continue;
+        }
+        if let Some(value) = resolved_shared_number(resolved, key)? {
+            forward.push(flag);
+            forward.push(value);
+        }
+    }
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut inline = std::collections::BTreeSet::new();
+    for project in &resolved.projects {
+        for alias in project.raw["resolve"]["alias"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let replacement = alias["replacement"].as_str().unwrap_or_default();
+            match alias["find"].as_str() {
+                Some(find) => {
+                    aliases.insert(format!("{find}\u{1f}{replacement}"));
+                }
+                // Vite's own client aliases (`/@vite/env`, `/@vite/client`) never apply to tests.
+                None if replacement.starts_with("/@fs/")
+                    && replacement.contains("/vite/dist/client/") => {}
+                None => {
+                    return Err(format!(
+                        "unsupported regular-expression alias {}",
+                        alias["find"]
+                    ))
+                }
+            }
+        }
+        match &project.raw["deps"]["inline"] {
+            serde_json::Value::Bool(true) => {
+                inline.insert("*".to_string());
+            }
+            list => {
+                for entry in list.as_array().into_iter().flatten() {
+                    if let Some(name) = entry.as_str() {
+                        inline.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !aliases.is_empty() {
+        env.push((
+            "TURBO_ALIAS",
+            aliases.into_iter().collect::<Vec<_>>().join("\u{1e}"),
+        ));
+    }
+    if !inline.is_empty() {
+        env.push((
+            "TURBO_DEPS_INLINE",
+            inline.into_iter().collect::<Vec<_>>().join("\u{1f}"),
+        ));
+    }
+    env.push((
+        "TURBO_RUN_CONFIG_EMPTY",
+        resolved.root.to_string_lossy().into_owned(),
+    ));
+    Ok(())
+}
+
+/// Every selected file's environment (pragma, else its project's) must be one the runner has.
+fn check_resolved_environments(
+    resolved: &crate::resolved_config::Resolved,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    for file in files {
+        let project = resolved
+            .project_of(file)
+            .ok_or_else(|| format!("{} is in no resolved project", file.display()))?;
+        let source = std::fs::read_to_string(file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        crate::resolved_config::check_environment(&crate::resolved_config::file_environment(
+            project, &source,
+        ))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(())
 }
 
 fn forced_config_error(path: Option<&Path>) -> Option<String> {
@@ -2012,13 +2146,31 @@ fn plan_files(
             outcome: Err(1),
         };
     }
-    config_env(&opts, proc_cwd, &cwd, forced.as_deref(), &mut env);
-    config_forward(&cwd, forced.as_deref(), &mut forward);
+    let resolved = crate::resolved_config::active();
+    let discovered = if let Some(resolved) = resolved {
+        push_opts_env(&opts, proc_cwd, &mut env);
+        let files = resolved.files();
+        if let Err(error) = resolved_config_env(resolved, &mut env, &mut forward)
+            .and_then(|()| check_resolved_environments(resolved, &files))
+        {
+            messages.push(format!("turbo-test: {error}"));
+            return Plan {
+                env,
+                messages,
+                outcome: Err(1),
+            };
+        }
+        Ok(files)
+    } else {
+        config_env(&opts, proc_cwd, &cwd, forced.as_deref(), &mut env);
+        config_forward(&cwd, forced.as_deref(), &mut forward);
+        discover_checked_mode(&cwd, forced.as_deref(), benchmark)
+    };
 
     // Resolve the test file set: the discovered files, named relative to the process cwd as
     // vitest's (root-relative) names. Positional arguments are filters, as vitest's: the
     // discovered files whose root-relative path contains one (directories and file paths alike).
-    let discovered = match discover_checked_mode(&cwd, forced.as_deref(), benchmark) {
+    let discovered = match discovered {
         Ok(files) => files,
         Err(error) => {
             messages.push(format!("turbo-test: {error}"));

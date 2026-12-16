@@ -143,8 +143,17 @@ function __streamUnknownEncoding(encoding) {
   error.code = 'ERR_UNKNOWN_ENCODING';
   return error;
 }
+// Node 22+ defaults: 64 KiB for byte streams, 16 objects in object mode; settable per mode.
+const __streamDefaultWatermarks = { bytes: 65536, objects: 16 };
+function __getDefaultHighWaterMark(objectMode) {
+  return objectMode ? __streamDefaultWatermarks.objects : __streamDefaultWatermarks.bytes;
+}
+function __setDefaultHighWaterMark(objectMode, value) {
+  if (!Number.isInteger(value) || value < 0) throw new RangeError('Invalid highWaterMark');
+  __streamDefaultWatermarks[objectMode ? 'objects' : 'bytes'] = value;
+}
 function __streamWatermark(options, mode, side) {
-  const value = options[side + 'HighWaterMark'] ?? options.highWaterMark ?? (mode ? 16 : 16384);
+  const value = options[side + 'HighWaterMark'] ?? options.highWaterMark ?? __getDefaultHighWaterMark(mode);
   if (!Number.isInteger(value) || value < 0) throw new RangeError('Invalid highWaterMark');
   return value;
 }
@@ -1175,5 +1184,6 @@ function __pipelinePromise(...args) {
 const __streamPromises = { pipeline: __pipelinePromise, finished: __finishedPromise };
 __streamPromises.default = __streamPromises;
 const __stream = Object.assign(__Stream, { Readable: __Readable, Writable: __Writable, Duplex: __Duplex, Transform: __Transform,
-  PassThrough: __PassThrough, Stream: __Stream, pipeline: __pipeline, finished: __finished, promises: __streamPromises });
+  PassThrough: __PassThrough, Stream: __Stream, pipeline: __pipeline, finished: __finished, promises: __streamPromises,
+  getDefaultHighWaterMark: __getDefaultHighWaterMark, setDefaultHighWaterMark: __setDefaultHighWaterMark });
 __stream.default = __stream;

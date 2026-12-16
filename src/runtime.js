@@ -2616,6 +2616,8 @@ const __path = {
   normalize: __normalize,
   parse: (p) => { const s = String(p); const dir = globalThis.__dirnameOf(s); const base = __basename(s); const ext = __extname(base); return { root: s.startsWith('/') ? '/' : '', dir, base, ext, name: ext ? base.slice(0, -ext.length) : base }; },
   format: (o) => __pathFormat(o),
+  // POSIX: a path is already its namespaced form (Node returns non-strings unchanged too).
+  toNamespacedPath: (p) => p,
   delimiter: ':',
 };
 // The exported aliases retain Node's public function names, including its bound formatter.
@@ -3195,7 +3197,70 @@ __EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
 /* __TT_NODE_FS_WATCH__ */
 /* __TT_NODE_WARNINGS__ */
 /* __TT_NODE_PROCESS_USAGE__ */
-const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, default: __EventEmitter, once: (em, e) => new Promise((res) => em.once(e, (...a) => res(a))) });
+// events.once / events.on as Node's: an 'error' event rejects (unless 'error' is awaited), an
+// aborted signal rejects with an AbortError, EventTarget sources use addEventListener.
+function __eventsAbortError(signal) {
+  const error = new Error('The operation was aborted', { cause: signal?.reason });
+  error.name = 'AbortError'; error.code = 'ABORT_ERR';
+  return error;
+}
+function __eventsListen(emitter, name, listener) {
+  if (typeof emitter.on === 'function') { emitter.on(name, listener); return () => emitter.removeListener(name, listener); }
+  emitter.addEventListener(name, listener);
+  return () => emitter.removeEventListener(name, listener);
+}
+function __eventsOnce(emitter, name, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) return Promise.reject(__eventsAbortError(signal));
+  return new Promise((resolve, reject) => {
+    const cleanups = [];
+    const done = () => cleanups.forEach((f) => f());
+    cleanups.push(__eventsListen(emitter, name, (...args) => { done(); resolve(typeof emitter.on === 'function' ? args : [args[0]]); }));
+    if (name !== 'error' && typeof emitter.on === 'function') cleanups.push(__eventsListen(emitter, 'error', (error) => { done(); reject(error); }));
+    if (signal) {
+      const abort = () => { done(); reject(__eventsAbortError(signal)); };
+      signal.addEventListener('abort', abort, { once: true });
+      cleanups.push(() => signal.removeEventListener('abort', abort));
+    }
+  });
+}
+function __eventsOn(emitter, name, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw __eventsAbortError(signal);
+  const queue = [], waiting = [];
+  let error = null, finished = false;
+  const settle = () => {
+    while (waiting.length && (queue.length || error || finished)) {
+      const { resolve, reject } = waiting.shift();
+      if (queue.length) resolve({ value: queue.shift(), done: false });
+      else if (error) { reject(error); error = null; finished = true; }
+      else resolve({ value: undefined, done: true });
+    }
+  };
+  const cleanups = [__eventsListen(emitter, name, (...args) => { queue.push(args); settle(); })];
+  if (name !== 'error' && typeof emitter.on === 'function') cleanups.push(__eventsListen(emitter, 'error', (e) => { error = e; stop(); settle(); }));
+  const stop = () => { cleanups.forEach((f) => f()); cleanups.length = 0; };
+  if (signal) {
+    const abort = () => { error = __eventsAbortError(signal); stop(); settle(); };
+    signal.addEventListener('abort', abort, { once: true });
+    cleanups.push(() => signal.removeEventListener('abort', abort));
+  }
+  return {
+    next() {
+      if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      if (error) { const e = error; error = null; finished = true; return Promise.reject(e); }
+      if (finished) return Promise.resolve({ value: undefined, done: true });
+      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    },
+    return() { stop(); finished = true; settle(); return Promise.resolve({ value: undefined, done: true }); },
+    throw(e) { stop(); error = e; settle(); return Promise.reject(e); },
+    [Symbol.asyncIterator]() { return this; },
+  };
+}
+const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, default: __EventEmitter, once: __eventsOnce, on: __eventsOn,
+  errorMonitor: Symbol('events.errorMonitor'), captureRejectionSymbol: Symbol.for('nodejs.rejection'), defaultMaxListeners: 10,
+  setMaxListeners() {}, getEventListeners: (emitter, name) => typeof emitter.listeners === 'function' ? emitter.listeners(name) : [],
+  listenerCount: (emitter, name) => emitter.listenerCount(name) });
 /* __TT_NODE_STREAMS__ */
 /* __TT_NODE_FS_STREAMS__ */
 /* __TT_NODE_DIAGNOSTICS_CHANNEL__ */

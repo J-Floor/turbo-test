@@ -1700,6 +1700,9 @@ fn forced_env(s: &str) -> Option<String> {
 }
 
 fn configured_environment(entry: &Path) -> Option<String> {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return Some(project.environment.clone());
+    }
     if let Some(config) = selected_run_config_for(entry) {
         return if config.jest {
             Some(
@@ -1786,6 +1789,22 @@ fn set_file_env(scope: &mut v8::PinScope, file: &Path) {
             }),
         ),
     );
+    if env.as_deref() == Some("edge-runtime") {
+        run_js(scope, include_str!("runtime_edge.js"));
+    }
+    if let Some(project) = crate::resolved_config::project_for(file) {
+        let vars = serde_json::Value::Object(
+            project
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect(),
+        );
+        run_js(
+            scope,
+            &format!("Object.assign(globalThis.process.env, {vars});"),
+        );
+    }
 }
 
 /// Whether an environment name is a DOM one: vitest's `jsdom` / `happy-dom`, or `turbo-dom`, the
@@ -1810,6 +1829,11 @@ fn is_dom_env(env: &str) -> bool {
 /// fall back to the content heuristic (extension + DOM-API mentions).
 fn needs_dom(file: &Path) -> bool {
     let s = std::fs::read_to_string(file).unwrap_or_default();
+    if let Some(project) = crate::resolved_config::project_for(file) {
+        return crate::resolved_config::is_dom(&crate::resolved_config::file_environment(
+            project, &s,
+        ));
+    }
     match effective_file_environment(file, &s).as_deref() {
         Some("node") => return false,
         // turbo-dom is our single DOM impl; jsdom/happy-dom both map onto it.
@@ -1846,6 +1870,9 @@ fn source_mentions_dom(s: &str) -> bool {
 /// semantics) — node_modules barrels evaluate once, not per file. The env var TURBO_REUSE_ISOLATE
 /// forces it on regardless; TURBO_NO_REUSE forces it off.
 fn vitest_isolate_false(entry: &Path) -> bool {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return !project.isolate;
+    }
     if let Some(config) = selected_run_config_for(entry) {
         return *config
             .reuse
@@ -1940,6 +1967,9 @@ pub(crate) fn find_config_key(s: &str, key: &str) -> Option<usize> {
 }
 
 fn vitest_setup_files(entry: &Path) -> Vec<PathBuf> {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return project.setup_files.clone();
+    }
     // E12: memoize keyed by the start dir (entry.parent()). The setup-file list is a pure function
     // of the ancestor chain — NOT the filename (resolved relative to the config dir, not the entry)
     // — so every test file in a directory shares one answer; each otherwise re-walks configs up-tree.
@@ -2087,6 +2117,9 @@ fn vitest_snapshot_serializers_uncached(start: &Path) -> Vec<PathBuf> {
 /// (turbo-test#180) and the `clearMocks` / `mockReset` / `restoreMocks` / `unstubEnvs` /
 /// `unstubGlobals` switches set to `true` (turbo-test#183).
 fn vitest_runtime_config(entry: &Path) -> Option<String> {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return Some(resolved_runtime_config_literal(project));
+    }
     let dir = entry.parent()?;
     thread_local! {
         static RUNTIME_CONFIG_MEMO: RefCell<HashMap<PathBuf, Option<String>>> = RefCell::new(HashMap::new());
@@ -2121,7 +2154,47 @@ fn runtime_config_for(start: &Path, env: Option<&str>) -> Option<String> {
     discovered_runtime_config(start, env)
 }
 
+/// The runtime literal of a resolved project: the same fields [`runtime_config_literal_with`]
+/// reads from config text, taken from the values Vitest resolved.
+fn resolved_runtime_config_literal(project: &crate::resolved_config::Project) -> String {
+    let raw = &project.raw;
+    let mut parts = vec![
+        format!("name:{}", json_string(&project.name)),
+        format!("root:{}", json_string(&project.root.to_string_lossy())),
+    ];
+    for key in ["fakeTimers", "provide"] {
+        if let Some(value) = raw.get(key).filter(|v| v.is_object()) {
+            parts.push(format!("{key}: {value}"));
+        }
+    }
+    for key in [
+        "clearMocks",
+        "mockReset",
+        "restoreMocks",
+        "unstubEnvs",
+        "unstubGlobals",
+        "dangerouslyIgnoreUnhandledErrors",
+    ] {
+        if let Some(value) = raw.get(key).and_then(serde_json::Value::as_bool) {
+            parts.push(format!("{key}: {value}"));
+        }
+    }
+    // Vitest runs on Node's timers: a zero delay is clamped like any other unless the run asks
+    // for zero-delay scheduling explicitly.
+    let env = std::env::var("TURBO_ZERO_DELAY_TIMERS").ok();
+    let on = zero_delay_timers_from(env.as_deref(), "").unwrap_or(false);
+    parts.push(format!("zeroDelayTimers: {on}"));
+    format!("{{ {} }}", parts.join(", "))
+}
+
 pub(crate) fn vitest_ignore_unhandled_errors(entry: &Path) -> bool {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return project
+            .raw
+            .get("dangerouslyIgnoreUnhandledErrors")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    }
     runtime_config_for(entry.parent().unwrap_or(Path::new(".")), None)
         .is_some_and(|config| config_is_true(&config, "dangerouslyIgnoreUnhandledErrors"))
 }
@@ -8259,7 +8332,9 @@ fn with_binder(abs: &Path, src: String, mr: bool) -> String {
 /// Whether to stub a failed node_modules load for the CURRENT file. e2e entries only;
 /// disableable with TURBO_NO_STUB_FAIL.
 fn stub_failed_deps() -> bool {
-    ENTRY_LENIENT.with(|c| c.get()) && std::env::var("TURBO_NO_STUB_FAIL").is_err()
+    ENTRY_LENIENT.with(|c| c.get())
+        && std::env::var("TURBO_NO_STUB_FAIL").is_err()
+        && crate::resolved_config::active().is_none()
 }
 
 /// Scope resolver configuration to the calling JS context. Never export these
@@ -9121,6 +9196,9 @@ fn native_register_virtual_mock(
 /// vi.mock like app code's (turbo-test#216). The owner is the package after the LAST
 /// `node_modules` (a scoped name takes two components).
 fn inlined_dep(dir: &Path) -> bool {
+    if crate::resolved_config::inline_regex_matches(&format!("{}/", dir.to_string_lossy())) {
+        return true;
+    }
     let Ok(list) = std::env::var("TURBO_DEPS_INLINE") else {
         return false;
     };
@@ -13681,6 +13759,9 @@ fn apply_runtime_config(scope: &mut v8::PinScope, entry_abs: &Path) {
 }
 
 fn jest_inject_globals_false(entry: &Path) -> bool {
+    if let Some(project) = crate::resolved_config::project_for(entry) {
+        return !project.globals;
+    }
     nearest_jest_config(entry.parent().unwrap_or(entry))
         .is_some_and(|config| config_is_false(&config.text, "injectGlobals"))
 }
@@ -14123,10 +14204,25 @@ fn select_reuse_profile(profile: crate::runtime_profile::RuntimeProfile) {
     REUSE_PROFILE.with(|previous| previous.set(Some(profile)));
 }
 
+thread_local! {
+    static REUSE_ENVIRONMENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+/// A reused context keeps one environment: a file with another one starts a new context.
+fn select_reuse_environment(entry_abs: &Path) {
+    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
+    let environment = effective_file_environment(entry_abs, &source);
+    let previous = REUSE_ENVIRONMENT.with(|cell| cell.replace(environment.clone()));
+    if previous.is_some() && previous != environment {
+        end_worker_reuse();
+        REUSE_ENVIRONMENT.with(|cell| *cell.borrow_mut() = environment);
+    }
+}
+
 /// Reuse path: run one file on this worker's persistent isolate+context. node_modules modules
 /// stay evaluated across files; per-file framework + app state is reset between files.
 fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport, String> {
     let profile = runtime_profile(entry_abs);
+    select_reuse_environment(entry_abs);
     select_reuse_profile(profile);
     let _profile = profile.enter();
     let setup_start = std::time::Instant::now();
