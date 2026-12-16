@@ -1860,6 +1860,13 @@ if (typeof globalThis.fetch === 'undefined') {
       this.statusText = __responseStatusText(init, this.status);
       this.ok = this.status >= 200 && this.status < 300;
       this.headers = __responseHeaders(init);
+      // the Fetch standard's extract-a-body Content-Type for bodies that carry one
+      if (!this.headers.has('content-type')) {
+        const type = typeof body === 'string' ? 'text/plain;charset=UTF-8'
+          : body instanceof URLSearchParams ? 'application/x-www-form-urlencoded;charset=UTF-8'
+          : body instanceof Blob && body.type ? body.type : null;
+        if (type) this.headers.set('content-type', type);
+      }
     }
     async json() {
       const b = this._body;
@@ -1874,6 +1881,8 @@ if (typeof globalThis.fetch === 'undefined') {
     }
     async text() { this._markBody(); return new TextDecoder().decode(await __consumeBodyBytes(this._body)); }
     async arrayBuffer() { this._markBody(); return (await __consumeBodyBytes(this._body)).buffer; }
+    async bytes() { return new Uint8Array(await this.arrayBuffer()); }
+    async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get('content-type') ?? '' }); }
     clone() { if (this.bodyUsed) throw new TypeError('Body is unusable'); return new globalThis.Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); }
     static json(data, init) { const body = JSON.stringify(data); if (body === undefined) throw new TypeError('Value is not JSON serializable'); const r = new globalThis.Response(body, init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
     static error() { return new globalThis.Response(null, { status: 500 }); }

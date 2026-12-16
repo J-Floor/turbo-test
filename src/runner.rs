@@ -11053,7 +11053,13 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
     if legacy_esm_loaded(abs) {
         return Some(());
     }
-    if mr_enabled() && esbuild_transform_cjs(abs, false).is_some() {
+    // The native oxc transform takes app modules through the module runner as esbuild does, so
+    // vi.resetModules() re-runs them on the next import() without a project esbuild.
+    let native = !abs.components().any(|c| c.as_os_str() == "node_modules")
+        && crate::esm_cjs::enabled()
+        && !crate::coverage::enabled()
+        && matches!(read_transformed_native(abs), Some(Some(_)));
+    if mr_enabled() && (native || esbuild_transform_cjs(abs, false).is_some()) {
         load_cjs(scope, abs, true)?;
     } else {
         load_dep(scope, abs)?;
