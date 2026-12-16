@@ -28,6 +28,14 @@ pub(crate) fn shared_runtime_source() -> String {
         &[
             ("/* __TT_NODE_BUFFER_LIMITS__ */", &buffer_limits),
             ("/* __TT_NODE_JSON__ */", include_str!("node_json.js")),
+            (
+                "/* __TT_NODE_PARSE_ARGS__ */",
+                include_str!("node_parse_args.js"),
+            ),
+            (
+                "/* __TT_NODE_STYLE_TEXT__ */",
+                include_str!("node_style_text.js"),
+            ),
             ("/* __TT_VITEST_V5__ */", include_str!("vitest_v5.js")),
             ("/* __TT_VITEST_BENCH__ */", include_str!("vitest_bench.js")),
             (

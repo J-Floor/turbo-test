@@ -75,6 +75,12 @@ function serialiseProject(project, files) {
   };
 }
 
+// A config may set process.env while it loads (apps/tv pins TZ); Vitest's workers inherit it.
+const envBefore = { ...process.env };
+// What `vitest run` sets before it loads the config (prepareVitest).
+process.env.TEST = "true";
+process.env.VITEST = "true";
+process.env.NODE_ENV ??= "test";
 const vitest = await vitestNode.createVitest("test", {
   root: cwd,
   config: configFile,
@@ -92,7 +98,11 @@ try {
     byProject.get(name).push(spec);
   }
   const projects = vitest.projects.map((project) => serialiseProject(project, byProject.get(project.name) ?? []));
-  process.stdout.write(JSON.stringify({ schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, projects }, null, 1));
+  const processEnv = {};
+  for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
+    if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
+  }
+  process.stdout.write(JSON.stringify({ schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects }, null, 1));
 } finally {
   await vitest.close();
 }

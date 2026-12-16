@@ -185,12 +185,12 @@ function __schedule(cb, delay, interval, fake, immediate, clamped) {
   cb = __captureAsyncContext(cb);
   const id = __loop.seq++;
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
-  if (fake) __loop.fmacro.push({ id, due: __loop.fnow + Math.max(0, delay | 0), cb, interval, gen: __loop.gen, immediate });
+  if (fake) __loop.fmacro.push({ id, due: __loop.fnow + Math.max(0, delay | 0), delay: Math.max(0, delay | 0), cb, interval, gen: __loop.gen, immediate });
   else {
     const due = __loop.now + Math.max(0, delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
-    __loop.macro.push({ id, due, ord: clamped ? due + 1 : due, cb, interval, gen: __loop.gen });
+    __loop.macro.push({ id, due, ord: clamped ? due + 1 : due, delay: Math.max(0, delay | 0), cb, interval, gen: __loop.gen });
   }
   return id;
 }
@@ -211,7 +211,31 @@ function __dropStaleTimers() {
     __loop.internal = __loop.internal.filter((t) => t.gen >= __loop.gen);
   }
 }
-function __clearTimer(id) {
+// Node's timer handles: setTimeout/setInterval return a Timeout, setImmediate an Immediate (in
+// every Vitest environment, DOM ones included); clear* take the handle or its numeric id.
+const __timerId = (handle) => (handle !== null && typeof handle === 'object' ? handle._id : Number(handle));
+// Timeout.refresh(): the same timer, due its delay from now (Node keeps its id and callback).
+function __refreshTimer(id) {
+  for (const t of __loop.macro) if (t.id === id) { const lag = t.ord - t.due; t.due = __loop.now + t.delay; t.ord = t.due + lag; }
+  for (const t of __loop.fmacro) if (t.id === id) t.due = __loop.fnow + t.delay;
+}
+class Timeout {
+  constructor(id) { this._id = id; this._ref = true; }
+  ref() { this._ref = true; return this; }
+  unref() { this._ref = false; return this; }
+  hasRef() { return this._ref; }
+  refresh() { __refreshTimer(this._id); return this; }
+  close() { __clearTimer(this._id); return this; }
+  [Symbol.toPrimitive]() { return this._id; }
+}
+class Immediate {
+  constructor(id) { this._id = id; this._ref = true; }
+  ref() { this._ref = true; return this; }
+  unref() { this._ref = false; return this; }
+  hasRef() { return this._ref; }
+}
+function __clearTimer(handle) {
+  const id = __timerId(handle);
   __loop.macro = __loop.macro.filter((t) => t.id !== id);
   __loop.fmacro = __loop.fmacro.filter((t) => t.id !== id);
 }
@@ -487,9 +511,9 @@ function __timerFns(fake) {
     // Node makes a real timer's delay below 1 ms (0, NaN, negative) 1 ms, so a setImmediate or a
     // MessageChannel message queued after a setTimeout(fn, 0) runs first (turbo-test#212); that
     // clamp applies with zeroDelayTimers off (above). The fake clock (sinon) keeps 0
-    setTimeout: (cb, d, ...a) => __schedule(() => cb(...a), fake ? d : __nodeDelay(d), null, fake, false, !fake && __clamped(d)),
-    setInterval: (cb, d, ...a) => __schedule(() => cb(...a), fake ? d : __nodeDelay(d), Math.max(1, d | 0), fake, false, !fake && __clamped(d)),
-    setImmediate: (cb, ...a) => __schedule(() => cb(...a), 0, null, fake, true),
+    setTimeout: (cb, d, ...a) => new Timeout(__schedule(() => cb(...a), fake ? d : __nodeDelay(d), null, fake, false, !fake && __clamped(d))),
+    setInterval: (cb, d, ...a) => new Timeout(__schedule(() => cb(...a), fake ? d : __nodeDelay(d), Math.max(1, d | 0), fake, false, !fake && __clamped(d))),
+    setImmediate: (cb, ...a) => new Immediate(__schedule(() => cb(...a), 0, null, fake, true)),
     clearTimeout: (id) => __clearTimer(id),
     clearInterval: (id) => __clearTimer(id),
     clearImmediate: (id) => __clearTimer(id),
@@ -3985,7 +4009,11 @@ function __utilPromisify(original) {
     });
   };
 }
+/* __TT_NODE_PARSE_ARGS__ */
+/* __TT_NODE_STYLE_TEXT__ */
 const __util = {
+  parseArgs: (config) => __parseArgs(config),
+  styleText: (format, text, options) => __styleText(format, text, options),
   inherits(ctor, superCtor) { if (ctor && ctor.prototype && superCtor && superCtor.prototype) { ctor.super_ = superCtor; Object.setPrototypeOf(ctor.prototype, superCtor.prototype); } },
   promisify: (f) => f[Symbol.for('nodejs.util.promisify.custom')] || __utilPromisify(f),
   callbackify: (f) => (...args) => { const cb = args.pop(); Promise.resolve(f(...args)).then((v) => cb(null, v), (e) => cb(e)); },
@@ -4001,6 +4029,7 @@ const __util = {
   TextDecoder: globalThis.TextDecoder,
 };
 __util.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
+__util.inspect.colors = __styleTextColors;
 __util.promisify.custom = Symbol.for('nodejs.util.promisify.custom');
 // ---- querystring (Node's legacy API, per its docs; verified against Node's results) ----
 const __qsUnescape = (s) => {

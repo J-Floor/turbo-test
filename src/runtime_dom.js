@@ -237,7 +237,8 @@ if (typeof globalThis.requestAnimationFrame === 'undefined') {
   };
   globalThis.requestAnimationFrame = (cb) => {
     if (typeof cb !== 'function') throw new FrameTypeError('The callback must be a function');
-    return globalThis.setTimeout(() => frameApply(cb, globalThis, [frameTimestamp()]), frameDelay());
+    // a frame request id is a number, as the DOM's (the timer handle's id)
+    return Number(globalThis.setTimeout(() => frameApply(cb, globalThis, [frameTimestamp()]), frameDelay()));
   };
   globalThis.cancelAnimationFrame = (id) => globalThis.clearTimeout(id);
 }

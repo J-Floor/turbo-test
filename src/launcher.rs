@@ -1947,7 +1947,19 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
     match crate::vite_host::resolve(cwd, config.as_deref(), &out) {
-        Ok(path) => std::env::set_var("TURBO_RESOLVED_CONFIG", path),
+        Ok(path) => {
+            // The host's process.env changes (Vitest's own variables, a config's TZ) are what
+            // Vitest's workers inherit: the runner starts from the same environment.
+            if let Some(changes) = crate::vite_host::process_env(&path) {
+                for (key, value) in changes {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            std::env::set_var("TURBO_RESOLVED_CONFIG", path);
+        }
         Err(error) => {
             eprintln!("turbo-test: {error}");
             std::process::exit(1);

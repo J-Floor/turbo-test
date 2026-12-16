@@ -39,3 +39,16 @@ pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<Pat
         .map_err(|e| format!("cannot write {}: {e}", resolved.display()))?;
     Ok(resolved)
 }
+
+/// The `processEnv` changes the host recorded: `(name, Some(value))` set, `(name, None)` removed.
+pub fn process_env(resolved: &Path) -> Option<Vec<(String, Option<String>)>> {
+    let text = std::fs::read_to_string(resolved).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(
+        json.get("processEnv")?
+            .as_object()?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().map(String::from)))
+            .collect(),
+    )
+}

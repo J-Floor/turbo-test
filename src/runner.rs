@@ -13759,8 +13759,10 @@ fn apply_runtime_config(scope: &mut v8::PinScope, entry_abs: &Path) {
 }
 
 fn jest_inject_globals_false(entry: &Path) -> bool {
-    if let Some(project) = crate::resolved_config::project_for(entry) {
-        return !project.globals;
+    // Vitest `globals: false` keeps the runtime's globals: the runtime's own functions read them
+    // (`it.each` registers through the global `it`), so removing them breaks the vitest module.
+    if crate::resolved_config::project_for(entry).is_some() {
+        return false;
     }
     nearest_jest_config(entry.parent().unwrap_or(entry))
         .is_some_and(|config| config_is_false(&config.text, "injectGlobals"))
