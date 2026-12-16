@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const SCHEMA: &str = "jos-test-run/1";
+pub const SCHEMA: &str = "jos-test-run/2";
 
 fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
