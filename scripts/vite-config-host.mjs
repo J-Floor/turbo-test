@@ -7,6 +7,7 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
 
 const [root, ...rest] = process.argv.slice(2);
 if (!root) throw new Error("vite-config-host: missing <root>");
@@ -14,9 +15,14 @@ const cwd = resolve(root);
 const require = createRequire(resolve(cwd, "package.json"));
 const vitestNode = await import(pathToFileURL(require.resolve("vitest/node")).href);
 
-const configIndex = rest.indexOf("--config");
-const configFile = configIndex >= 0 ? rest[configIndex + 1] : undefined;
-const filters = rest.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
+const serve = rest.includes("--serve");
+// In serve mode every protocol line carries this prefix; anything else Vite or Vitest prints on
+// stdout is passed through by the runner to stderr.
+const PROTOCOL = "\u0001jos ";
+const args = rest.filter((arg) => arg !== "--serve");
+const configIndex = args.indexOf("--config");
+const configFile = configIndex >= 0 ? args[configIndex + 1] : undefined;
+const filters = args.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
 
 const toPattern = (value) =>
   value instanceof RegExp ? { regex: value.source, flags: value.flags } : String(value);
@@ -102,7 +108,108 @@ try {
   for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
     if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
   }
-  process.stdout.write(JSON.stringify({ schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects }, null, 1));
+  const config = { schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
+  if (!serve) {
+    process.stdout.write(JSON.stringify(config, null, 1));
+  } else {
+    process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
+    await serveTransforms(vitest);
+  }
 } finally {
   await vitest.close();
+}
+
+// Transform service for the native module runner: one JSON request per stdin line, one JSON reply
+// per stdout line, in order. `fetch` is exactly what a Vitest worker gets for a module
+// (`project._transformService.fetch`, the processed result with the source map Vitest keeps);
+// `resolve` is the mocker's id resolution (the environment's plugin container).
+async function serveTransforms(vitest) {
+  const { createInterface } = await import("node:readline");
+  const byName = new Map(vitest.projects.map((project) => [project.name, project]));
+  const environmentOf = (message) => {
+    const project = byName.get(message.project);
+    if (!project) throw new Error(`unknown project ${JSON.stringify(message.project)}`);
+    const environment = project.vite.environments[message.env];
+    if (!environment) throw new Error(`unknown environment ${JSON.stringify(message.env)}`);
+    return { project, environment };
+  };
+  const handlers = {
+    async fetch(message) {
+      const { project, environment } = environmentOf(message);
+      const result = await project._transformService.fetch(message.url, message.importer, environment, false);
+      if ("externalize" in result) return { externalize: result.externalize, type: result.type };
+      // the map coverage-v8 reads for this module (its `onTransform`: the transform result)
+      const transformed = await project._transformService.transform(result.id, environment);
+      const coverageMap = transformed?.map && "version" in transformed.map ? transformed.map : null;
+      if ("tmp" in result) {
+        // Vitest's cached result file: the code, then its cache record and source map comments
+        // (cli-api `cacheComment`, moduleSourceMap `SOURCE_MAP_SEPARATOR`), read as its worker does.
+        const text = readFileSync(result.tmp, "utf8");
+        const cacheAt = text.indexOf("\n//# vitestCache=");
+        const mapAt = text.indexOf("\n//# vitestSourceMap=");
+        if (cacheAt < 0) throw new Error(`unreadable Vitest cache file ${result.tmp}`);
+        const mapText = mapAt >= 0 ? text.slice(mapAt + "\n//# vitestSourceMap=".length).trim() : "";
+        const map = mapText ? JSON.parse(mapText) : null;
+        return { id: result.id, file: result.file, url: result.url, code: text.slice(0, cacheAt), map, coverageMap, invalidate: result.invalidate };
+      }
+      if (!("code" in result)) throw new Error(`no code for ${message.url}: ${JSON.stringify(result)}`);
+      return { id: result.id, file: result.file, url: result.url, code: result.code, map: result.sourceMap ?? null, coverageMap, invalidate: result.invalidate };
+    },
+    // Every coverage.include file under the coverage roots, transformed as Vitest's
+    // createUncoveredFileTransformer does (first project whose root holds it, `client` for
+    // jsdom/happy-dom, else `ssr`, `transformRequest` of its file:// URL). The consumer drops the
+    // files a test loaded and the ones its isIncluded rejects.
+    async uncovered() {
+      const vitestRequire = createRequire(require.resolve("vitest/package.json"));
+      const { glob } = await import(pathToFileURL(vitestRequire.resolve("tinyglobby")).href);
+      const coverage = vitest.config.coverage;
+      if (!coverage.include) return { files: [] };
+      const roots = vitest.config.project?.length ? [...new Set(vitest.projects.map((p) => p.config.root))] : [vitest.config.root];
+      const rootProject = vitest.getRootProject();
+      const projects = [...new Set([...vitest.projects, rootProject])];
+      const files = [];
+      for (const root of roots) {
+        const found = await glob(coverage.include, { cwd: root, ignore: coverage.exclude, absolute: true, dot: true, onlyFiles: true });
+        for (const filename of found.sort()) {
+          let lastError;
+          let done = false;
+          for (const project of projects) {
+            const projectRoot = project.config.root.endsWith("/") ? project.config.root : `${project.config.root}/`;
+            if (!filename.startsWith(projectRoot) && !filename.startsWith(`/${projectRoot}`) && project !== rootProject) continue;
+            const env = project.config.environment;
+            const viteEnvironment = env === "jsdom" || env === "happy-dom" || project.isBrowserEnabled() ? "client" : "ssr";
+            try {
+              const result = await project.vite.environments[viteEnvironment].transformRequest(`file://${filename[0] === "/" ? "" : "/"}${filename}`);
+              files.push({ file: filename, project: project.name, environment: viteEnvironment, code: result?.code ?? null, map: result?.map ?? null });
+              done = true;
+              break;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (!done) files.push({ file: filename, error: String(lastError?.message ?? "no project") });
+        }
+      }
+      return { files };
+    },
+    async resolve(message) {
+      const { environment } = environmentOf(message);
+      const resolved = await environment.pluginContainer.resolveId(message.id, message.importer);
+      return { id: resolved?.id ?? null, external: resolved?.external ?? null };
+    },
+  };
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line) continue;
+    let reply;
+    try {
+      const message = JSON.parse(line);
+      const handler = handlers[message.op];
+      if (!handler) throw new Error(`unknown op ${message.op}`);
+      reply = await handler(message);
+    } catch (error) {
+      reply = { error: { name: error?.name, message: String(error?.message ?? error), stack: error?.stack, code: error?.code, frame: error?.frame } };
+    }
+    process.stdout.write(PROTOCOL + JSON.stringify(reply) + "\n");
+  }
 }

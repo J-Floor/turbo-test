@@ -619,8 +619,12 @@ function __clearModuleMocks() {
 }
 // vi.useFakeTimers(config): a fresh fake clock (sinon's install with vitest's `now: Date.now()`);
 // a config without `loopLimit` (vi.setConfig replaced the default one) gets sinon's 1000
+// Vitest fakes every timer @sinonjs/fake-timers finds on the global but nextTick and
+// queueMicrotask: under a DOM environment that includes the frame and idle callbacks.
+const __FRAME_TIMERS = ['requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback'];
 function __fakeToFake(c) {
-  const selected = Array.isArray(c.toFake) && c.toFake.length ? c.toFake : __TO_FAKE;
+  const defaults = __TO_FAKE.concat(__FRAME_TIMERS.filter((name) => typeof globalThis[name] === 'function'));
+  const selected = Array.isArray(c.toFake) && c.toFake.length ? c.toFake : defaults;
   const excluded = new Set(c.toNotFake || []);
   return selected.filter(name => !excluded.has(name));
 }
@@ -645,6 +649,7 @@ function __installFake(cfg) {
   __applyFakeDate();
   if (__loop.faked.has('Temporal')) __v5InstallTemporal();
   __swapFakeTimers();
+  __installFakeFrames();
   __installFakeJobs();
   __installFakeClocks();
   // shouldAdvanceTime: a real-clock interval ticks the fake clock by advanceTimeDelta (20ms)
@@ -652,6 +657,34 @@ function __installFake(cfg) {
 }
 function __swapFakeTimers() {
   for (const k of Object.keys(__fakeTimers)) globalThis[k] = __loop.faked.has(k) ? __fakeTimers[k] : __realTimers[k];
+}
+// sinon's fake requestAnimationFrame / requestIdleCallback (and their cancels): frames at the
+// next 16 ms boundary since install, called with the fake performance.now(); an idle callback
+// runs after 0 ms, or 50 ms while other fake timers are pending (capped by options.timeout).
+function __installFakeFrames() {
+  __loop.realFrames = {};
+  const fake = {
+    requestAnimationFrame: (cb) => Number(__schedule(() => cb((__loop.fnow - __loop.fstart)), 16 - ((__loop.fnow - __loop.fstart) % 16), null, true, false)),
+    cancelAnimationFrame: (id) => __clearTimer(id),
+    requestIdleCallback: (cb, options) => {
+      const idle = __loop.fmacro.length > 0 ? 50 : 0;
+      const delay = options && options.timeout ? Math.min(options.timeout, idle) : idle;
+      return Number(__schedule(() => cb({ didTimeout: false, timeRemaining: () => 0 }), delay, null, true, false));
+    },
+    cancelIdleCallback: (id) => __clearTimer(id),
+  };
+  for (const name of __FRAME_TIMERS) {
+    if (!__loop.faked.has(name)) continue;
+    __loop.realFrames[name] = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value: fake[name], writable: true, configurable: true, enumerable: true });
+  }
+}
+function __restoreFakeFrames() {
+  for (const [name, descriptor] of Object.entries(__loop.realFrames || {})) {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else delete globalThis[name];
+  }
+  __loop.realFrames = null;
 }
 // the faked performance / process.hrtime of __installFake
 function __installFakeClocks() {
@@ -694,6 +727,7 @@ function __uninstallFake() {
   __loop.dateMocked = false;
   __loop.dropFake();
   __restoreFakeJobs();
+  __restoreFakeFrames();
   __restoreDate();
   __installTimers(__realTimers);
   if (__loop.realPerf) { Object.defineProperty(globalThis, 'performance', __loop.realPerf); __loop.realPerf = null; }
@@ -11443,7 +11477,12 @@ async function __runSuiteBody(st) {
     __baError(st, suite, summary, suiteErrors, e);
   }
   if (st.hookFailed) __idleTasksUnderHook(st);
-  else for (const run of __suiteItems(suite.tasks, st)) __mark(st, await run());
+  else for (const run of __suiteItems(suite.tasks, st)) {
+    __mark(st, await run());
+    // Vitest's worker reports each finished task over its RPC channel, so the event loop turns
+    // (pending immediates run) before the next task starts. Resolved (Vitest-parity) runs do too.
+    if (globalThis.__ttTurnBetweenTasks) await new Promise((resolve) => __realTimers.setImmediate(resolve));
+  }
   const afterSteps = __suiteAfterAllSteps(baCleanups, st);
   try {
     await __vtSuiteHook([suite], 0, 'aa', [], (e) => __aaError(st, suite, summary, suiteErrors, e));
@@ -11916,3 +11955,5 @@ globalThis.__ttInstallJsdomComputedStyle = () => {
     Object.defineProperty(w, 'getComputedStyle', { value: getComputedStyle, writable: true, configurable: true, enumerable: true });
   } catch (e) {}
 };
+/* __TT_VITE_RUNNER__ */
+/* __TT_ENV_PROFILES__ */

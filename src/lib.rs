@@ -59,6 +59,7 @@ pub mod text_decoder;
 pub mod transform;
 pub mod vite_asset;
 pub(crate) mod vite_host;
+pub(crate) mod vite_modules;
 mod vite_watch;
 pub mod vm_compat;
 pub mod zlib_stream;

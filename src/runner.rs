@@ -11940,6 +11940,7 @@ fn install_dom_raster(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
 
 fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     crate::fast_bytes::install(scope, global);
+    crate::vite_modules::install(scope, global);
     install_unhandled_frame_natives(scope, global);
     crate::unhandled::install(scope, global);
     bind_fn(scope, global, "__ttIsPromise", fs_is_promise);
@@ -14015,6 +14016,87 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
     })
 }
 
+/// A resolved run's jsdom / happy-dom file sees those environments' layout-free answers
+/// (`runtime_env_profiles.js`); `turbo-dom` and runs without a resolved config keep Chrome's.
+fn apply_env_profile(scope: &mut v8::PinScope, entry_abs: &Path) {
+    let Some(project) = crate::resolved_config::project_for(entry_abs) else {
+        return;
+    };
+    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
+    let environment = crate::resolved_config::file_environment(project, &source);
+    run_js(
+        scope,
+        &format!(
+            "globalThis.__ttApplyEnvProfile({});",
+            json_string(&environment)
+        ),
+    );
+}
+
+/// The Vite module runner's file: the runtime config, then the setup files and the test file
+/// through `__viteRunner.runFile` (the module code Vitest runs), then its tests.
+fn run_vite_file(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    entry_abs: &Path,
+) -> Result<TestReport, String> {
+    apply_runtime_config(scope, entry_abs);
+    run_js(scope, "globalThis.__ttTurnBetweenTasks = true;");
+    let project = crate::resolved_config::project_for(entry_abs)
+        .ok_or("the Vite module runner needs a resolved configuration (TURBO_VITE_MODULES)")?;
+    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
+    let environment = crate::resolved_config::file_environment(project, &source);
+    let vite_environment = if crate::resolved_config::is_dom(&environment) {
+        "client"
+    } else {
+        "ssr"
+    };
+    let setup: Vec<String> = project
+        .setup_files
+        .iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect();
+    let call = format!(
+        "globalThis.__viteRunner.runFile({}, {}, {}, {})",
+        json_string(&entry_abs.to_string_lossy()),
+        json_string(&project.name),
+        json_string(vite_environment),
+        serde_json::to_string(&setup).unwrap()
+    );
+    let loaded: Result<(), String> = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        let code = v8::String::new(tc, &call).ok_or("runFile call")?;
+        let value = v8::Script::compile(tc, code, None).and_then(|s| s.run(tc));
+        match value.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok()) {
+            Some(promise) => run_event_loop(tc, global, promise, 2_000_000).and_then(|()| {
+                if promise.state() == v8::PromiseState::Rejected {
+                    let error = promise.result(tc);
+                    note_load_error(tc, Some(error));
+                    let message = error
+                        .to_object(tc)
+                        .and_then(|o| {
+                            let key = v8::String::new(tc, "stack")?;
+                            o.get(tc, key.into())
+                        })
+                        .filter(|v| !v.is_undefined())
+                        .unwrap_or(error)
+                        .to_rust_string_lossy(tc);
+                    Err(message)
+                } else {
+                    Ok(())
+                }
+            }),
+            None => {
+                Err(caught_message(tc, "runFile failed").unwrap_or_else(|| "runFile failed".into()))
+            }
+        }
+    };
+    loaded?;
+    persist_entry_dir(scope, entry_abs);
+    drive_tests(scope, global, entry_abs)
+}
+
 /// The fresh path's per-file work: DOM, config, setup files, serializers, entry mocks, then
 /// the entry itself.
 fn run_fresh_file(
@@ -14028,6 +14110,10 @@ fn run_fresh_file(
     //    tests keep their clean globals (mirrors vitest per-file environment).
     if dom {
         setup_dom(scope, entry_abs);
+        apply_env_profile(scope, entry_abs);
+    }
+    if crate::vite_modules::enabled() {
+        return run_vite_file(scope, global, entry_abs);
     }
     // 0a–0c. runtime config, setup files, serializers.
     prepare_fresh_env(scope, entry_abs, plan)?;
@@ -14161,6 +14247,7 @@ fn run_reused_file(
     // the kept DOM's per-file settings follow this file's environment
     if DOM_INSTALLED.with(|d| d.get()) {
         set_environment_modes(scope, entry_abs);
+        apply_env_profile(scope, entry_abs);
     }
     // Setup files run ONCE per worker (vitest isolate:false semantics): their hooks,
     // matchers and mocks persist across files. After the first run we snapshot the hook

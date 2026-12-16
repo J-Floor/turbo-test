@@ -1934,9 +1934,9 @@ pub fn prepare(raw: Vec<String>) -> Vec<String> {
 /// `TURBO_VITE_HOST=1`: resolve the configuration through the project's Vite/Vitest host and
 /// run from it alone (`TURBO_RESOLVED_CONFIG`). An already named resolved config is used as is.
 fn run_vite_host(raw: &[String], cwd: &Path) {
-    if std::env::var("TURBO_VITE_HOST").as_deref() != Ok("1")
-        || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some()
-    {
+    let host =
+        std::env::var("TURBO_VITE_HOST").as_deref() == Ok("1") || crate::vite_modules::enabled();
+    if !host || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some() {
         return;
     }
     let config = raw
@@ -1946,7 +1946,12 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
         .map(|c| absolute_in(cwd, Path::new(c)));
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
-    match crate::vite_host::resolve(cwd, config.as_deref(), &out) {
+    let resolved = if crate::vite_modules::enabled() {
+        crate::vite_host::serve(cwd, config.as_deref(), &out)
+    } else {
+        crate::vite_host::resolve(cwd, config.as_deref(), &out)
+    };
+    match resolved {
         Ok(path) => {
             // The host's process.env changes (Vitest's own variables, a config's TZ) are what
             // Vitest's workers inherit: the runner starts from the same environment.

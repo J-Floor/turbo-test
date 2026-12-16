@@ -99,6 +99,19 @@ fn write_file(path: &Path, bytes: &[u8]) {
 /// A module V8 compiled: `compiled` is the exact script text, `open`/`close` the wrapper around
 /// the transformed code (empty for unwrapped scripts).
 pub fn record_script(abs: &Path, script_id: i32, compiled: &str, open: &str, close: &str) {
+    record_script_mapped(abs, script_id, compiled, open, close, None);
+}
+
+/// [`record_script`] with the source map coverage reads for the module (`None`: the code's own
+/// inline map, if any).
+pub fn record_script_mapped(
+    abs: &Path,
+    script_id: i32,
+    compiled: &str,
+    open: &str,
+    close: &str,
+    map: Option<&[u8]>,
+) {
     let Some(dir) = dir() else { return };
     let code = &compiled[open.len()..compiled.len() - close.len()];
     let transformed_sha256 = hex(code.as_bytes());
@@ -122,11 +135,14 @@ pub fn record_script(abs: &Path, script_id: i32, compiled: &str, open: &str, clo
         &dir.join(format!("sources/{transformed_sha256}.js")),
         code.as_bytes(),
     );
-    let map_sha256 = inline_map(code).map(|map| {
-        let sha = hex(&map);
-        write_file(&dir.join(format!("sources/{sha}.map")), &map);
-        sha
-    });
+    let map_sha256 = map
+        .map(<[u8]>::to_vec)
+        .or_else(|| inline_map(code))
+        .map(|map| {
+            let sha = hex(&map);
+            write_file(&dir.join(format!("sources/{sha}.map")), &map);
+            sha
+        });
     sources.insert(
         key,
         json!({
@@ -243,7 +259,7 @@ pub fn begin(files: &[PathBuf], shard: Option<(usize, usize)>) {
     let (index, total) = shard.unwrap_or((1, 1));
     let run = json!({
         "schema": SCHEMA,
-        "package": std::env::var("TURBO_JOS_PACKAGE").unwrap_or_default(),
+        "package": package_name(),
         "package_dir": rel(&std::env::current_dir().unwrap_or_default()),
         "runner": {
             "name": "turbo-test",
@@ -266,6 +282,67 @@ pub fn begin(files: &[PathBuf], shard: Option<(usize, usize)>) {
     );
 }
 
+/// The package under test: `TURBO_JOS_PACKAGE`, else the `name` of the package.json in the
+/// working directory (where turbo runs a package's test task).
+fn package_name() -> String {
+    if let Ok(name) = std::env::var("TURBO_JOS_PACKAGE") {
+        return name;
+    }
+    std::fs::read_to_string("package.json")
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|json| json["name"].as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// `source` records with `kind: "uncovered"`: every coverage.include file as the Vite host
+/// transforms it for Vitest's uncovered-file pass (the consumer drops loaded/excluded files).
+fn uncovered_records(dir: &Path) -> Vec<Value> {
+    if !crate::vite_modules::enabled() {
+        return Vec::new();
+    }
+    let reply = crate::vite_host::request(r#"{"op":"uncovered"}"#)
+        .unwrap_or_else(|e| panic!("turbo-test: uncovered files: {e}"));
+    let reply: Value = serde_json::from_str(&reply).expect("uncovered reply");
+    if let Some(error) = reply.get("error") {
+        panic!("turbo-test: uncovered files: {error}");
+    }
+    let mut records = Vec::new();
+    for file in reply["files"].as_array().into_iter().flatten() {
+        let abs = PathBuf::from(file["file"].as_str().unwrap_or_default());
+        if let Some(error) = file.get("error") {
+            panic!(
+                "turbo-test: cannot transform uncovered file {}: {error}",
+                abs.display()
+            );
+        }
+        let code = file["code"].as_str().unwrap_or_default();
+        let transformed_sha256 = hex(code.as_bytes());
+        write_file(
+            &dir.join(format!("sources/{transformed_sha256}.js")),
+            code.as_bytes(),
+        );
+        let map_sha256 = file["map"].as_object().map(|_| {
+            let bytes = serde_json::to_vec(&file["map"]).unwrap();
+            let sha = hex(&bytes);
+            write_file(&dir.join(format!("sources/{sha}.map")), &bytes);
+            sha
+        });
+        records.push(json!({
+            "t": "source",
+            "path": rel(&abs),
+            "sha256": hex(&std::fs::read(&abs).unwrap_or_default()),
+            "transformed_sha256": transformed_sha256,
+            "map_sha256": map_sha256,
+            "wrapper": { "prefix_utf16": 0, "prefix_lines": 0, "suffix_utf16": 0 },
+            "kind": "uncovered",
+            "project": file["project"],
+            "environment": file["environment"],
+        }));
+    }
+    records
+}
+
 fn outcome(status: &str, fails: bool) -> &'static str {
     match status {
         "passed" if fails => "expected_fail",
@@ -280,9 +357,10 @@ fn outcome(status: &str, fails: bool) -> &'static str {
 pub fn finish(json_report: &str, exit_code: i32, wall_ns: u128) {
     let Some(dir) = dir() else { return };
     let report: Value = serde_json::from_str(json_report).unwrap_or(Value::Null);
-    let package = std::env::var("TURBO_JOS_PACKAGE").unwrap_or_default();
+    let package = package_name();
     let mut lines: Vec<Value> = sources().lock().unwrap().values().cloned().collect();
     lines.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    lines.extend(uncovered_records(dir));
     let mut counts: HashMap<&str, u64> = HashMap::new();
     let files = report["testResults"]
         .as_array()
