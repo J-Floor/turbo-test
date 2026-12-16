@@ -108,6 +108,7 @@ thread_local! {
     /// reused across files so node_modules barrels are evaluated once, not per file.
     static REUSE_ISO: RefCell<Option<v8::OwnedIsolate>> = const { RefCell::new(None) };
     static REUSE_CTX: RefCell<Option<v8::Global<v8::Context>>> = const { RefCell::new(None) };
+    static REUSE_COLLECTOR: RefCell<Option<crate::coverage::Collector>> = const { RefCell::new(None) };
     static DOM_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// CommonJS-first module resolution (jest/node backend projects). Set once per run from the
     /// entry's project: a jest config with a node test environment resolves the `require` export
@@ -434,6 +435,20 @@ fn base_resolve_options(
             &["require", "node", "default"],
             &["main", "module", "browser"],
         )
+    } else if crate::vite_modules::enabled() {
+        // Under TURBO_VITE_MODULES=1, Vite resolves all app/inlined modules with its own
+        // environment conditions; native import()/require() only handles externalized Node
+        // packages and must use Node.js's export conditions (matching Vitest's worker).
+        if esm && require_fallback {
+            (
+                &["node", "import", "default", "require"],
+                &["main", "module"],
+            )
+        } else if esm {
+            (&["node", "import", "default"], &["main", "module"])
+        } else {
+            (&["node", "require", "default"], &["main", "module"])
+        }
     } else if esm && require_fallback {
         (
             &["development", "import", "browser", "default", "require"],
@@ -3820,7 +3835,18 @@ fn set_mock_prepass(scope: &mut v8::PinScope, on: bool) {
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
 fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     crate::runtime_profile::install_dom(scope);
+    run_js(
+        scope,
+        "globalThis.__ttSavedTextDecoder = globalThis.TextDecoder;",
+    );
     turbo_dom_browser_env::browser_env::install(scope);
+    run_js(
+        scope,
+        "if (globalThis.__ttSavedTextDecoder) { \
+           Object.defineProperty(globalThis, 'TextDecoder', { value: globalThis.__ttSavedTextDecoder, writable: true, configurable: true }); \
+           delete globalThis.__ttSavedTextDecoder; \
+         }",
+    );
     // jsdom's media by default (vitest parity); Chrome's with --chrome-media,
     // TURBO_CHROME_MEDIA=1 or test.chromeMedia: true
     turbo_dom_browser_env::browser_env::set_media_mode(
@@ -11088,7 +11114,16 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
     }
     // The native oxc transform takes app modules through the module runner as esbuild does, so
     // vi.resetModules() re-runs them on the next import() without a project esbuild.
-    let native = !abs.components().any(|c| c.as_os_str() == "node_modules")
+    let in_node_modules = abs.components().any(|c| c.as_os_str() == "node_modules");
+    if crate::vite_modules::enabled() && in_node_modules {
+        load_dep(scope, abs)?;
+        if let Some(e) = mock_factory_error(scope, abs) {
+            scope.throw_exception(e);
+            return None;
+        }
+        return Some(());
+    }
+    let native = !in_node_modules
         && crate::esm_cjs::enabled()
         && !crate::coverage::enabled()
         && matches!(read_transformed_native(abs), Some(Some(_)));
@@ -13556,6 +13591,13 @@ pub fn run_test_file(entry: &Path) -> Result<TestReport, String> {
         return run_test_file_reused(&entry_abs, &plan);
     }
 
+    if !FORCE_FRESH.with(|f| f.get()) && REUSE_ISO.with(|i| i.borrow().is_some()) {
+        // Switching from a reused isolate (shared project) to an isolated project file on the
+        // same worker: cleanly tear down the reused isolate first so the fresh file does not
+        // clobber the thread-local turbo-dom slot out from under cached reused modules.
+        end_worker_reuse();
+    }
+
     run_test_file_isolated(&entry_abs, &plan)
 }
 
@@ -14035,15 +14077,43 @@ fn apply_env_profile(scope: &mut v8::PinScope, entry_abs: &Path) {
     );
 }
 
-/// The Vite module runner's file: the runtime config, then the setup files and the test file
-/// through `__viteRunner.runFile` (the module code Vitest runs), then its tests.
-fn run_vite_file(
+fn eval_vite_promise(
     scope: &mut v8::PinScope,
     global: v8::Local<v8::Object>,
+    call: &str,
+) -> Result<(), String> {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let code = v8::String::new(tc, call).ok_or("runFile call")?;
+    let value = v8::Script::compile(tc, code, None).and_then(|s| s.run(tc));
+    match value.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok()) {
+        Some(promise) => run_event_loop(tc, global, promise, 2_000_000).and_then(|()| {
+            if promise.state() == v8::PromiseState::Rejected {
+                let error = promise.result(tc);
+                note_load_error(tc, Some(error));
+                let message = error
+                    .to_object(tc)
+                    .and_then(|o| {
+                        let key = v8::String::new(tc, "stack")?;
+                        o.get(tc, key.into())
+                    })
+                    .filter(|v| !v.is_undefined())
+                    .unwrap_or(error)
+                    .to_rust_string_lossy(tc);
+                Err(message)
+            } else {
+                Ok(())
+            }
+        }),
+        None => {
+            Err(caught_message(tc, "runFile failed").unwrap_or_else(|| "runFile failed".into()))
+        }
+    }
+}
+
+fn vite_env_for(
     entry_abs: &Path,
-) -> Result<TestReport, String> {
-    apply_runtime_config(scope, entry_abs);
-    run_js(scope, "globalThis.__ttTurnBetweenTasks = true;");
+) -> Result<(&'static crate::resolved_config::Project, &'static str), String> {
     let project = crate::resolved_config::project_for(entry_abs)
         .ok_or("the Vite module runner needs a resolved configuration (TURBO_VITE_MODULES)")?;
     let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
@@ -14053,6 +14123,19 @@ fn run_vite_file(
     } else {
         "ssr"
     };
+    Ok((project, vite_environment))
+}
+
+/// The Vite module runner's file: the runtime config, then the setup files and the test file
+/// through `__viteRunner.runFile` (the module code Vitest runs), then its tests.
+fn run_vite_file(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    entry_abs: &Path,
+) -> Result<TestReport, String> {
+    apply_runtime_config(scope, entry_abs);
+    run_js(scope, "globalThis.__ttTurnBetweenTasks = true;");
+    let (project, vite_environment) = vite_env_for(entry_abs)?;
     let setup: Vec<String> = project
         .setup_files
         .iter()
@@ -14065,36 +14148,49 @@ fn run_vite_file(
         json_string(vite_environment),
         serde_json::to_string(&setup).unwrap()
     );
-    let loaded: Result<(), String> = {
-        let tc = std::pin::pin!(v8::TryCatch::new(scope));
-        let tc = &mut tc.init();
-        let code = v8::String::new(tc, &call).ok_or("runFile call")?;
-        let value = v8::Script::compile(tc, code, None).and_then(|s| s.run(tc));
-        match value.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok()) {
-            Some(promise) => run_event_loop(tc, global, promise, 2_000_000).and_then(|()| {
-                if promise.state() == v8::PromiseState::Rejected {
-                    let error = promise.result(tc);
-                    note_load_error(tc, Some(error));
-                    let message = error
-                        .to_object(tc)
-                        .and_then(|o| {
-                            let key = v8::String::new(tc, "stack")?;
-                            o.get(tc, key.into())
-                        })
-                        .filter(|v| !v.is_undefined())
-                        .unwrap_or(error)
-                        .to_rust_string_lossy(tc);
-                    Err(message)
-                } else {
-                    Ok(())
-                }
-            }),
-            None => {
-                Err(caught_message(tc, "runFile failed").unwrap_or_else(|| "runFile failed".into()))
-            }
-        }
-    };
-    loaded?;
+    eval_vite_promise(scope, global, &call)?;
+    persist_entry_dir(scope, entry_abs);
+    drive_tests(scope, global, entry_abs)
+}
+
+fn run_vite_reused_file(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    entry_abs: &Path,
+    first_file: bool,
+) -> Result<TestReport, String> {
+    run_js(scope, "globalThis.__ttTurnBetweenTasks = true;");
+    let (project, vite_environment) = vite_env_for(entry_abs)?;
+    if first_file {
+        let setup: Vec<String> = project
+            .setup_files
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect();
+        let setup_call = format!(
+            "globalThis.__viteRunner.runSetup({}, {}, {})",
+            json_string(&project.name),
+            json_string(vite_environment),
+            serde_json::to_string(&setup).unwrap()
+        );
+        let setup_err = eval_vite_promise(scope, global, &setup_call).err();
+        REUSE_SETUP_ERROR.with(|e| *e.borrow_mut() = setup_err);
+        run_js(
+            scope,
+            "globalThis.__ttCaptureHookBaseline && globalThis.__ttCaptureHookBaseline(); \
+             globalThis.__ttCaptureConfigBaseline && globalThis.__ttCaptureConfigBaseline();",
+        );
+    }
+    if let Some(e) = REUSE_SETUP_ERROR.with(|e| e.borrow().clone()) {
+        return Err(e);
+    }
+    let entry_call = format!(
+        "globalThis.__viteRunner.runEntry({}, {}, {})",
+        json_string(&entry_abs.to_string_lossy()),
+        json_string(&project.name),
+        json_string(vite_environment),
+    );
+    eval_vite_promise(scope, global, &entry_call)?;
     persist_entry_dir(scope, entry_abs);
     drive_tests(scope, global, entry_abs)
 }
@@ -14251,6 +14347,9 @@ fn run_reused_file(
         set_environment_modes(scope, entry_abs);
         apply_env_profile(scope, entry_abs);
     }
+    if crate::vite_modules::enabled() {
+        return run_vite_reused_file(scope, global, entry_abs, first_file);
+    }
     // Setup files run ONCE per worker (vitest isolate:false semantics): their hooks,
     // matchers and mocks persist across files. After the first run we snapshot the hook
     // baseline (restored each file) and the setup-registered mock paths (kept on reset).
@@ -14341,28 +14440,25 @@ fn select_reuse_profile(profile: crate::runtime_profile::RuntimeProfile) {
 }
 
 thread_local! {
-    static REUSE_ENVIRONMENT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static REUSE_ENVIRONMENT: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) };
 }
-/// A reused context keeps one environment: a file with another one starts a new context.
+/// A reused context keeps one (project, environment): a file with another starts a new context.
 fn select_reuse_environment(entry_abs: &Path) {
     let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
-    let environment = effective_file_environment(entry_abs, &source);
-    let previous = REUSE_ENVIRONMENT.with(|cell| cell.replace(environment.clone()));
-    if previous.is_some() && previous != environment {
+    let project = crate::resolved_config::project_for(entry_abs)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    let key = Some((project, effective_file_environment(entry_abs, &source)));
+    let previous = REUSE_ENVIRONMENT.with(|cell| cell.replace(key.clone()));
+    if previous.is_some() && previous != key {
         end_worker_reuse();
-        REUSE_ENVIRONMENT.with(|cell| *cell.borrow_mut() = environment);
+        REUSE_ENVIRONMENT.with(|cell| *cell.borrow_mut() = key);
     }
 }
 
 /// Reuse path: run one file on this worker's persistent isolate+context. node_modules modules
 /// stay evaluated across files; per-file framework + app state is reset between files.
 fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport, String> {
-    if crate::jos_run::enabled() {
-        return Err(format!(
-            "{}: per-file coverage of a reused isolate (isolate: false) is not implemented for the run unit",
-            entry_abs.display()
-        ));
-    }
     let profile = runtime_profile(entry_abs);
     select_reuse_environment(entry_abs);
     select_reuse_profile(profile);
@@ -14377,6 +14473,11 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
             crate::heap_guard::install(&mut isolate);
             crate::error_stack::install(&mut isolate);
             *iso_cell.borrow_mut() = Some(isolate);
+            if crate::coverage::enabled() || crate::jos_run::enabled() {
+                let mut guard = iso_cell.borrow_mut();
+                let collector = crate::coverage::Collector::new(guard.as_mut().unwrap());
+                REUSE_COLLECTOR.with(|c| *c.borrow_mut() = Some(collector));
+            }
         }
     });
 
@@ -14402,6 +14503,13 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
         let global = context.global(scope);
 
         prepare_reused_context(scope, global, first_file);
+        if first_file {
+            REUSE_COLLECTOR.with(|c| {
+                if let Some(c) = c.borrow_mut().as_mut() {
+                    c.start(context);
+                }
+            });
+        }
         // the config's runtime settings for this file (zeroDelayTimers, fakeTimers, mock / stub
         // switches), as the fresh path applies them; the reset above restored the defaults
         apply_runtime_config(scope, entry_abs);
@@ -14417,6 +14525,21 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
         set_file_env(scope, entry_abs);
         let result = run_reused_file(scope, global, entry_abs, first_file, plan);
         drop_pending_code_caches();
+
+        // Per-file V8 precise coverage flush on reused isolates: takePreciseCoverage returns
+        // block counts accumulated during this file and resets V8's counters for the next file.
+        REUSE_COLLECTOR.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                if let Some(json) = c.take() {
+                    if crate::jos_run::enabled() {
+                        crate::jos_run::record_coverage(entry_abs, &json);
+                    }
+                    if crate::coverage::enabled() {
+                        coverage_accumulate(&json);
+                    }
+                }
+            }
+        });
 
         // Heap guard. A file that hit the limit was terminated mid-run: report the OOM and throw
         // the isolate away. Otherwise a reused isolate only ever gets bigger (every file's module
@@ -14500,6 +14623,22 @@ pub fn end_worker_reuse() {
     if REUSE_ISO.with(|i| i.borrow().is_none()) {
         return;
     }
+    REUSE_COLLECTOR.with(|c| {
+        if let Some(mut collector) = c.borrow_mut().take() {
+            REUSE_ISO.with(|iso_cell| {
+                if let Some(isolate) = iso_cell.borrow_mut().as_mut() {
+                    v8::scope!(let scope, isolate);
+                    if let Some(ctx) = REUSE_CTX.with(|ctx_cell| {
+                        ctx_cell.borrow().as_ref().map(|g| v8::Local::new(scope, g))
+                    }) {
+                        collector.stop(ctx);
+                    }
+                }
+            });
+            drop(collector);
+        }
+    });
+    crate::jos_run::reset_scripts();
     clear_registry();
     // Globals: drop them while the isolate is still alive (a recycled isolate is followed by more
     // files on this thread, so a handle outliving its isolate would not stay harmless).
@@ -14541,14 +14680,14 @@ fn run_fresh_with(
     entry: &Path,
     run: impl FnOnce(&Path) -> Result<TestReport, String>,
 ) -> Result<TestReport, String> {
+    let had_dom = DOM_INSTALLED.with(|d| d.get());
     let saved = REGISTRY.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let saved_scripts = crate::jos_run::take_scripts();
     FORCE_FRESH.with(|f| f.set(true));
     // Panic-safe: a V8/loader panic must NOT lose the saved reuse registry or strand FORCE_FRESH.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(entry)));
     FORCE_FRESH.with(|f| f.set(false));
-    // The fresh run installed (and dropped) its own document in this thread's DOM slot, which
-    // the worker's document shares: the next reused file installs the worker's document again.
-    DOM_INSTALLED.with(|d| d.set(false));
+    crate::jos_run::restore_scripts(saved_scripts);
     // On success the fresh path already cleared its registry; on panic it may hold handles to the
     // now-dead fresh isolate. Either way, swap the saved reuse registry back in and FORGET the
     // fresh one (don't drop — its isolate is gone, dropping would assert).
@@ -14556,6 +14695,11 @@ fn run_fresh_with(
         let fresh_reg = std::mem::replace(&mut *r.borrow_mut(), saved);
         std::mem::forget(fresh_reg);
     });
+    // The fresh run replaced the thread-local turbo-dom slot: retire the reused isolate so the
+    // next reused file boots cleanly instead of re-installing DOM prototypes over cached modules.
+    if had_dom {
+        end_worker_reuse();
+    }
     match result {
         Ok(r) => r,
         Err(_) => Err("panicked (fresh retry)".to_string()),
@@ -14908,6 +15052,20 @@ fn drain_microtasks(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     }
 }
 
+/// Drain V8 foreground platform tasks (such as async WebAssembly.compile / instantiate
+/// completion callbacks and GC tasks) without blocking.
+fn pump_v8_platform(scope: &mut v8::PinScope) -> bool {
+    let platform = v8::V8::get_current_platform();
+    let mut ran = false;
+    for _ in 0..64 {
+        if !v8::Platform::pump_message_loop(&platform, scope, false) {
+            break;
+        }
+        ran = true;
+    }
+    ran
+}
+
 /// Run one macrotask: a pending native-addon callback for this thread first (while addon work is
 /// in flight it keeps the loop alive, as libuv's handles do, waiting up to the next timer's
 /// delay), then the runtime's `__stepMacro`. Returns `true` when something ran and the outer
@@ -14917,6 +15075,9 @@ fn step_macrotask(
     global: v8::Local<v8::Object>,
     promise: v8::Local<v8::Promise>,
 ) -> bool {
+    if pump_v8_platform(scope) {
+        return true;
+    }
     if crate::napi_host::run_native_task(scope) {
         return true;
     }

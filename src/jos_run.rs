@@ -51,10 +51,12 @@ fn rel(path: &Path) -> String {
         .replace('\\', "/")
 }
 
-struct Source {
+pub(crate) struct Source {
     path: String,
     transformed_sha256: String,
 }
+
+pub(crate) struct SavedScripts(HashMap<i32, Source>);
 
 static SOURCES: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
@@ -164,6 +166,15 @@ pub fn record_script_mapped(
 /// Forget this worker's script ids (its isolate is gone).
 pub fn reset_scripts() {
     SCRIPTS.with(|s| s.borrow_mut().clear());
+}
+
+/// Swap out this worker's script map while a fresh retry runs in another isolate.
+pub(crate) fn take_scripts() -> SavedScripts {
+    SavedScripts(SCRIPTS.with(|s| std::mem::take(&mut *s.borrow_mut())))
+}
+
+pub(crate) fn restore_scripts(saved: SavedScripts) {
+    SCRIPTS.with(|s| *s.borrow_mut() = saved.0);
 }
 
 static COVERAGE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
