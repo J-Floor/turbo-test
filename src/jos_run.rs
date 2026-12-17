@@ -382,6 +382,14 @@ pub fn finish(json_report: &str, exit_code: i32, wall_ns: u128) {
     lines.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     let loaded_paths: Vec<String> = lines
         .iter()
+        .filter(|v| {
+            // Keep type-only / whitespace-only modules out of `loaded` so the uncovered pass
+            // emits a zero-wrapper record for `jos-coverage` completeness.
+            v["transformed_sha256"]
+                .as_str()
+                .and_then(|sha| std::fs::read_to_string(dir.join(format!("sources/{sha}.js"))).ok())
+                .is_some_and(|code| !code.trim().is_empty())
+        })
         .filter_map(|v| v["path"].as_str())
         .map(|p| root.join(p).to_string_lossy().replace('\\', "/"))
         .collect();
