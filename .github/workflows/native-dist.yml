@@ -1,0 +1,148 @@
+# J-Floor: build and verify native turbo-test binaries across Linux x64/arm64,
+# macOS arm64, and Windows x64 against the pinned J-Floor/turbo-dom V8 158 SDK.
+# Every action is pinned by commit SHA; build jobs use read-only permissions.
+name: native-dist
+
+on:
+  workflow_dispatch:
+    inputs:
+      turbo_dom_ref:
+        description: J-Floor/turbo-dom commit SHA or branch to link against
+        type: string
+        default: jos-ci
+  push:
+    tags:
+      - "jos-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-dist-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binname: turbo-test-linux-x64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            binname: turbo-test-linux-arm64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            binname: turbo-test-darwin-arm64
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            binname: turbo-test-win32-x64.exe
+    env:
+      TURBO_NO_STUB_FAIL: "1"
+    steps:
+      - name: Configure exact line endings on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout J-Floor/turbo-dom (pinned native DOM + V8 158 SDK pins)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: J-Floor/turbo-dom
+          ref: ${{ inputs.turbo_dom_ref || 'jos-ci' }}
+          path: .jfloor-turbo-dom
+          persist-credentials: false
+
+      - name: Prepare generated turbo-dom-v8 crate and restore verified V8 158 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          (cd .jfloor-turbo-dom && "$PY" scripts/prepare-generated.py --download)
+          "$PY" .jfloor-turbo-dom/crates/turbo-dom-v8/scripts/release_sdk_158.py \
+            --out "$RUNNER_TEMP/v8-sdk/${{ matrix.target }}" \
+            --target "${{ matrix.target }}" \
+            --variant default >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add "${{ matrix.target }}"
+
+      - name: Verify single V8 engine in locked graph (turbo-dom-v8 158.0.0)
+        shell: bash
+        run: bash scripts/check-single-v8.sh
+
+      - name: Configure local Cargo patch for J-Floor/turbo-dom crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cargo
+          dom="$(cd .jfloor-turbo-dom && pwd -P)"
+          if command -v cygpath >/dev/null 2>&1; then dom="$(cygpath -m "$dom")"; fi
+          cat > .cargo/config.toml <<EOF
+          [patch.crates-io]
+          turbo-dom = { path = "$dom/crates/turbo-dom" }
+          turbo-dom-browser-env = { path = "$dom/crates/turbo-dom-browser-env" }
+          turbo-dom-layout = { path = "$dom/crates/turbo-dom-layout" }
+          turbo-dom-raster = { path = "$dom/crates/turbo-dom-raster" }
+          turbo-dom-svg = { path = "$dom/crates/turbo-dom-svg" }
+          turbo-dom-v8 = { path = "$dom/crates/turbo-dom-v8/crate" }
+          EOF
+          cargo tree -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # build.rs uses var_os(...).is_some(), so these MUST be unset, not empty.
+          unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          cargo build --release --bin turbo-test --target "${{ matrix.target }}"
+
+      - name: Check Linux glibc ceiling (<= GLIBC_2.35)
+        if: contains(matrix.target, 'linux-gnu')
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(objdump -T "target/${{ matrix.target }}/release/turbo-test" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "highest required glibc: $max"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$max" | sort -V | tail -1)" = GLIBC_2.35 ] || {
+            echo "::error::binary requires $max (> GLIBC_2.35)"; exit 1;
+          }
+
+      - name: Stage binary and record SHA-256 digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dist"
+          ext=""
+          [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          cp "target/${{ matrix.target }}/release/turbo-test$ext" "$RUNNER_TEMP/dist/${{ matrix.binname }}"
+          cd "$RUNNER_TEMP/dist"
+          if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          $sum "${{ matrix.binname }}" | tee "SHA256SUMS-${{ matrix.target }}"
+          {
+            echo "### ${{ matrix.binname }} (${{ matrix.target }})"
+            echo '```'
+            cat "SHA256SUMS-${{ matrix.target }}"
+            echo "turbo-test commit: $GITHUB_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.binname }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 90
