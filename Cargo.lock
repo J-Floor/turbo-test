@@ -459,7 +459,7 @@ dependencies = [
 [[package]]
 name = "convex-test-core"
 version = "0.1.0"
-source = "git+https://github.com/J-Floor/convex-test?rev=733334a262d57625c731fd009584d1d74c51b9a8#733334a262d57625c731fd009584d1d74c51b9a8"
+source = "git+https://github.com/J-Floor/convex-test?rev=0fe8d87bdd72b08f07d559b3ffdc38e65b6005dc#0fe8d87bdd72b08f07d559b3ffdc38e65b6005dc"
 dependencies = [
  "base64",
  "serde",
@@ -633,7 +633,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
