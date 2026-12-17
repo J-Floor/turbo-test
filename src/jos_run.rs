@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const SCHEMA: &str = "jos-test-run/2";
@@ -108,14 +108,22 @@ fn inline_map(code: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_file(path: &Path, bytes: &[u8]) {
     if path.exists() {
         return;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
     std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
         .unwrap_or_else(|e| panic!("turbo-test: cannot write {}: {e}", path.display()));
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        if !path.exists() {
+            panic!("turbo-test: cannot write {}: {e}", path.display());
+        }
+    }
 }
 
 fn write_artefact(dir: &Path, rel_name: &str, bytes: &[u8], sha: &str) {
