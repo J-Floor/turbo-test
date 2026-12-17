@@ -133,6 +133,140 @@ fn pbkdf2_block(
     Ok(accumulated)
 }
 
+fn salsa20_8(b: &mut [u32; 16]) {
+    let mut x = *b;
+    for _ in 0..4 {
+        x[4] ^= x[0].wrapping_add(x[12]).rotate_left(7);
+        x[8] ^= x[4].wrapping_add(x[0]).rotate_left(9);
+        x[12] ^= x[8].wrapping_add(x[4]).rotate_left(13);
+        x[0] ^= x[12].wrapping_add(x[8]).rotate_left(18);
+        x[9] ^= x[5].wrapping_add(x[1]).rotate_left(7);
+        x[13] ^= x[9].wrapping_add(x[5]).rotate_left(9);
+        x[1] ^= x[13].wrapping_add(x[9]).rotate_left(13);
+        x[5] ^= x[1].wrapping_add(x[13]).rotate_left(18);
+        x[14] ^= x[10].wrapping_add(x[6]).rotate_left(7);
+        x[2] ^= x[14].wrapping_add(x[10]).rotate_left(9);
+        x[6] ^= x[2].wrapping_add(x[14]).rotate_left(13);
+        x[10] ^= x[6].wrapping_add(x[2]).rotate_left(18);
+        x[3] ^= x[15].wrapping_add(x[11]).rotate_left(7);
+        x[7] ^= x[3].wrapping_add(x[15]).rotate_left(9);
+        x[11] ^= x[7].wrapping_add(x[3]).rotate_left(13);
+        x[15] ^= x[11].wrapping_add(x[7]).rotate_left(18);
+
+        x[1] ^= x[0].wrapping_add(x[3]).rotate_left(7);
+        x[2] ^= x[1].wrapping_add(x[0]).rotate_left(9);
+        x[3] ^= x[2].wrapping_add(x[1]).rotate_left(13);
+        x[0] ^= x[3].wrapping_add(x[2]).rotate_left(18);
+        x[6] ^= x[5].wrapping_add(x[4]).rotate_left(7);
+        x[7] ^= x[6].wrapping_add(x[5]).rotate_left(9);
+        x[4] ^= x[7].wrapping_add(x[6]).rotate_left(13);
+        x[5] ^= x[4].wrapping_add(x[7]).rotate_left(18);
+        x[11] ^= x[10].wrapping_add(x[9]).rotate_left(7);
+        x[8] ^= x[11].wrapping_add(x[10]).rotate_left(9);
+        x[9] ^= x[8].wrapping_add(x[11]).rotate_left(13);
+        x[10] ^= x[9].wrapping_add(x[8]).rotate_left(18);
+        x[12] ^= x[15].wrapping_add(x[14]).rotate_left(7);
+        x[13] ^= x[12].wrapping_add(x[15]).rotate_left(9);
+        x[14] ^= x[13].wrapping_add(x[12]).rotate_left(13);
+        x[15] ^= x[14].wrapping_add(x[13]).rotate_left(18);
+    }
+    for (dst, val) in b.iter_mut().zip(x.iter()) {
+        *dst = dst.wrapping_add(*val);
+    }
+}
+
+fn scrypt_block_mix(b: &[u32], y: &mut [u32], r: usize) {
+    let mut x = [0u32; 16];
+    let last = (2 * r - 1) * 16;
+    x.copy_from_slice(&b[last..last + 16]);
+    for i in 0..(2 * r) {
+        let src = &b[i * 16..(i + 1) * 16];
+        for (dst, s) in x.iter_mut().zip(src.iter()) {
+            *dst ^= *s;
+        }
+        salsa20_8(&mut x);
+        let out_idx = if i % 2 == 0 {
+            (i / 2) * 16
+        } else {
+            (r + i / 2) * 16
+        };
+        y[out_idx..out_idx + 16].copy_from_slice(&x);
+    }
+}
+
+fn scrypt_ro_mix(block: &mut [u8], r: usize, n: usize) {
+    let words = 32 * r;
+    let mut x: Vec<u32> = block
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut y = vec![0u32; words];
+    let mut v = vec![0u32; n * words];
+    for i in 0..n {
+        v[i * words..(i + 1) * words].copy_from_slice(&x);
+        scrypt_block_mix(&x, &mut y, r);
+        std::mem::swap(&mut x, &mut y);
+    }
+    let mask = (n - 1) as u64;
+    let last_word = (2 * r - 1) * 16;
+    for _ in 0..n {
+        let lo = u64::from(x[last_word]);
+        let hi = u64::from(x[last_word + 1]);
+        let j = ((lo | (hi << 32)) & mask) as usize;
+        let vj = &v[j * words..(j + 1) * words];
+        for (dst, s) in x.iter_mut().zip(vj.iter()) {
+            *dst ^= *s;
+        }
+        scrypt_block_mix(&x, &mut y, r);
+        std::mem::swap(&mut x, &mut y);
+    }
+    for (chunk, word) in block.as_chunks_mut::<4>().0.iter_mut().zip(x.iter()) {
+        *chunk = word.to_le_bytes();
+    }
+}
+
+pub(crate) fn scrypt_digest(
+    password: &[u8],
+    salt: &[u8],
+    keylen: usize,
+    n: usize,
+    r: usize,
+    p: usize,
+    maxmem: usize,
+) -> Result<Vec<u8>, String> {
+    if n < 2 || !n.is_power_of_two() || r == 0 || p == 0 {
+        return Err("Invalid scrypt params".into());
+    }
+    if keylen > 1_048_576 {
+        return Err("scrypt keylen exceeds maximum (1048576 bytes)".into());
+    }
+    let block_bytes = r
+        .checked_mul(128)
+        .ok_or_else(|| "Invalid scrypt params".to_owned())?;
+    let mem_bytes = n
+        .checked_mul(block_bytes)
+        .ok_or_else(|| "Invalid scrypt params".to_owned())?;
+    if mem_bytes > maxmem {
+        return Err("Invalid scrypt params: memory limit exceeded".into());
+    }
+    let total_bytes = p
+        .checked_mul(block_bytes)
+        .ok_or_else(|| "Invalid scrypt params".to_owned())?;
+    if total_bytes > 1_048_576 {
+        return Err("Invalid scrypt params: block buffer exceeds limit".into());
+    }
+    if keylen == 0 {
+        return Ok(Vec::new());
+    }
+    let mut b = pbkdf2_digest("sha256", password, salt, 1, total_bytes)?;
+    for chunk in b.chunks_exact_mut(block_bytes) {
+        scrypt_ro_mix(chunk, r, n);
+    }
+    pbkdf2_digest("sha256", password, &b, 1, keylen)
+}
+
 fn keyed_input(args: &v8::FunctionCallbackArguments, index: i32) -> Result<Vec<u8>, String> {
     let view = v8::Local::<v8::ArrayBufferView>::try_from(args.get(index))
         .map_err(|_| "Keyed hash inputs must be byte views".to_owned())?;
@@ -159,6 +293,19 @@ fn keyed_operation(
             &data,
             args.get(3).uint32_value(scope).unwrap_or(0),
             args.get(4).uint32_value(scope).unwrap_or(0) as usize,
+        ),
+        "scrypt" => scrypt_digest(
+            &key,
+            &data,
+            args.get(3).uint32_value(scope).unwrap_or(0) as usize,
+            args.get(4).uint32_value(scope).unwrap_or(16384) as usize,
+            args.get(5).uint32_value(scope).unwrap_or(8) as usize,
+            args.get(6).uint32_value(scope).unwrap_or(1) as usize,
+            args.get(7)
+                .number_value(scope)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as usize)
+                .unwrap_or(32 * 1024 * 1024),
         ),
         _ => Err("Unsupported keyed hash operation".into()),
     }

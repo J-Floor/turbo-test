@@ -84,10 +84,15 @@ function __processShell(file, args, shell) {
   const executable = typeof shell === 'string' ? __processString(shell, 'shell') : windows ? process.env.ComSpec || 'cmd.exe' : '/bin/sh';
   return { file: executable, args: windows ? ['/d', '/s', '/c', [file, ...args].join(' ')] : ['-c', [file, ...args].join(' ')] };
 }
+function __processCwd(value) {
+  if (value === undefined) return process.cwd();
+  if (value instanceof globalThis.URL) return __processString(globalThis.__fileURLToPath(value), 'cwd');
+  return __processString(value, 'cwd');
+}
 function __processRequest(file, args, options) {
   const command = __processShell(file, args, options.shell);
   const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : options.maxBuffer;
-  return { ...command, cwd: options.cwd === undefined ? process.cwd() : __processString(options.cwd, 'cwd'),
+  return { ...command, cwd: __processCwd(options.cwd),
     env: __processEnvironment(options.env === undefined ? process.env : options.env), timeout: __processLimit(options.timeout, 0, 'timeout'),
     maxBuffer: __processLimit(maximum, 1048576, 'maxBuffer'), killSignal: __processSignal(options.killSignal), stdio: options.stdio };
 }

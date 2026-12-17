@@ -67,9 +67,15 @@ globalThis.__ttApplyEnvProfile = (env) => {
   if (g.Element?.prototype && typeof g.DOMRect === 'function') {
     const rect = function getBoundingClientRect() { return new g.DOMRect(0, 0, 0, 0); };
     Object.defineProperty(g.Element.prototype, 'getBoundingClientRect', { value: rect, writable: true, configurable: true });
-    const rects = function getClientRects() {
-      return { length: 0, item() { return null; }, [Symbol.iterator]: function* () {} };
-    };
+    // jsdom 29 returns an empty list (length 0); happy-dom 21 pushes this.getBoundingClientRect() (length 1).
+    const rects = env === 'happy-dom'
+      ? function getClientRects() {
+          const r = this.getBoundingClientRect();
+          return { 0: r, length: 1, item(i) { return i === 0 ? r : null; }, [Symbol.iterator]: function* () { yield r; } };
+        }
+      : function getClientRects() {
+          return { length: 0, item() { return null; }, [Symbol.iterator]: function* () {} };
+        };
     Object.defineProperty(g.Element.prototype, 'getClientRects', { value: rects, writable: true, configurable: true });
   }
   if (env === 'happy-dom') {
@@ -91,12 +97,14 @@ globalThis.__ttApplyEnvProfile = (env) => {
       Object.defineProperty(g, name, { value, writable: true, configurable: true });
       if (g.window && g.window !== g) g.window[name] = value;
     }
-    // happy-dom's requestAnimationFrame is an immediate (its TIMER.setImmediate), its id a number
+    // happy-dom's requestAnimationFrame is an immediate (its TIMER.setImmediate), its id a number.
+    // Note: Node Immediate has no Symbol.toPrimitive, so extract its numeric _id via __timerId().
     const perf = g.performance;
-    Object.defineProperty(g, 'requestAnimationFrame', { value: (cb) => Number(__realTimers.setImmediate(() => cb(perf.now()))), writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(g, 'requestAnimationFrame', { value: (cb) => __timerId(__realTimers.setImmediate(() => cb(perf.now()))), writable: true, configurable: true, enumerable: true });
     Object.defineProperty(g, 'cancelAnimationFrame', { value: (id) => __realTimers.clearImmediate(id), writable: true, configurable: true, enumerable: true });
     __ttHappyDomResourceEvents(g);
     __ttHappyDomStorageBinding(g);
+    __ttHappyDomInlineDisplay(g);
   }
 };
 
@@ -362,6 +370,40 @@ function __ttPreserveRawViewTransitionName(g) {
       return res;
     };
   }
+}
+
+// happy-dom 21 has no UA `display: inline` rule for inline tags (<span>, <a>, etc.), so
+// getComputedStyle(span).display returns '' unless explicitly set (affecting dom-accessibility-api
+// accessible name spacing between adjacent spans).
+function __ttHappyDomInlineDisplay(g) {
+  const orig = g.getComputedStyle;
+  if (typeof orig !== 'function' || orig.__ttHappyInline) return;
+  const wrapped = function getComputedStyle(el, pseudo) {
+    const cs = orig.call(this, el, pseudo);
+    if (!cs || pseudo || !el || el.nodeType !== 1) return cs;
+    return new Proxy(cs, {
+      get(target, prop) {
+        if (prop === 'display') {
+          const v = target.getPropertyValue('display');
+          return v === 'inline' && !(el.style && el.style.display === 'inline') ? '' : v;
+        }
+        if (prop === 'getPropertyValue') {
+          return (name) => {
+            const v = target.getPropertyValue(name);
+            if (String(name).toLowerCase() === 'display' && v === 'inline' && !(el.style && el.style.display === 'inline')) {
+              return '';
+            }
+            return v;
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+  };
+  wrapped.__ttHappyInline = true;
+  Object.defineProperty(g, 'getComputedStyle', { value: wrapped, writable: true, configurable: true });
+  if (g.window && g.window !== g) g.window.getComputedStyle = wrapped;
 }
 
 // happy-dom 21's Storage binds each Storage.prototype method to the instance the first time it is

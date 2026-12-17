@@ -135,3 +135,14 @@ pub fn request(message: &str) -> Result<String, String> {
         .map_err(|e| format!("write: {e}"))?;
     read_protocol_line(&mut service.stdout)
 }
+
+/// Close the transform service stdin and reap the child process cleanly.
+pub fn shutdown() {
+    let service = SERVICE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(mut service) = service {
+        drop(service.stdin);
+        drop(service.stdout);
+        let _ = service._child.kill();
+        let _ = service._child.wait();
+    }
+}

@@ -115,6 +115,13 @@ pub fn record_script_mapped(
     map: Option<&[u8]>,
 ) {
     let Some(dir) = dir() else { return };
+    let root = repo_root();
+    if !root.as_os_str().is_empty() && !abs.starts_with(&root) {
+        return;
+    }
+    if abs.to_string_lossy().contains('?') || !abs.is_file() {
+        return;
+    }
     let code = &compiled[open.len()..compiled.len() - close.len()];
     let transformed_sha256 = hex(code.as_bytes());
     let path = rel(abs);
@@ -306,13 +313,14 @@ fn package_name() -> String {
         .unwrap_or_default()
 }
 
-/// `source` records with `kind: "uncovered"`: every coverage.include file as the Vite host
-/// transforms it for Vitest's uncovered-file pass (the consumer drops loaded/excluded files).
-fn uncovered_records(dir: &Path) -> Vec<Value> {
+/// `source` records with `kind: "uncovered"`: every coverage.include file not already loaded by
+/// tests, as the Vite host transforms it for Vitest's uncovered-file pass.
+fn uncovered_records(dir: &Path, loaded_paths: &[String]) -> Vec<Value> {
     if !crate::vite_modules::enabled() {
         return Vec::new();
     }
-    let reply = crate::vite_host::request(r#"{"op":"uncovered"}"#)
+    let req = json!({ "op": "uncovered", "loaded": loaded_paths }).to_string();
+    let reply = crate::vite_host::request(&req)
         .unwrap_or_else(|e| panic!("turbo-test: uncovered files: {e}"));
     let reply: Value = serde_json::from_str(&reply).expect("uncovered reply");
     if let Some(error) = reply.get("error") {
@@ -369,9 +377,15 @@ pub fn finish(json_report: &str, exit_code: i32, wall_ns: u128) {
     let Some(dir) = dir() else { return };
     let report: Value = serde_json::from_str(json_report).unwrap_or(Value::Null);
     let package = package_name();
+    let root = repo_root();
     let mut lines: Vec<Value> = sources().lock().unwrap().values().cloned().collect();
     lines.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    lines.extend(uncovered_records(dir));
+    let loaded_paths: Vec<String> = lines
+        .iter()
+        .filter_map(|v| v["path"].as_str())
+        .map(|p| root.join(p).to_string_lossy().replace('\\', "/"))
+        .collect();
+    lines.extend(uncovered_records(dir, &loaded_paths));
     let mut counts: HashMap<&str, u64> = HashMap::new();
     let files = report["testResults"]
         .as_array()

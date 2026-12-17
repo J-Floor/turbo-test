@@ -159,11 +159,12 @@ async function serveTransforms(vitest) {
     // createUncoveredFileTransformer does (first project whose root holds it, `client` for
     // jsdom/happy-dom, else `ssr`, `transformRequest` of its file:// URL). The consumer drops the
     // files a test loaded and the ones its isIncluded rejects.
-    async uncovered() {
+    async uncovered(message) {
       const vitestRequire = createRequire(require.resolve("vitest/package.json"));
       const { glob } = await import(pathToFileURL(vitestRequire.resolve("tinyglobby")).href);
       const coverage = vitest.config.coverage;
       if (!coverage.include) return { files: [] };
+      const loaded = new Set(Array.isArray(message?.loaded) ? message.loaded : []);
       const roots = vitest.config.project?.length ? [...new Set(vitest.projects.map((p) => p.config.root))] : [vitest.config.root];
       const rootProject = vitest.getRootProject();
       const projects = [...new Set([...vitest.projects, rootProject])];
@@ -171,6 +172,7 @@ async function serveTransforms(vitest) {
       for (const root of roots) {
         const found = await glob(coverage.include, { cwd: root, ignore: coverage.exclude, absolute: true, dot: true, onlyFiles: true });
         for (const filename of found.sort()) {
+          if (loaded.has(filename)) continue;
           let lastError;
           let done = false;
           for (const project of projects) {

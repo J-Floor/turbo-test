@@ -15,6 +15,7 @@ pub mod canon;
 pub mod ci;
 pub mod cli;
 pub mod colors;
+pub(crate) mod convex_bridge;
 pub mod coverage;
 pub mod coverage_branch;
 pub mod crypto_compat;

@@ -5510,10 +5510,7 @@ fn is_whole_word_at(b: &[u8], at: usize, len: usize) -> bool {
         return false;
     }
     let end = at + len;
-    if end < b.len() && ident(b[end]) {
-        return false;
-    }
-    true
+    !(end < b.len() && ident(b[end]))
 }
 
 /// Object-literal shorthand bracketing: `{ word }`, `{ word, …}`, `{…, word }`.
@@ -11976,6 +11973,7 @@ fn install_dom_raster(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
 fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     crate::fast_bytes::install(scope, global);
     crate::vite_modules::install(scope, global);
+    crate::convex_bridge::install(scope, global);
     install_unhandled_frame_natives(scope, global);
     crate::unhandled::install(scope, global);
     bind_fn(scope, global, "__ttIsPromise", fs_is_promise);
@@ -13977,6 +13975,7 @@ fn persist_entry_dir(scope: &mut v8::PinScope, entry_abs: &Path) {
 struct FreshBackendCleanup;
 impl Drop for FreshBackendCleanup {
     fn drop(&mut self) {
+        crate::convex_bridge::reset();
         if crate::runtime_profile::is_node() {
             reset_backend_transports();
         }
@@ -14615,6 +14614,7 @@ fn await_worker_fixtures(scope: &mut v8::PinScope) -> Result<(), String> {
 /// isolate is still alive, then drop the isolate. Avoids a shutdown assert from handles
 /// outliving the isolate. No-op when reuse was never used.
 pub fn end_worker_reuse() {
+    crate::convex_bridge::reset();
     let previous = REUSE_PROFILE.with(|previous| previous.take());
     let mixed = REUSE_MIXED.with(|mixed| mixed.replace(false));
     if mixed || previous == Some(crate::runtime_profile::RuntimeProfile::Node) {
