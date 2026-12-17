@@ -273,8 +273,19 @@ fn vite_compile_handle(
         false,
         None,
     );
+    let record_jos = crate::jos_run::enabled()
+        && !module.file.contains("/node_modules/")
+        && !module.file.contains("\\node_modules\\")
+        && !module.filename.contains('?')
+        && !module.filename.starts_with('\0');
+    // V8's ConsumeCodeCache deserializes bytecode without block-coverage counters
+    // (`isBlockCoverage: false`), silently dropping branch counts for covered modules.
+    // Keep bytecode caching for `node_modules/` (never recorded in jos-run coverage)
+    // while compiling recorded app modules directly so every isolate records exact
+    // block coverage.
+    let use_code_cache = code_cache_enabled() && !record_jos;
     let t_compile = crate::perf_profile::start();
-    let script = if code_cache_enabled() {
+    let script = if use_code_cache {
         compile_cached(scope, code, &module, &origin)
     } else {
         v8::Script::compile(scope, code, Some(&origin))
@@ -287,11 +298,7 @@ fn vite_compile_handle(
         &crate::perf_profile::VITE_COMPILE,
         module.wrapped.len() as u64,
     );
-    if crate::jos_run::enabled()
-        && !module.file.contains("/node_modules/")
-        && !module.filename.contains('?')
-        && !module.filename.starts_with('\0')
-    {
+    if record_jos {
         crate::jos_run::record_vite_module(&module, script.script_id());
     }
     if let Some(function) = script.run(scope) {

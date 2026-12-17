@@ -179,8 +179,15 @@ jobs:
           turbo-dom-tiny-skia = { path = "$dom/crates/turbo-dom-tiny-skia/crate" }
           turbo-dom-v8 = { path = "$dom/crates/turbo-dom-v8/crate" }
           EOF
+          cargo update --offline \
+            -p turbo-dom \
+            -p turbo-dom-browser-env \
+            -p turbo-dom-layout \
+            -p turbo-dom-raster \
+            -p turbo-dom-tiny-skia \
+            -p turbo-dom-v8
           bash scripts/check-single-v8.sh
-          cargo tree -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
+          cargo tree --locked -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
 
       - name: Build release binary
         shell: bash
@@ -188,7 +195,7 @@ jobs:
           set -euo pipefail
           # build.rs uses var_os(...).is_some(), so these MUST be unset, not empty.
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
-          cargo build --release --bin turbo-test --target "${{ matrix.platform.target }}"
+          cargo build --release --locked --bin turbo-test --target "${{ matrix.platform.target }}"
 
       - name: Check Linux x64 glibc ceiling (<= GLIBC_2.35)
         if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
