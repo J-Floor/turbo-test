@@ -174,9 +174,39 @@ const __viteRunner = (() => {
     return reply.externalize ? toPath(reply.externalize) : reply.id;
   }
 
+  function manualMockFile(targetPath) {
+    if (!targetPath || typeof globalThis.__fs_existsSync !== 'function') return null;
+    const clean = toPath(targetPath);
+    const slash = clean.lastIndexOf('/');
+    if (slash < 0) return null;
+    const dir = clean.slice(0, slash);
+    const base = clean.slice(slash + 1);
+    const exact = dir + '/__mocks__/' + base;
+    if (globalThis.__fs_existsSync(exact)) return exact;
+    const dot = base.lastIndexOf('.');
+    if (dot > 0) {
+      const stem = base.slice(0, dot);
+      for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '.cts', '.cjs']) {
+        const candidate = dir + '/__mocks__/' + stem + ext;
+        if (globalThis.__fs_existsSync(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+
   async function resolveMock(key, mock, reply, callstack) {
     if (mockExports.has(key)) return mockExports.get(key);
     if (typeof mock.factory !== 'function') {
+      const mockFile = manualMockFile(reply.file || key);
+      if (mockFile) {
+        const pending = (async () => {
+          const mockReply = fetchModule(mockFile, mock.importer || state.entry);
+          if (mockReply.externalize) return importExternal(mockReply);
+          return inlined(mockReply, callstack.concat(key));
+        })();
+        mockExports.set(key, pending);
+        return pending;
+      }
       throw new Error(`[turbo-test] vi.mock("${mock.raw}") without a factory (automock / __mocks__) is not supported by the native runner`);
     }
     const pending = (async () => {
@@ -229,7 +259,7 @@ const __viteRunner = (() => {
     const importer = callerFile();
     const key = resolveMockKey(raw, importer);
     const factory = typeof factoryOrOptions === 'function' ? factoryOrOptions : undefined;
-    mocks.set(key, { raw: String(raw), factory });
+    mocks.set(key, { raw: String(raw), factory, importer });
     mockExports.delete(key);
   }
   function unmock(raw) {

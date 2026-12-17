@@ -173,6 +173,7 @@ const __loop = {
   // ms the real-mode drive loop jumped its clock instead of sleeping: a duration is the real
   // time plus the jumps in it, what the code would take on Node (turbo-test#95)
   waited: 0,
+  lastWall: Date.now(),
   elapsed() { return __loop.realNow() + __loop.waited; },
 };
 // the real clock's origin (performance.timeOrigin): when the run started. The runtime is
@@ -181,6 +182,7 @@ const __loop = {
 let __perfOrigin = __loop.realNow();
 globalThis.__ttRunStart = () => {
   __perfOrigin = __loop.realNow();
+  __loop.lastWall = __perfOrigin;
   if (globalThis.performance && !__loop.fake) globalThis.performance.timeOrigin = __perfOrigin;
 };
 // process.hrtime on the real clock (Node's [seconds, nanoseconds]; `prev` gives the difference)
@@ -395,6 +397,14 @@ function __stepMacroPick(m, it) {
 }
 __loop.stepMacro = function () {
   __loop.ticks++;
+  // Advance real-mode virtual time by elapsed wall time so zero-delay/setImmediate loops
+  // (e.g. happy-dom requestAnimationFrame polling loops) cannot starve due timers or testTimeouts.
+  const wall = __loop.realNow();
+  const wallDelta = wall - __loop.lastWall;
+  if (wallDelta > 0) {
+    __loop.now += wallDelta;
+    __loop.lastWall = wall;
+  }
   __dropStaleTimers();
   __loop.macro.sort(__byOrd);
   __loop.internal.sort((a, b) => a.due - b.due || a.id - b.id);
@@ -1888,12 +1898,32 @@ if (typeof globalThis.fetch === 'undefined') {
       this._body = init.body;
       this.signal = init.signal;
     }
+    get body() {
+      const b = this._body;
+      if (b == null) return null;
+      if (typeof b.getReader === 'function') return b;
+      if (typeof globalThis.ReadableStream === 'function') {
+        return new globalThis.ReadableStream({
+          async start(controller) {
+            try {
+              const bytes = await __consumeBodyBytes(b);
+              if (bytes.byteLength > 0) controller.enqueue(bytes);
+              controller.close();
+            } catch (e) { controller.error(e); }
+          },
+        });
+      }
+      return b;
+    }
     async json() {
       const b = this._body;
-      if (b != null && typeof b === 'object' && typeof b.getReader !== 'function') return b;
+      if (b != null && typeof b === 'object' && typeof b.getReader !== 'function' && !(b instanceof ArrayBuffer) && !ArrayBuffer.isView(b) && !(b instanceof Blob) && !(b instanceof URLSearchParams)) return b;
       return JSON.parse(await __consumeBodyText(b));
     }
     text() { return __consumeBodyText(this._body); }
+    async arrayBuffer() { return (await __consumeBodyBytes(this._body)).buffer; }
+    bytes() { return __consumeBodyBytes(this._body); }
+    async blob() { return new Blob([await __consumeBodyBytes(this._body)], { type: this.headers.get('content-type') || '' }); }
     clone() { return new globalThis.Request(this.url, { method: this.method, headers: this.headers, body: this._body }); }
   };
   const __responseStatus = (init) => (init && init.status) || 200;
@@ -2557,7 +2587,14 @@ globalThis.__pathToFileURL = (p) => {
   return url;
 };
 globalThis.__dirnameOf = (p) => {
-  if (!__ttWin()) { const s = String(p).replace(/\/+$/, ''); const i = s.lastIndexOf('/'); return i <= 0 ? '/' : s.slice(0, i); }
+  if (!__ttWin()) {
+    const raw = String(p);
+    const s = raw.replace(/\/+$/, '');
+    if (s === '') return raw.startsWith('/') ? '/' : '.';
+    const i = s.lastIndexOf('/');
+    if (i < 0) return '.';
+    return i === 0 ? '/' : s.slice(0, i);
+  }
   // path.win32.dirname for drive paths: the root (`C:\`) is its own dirname
   const s = String(p);
   const rootLen = /^[a-zA-Z]:[\\/]/.test(s) ? 3 : /^[\\/]/.test(s) ? 1 : 0;
@@ -3095,9 +3132,12 @@ function __subtleHmacHash(algorithm) {
   if (mapped) return mapped;
   throw new DOMException(`Unsupported HMAC hash: ${name || hash}`, 'NotSupportedError');
 }
+class __CryptoKey {}
+Object.defineProperty(__CryptoKey.prototype, Symbol.toStringTag, { value: 'CryptoKey', configurable: true });
+if (typeof globalThis.CryptoKey !== 'function') globalThis.CryptoKey = __CryptoKey;
 function __subtleSecret(algorithm, extractable, usages, material) {
-  const key = { type: 'secret', extractable: !!extractable, algorithm, usages: Array.from(usages || []) };
-  __subtleKeyMaterial.set(key, { ...material, usages: new Set(key.usages) });
+  const key = Object.assign(Object.create(globalThis.CryptoKey.prototype), { type: 'secret', extractable: !!extractable, algorithm, usages: Array.from(usages || []) });
+  __subtleKeyMaterial.set(key, { ...material, extractable: !!extractable, usages: new Set(key.usages) });
   return key;
 }
 function __subtleHmacKey(bytes, hash, extractable, usages, length = bytes.length * 8) {
@@ -3161,6 +3201,95 @@ function __subtleAesCrypt(decrypt, key, params, data) {
   try { return globalThis.__ttAesGcm(decrypt, key.bytes, iv, __subtleBytes(data), aad, tagLength); }
   catch (e) { throw new DOMException(e && e.message || String(e), 'OperationError'); }
 }
+function __subtleEnsureRsaBackend() {
+  if (typeof globalThis.__ttRsa !== 'function') __runtimeEnsureBackend();
+  if (typeof globalThis.__ttRsa !== 'function') throw new DOMException('RSA backend unavailable', 'NotSupportedError');
+}
+function __subtleRsaHash(algorithm) {
+  const hashName = __subtleAlgoName(algorithm?.hash);
+  if (hashName === 'SHA-256' || hashName === 'SHA-384' || hashName === 'SHA-512') return hashName;
+  throw new DOMException(`Unsupported RSA hash: ${hashName}`, 'NotSupportedError');
+}
+function __subtleRsaJwkAlg(hash) {
+  return hash === 'SHA-256' ? 'RS256' : hash === 'SHA-384' ? 'RS384' : 'RS512';
+}
+function __subtleRsaExponent(exp) {
+  if (!exp || !ArrayBuffer.isView(exp)) return 65537;
+  const bytes = new Uint8Array(exp.buffer, exp.byteOffset, exp.byteLength);
+  let val = 0;
+  for (let i = 0; i < bytes.length; i++) val = val * 256 + bytes[i];
+  return val || 65537;
+}
+function __subtleRsaKey(type, der, hash, modulusLength, publicExponent, extractable, usages) {
+  const key = Object.assign(Object.create(globalThis.CryptoKey.prototype), {
+    type,
+    extractable: !!extractable,
+    algorithm: { name: 'RSASSA-PKCS1-v1_5', modulusLength, publicExponent, hash: { name: hash } },
+    usages: [...usages],
+  });
+  __subtleKeyMaterial.set(key, { rsa: true, type, der: new Uint8Array(der), hash, modulusLength, publicExponent, extractable: !!extractable, usages: new Set(usages) });
+  return key;
+}
+function __subtleGenerateRsa(algorithm, extractable, usages) {
+  __subtleEnsureRsaBackend();
+  const hash = __subtleRsaHash(algorithm);
+  const modulusLength = Number(algorithm.modulusLength || 2048);
+  const pubExp = algorithm.publicExponent ? new Uint8Array(algorithm.publicExponent) : new Uint8Array([1, 0, 1]);
+  const expNum = __subtleRsaExponent(pubExp);
+  const keys = __subtleGenerationUsages(usages, ['sign', 'verify']);
+  const [privDer, pubDer] = globalThis.__ttRsa('generate', undefined, undefined, undefined, modulusLength, expNum);
+  const privUsages = keys.filter((u) => u === 'sign');
+  const pubUsages = keys.filter((u) => u === 'verify');
+  return {
+    privateKey: __subtleRsaKey('private', privDer, hash, modulusLength, pubExp, extractable, privUsages),
+    publicKey: __subtleRsaKey('public', pubDer, hash, modulusLength, pubExp, true, pubUsages),
+  };
+}
+function __subtleImportRsa(format, keyData, algorithm, extractable, usages) {
+  __subtleEnsureRsaBackend();
+  const hash = __subtleRsaHash(algorithm);
+  let type, der;
+  if (format === 'jwk') {
+    if (!keyData || typeof keyData !== 'object') throw new DOMException('Invalid JWK keyData', 'DataError');
+    const isPrivate = typeof keyData.d === 'string';
+    type = isPrivate ? 'private' : 'public';
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(keyData));
+    der = globalThis.__ttRsa(isPrivate ? 'import-jwk-private' : 'import-jwk-public', jsonBytes);
+  } else if (format === 'pkcs8') {
+    type = 'private';
+    der = globalThis.__ttRsa('private', __subtleBytes(keyData));
+  } else if (format === 'spki') {
+    type = 'public';
+    der = globalThis.__ttRsa('public', __subtleBytes(keyData));
+  } else {
+    throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
+  }
+  const [bits] = globalThis.__ttRsa(type === 'private' ? 'details-private' : 'details-public', der);
+  return __subtleRsaKey(type, der, hash, bits, new Uint8Array([1, 0, 1]), extractable, usages);
+}
+function __subtleExportKey(format, key) {
+  const material = __subtleKeyMaterial.get(key);
+  if (!material) throw new TypeError('Invalid CryptoKey');
+  if (!material.extractable) throw new DOMException('Key is not extractable', 'InvalidAccessError');
+  if (material.rsa) {
+    __subtleEnsureRsaBackend();
+    if (format === 'jwk') {
+      const op = material.type === 'private' ? 'export-jwk-private' : 'export-jwk-public';
+      const bytes = globalThis.__ttRsa(op, material.der);
+      const jwk = JSON.parse(new TextDecoder().decode(bytes));
+      jwk.alg = __subtleRsaJwkAlg(material.hash);
+      jwk.ext = material.extractable;
+      jwk.key_ops = [...material.usages];
+      return jwk;
+    }
+    if ((format === 'spki' && material.type === 'public') || (format === 'pkcs8' && material.type === 'private')) {
+      return __subtleCryptoBufferOf(material.der);
+    }
+    throw new DOMException(`Unsupported export format: ${format}`, 'NotSupportedError');
+  }
+  if (format === 'raw' && material.bytes) return __subtleCryptoBufferOf(material.bytes);
+  throw new DOMException(`exportKey is not supported for format ${format}`, 'NotSupportedError');
+}
 /* __TT_NODE_WEBCRYPTO_PBKDF2__ */
 const __subtleCrypto = {
   async digest(algorithm, data) {
@@ -3171,9 +3300,10 @@ const __subtleCrypto = {
     throw new DOMException(`Unrecognized algorithm name: ${name}`, 'NotSupportedError');
   },
   async importKey(format, keyData, algorithm, extractable, usages) {
+    const name = __subtleAlgoName(algorithm);
+    if (name === 'RSASSA-PKCS1-V1_5') return __subtleImportRsa(format, keyData, algorithm, extractable, usages);
     if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
     const bytes = __subtleBytes(keyData);
-    const name = __subtleAlgoName(algorithm);
     if (name === 'HMAC') return __subtleHmacKey(bytes, __subtleHmacHash(algorithm), extractable, usages);
     if (name === 'AES-GCM') return __subtleAesKey(bytes, extractable, usages);
     if (name === 'PBKDF2') return __subtlePbkdf2Key(bytes, extractable, usages);
@@ -3183,18 +3313,36 @@ const __subtleCrypto = {
     const name = __subtleAlgoName(algorithm);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
     if (name === 'AES-GCM') return __subtleGenerateAes(algorithm, extractable, usages);
+    if (name === 'RSASSA-PKCS1-V1_5') return __subtleGenerateRsa(algorithm, extractable, usages);
     throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
+  },
+  async exportKey(format, key) {
+    return __subtleExportKey(format, key);
   },
   deriveBits: __subtlePbkdf2Bits,
   async sign(algorithm, key, data) {
     const material = __subtleKeyMaterial.get(key);
-    if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported sign algorithm', 'NotSupportedError');
+    const name = __subtleAlgoName(algorithm);
+    if (name === 'RSASSA-PKCS1-V1_5' && material?.rsa) {
+      __subtleUsage(material, 'sign');
+      __subtleEnsureRsaBackend();
+      const op = material.hash === 'SHA-384' ? 'sign-sha384' : material.hash === 'SHA-512' ? 'sign-sha512' : 'sign';
+      return __subtleCryptoBufferOf(globalThis.__ttRsa(op, __subtleBytes(data), material.der));
+    }
+    if (name !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported sign algorithm', 'NotSupportedError');
     __subtleUsage(material, 'sign');
     return __subtleCryptoBufferOf(__subtleHmacDigest(material, data));
   },
   async verify(algorithm, key, signature, data) {
     const material = __subtleKeyMaterial.get(key);
-    if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported verify algorithm', 'NotSupportedError');
+    const name = __subtleAlgoName(algorithm);
+    if (name === 'RSASSA-PKCS1-V1_5' && material?.rsa) {
+      __subtleUsage(material, 'verify');
+      __subtleEnsureRsaBackend();
+      const op = material.hash === 'SHA-384' ? 'verify-sha384' : material.hash === 'SHA-512' ? 'verify-sha512' : 'verify';
+      return !!globalThis.__ttRsa(op, __subtleBytes(data), material.der, __subtleBytes(signature));
+    }
+    if (name !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported verify algorithm', 'NotSupportedError');
     __subtleUsage(material, 'verify');
     const expected = __subtleHmacDigest(material, data);
     const got = __subtleBytes(signature);
@@ -3212,7 +3360,7 @@ const __subtleCrypto = {
     return __subtleCryptoBufferOf(__subtleAesCrypt(true, __subtleKeyMaterial.get(key), algorithm, data));
   },
 };
-for (const name of ['exportKey', 'deriveKey', 'wrapKey', 'unwrapKey']) {
+for (const name of ['deriveKey', 'wrapKey', 'unwrapKey']) {
   __subtleCrypto[name] = async () => { throw new DOMException(`${name} is not supported`, 'NotSupportedError'); };
 }
 
@@ -3256,7 +3404,7 @@ const __crypto = {
   timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
 };
 Object.assign(__crypto, __nodeCryptoHashes);
-for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
+for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'scrypt', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
   __crypto[name] = __runtimeBackendUnavailable('crypto.' + name);
 }
 // Empty metadata is safe to enumerate for shared HMAC imports; RSA constants are backend-only.
@@ -8686,6 +8834,7 @@ function __pfCfg(o) {
     // drops the `Object `/`Array ` prefix for plain-tag values but keeps a real class name.
     basic: o.basic != null ? o.basic !== false : !o.min,
     maxDepth: o.maxDepth == null ? Infinity : o.maxDepth,
+    maxWidth: o.maxWidth == null ? Infinity : o.maxWidth,
     escape: o.escape !== false,
     toJSON: o.toJSON !== false,
     errors: !!o.errors,
@@ -8721,7 +8870,7 @@ function __pfConfig(cfg) {
     escapeString: cfg.escape,
     indent: cfg.indent,
     maxDepth: cfg.maxDepth,
-    maxWidth: Infinity,
+    maxWidth: cfg.maxWidth,
     min: cfg.min,
     plugins: cfg.mocks ? [...cfg.plugins, ...__pfStubs] : cfg.plugins.slice(),
     printBasicPrototype: cfg.basic,
@@ -8776,11 +8925,16 @@ function __pfItems(items, cfg, ind, depth, refs, print) {
   if (!items.length) return '';
   const next = ind + cfg.indent;
   let out = cfg.outer;
-  items.forEach((it, i) => {
-    out += next + print(it, next);
+  for (let i = 0; i < items.length; i++) {
+    out += next;
+    if (i === cfg.maxWidth) {
+      out += `…(${items.length - i})`;
+      break;
+    }
+    out += print(items[i], next);
     if (i < items.length - 1) out += `,${cfg.inner}`;
     else if (!cfg.min) out += ',';
-  });
+  }
   return out + cfg.outer + ind;
 }
 // __pfPrint's "not printed by this step"
@@ -8939,11 +9093,17 @@ function __pfEntries(entries, cfg, ind, depth, refs, sep, printKey) {
   const next = ind + cfg.indent;
   const kp = printKey || ((k) => __pfPrint(k, cfg, next, depth, refs, false));
   let out = cfg.outer;
-  entries.forEach(([k, x], i) => {
-    out += next + kp(k) + sep + __pfPrint(x, cfg, next, depth, refs, false);
+  for (let i = 0; i < entries.length; i++) {
+    out += next;
+    if (i === cfg.maxWidth) {
+      out += `…(${entries.length - i})`;
+      break;
+    }
+    const [k, x] = entries[i];
+    out += kp(k) + sep + __pfPrint(x, cfg, next, depth, refs, false);
     if (i < entries.length - 1) out += `,${cfg.inner}`;
     else if (!cfg.min) out += ',';
-  });
+  }
   return out + cfg.outer + ind;
 }
 function __pfProps(v, cfg, ind, depth, refs) {
@@ -9834,9 +9994,10 @@ const __formatExtra = (v) => (v === null || typeof v !== 'object' ? (typeof v ==
 // of `truncate` characters or more re-runs at half the depth (collapsing nested values to
 // `[Array]` / `[Object]`). taskTitleValueFormatTruncate defaults to 40 (turbo-test#439).
 const __V_TITLE_OPTS = { singleQuote: true, quoteKeys: false, sortKeys: false, min: true, spacingInner: ' ', spacingOuter: ' ', basic: false, escape: false };
-function __vTitlePF(v, maxDepth) {
-  try { return __pf(v, { ...__V_TITLE_OPTS, maxDepth, toJSON: true }); }
-  catch { return __pf(v, { ...__V_TITLE_OPTS, maxDepth, toJSON: false }); }
+function __vTitlePF(v, maxDepth, maxWidth) {
+  const opts = maxWidth == null ? { ...__V_TITLE_OPTS, maxDepth } : { ...__V_TITLE_OPTS, maxDepth, maxWidth };
+  try { return __pf(v, { ...opts, toJSON: true }); }
+  catch { return __pf(v, { ...opts, toJSON: false }); }
 }
 function __vTitleStringify(v, maxDepth, maxLength) {
   const out = __vTitlePF(v, maxDepth);
@@ -9846,6 +10007,21 @@ function __vTitleInspect(v, truncate) {
   const maxLen = truncate || 1e4;
   const out = __vTitleStringify(v, 10, maxLen);
   if (!truncate || out.length <= truncate) return out;
+  const type = Object.prototype.toString.call(v);
+  if (typeof v === 'string') {
+    let end = truncate - 1;
+    if (end > 0 && out.charCodeAt(end - 1) >= 0xd800 && out.charCodeAt(end - 1) <= 0xdbff) end -= 1;
+    return `'${out.slice(1, end)}…'`;
+  }
+  if (type === '[object Array]' || type === '[object Object]' || type === '[object Set]' || type === '[object Map]') {
+    let lo = 0, hi = truncate;
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (__vTitlePF(v, 1, mid).length <= truncate) lo = mid;
+      else hi = mid;
+    }
+    return __vTitlePF(v, 1, lo);
+  }
   return __vTitlePF(v, 0);
 }
 // @vitest/utils format's %s object branch: a custom toString wins, else vitest's pretty-format
@@ -11084,6 +11260,9 @@ function __resetTestSnap(t, label) {
 // clock to it and rejects even a test that never resolves (e.g. `await new Promise(() => {})`) —
 // otherwise that hangs the whole worker — while staying invisible to vi.runAllTimers etc.
 function __runTestBody(t, ctx, timeoutMs) {
+  // Reset real wall-clock anchor before arming this test's timeout so module import / setup time
+  // cannot retroactively consume this test's timeout budget in __loop.stepMacro.
+  __loop.lastWall = __loop.realNow();
   // vitest's withTimeout: no timeout when timeoutMs <= 0 or Infinity (turbo-test#273).
   const arm = (!(timeoutMs > 0) || timeoutMs === Infinity) ? undefined : (reject) => {
     const timer = __scheduleInternal(() => {

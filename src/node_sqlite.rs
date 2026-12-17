@@ -391,10 +391,7 @@ fn row_to_js<'s>(
     Ok(obj.into())
 }
 
-fn parse_exec_args<'a>(
-    scope: &mut v8::PinScope,
-    args: &v8::FunctionCallbackArguments<'a>,
-) -> (
+type ExecArgs<'a> = (
     u32,
     String,
     Option<v8::Local<'a, v8::Object>>,
@@ -403,7 +400,12 @@ fn parse_exec_args<'a>(
     bool,
     bool,
     bool,
-) {
+);
+
+fn parse_exec_args<'a>(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments<'a>,
+) -> ExecArgs<'a> {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let sql = args.get(1).to_rust_string_lossy(scope);
     let named = (!args.get(2).is_null_or_undefined())

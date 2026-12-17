@@ -2224,6 +2224,7 @@ pub fn run(opts: Options) -> i32 {
         let report = render_json_state(&files, &res, start_ms, false, true);
         crate::jos_run::finish(&report, code, wall.elapsed().as_nanos());
     }
+    crate::vite_host::shutdown();
     code
 }
 

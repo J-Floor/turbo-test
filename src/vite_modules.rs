@@ -65,7 +65,11 @@ fn vite_compile(
     let Some(script) = v8::Script::compile(scope, code, Some(&origin)) else {
         return;
     };
-    if crate::jos_run::enabled() && !file.contains("/node_modules/") {
+    if crate::jos_run::enabled()
+        && !file.contains("/node_modules/")
+        && !filename.contains('?')
+        && !filename.starts_with('\0')
+    {
         let close = "\n}}";
         crate::jos_run::record_script_mapped(
             Path::new(&file),

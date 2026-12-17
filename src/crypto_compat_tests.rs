@@ -89,3 +89,24 @@ fn md5_digest_hmac_and_kdf_vectors() {
     assert!(validate_pbkdf2(500_000, 32, 16).is_ok());
     assert!(pbkdf2_digest("md5", b"p", b"s", 500_001, 17).is_err());
 }
+
+#[test]
+fn scrypt_rfc7914_vectors() {
+    let v1 = scrypt_digest(b"", b"", 64, 16, 1, 1, 32 * 1024 * 1024).unwrap();
+    let hex1: String = v1.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex1,
+        "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+    );
+    let v2 = scrypt_digest(b"password", b"NaCl", 64, 1024, 8, 16, 32 * 1024 * 1024).unwrap();
+    let hex2: String = v2.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex2,
+        "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+    );
+    assert!(scrypt_digest(b"p", b"s", 0, 16, 1, 1, 32 * 1024 * 1024)
+        .unwrap()
+        .is_empty());
+    assert!(scrypt_digest(b"p", b"s", 32, 3, 1, 1, 32 * 1024 * 1024).is_err());
+    assert!(scrypt_digest(b"p", b"s", 32, 16384, 8, 1, 1024).is_err());
+}

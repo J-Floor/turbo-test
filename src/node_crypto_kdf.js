@@ -49,3 +49,35 @@ const __cryptoHkdfAsync = function hkdf(digest, ikm, salt, info, keylen, callbac
   const derived = __cryptoHkdfSync(digest, ikm, salt, info, keylen);
   __cryptoComplete(callback, [null, derived]);
 };
+
+function __cryptoScryptParams(keylen, options) {
+  if (typeof keylen !== 'number' || !Number.isInteger(keylen) || keylen < 0) {
+    throw Object.assign(new RangeError('keylen must be a non-negative integer'), { code: 'ERR_OUT_OF_RANGE' });
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const N = opts.cost ?? opts.N ?? 16384;
+  const r = opts.blockSize ?? opts.r ?? 8;
+  const p = opts.parallelization ?? opts.p ?? 1;
+  const maxmem = opts.maxmem ?? 32 * 1024 * 1024;
+  return { N, r, p, maxmem };
+}
+
+function __cryptoScryptSync(password, salt, keylen, options) {
+  const { N, r, p, maxmem } = __cryptoScryptParams(keylen, options);
+  const buf = globalThis.__ttCryptoHashes('scrypt', __cryptoHashBytes(password), __cryptoHashBytes(salt), keylen, N, r, p, maxmem);
+  return Buffer.from(buf);
+}
+
+const __cryptoScryptAsync = function scrypt(password, salt, keylen, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = undefined;
+  }
+  __cryptoCheckCallback(callback);
+  try {
+    const derived = __cryptoScryptSync(password, salt, keylen, options);
+    __cryptoComplete(callback, [null, derived]);
+  } catch (err) {
+    __cryptoComplete(callback, [err]);
+  }
+};
