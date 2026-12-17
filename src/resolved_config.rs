@@ -8,7 +8,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const SCHEMA: &str = "jos-vitest-config/1";
 /// The environments the runner implements. Anything else fails the file explicitly.
@@ -34,12 +34,13 @@ pub struct Resolved {
     pub root: PathBuf,
     pub projects: Vec<Project>,
     by_file: HashMap<PathBuf, usize>,
+    env_cache: RwLock<HashMap<PathBuf, String>>,
 }
 
 static RESOLVED: OnceLock<Option<Resolved>> = OnceLock::new();
 
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::canon::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -71,6 +72,11 @@ fn project(value: &Value) -> Result<Project, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut files: Vec<PathBuf> = strings(&value["files"])
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    files.sort();
     Ok(Project {
         name: text("name").unwrap_or_default(),
         root: PathBuf::from(text("root").ok_or("resolved project has no root")?),
@@ -90,10 +96,7 @@ fn project(value: &Value) -> Result<Project, String> {
         test_timeout: value.get("testTimeout").and_then(Value::as_u64),
         hook_timeout: value.get("hookTimeout").and_then(Value::as_u64),
         env,
-        files: strings(&value["files"])
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(),
+        files,
         raw: value.clone(),
     })
 }
@@ -116,12 +119,14 @@ pub fn parse(text: &str) -> Result<Resolved, String> {
             if by_file.insert(canonical(file), index).is_some() {
                 return Err(format!("{} belongs to two projects", file.display()));
             }
+            by_file.entry(file.clone()).or_insert(index);
         }
     }
     Ok(Resolved {
         root: PathBuf::from(json["root"].as_str().ok_or("resolved config has no root")?),
         projects,
         by_file,
+        env_cache: RwLock::new(HashMap::new()),
     })
 }
 
@@ -138,18 +143,52 @@ pub fn active() -> Option<&'static Resolved> {
 }
 
 impl Resolved {
-    pub fn project_of(&self, file: &Path) -> Option<&Project> {
+    pub fn project_index_of(&self, file: &Path) -> Option<usize> {
         self.by_file
-            .get(&canonical(file))
-            .map(|&i| &self.projects[i])
+            .get(file)
+            .copied()
+            .or_else(|| self.by_file.get(&canonical(file)).copied())
     }
 
-    /// Every selected test file, in project order.
+    pub fn project_of(&self, file: &Path) -> Option<&Project> {
+        self.project_index_of(file).map(|i| &self.projects[i])
+    }
+
+    /// Cached per-file environment (`@vitest-environment` pragma, else project's default),
+    /// reading the file from disk at most once per run.
+    pub fn file_env_of(&self, file: &Path) -> Option<String> {
+        if let Some(env) = self.env_cache.read().unwrap().get(file) {
+            return Some(env.clone());
+        }
+        let project = self.project_of(file)?;
+        let source = std::fs::read_to_string(file).unwrap_or_default();
+        let env = file_environment(project, &source);
+        self.env_cache
+            .write()
+            .unwrap()
+            .insert(file.to_path_buf(), env.clone());
+        Some(env)
+    }
+
+    /// Schedule grouping key: `(isolate, project_index, effective_environment)`.
+    pub fn schedule_group_of(&self, file: &Path) -> Option<(bool, usize, String)> {
+        let idx = self.project_index_of(file)?;
+        let project = &self.projects[idx];
+        let env = self
+            .file_env_of(file)
+            .unwrap_or_else(|| project.environment.clone());
+        Some((project.isolate, idx, env))
+    }
+
+    /// Every selected test file, sorted canonically so `--shard i/n` is identical across runs.
     pub fn files(&self) -> Vec<PathBuf> {
-        self.projects
+        let mut out: Vec<PathBuf> = self
+            .projects
             .iter()
             .flat_map(|p| p.files.iter().cloned())
-            .collect()
+            .collect();
+        out.sort();
+        out
     }
 }
 
@@ -241,4 +280,34 @@ pub fn inline_regex_matches(path: &str) -> bool {
                 .collect()
         });
     patterns.iter().any(|p| p.is_match(path).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sorts_files_deterministically_for_sharding() {
+        let mk = |files: &[&str]| {
+            let list: String = files
+                .iter()
+                .map(|f| format!("\"{f}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"schema":"{SCHEMA}","root":"/r","projects":[{{"name":"p1","root":"/r","environment":"node","isolate":true,"globals":false,"setupFiles":[],"files":[{list}]}}]}}"#
+            )
+        };
+        let a = parse(&mk(&["/r/c.test.ts", "/r/a.test.ts", "/r/b.test.ts"])).unwrap();
+        let b = parse(&mk(&["/r/b.test.ts", "/r/c.test.ts", "/r/a.test.ts"])).unwrap();
+        assert_eq!(a.files(), b.files());
+        assert_eq!(
+            a.files(),
+            vec![
+                PathBuf::from("/r/a.test.ts"),
+                PathBuf::from("/r/b.test.ts"),
+                PathBuf::from("/r/c.test.ts"),
+            ]
+        );
+    }
 }

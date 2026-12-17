@@ -136,55 +136,217 @@ function __ttHappyDomResourceEvents(g) {
     loadedSrcdoc.delete(iframe);
     fire(iframe, 'error');
   };
+  let sawIframe = false;
+  let sawResourceEl = false;
+  let hooksInstalled = false;
+  let attrHooksInstalled = false;
+  const checkInsertedNode = (n) => {
+    if (!n || typeof n !== 'object') return;
+    const nt = n.nodeType;
+    if (nt === 1) {
+      if (!n.isConnected) return;
+      if (n.localName === 'iframe') loadPage(n);
+      else if (n.firstElementChild !== null && n.querySelectorAll) {
+        const frames = n.querySelectorAll('iframe');
+        for (let i = 0; i < frames.length; i++) if (frames[i].isConnected) loadPage(frames[i]);
+      }
+    } else if (nt === 11 && n.querySelectorAll) {
+      const frames = n.querySelectorAll('iframe');
+      for (let i = 0; i < frames.length; i++) if (frames[i].isConnected) loadPage(frames[i]);
+    }
+  };
+  const wrapSingle = (proto, name) => {
+    const original = proto[name];
+    if (typeof original !== 'function') return;
+    proto[name] = function (child, ref) {
+      if (!child || typeof child !== 'object') {
+        return arguments.length === 1 ? original.call(this, child) : original.apply(this, arguments);
+      }
+      if (child.nodeType === 11) {
+        const fragChildren = child.firstChild ? Array.from(child.childNodes) : null;
+        const result = arguments.length === 1 ? original.call(this, child) : original.apply(this, arguments);
+        if (fragChildren) for (let i = 0; i < fragChildren.length; i++) checkInsertedNode(fragChildren[i]);
+        return result;
+      }
+      const result = arguments.length === 1 ? original.call(this, child) : original.apply(this, arguments);
+      checkInsertedNode(child);
+      return result;
+    };
+  };
+  const wrapMulti = (proto, name) => {
+    const original = proto[name];
+    if (typeof original !== 'function') return;
+    proto[name] = function () {
+      const pending = [];
+      for (let i = 0; i < arguments.length; i++) {
+        const n = arguments[i];
+        if (!n || typeof n !== 'object') continue;
+        if (n.nodeType === 11) {
+          for (let c = n.firstChild; c; c = c.nextSibling) pending.push(c);
+        } else {
+          pending.push(n);
+        }
+      }
+      const result = original.apply(this, arguments);
+      for (let i = 0; i < pending.length; i++) checkInsertedNode(pending[i]);
+      return result;
+    };
+  };
+  const installIframeHooks = () => {
+    if (hooksInstalled) return;
+    hooksInstalled = true;
+    wrapSingle(node, 'appendChild');
+    wrapSingle(node, 'insertBefore');
+    wrapSingle(node, 'replaceChild');
+    for (const name of ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren']) {
+      wrapMulti(el, name);
+      if (g.DocumentFragment) wrapMulti(g.DocumentFragment.prototype, name);
+    }
+  };
   const onAttribute = (element, name, value, previous) => {
     if (element instanceof g.HTMLImageElement && name === 'src') {
       if (!parses(value)) fire(element, 'error');
       else if (/^\s*data:([^,]+)?,(.*)/.test(new URL(value, base()).href)) fire(element, 'load');
     } else if (element instanceof g.HTMLIFrameElement) {
+      if (!sawIframe) { sawIframe = true; installIframeHooks(); }
       if (name === 'srcdoc' || (name === 'src' && value && element.getAttribute('srcdoc') === null && value !== previous)) loadPage(element);
     }
   };
   const setAttribute = el.setAttribute;
-  el.setAttribute = function (name, value) {
-    const key = String(name).toLowerCase();
-    const previous = this.getAttribute(key);
-    const result = setAttribute.call(this, name, value);
-    onAttribute(this, key, String(value), previous);
-    return result;
-  };
-  for (const [proto, prop] of [[img, 'src'], [frame, 'src'], [frame, 'srcdoc']]) {
-    const desc = Object.getOwnPropertyDescriptor(proto, prop);
-    if (!desc || !desc.set) continue;
-    Object.defineProperty(proto, prop, {
-      ...desc,
-      set(value) { this.setAttribute(prop, value); },
-    });
-  }
-  const connectedFrames = (root) => {
-    if (!root || root.nodeType !== 1 && root.nodeType !== 11) return [];
-    const list = root.nodeType === 1 && root.localName === 'iframe' ? [root] : [];
-    return list.concat(Array.from(root.querySelectorAll ? root.querySelectorAll('iframe') : []));
-  };
-  const afterInsert = (nodes) => {
-    for (const n of nodes) for (const iframe of connectedFrames(n)) if (iframe.isConnected) loadPage(iframe);
-  };
-  const wrap = (proto, name, nodesOf) => {
-    const original = proto[name];
-    if (typeof original !== 'function') return;
-    proto[name] = function (...args) {
-      const nodes = nodesOf(args).filter((n) => n && typeof n === 'object');
-      const fragments = nodes.flatMap((n) => (n.nodeType === 11 ? Array.from(n.childNodes) : [n]));
-      const result = original.apply(this, args);
-      afterInsert(fragments);
+  const installAttrHooks = () => {
+    if (attrHooksInstalled) return;
+    attrHooksInstalled = true;
+    el.setAttribute = function (name, value) {
+      if (typeof name === 'string') {
+        const len = name.length;
+        if (len !== 3 && len !== 6) return setAttribute.call(this, name, value);
+        const lower = (name === 'src' || name === 'srcdoc') ? name : name.toLowerCase();
+        if (lower !== 'src' && lower !== 'srcdoc') return setAttribute.call(this, name, value);
+        const previous = this.getAttribute(lower);
+        const result = setAttribute.call(this, name, value);
+        onAttribute(this, lower, String(value), previous);
+        return result;
+      }
+      const key = String(name).toLowerCase();
+      if (key !== 'src' && key !== 'srcdoc') return setAttribute.call(this, name, value);
+      const previous = this.getAttribute(key);
+      const result = setAttribute.call(this, name, value);
+      onAttribute(this, key, String(value), previous);
       return result;
     };
+    for (const [proto, prop] of [[img, 'src'], [frame, 'src'], [frame, 'srcdoc']]) {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.set) continue;
+      Object.defineProperty(proto, prop, {
+        ...desc,
+        set(value) { this.setAttribute(prop, value); },
+      });
+    }
   };
-  wrap(node, 'appendChild', (a) => [a[0]]);
-  wrap(node, 'insertBefore', (a) => [a[0]]);
-  wrap(node, 'replaceChild', (a) => [a[0]]);
-  for (const name of ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren']) {
-    wrap(el, name, (a) => a);
-    if (g.DocumentFragment) wrap(g.DocumentFragment.prototype, name, (a) => a);
+  const markHtml = (html) => {
+    if (sawIframe && sawResourceEl) return;
+    if (html != null) {
+      const s = typeof html === 'string' ? html : String(html);
+      if (!sawResourceEl && s.length >= 4 && (s.includes('<img') || s.includes('<IMG') || /<img/i.test(s))) {
+        sawResourceEl = true;
+        installAttrHooks();
+      }
+      if (!sawIframe && s.length >= 7 && (s.includes('iframe') || s.includes('IFRAME') || /<iframe/i.test(s))) {
+        sawIframe = true;
+        sawResourceEl = true;
+        installAttrHooks();
+        installIframeHooks();
+      }
+    }
+  };
+  const markTag = (tag) => {
+    if (sawIframe && sawResourceEl) return;
+    if (tag != null) {
+      const s = typeof tag === 'string' ? tag : String(tag);
+      if (!sawResourceEl && s.length === 3 && (s === 'img' || s.toLowerCase() === 'img')) {
+        sawResourceEl = true;
+        installAttrHooks();
+      } else if (!sawIframe && s.length === 6 && (s === 'iframe' || s.toLowerCase() === 'iframe')) {
+        sawIframe = true;
+        sawResourceEl = true;
+        installAttrHooks();
+        installIframeHooks();
+      }
+    }
+  };
+  const docProto = g.Document?.prototype;
+  if (docProto) {
+    const ce = docProto.createElement;
+    if (typeof ce === 'function') {
+      docProto.createElement = function (tag, opts) {
+        if (!sawIframe || !sawResourceEl) markTag(tag);
+        return arguments.length === 1 ? ce.call(this, tag) : ce.apply(this, arguments);
+      };
+    }
+    const cens = docProto.createElementNS;
+    if (typeof cens === 'function') {
+      docProto.createElementNS = function (ns, tag, opts) {
+        if (!sawIframe || !sawResourceEl) markTag(tag);
+        return arguments.length === 2 ? cens.call(this, ns, tag) : cens.apply(this, arguments);
+      };
+    }
+    for (const m of ['write', 'writeln']) {
+      const orig = docProto[m];
+      if (typeof orig === 'function') {
+        docProto[m] = function () {
+          if (!sawIframe || !sawResourceEl) for (let i = 0; i < arguments.length; i++) markHtml(arguments[i]);
+          return orig.apply(this, arguments);
+        };
+      }
+    }
+  }
+  if (typeof g.Image === 'function') {
+    const OrigImage = g.Image;
+    const WrappedImage = function Image(w, h) {
+      if (!sawResourceEl) { sawResourceEl = true; installAttrHooks(); }
+      return arguments.length === 0 ? new OrigImage() : arguments.length === 1 ? new OrigImage(w) : new OrigImage(w, h);
+    };
+    WrappedImage.prototype = OrigImage.prototype;
+    Object.setPrototypeOf(WrappedImage, OrigImage);
+    Object.defineProperty(g, 'Image', { value: WrappedImage, writable: true, configurable: true, enumerable: false });
+    if (g.window && g.window !== g) g.window.Image = WrappedImage;
+  }
+  for (const proto of [el, g.ShadowRoot?.prototype]) {
+    if (!proto) continue;
+    for (const prop of ['innerHTML', 'outerHTML']) {
+      const d = Object.getOwnPropertyDescriptor(proto, prop);
+      if (d && typeof d.set === 'function') {
+        const origSet = d.set;
+        Object.defineProperty(proto, prop, {
+          ...d,
+          set(v) {
+            if (!sawIframe || !sawResourceEl) markHtml(v);
+            return origSet.call(this, v);
+          },
+        });
+      }
+    }
+  }
+  if (typeof el.insertAdjacentHTML === 'function') {
+    const origIah = el.insertAdjacentHTML;
+    el.insertAdjacentHTML = function (pos, html) {
+      if (!sawIframe || !sawResourceEl) markHtml(html);
+      return origIah.call(this, pos, html);
+    };
+  }
+  if (g.Range?.prototype?.createContextualFragment) {
+    const origCcf = g.Range.prototype.createContextualFragment;
+    g.Range.prototype.createContextualFragment = function (html) {
+      if (!sawIframe || !sawResourceEl) markHtml(html);
+      return origCcf.call(this, html);
+    };
+  }
+  if (g.DOMParser?.prototype?.parseFromString) {
+    const origPfs = g.DOMParser.prototype.parseFromString;
+    g.DOMParser.prototype.parseFromString = function (html, type) {
+      if (!sawIframe || !sawResourceEl) markHtml(html);
+      return origPfs.call(this, html, type);
+    };
   }
 }
 
@@ -378,28 +540,33 @@ function __ttPreserveRawViewTransitionName(g) {
 function __ttHappyDomInlineDisplay(g) {
   const orig = g.getComputedStyle;
   if (typeof orig !== 'function' || orig.__ttHappyInline) return;
+  const styleElements = new WeakMap();
+  const inlineDisplayHandler = {
+    get(target, prop) {
+      if (prop === 'display') {
+        const el = styleElements.get(target);
+        const v = target.getPropertyValue('display');
+        return v === 'inline' && !(el && el.style && el.style.display === 'inline') ? '' : v;
+      }
+      if (prop === 'getPropertyValue') {
+        const el = styleElements.get(target);
+        return (name) => {
+          const v = target.getPropertyValue(name);
+          if (String(name).toLowerCase() === 'display' && v === 'inline' && !(el && el.style && el.style.display === 'inline')) {
+            return '';
+          }
+          return v;
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  };
   const wrapped = function getComputedStyle(el, pseudo) {
     const cs = orig.call(this, el, pseudo);
     if (!cs || pseudo || !el || el.nodeType !== 1) return cs;
-    return new Proxy(cs, {
-      get(target, prop) {
-        if (prop === 'display') {
-          const v = target.getPropertyValue('display');
-          return v === 'inline' && !(el.style && el.style.display === 'inline') ? '' : v;
-        }
-        if (prop === 'getPropertyValue') {
-          return (name) => {
-            const v = target.getPropertyValue(name);
-            if (String(name).toLowerCase() === 'display' && v === 'inline' && !(el.style && el.style.display === 'inline')) {
-              return '';
-            }
-            return v;
-          };
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    });
+    styleElements.set(cs, el);
+    return new Proxy(cs, inlineDisplayHandler);
   };
   wrapped.__ttHappyInline = true;
   Object.defineProperty(g, 'getComputedStyle', { value: wrapped, writable: true, configurable: true });

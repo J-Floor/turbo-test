@@ -23,9 +23,15 @@ fn native_convex_call(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
+    let t = crate::perf_profile::start();
     let op = args.get(0).to_rust_string_lossy(scope);
     let payload = args.get(1).to_rust_string_lossy(scope);
     let response = REGISTRY.with(|reg| reg.borrow_mut().dispatch(&op, &payload));
+    crate::perf_profile::stop(
+        t,
+        &crate::perf_profile::CONVEX_CALL,
+        (payload.len() + response.len()) as u64,
+    );
     if let Some(v8_str) = v8::String::new(scope, &response) {
         rv.set(v8_str.into());
     }

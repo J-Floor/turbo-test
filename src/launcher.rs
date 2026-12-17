@@ -1913,8 +1913,12 @@ pub struct Plan {
 /// exits the process for the terminal cases. `raw` is argv WITHOUT the program name.
 pub fn prepare(raw: Vec<String>) -> Vec<String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let t_host = crate::perf_profile::start();
     run_vite_host(&raw, &cwd);
+    crate::perf_profile::stop(t_host, &crate::perf_profile::HOST_START, 0);
+    let t_plan = crate::perf_profile::start();
     let plan = plan(raw, &cwd);
+    crate::perf_profile::stop(t_plan, &crate::perf_profile::LAUNCHER_PLAN, 0);
     if let Err(error) = crate::runner::configure_run_config(&plan.env) {
         eprintln!("turbo-test: {error}");
         std::process::exit(1);
@@ -1947,7 +1951,7 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
     let resolved = if crate::vite_modules::enabled() {
-        crate::vite_host::serve(cwd, config.as_deref(), &out)
+        crate::vite_host::serve(cwd, config.as_deref(), &out, 1)
     } else {
         crate::vite_host::resolve(cwd, config.as_deref(), &out)
     };
@@ -2004,6 +2008,23 @@ fn resolved_config_env(
         if let Some(value) = resolved_shared_number(resolved, key)? {
             forward.push(flag);
             forward.push(value);
+        }
+    }
+    if !has_flag(forward, "--bail") {
+        let bails: std::collections::BTreeSet<usize> = resolved
+            .projects
+            .iter()
+            .filter_map(|p| match p.raw.get("bail") {
+                Some(serde_json::Value::Bool(true)) => Some(1),
+                Some(serde_json::Value::Number(n)) => {
+                    n.as_u64().map(|v| v as usize).filter(|&v| v > 0)
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(&bail) = bails.iter().next().filter(|_| bails.len() == 1) {
+            forward.push("--bail".into());
+            forward.push(bail.to_string());
         }
     }
     let mut aliases = std::collections::BTreeSet::new();

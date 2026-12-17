@@ -788,6 +788,22 @@ fn nearest_pkg_type_uncached(path: &Path) -> Option<&'static str> {
 /// detection: ES module syntax makes it ESM, anything else is CommonJS (turbo-test#79 item 5:
 /// a comment mentioning "import " no longer makes tsc's CJS output an ES module).
 fn detect_kind(path: &Path) -> Kind {
+    let in_nm = path.components().any(|c| c.as_os_str() == "node_modules");
+    if in_nm {
+        static KIND_MEMO: std::sync::OnceLock<std::sync::RwLock<HashMap<PathBuf, Kind>>> =
+            std::sync::OnceLock::new();
+        let map = KIND_MEMO.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        if let Some(&k) = map.read().unwrap().get(path) {
+            return k;
+        }
+        let k = detect_kind_uncached(path);
+        map.write().unwrap().insert(path.to_path_buf(), k);
+        return k;
+    }
+    detect_kind_uncached(path)
+}
+
+fn detect_kind_uncached(path: &Path) -> Kind {
     match path.extension().and_then(|e| e.to_str()) {
         Some("cjs") => Kind::Cjs,
         Some("mjs" | "mts" | "ts" | "tsx" | "jsx") => Kind::Esm,
@@ -886,6 +902,26 @@ fn resolve_spec_recorded(spec: &str, from_dir: &Path, esm: bool) -> Option<PathB
             if replayed {
                 return v;
             }
+        }
+        if !crate::run_history::enabled()
+            && cfg == 0
+            && (!spec.starts_with('.') && !spec.starts_with('/')
+                || from_dir
+                    .components()
+                    .any(|c| c.as_os_str() == "node_modules"))
+        {
+            static GLOBAL_RES_MEMO: std::sync::OnceLock<
+                std::sync::RwLock<HashMap<ResolveKey, Option<PathBuf>>>,
+            > = std::sync::OnceLock::new();
+            let gmap = GLOBAL_RES_MEMO.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+            if let Some(v) = gmap.read().unwrap().get(&key).cloned() {
+                RES_MEMO.with(|m| m.borrow_mut().insert(key, v.clone()));
+                return v;
+            }
+            let v = resolve_spec_as_uncached(spec, from_dir, esm);
+            gmap.write().unwrap().insert(key.clone(), v.clone());
+            RES_MEMO.with(|m| m.borrow_mut().insert(key, v.clone()));
+            return v;
         }
         let (v, inputs) = crate::run_history::collect_resolution_inputs(|| {
             resolve_spec_as_uncached(spec, from_dir, esm)
@@ -1298,6 +1334,30 @@ const TRANSFORM_VERSION: &str = "oxc-0.134-v1";
 /// (the runtime included) and Cargo.lock (build.rs).
 const BUILD_TAG: &str = concat!(env!("CARGO_PKG_VERSION"), "-", env!("TT_BUILD_ID"));
 
+fn default_cache_root(tmp: &Path) -> PathBuf {
+    let shared = tmp.join("turbo-test-cache");
+    let probe_ok = if shared.exists() {
+        let probe = shared.join(format!(".write-probe-{}", std::process::id()));
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            true
+        } else {
+            false
+        }
+    } else {
+        std::fs::create_dir_all(&shared).is_ok()
+    };
+    if probe_ok {
+        shared
+    } else {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "user".to_string());
+        tmp.join(format!("turbo-test-cache-{user}"))
+    }
+}
+
+#[cfg(test)]
 fn default_cache_dir(tmp: &Path) -> PathBuf {
     build_cache_dir(&tmp.join("turbo-test-cache"))
 }
@@ -1316,7 +1376,11 @@ fn cache_dir() -> PathBuf {
     // the default location.
     let d = std::env::var_os("TURBO_CACHE_DIR")
         .map(|root| build_cache_dir(Path::new(&root)))
-        .unwrap_or_else(|| default_cache_dir(&std::env::temp_dir()));
+        .unwrap_or_else(|| {
+            static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            let root = ROOT.get_or_init(|| default_cache_root(&std::env::temp_dir()));
+            build_cache_dir(root)
+        });
     // create_dir_all runs on every call (9 call sites per module load) though the dir only needs
     // creating once. Memoize the (dir -> created) fact in a OnceLock keyed by the resolved path so
     // the syscall fires exactly once per distinct cache dir for the life of the process.
@@ -1843,6 +1907,11 @@ fn is_dom_env(env: &str) -> bool {
 /// DOM install even for a `.tsx` file; `jsdom`/`happy-dom` FORCE it on. With no explicit env we
 /// fall back to the content heuristic (extension + DOM-API mentions).
 fn needs_dom(file: &Path) -> bool {
+    if let Some(resolved) = crate::resolved_config::active() {
+        if let Some(env) = resolved.file_env_of(file) {
+            return crate::resolved_config::is_dom(&env);
+        }
+    }
     let s = std::fs::read_to_string(file).unwrap_or_default();
     if let Some(project) = crate::resolved_config::project_for(file) {
         return crate::resolved_config::is_dom(&crate::resolved_config::file_environment(
@@ -3834,6 +3903,7 @@ fn set_mock_prepass(scope: &mut v8::PinScope, on: bool) {
 /// document/window exist before the test evaluates. (The legacy JS turbo-dom bootstrap —
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
 fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
+    let t_dom = crate::perf_profile::start();
     crate::runtime_profile::install_dom(scope);
     run_js(
         scope,
@@ -3875,6 +3945,7 @@ fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     // getComputedStyle reports jsdom's cascaded declared values; off (the default) it stays Chrome's
     let quirks = std::env::var("TURBO_JSDOM_QUIRKS").is_ok_and(|v| v == "1" || v == "true");
     run_js(scope, &format!("globalThis.__ttJsdomQuirks = {quirks};"));
+    crate::perf_profile::stop(t_dom, &crate::perf_profile::DOM_SETUP, 0);
 }
 
 /// The DOM's jsdom-compatibility modes for the file's environment (independent of the media and
@@ -3887,8 +3958,13 @@ fn set_environment_modes(scope: &mut v8::PinScope, entry: &Path) {
     use turbo_dom_browser_env::browser_env::{
         set_computed_style_mode, set_touch_event_mode, ComputedStyleMode, TouchEventMode,
     };
-    let src = std::fs::read_to_string(entry).unwrap_or_default();
-    let chrome = effective_file_environment(entry, &src).as_deref() == Some("turbo-dom");
+    let chrome =
+        if let Some(env) = crate::resolved_config::active().and_then(|r| r.file_env_of(entry)) {
+            env == "turbo-dom"
+        } else {
+            let src = std::fs::read_to_string(entry).unwrap_or_default();
+            effective_file_environment(entry, &src).as_deref() == Some("turbo-dom")
+        };
     let (touch, style) = match chrome {
         true => (TouchEventMode::Chrome, ComputedStyleMode::Chrome),
         false => (TouchEventMode::Jsdom, ComputedStyleMode::Jsdom),
@@ -7273,6 +7349,12 @@ fn reject_code_cache(module: &ModuleSource) {
     let _ = std::fs::remove_file(&module.cc_path);
 }
 
+fn cjs_mem_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, Arc<[u8]>>> {
+    static MEM: std::sync::OnceLock<std::sync::RwLock<HashMap<PathBuf, Arc<[u8]>>>> =
+        std::sync::OnceLock::new();
+    MEM.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
 /// Compile the wrapped CJS source, consuming a persisted bytecode cache when present and
 /// producing one on a miss. Returns the bound Script. Falls back to a plain compile on any
 /// cache miss/reject (V8 recompiles internally and we keep that result).
@@ -7283,7 +7365,21 @@ fn compile_cjs_cached<'s>(
     origin: Option<&v8::ScriptOrigin>,
 ) -> Option<v8::Local<'s, v8::Script>> {
     use v8::script_compiler as sc;
-    if let Some(bytes) = module_code_cache(module) {
+    let mem_bytes = cjs_mem_cache()
+        .read()
+        .unwrap()
+        .get(&module.cc_path)
+        .cloned();
+    let bytes_opt = mem_bytes.or_else(|| {
+        let disk = module_code_cache(module)?;
+        let arc: Arc<[u8]> = Arc::from(disk);
+        cjs_mem_cache()
+            .write()
+            .unwrap()
+            .insert(module.cc_path.clone(), Arc::clone(&arc));
+        Some(arc)
+    });
+    if let Some(bytes) = bytes_opt {
         let cached = v8::CachedData::new(&bytes);
         let mut source = sc::Source::new_with_cached_data(code, origin, cached);
         let (consume, reason) = (
@@ -7297,6 +7393,7 @@ fn compile_cjs_cached<'s>(
         let rejected = source.get_cached_data().is_none_or(|c| c.rejected());
         if let Some(s) = compiled {
             if rejected {
+                cjs_mem_cache().write().unwrap().remove(&module.cc_path);
                 reject_code_cache(module);
                 defer_code_cache(scope, module, s, None);
             } else if refresh_due(&module.cc_path) {
@@ -7362,6 +7459,8 @@ fn defer_code_cache(
 /// those handles panics, so they are forgotten.
 fn discard_stale_code_caches() {
     std::mem::forget(PENDING_CODE_CACHES.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    std::mem::forget(PENDING_ESM_CODE_CACHES.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    crate::vite_modules::discard_stale_code_caches();
 }
 
 /// Drop the caches a file left pending (it did not reach [`flush_code_caches`]) while its
@@ -7370,6 +7469,8 @@ fn discard_stale_code_caches() {
 /// unwinding run: it forgets what is left instead.
 fn drop_pending_code_caches() {
     drop(PENDING_CODE_CACHES.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(PENDING_ESM_CODE_CACHES.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    crate::vite_modules::drop_pending_code_caches();
 }
 
 struct PendingCodeCacheGuard;
@@ -7391,8 +7492,15 @@ fn flush_code_caches(scope: &mut v8::PinScope) {
     {
         if let Some(cc) = v8::Local::new(scope, &unbound).create_code_cache() {
             store_code_cache(&module, &cc, consumed);
+            let mut mem = cjs_mem_cache().write().unwrap();
+            let cur = mem.get(&module.cc_path).map_or(0, |b| b.len());
+            if cc.len() > cur.max(consumed.unwrap_or(0)) {
+                mem.insert(module.cc_path.clone(), Arc::from(&cc[..]));
+            }
         }
     }
+    flush_esm_code_caches(scope);
+    crate::vite_modules::flush_code_caches(scope);
 }
 
 fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path, drain_mocks: bool) -> Option<()> {
@@ -9950,6 +10058,140 @@ fn graph_transformed_source(scope: &mut v8::PinScope, abs: &Path) -> Option<Stri
     Some(raw)
 }
 
+struct SharedEsmSource {
+    raw: std::borrow::Cow<'static, str>,
+    one_byte: Option<&'static [u8]>,
+    code_cache: std::sync::RwLock<Option<Arc<[u8]>>>,
+}
+
+type PendingEsmCodeCache = (
+    Arc<SharedEsmSource>,
+    v8::Global<v8::UnboundModuleScript>,
+    Option<usize>,
+);
+
+thread_local! {
+    static PENDING_ESM_CODE_CACHES: RefCell<Vec<PendingEsmCodeCache>> = const { RefCell::new(Vec::new()) };
+    static ESM_CACHE_HITS: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+}
+
+fn flush_esm_code_caches(scope: &mut v8::PinScope) {
+    for (shared, unbound, consumed) in
+        PENDING_ESM_CODE_CACHES.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    {
+        if let Some(cc) = v8::Local::new(scope, &unbound).create_code_cache() {
+            let mut slot = shared.code_cache.write().unwrap();
+            let cur = slot.as_ref().map_or(0, |b| b.len());
+            if cc.len() > cur.max(consumed.unwrap_or(0)) {
+                *slot = Some(Arc::from(&cc[..]));
+            }
+        }
+    }
+}
+
+fn shared_esm_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, Arc<SharedEsmSource>>> {
+    static MAP: std::sync::OnceLock<std::sync::RwLock<HashMap<PathBuf, Arc<SharedEsmSource>>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn shared_esm_source_for(
+    scope: &mut v8::PinScope,
+    abs: &Path,
+    dir: &Path,
+) -> Option<Arc<SharedEsmSource>> {
+    if let Some(entry) = shared_esm_cache().read().unwrap().get(abs).cloned() {
+        return Some(entry);
+    }
+    let raw = graph_transformed_source(scope, abs)?;
+    let rewritten = graph_source_rewrites(scope, abs, dir, raw);
+    let (raw, one_byte): (std::borrow::Cow<'static, str>, Option<&'static [u8]>) =
+        if rewritten.is_ascii() {
+            let leaked: &'static str = Box::leak(rewritten.into_boxed_str());
+            (std::borrow::Cow::Borrowed(leaked), Some(leaked.as_bytes()))
+        } else {
+            (std::borrow::Cow::Owned(rewritten), None)
+        };
+    let mut map = shared_esm_cache().write().unwrap();
+    if let Some(entry) = map.get(abs).cloned() {
+        return Some(entry);
+    }
+    let entry = Arc::new(SharedEsmSource {
+        raw,
+        one_byte,
+        code_cache: std::sync::RwLock::new(None),
+    });
+    map.insert(abs.to_path_buf(), Arc::clone(&entry));
+    Some(entry)
+}
+
+fn compile_shared_esm_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+    shared: &Arc<SharedEsmSource>,
+    origin: &v8::ScriptOrigin,
+) -> Option<v8::Local<'s, v8::Module>> {
+    use v8::script_compiler as sc;
+    let code = match shared.one_byte {
+        Some(bytes) => v8::String::new_external_onebyte_static(scope, bytes)?,
+        None => v8::String::new(scope, &shared.raw)?,
+    };
+    let cached_bytes = if code_cache_enabled() {
+        shared.code_cache.read().unwrap().clone()
+    } else {
+        None
+    };
+    if let Some(bytes) = cached_bytes {
+        let cached = v8::CachedData::new(&bytes);
+        let mut source = sc::Source::new_with_cached_data(code, Some(origin), cached);
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        let compiled = sc::compile_module2(
+            tc,
+            &mut source,
+            sc::CompileOptions::ConsumeCodeCache,
+            sc::NoCacheReason::NoReason,
+        );
+        let rejected = source.get_cached_data().is_none_or(|c| c.rejected());
+        if let Some(m) = compiled {
+            let ptr_key = Arc::as_ptr(shared) as usize;
+            if rejected {
+                *shared.code_cache.write().unwrap() = None;
+                let unbound = v8::Global::new(tc, m.get_unbound_module_script(tc));
+                PENDING_ESM_CODE_CACHES
+                    .with(|p| p.borrow_mut().push((Arc::clone(shared), unbound, None)));
+            } else {
+                let due = ESM_CACHE_HITS.with(|h| {
+                    let mut h = h.borrow_mut();
+                    let n = h.entry(ptr_key).or_insert(0);
+                    *n += 1;
+                    n.is_power_of_two()
+                });
+                if due {
+                    let unbound = v8::Global::new(tc, m.get_unbound_module_script(tc));
+                    PENDING_ESM_CODE_CACHES.with(|p| {
+                        p.borrow_mut()
+                            .push((Arc::clone(shared), unbound, Some(bytes.len())))
+                    });
+                }
+            }
+            return Some(m);
+        }
+        if let Some(exc) = tc.exception() {
+            let exc = vite_compile_error(tc, abs, exc);
+            tc.throw_exception(exc);
+            return None;
+        }
+    }
+    let mut source = sc::Source::new(code, Some(origin));
+    let m = compile_graph_module(scope, abs, &mut source)?;
+    if code_cache_enabled() {
+        let unbound = v8::Global::new(scope, m.get_unbound_module_script(scope));
+        PENDING_ESM_CODE_CACHES.with(|p| p.borrow_mut().push((Arc::clone(shared), unbound, None)));
+    }
+    Some(m)
+}
+
 fn load_graph<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     abs: &Path,
@@ -9959,25 +10201,36 @@ fn load_graph<'s>(
     if let Some(g) = REGISTRY.with(|r| r.borrow().esm_by_path.get(abs).cloned()) {
         return Some(v8::Local::new(scope, &g));
     }
-    let raw = graph_transformed_source(scope, abs)?;
     // A generated bundle in the cache dir has no node_modules beside it; resolve its externalized
     // bare imports relative to the recorded source dir (set by esbuild_bundle_full).
     let dir = REGISTRY
         .with(|r| r.borrow().bundle_src_dir.get(abs).cloned())
         .or_else(|| abs.parent().map(|p| p.to_path_buf()))
         .unwrap();
-    let (raw, coverage) = graph_source_with_coverage(scope, abs, &dir, raw);
-    let code = v8::String::new(scope, &raw)?;
-    let name = v8::String::new(scope, &abs.to_string_lossy())?;
-    let origin = module_origin(scope, name);
-    let mut source = v8::script_compiler::Source::new(code, Some(&origin));
-    let module = compile_graph_module(scope, abs, &mut source)?;
-    if crate::jos_run::enabled() && is_app_source_path(abs) {
-        if let Some(id) = module.script_id() {
-            record_jos_script(abs, id, &raw, 0);
+    let use_shared_esm = !crate::coverage::enabled()
+        && !jest_esm_mocks::native_mode()
+        && abs.components().any(|c| c.as_os_str() == "node_modules");
+    let module = if use_shared_esm {
+        let shared = shared_esm_source_for(scope, abs, &dir)?;
+        let name = v8::String::new(scope, &abs.to_string_lossy())?;
+        let origin = module_origin(scope, name);
+        compile_shared_esm_module(scope, abs, &shared, &origin)?
+    } else {
+        let raw = graph_transformed_source(scope, abs)?;
+        let (raw, coverage) = graph_source_with_coverage(scope, abs, &dir, raw);
+        let code = v8::String::new(scope, &raw)?;
+        let name = v8::String::new(scope, &abs.to_string_lossy())?;
+        let origin = module_origin(scope, name);
+        let mut source = v8::script_compiler::Source::new(code, Some(&origin));
+        let module = compile_graph_module(scope, abs, &mut source)?;
+        if crate::jos_run::enabled() && is_app_source_path(abs) {
+            if let Some(id) = module.script_id() {
+                record_jos_script(abs, id, &raw, 0);
+            }
         }
-    }
-    remember_graph_coverage(abs, module, coverage);
+        remember_graph_coverage(abs, module, coverage);
+        module
+    };
 
     let hash = module.get_identity_hash().get();
     let global = v8::Global::new(scope, module);
@@ -10506,6 +10759,13 @@ fn ensure_vitest_builtin<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<()> {
 
 /// Load a dependency by path, honoring mocks and kind.
 fn load_dep<'s>(scope: &mut v8::PinScope<'s, '_>, dep: &Path) -> Option<()> {
+    let t_dep = crate::perf_profile::start();
+    let res = load_dep_inner(scope, dep);
+    crate::perf_profile::stop(t_dep, &crate::perf_profile::LOAD_DEP, 0);
+    res
+}
+
+fn load_dep_inner<'s>(scope: &mut v8::PinScope<'s, '_>, dep: &Path) -> Option<()> {
     // a registered mock (its synthetic module is what importers link against; see native_require
     // for why a mocked path always has one)
     let mocked = REGISTRY.with(|r| {
@@ -10533,18 +10793,26 @@ fn load_dep<'s>(scope: &mut v8::PinScope<'s, '_>, dep: &Path) -> Option<()> {
 /// already-loaded one is served by the mocked branch above; reaching here means it is not
 /// loaded yet. JSON is a real cached CommonJS value, separate from user mocks.
 fn load_asset_stub(scope: &mut v8::PinScope, dep: &Path) -> Option<Option<()>> {
-    // vite's asset imports (turbo-test#148): `default` is the `?raw` text / the URL / the inline
-    // svg; any other name reads as itself, as the asset stub below
-    let root = std::env::current_dir().unwrap_or_default();
-    if let Some(v) = crate::vite_asset::value(dep, &root) {
-        return Some((|| {
-            let v = serde_json::to_string(&v).ok()?;
-            register_mock(
-                scope,
-                dep,
-                &format!("() => new Proxy({{ default: {v} }}, {{ get: (t, p) => p in t ? t[p] : typeof p === 'string' ? p : undefined }})"),
-            )
-        })());
+    let ext = dep.extension().and_then(|e| e.to_str());
+    let maybe_asset = !matches!(
+        ext,
+        Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "mts" | "cts")
+    );
+    if maybe_asset {
+        // vite's asset imports (turbo-test#148): `default` is the `?raw` text / the URL / the inline
+        // svg; any other name reads as itself, as the asset stub below
+        static CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let root = CWD.get_or_init(|| std::env::current_dir().unwrap_or_default());
+        if let Some(v) = crate::vite_asset::value(dep, root) {
+            return Some((|| {
+                let v = serde_json::to_string(&v).ok()?;
+                register_mock(
+                    scope,
+                    dep,
+                    &format!("() => new Proxy({{ default: {v} }}, {{ get: (t, p) => p in t ? t[p] : typeof p === 'string' ? p : undefined }})"),
+                )
+            })());
+        }
     }
     // CSS/asset imports -> stub (CSS-module proxy: any class name -> its own string).
     // (every other asset type is one of vite's, served above)
@@ -11449,7 +11717,7 @@ fn window_framework_prelude(scope: &mut v8::PinScope) {
         previous
     });
     if phase == 1 {
-        crate::runtime_profile::install_dom(scope);
+        crate::runtime_profile::install_dom_for_snapshot(scope);
     }
 }
 
@@ -11553,6 +11821,10 @@ fn window_snapshot_enabled() -> bool {
         )
 }
 
+pub(crate) fn window_snapshot_active() -> bool {
+    window_snapshot_enabled()
+}
+
 /// `TURBO_SNAPSHOT=0` keeps the framework-only blob, and so do custom V8 flags
 /// (`TURBO_V8_FLAGS`, non-empty): code deserialized from the window blob can conflict with
 /// them (`--interpreted-frames-native-stack` aborts V8).
@@ -11581,12 +11853,8 @@ pub fn plan_window_snapshot(files: &[PathBuf]) {
         .filter(|f| needs_dom(f))
         .take(WINDOW_SNAPSHOT_MIN_DOM_FILES)
         .count();
-    // A window snapshot reserves context zero, which the Node vm shim needs as a pristine realm.
-    // Mixed suites therefore use the framework snapshot for all workers; DOM-only suites retain
-    // the faster window snapshot.
-    let mixed = window_snapshot_wanted(dom_files) && files.iter().any(|file| !needs_dom(file));
     WINDOW_SNAPSHOT_WANTED.store(
-        window_snapshot_wanted(dom_files) && !mixed,
+        window_snapshot_wanted(dom_files),
         std::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -11721,6 +11989,30 @@ fn native_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv
         eprintln!("[js] {}", parts.join(" "));
     } else {
         println!("[js] {}", parts.join(" "));
+    }
+}
+
+fn native_process_dlopen(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(module) = args.get(0).to_object(scope) else {
+        throw(scope, "process.dlopen: module must be an object");
+        return;
+    };
+    let filename = args.get(1).to_rust_string_lossy(scope);
+    let exports_key = v8::String::new(scope, "exports").unwrap();
+    let exports_obj = module
+        .get(scope, exports_key.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or_else(|| v8::Object::new(scope));
+    match crate::napi_host::load_addon_with_exports(scope, Path::new(&filename), exports_obj) {
+        Ok(loaded) => {
+            let val = v8::Local::new(scope, &loaded);
+            module.set(scope, exports_key.into(), val);
+        }
+        Err(error) => throw(scope, &error),
     }
 }
 
@@ -12026,6 +12318,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     );
     bind_fn(scope, global, "log", native_log);
     bind_fn(scope, global, "__ttWrite", native_write);
+    bind_fn(scope, global, "__ttProcessDlopen", native_process_dlopen);
     bind_fn(scope, global, "__ttCallSite", native_call_site);
     bind_fn(
         scope,
@@ -13644,6 +13937,14 @@ fn build_entry_plan_pieces(
 ) {
     let setup_files = vitest_setup_files(entry_abs);
     SCOPED_SETUP_FILES.with(|f| *f.borrow_mut() = setup_files.clone());
+    if crate::vite_modules::enabled() {
+        return (
+            setup_files,
+            Vec::new(),
+            std::collections::HashMap::new(),
+            entry_abs.to_path_buf(),
+        );
+    }
     let (mut externals, mut mock_targets) = setup_mock_externals(&setup_files);
     if !mr_enabled() {
         add_entry_mock_externals(entry_abs, &mut externals, &mut mock_targets);
@@ -13992,7 +14293,9 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
     // snapshot; Context::new yields the baked default context (framework already
     // present). We time setup (isolate+context+natives) — the M3/M0 guardrail.
     let setup_start = std::time::Instant::now();
+    let t_iso = crate::perf_profile::start();
     let isolate = &mut v8::Isolate::new(isolate_params());
+    crate::perf_profile::stop(t_iso, &crate::perf_profile::ISO_NEW, 0);
     let _backend_cleanup = FreshBackendCleanup;
     isolate.set_host_initialize_import_meta_object_callback(import_meta_callback);
     isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
@@ -14038,7 +14341,14 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
     // Coverage: read out V8's precise counts for everything this file executed, then map the
     // byte ranges back to original source lines. Done before teardown (isolate still alive).
     if let Some(c) = collector.as_mut() {
-        if let Some(json) = c.take() {
+        let t_take = crate::perf_profile::start();
+        let taken = c.take();
+        crate::perf_profile::stop(
+            t_take,
+            &crate::perf_profile::COLLECTOR_TAKE,
+            taken.as_ref().map(|s| s.len() as u64).unwrap_or(0),
+        );
+        if let Some(json) = taken {
             if crate::jos_run::enabled() {
                 crate::jos_run::record_coverage(entry_abs, &json);
             }
@@ -14062,11 +14372,10 @@ fn run_test_file_isolated(entry_abs: &Path, plan: &EntryPlan) -> Result<TestRepo
 /// A resolved run's jsdom / happy-dom file sees those environments' layout-free answers
 /// (`runtime_env_profiles.js`); `turbo-dom` and runs without a resolved config keep Chrome's.
 fn apply_env_profile(scope: &mut v8::PinScope, entry_abs: &Path) {
-    let Some(project) = crate::resolved_config::project_for(entry_abs) else {
+    let Some(environment) = crate::resolved_config::active().and_then(|r| r.file_env_of(entry_abs))
+    else {
         return;
     };
-    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
-    let environment = crate::resolved_config::file_environment(project, &source);
     run_js(
         scope,
         &format!(
@@ -14113,10 +14422,14 @@ fn eval_vite_promise(
 fn vite_env_for(
     entry_abs: &Path,
 ) -> Result<(&'static crate::resolved_config::Project, &'static str), String> {
-    let project = crate::resolved_config::project_for(entry_abs)
+    let resolved = crate::resolved_config::active()
         .ok_or("the Vite module runner needs a resolved configuration (TURBO_VITE_MODULES)")?;
-    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
-    let environment = crate::resolved_config::file_environment(project, &source);
+    let project = resolved
+        .project_of(entry_abs)
+        .ok_or("the Vite module runner needs a resolved configuration (TURBO_VITE_MODULES)")?;
+    let environment = resolved
+        .file_env_of(entry_abs)
+        .unwrap_or_else(|| project.environment.clone());
     let vite_environment = if crate::resolved_config::is_dom(&environment) {
         "client"
     } else {
@@ -14147,9 +14460,14 @@ fn run_vite_file(
         json_string(vite_environment),
         serde_json::to_string(&setup).unwrap()
     );
+    let t_setup = crate::perf_profile::start();
     eval_vite_promise(scope, global, &call)?;
+    crate::perf_profile::stop(t_setup, &crate::perf_profile::VITE_RUN_ENTRY, 0);
     persist_entry_dir(scope, entry_abs);
-    drive_tests(scope, global, entry_abs)
+    let t_drive = crate::perf_profile::start();
+    let res = drive_tests(scope, global, entry_abs);
+    crate::perf_profile::stop(t_drive, &crate::perf_profile::DRIVE_TESTS, 0);
+    res
 }
 
 fn run_vite_reused_file(
@@ -14172,7 +14490,9 @@ fn run_vite_reused_file(
             json_string(vite_environment),
             serde_json::to_string(&setup).unwrap()
         );
+        let t_setup = crate::perf_profile::start();
         let setup_err = eval_vite_promise(scope, global, &setup_call).err();
+        crate::perf_profile::stop(t_setup, &crate::perf_profile::VITE_RUN_SETUP, 0);
         REUSE_SETUP_ERROR.with(|e| *e.borrow_mut() = setup_err);
         run_js(
             scope,
@@ -14189,9 +14509,14 @@ fn run_vite_reused_file(
         json_string(&project.name),
         json_string(vite_environment),
     );
+    let t_entry = crate::perf_profile::start();
     eval_vite_promise(scope, global, &entry_call)?;
+    crate::perf_profile::stop(t_entry, &crate::perf_profile::VITE_RUN_ENTRY, 0);
     persist_entry_dir(scope, entry_abs);
-    drive_tests(scope, global, entry_abs)
+    let t_drive = crate::perf_profile::start();
+    let res = drive_tests(scope, global, entry_abs);
+    crate::perf_profile::stop(t_drive, &crate::perf_profile::DRIVE_TESTS, 0);
+    res
 }
 
 /// The fresh path's per-file work: DOM, config, setup files, serializers, entry mocks, then
@@ -14443,11 +14768,21 @@ thread_local! {
 }
 /// A reused context keeps one (project, environment): a file with another starts a new context.
 fn select_reuse_environment(entry_abs: &Path) {
-    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
-    let project = crate::resolved_config::project_for(entry_abs)
-        .map(|p| p.name.clone())
-        .unwrap_or_default();
-    let key = Some((project, effective_file_environment(entry_abs, &source)));
+    let (project, env) = if let Some(resolved) = crate::resolved_config::active() {
+        let project = resolved
+            .project_of(entry_abs)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let env = resolved.file_env_of(entry_abs);
+        (project, env)
+    } else {
+        let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
+        let project = crate::resolved_config::project_for(entry_abs)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        (project, effective_file_environment(entry_abs, &source))
+    };
+    let key = Some((project, env));
     let previous = REUSE_ENVIRONMENT.with(|cell| cell.replace(key.clone()));
     if previous.is_some() && previous != key {
         end_worker_reuse();
@@ -14466,7 +14801,9 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
     // init the persistent isolate once per worker
     REUSE_ISO.with(|iso_cell| {
         if iso_cell.borrow().is_none() {
+            let t_iso = crate::perf_profile::start();
             let mut isolate = v8::Isolate::new(isolate_params());
+            crate::perf_profile::stop(t_iso, &crate::perf_profile::ISO_NEW, 0);
             isolate.set_host_initialize_import_meta_object_callback(import_meta_callback);
             isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
             crate::heap_guard::install(&mut isolate);
@@ -14529,7 +14866,14 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
         // block counts accumulated during this file and resets V8's counters for the next file.
         REUSE_COLLECTOR.with(|c| {
             if let Some(c) = c.borrow_mut().as_mut() {
-                if let Some(json) = c.take() {
+                let t_take = crate::perf_profile::start();
+                let taken = c.take();
+                crate::perf_profile::stop(
+                    t_take,
+                    &crate::perf_profile::COLLECTOR_TAKE,
+                    taken.as_ref().map(|s| s.len() as u64).unwrap_or(0),
+                );
+                if let Some(json) = taken {
                     if crate::jos_run::enabled() {
                         crate::jos_run::record_coverage(entry_abs, &json);
                     }
@@ -14623,6 +14967,7 @@ pub fn end_worker_reuse() {
     if REUSE_ISO.with(|i| i.borrow().is_none()) {
         return;
     }
+    crate::perf_profile::REUSE_TEARDOWN.inc();
     REUSE_COLLECTOR.with(|c| {
         if let Some(mut collector) = c.borrow_mut().take() {
             REUSE_ISO.with(|iso_cell| {

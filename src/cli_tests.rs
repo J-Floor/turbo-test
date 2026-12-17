@@ -2029,3 +2029,35 @@ fn cleanup_errors_without_a_context_cannot_silently_pass() {
     let state = Mutex::new((Vec::<FileResult>::new(), false));
     record_worker_cleanup_error(&state, &Condvar::new(), None, "broken engine".into());
 }
+
+#[test]
+fn effective_pool_jobs_reserves_vite_headroom_when_implicit_on_high_core_hosts() {
+    assert_eq!(effective_pool_jobs(30, false, true, 542), 24);
+    assert_eq!(effective_pool_jobs(30, true, true, 542), 30);
+    assert_eq!(effective_pool_jobs(30, false, false, 542), 30);
+    assert_eq!(effective_pool_jobs(16, false, true, 542), 16);
+    assert_eq!(effective_pool_jobs(30, false, true, 5), 5);
+}
+
+#[test]
+fn parse_bail_accepts_boolean_and_numeric_forms() {
+    assert_eq!(parse(&["--bail=true", "a.test.ts"]).bail, 1);
+    assert_eq!(parse(&["--bail=false", "a.test.ts"]).bail, 0);
+    assert_eq!(parse(&["--bail=1", "a.test.ts"]).bail, 1);
+    assert_eq!(parse(&["--bail", "2", "a.test.ts"]).bail, 2);
+}
+
+#[test]
+fn schedule_order_prioritizes_slowest_files_first_with_history() {
+    let dir = Tmp::new("sched");
+    let small = dir.0.join("small.test.ts");
+    let big = dir.0.join("big.test.tsx");
+    std::fs::write(&small, "x").unwrap();
+    std::fs::write(&big, "y").unwrap();
+    let files = vec![small.clone(), big.clone()];
+    let mut hist = HashMap::new();
+    hist.insert(history_key(&small), 10.0);
+    hist.insert(history_key(&big), 250.0);
+    let order = schedule_order_for_run(&files, &hist);
+    assert_eq!(order, vec![1, 0]);
+}

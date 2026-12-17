@@ -4353,6 +4353,16 @@ pub fn load_addon(
     scope_ref: &mut v8::PinScope,
     path: &Path,
 ) -> Result<v8::Global<v8::Value>, String> {
+    let exports = v8::Object::new(scope_ref);
+    load_addon_with_exports(scope_ref, path, exports)
+}
+
+/// Load a `.node` addon into an existing `exports` object (as Node's `process.dlopen` does).
+pub fn load_addon_with_exports(
+    scope_ref: &mut v8::PinScope,
+    path: &Path,
+    exports: v8::Local<v8::Object>,
+) -> Result<v8::Global<v8::Value>, String> {
     unsafe {
         SELF_REGISTERED.with(|r| r.set(None));
         let lib = open_library(path).map_err(|e| dlopen_error(&loader_message(&e)))?;
@@ -4369,7 +4379,6 @@ pub fn load_addon(
             .borrow_mut()
             .push(Teardown::Env(env_ptr));
 
-        let exports = v8::Object::new(scope_ref);
         // The addon's module init runs arbitrary native code. Guard it two ways:
         //  - A JS exception it leaves pending (napi_throw_*, a throwing JS call) surfaces as a
         //    clean require() failure.

@@ -16,10 +16,11 @@ const require = createRequire(resolve(cwd, "package.json"));
 const vitestNode = await import(pathToFileURL(require.resolve("vitest/node")).href);
 
 const serve = rest.includes("--serve");
+const workerOnly = rest.includes("--worker");
 // In serve mode every protocol line carries this prefix; anything else Vite or Vitest prints on
 // stdout is passed through by the runner to stderr.
 const PROTOCOL = "\u0001jos ";
-const args = rest.filter((arg) => arg !== "--serve");
+const args = rest.filter((arg) => arg !== "--serve" && arg !== "--worker");
 const configIndex = args.indexOf("--config");
 const configFile = configIndex >= 0 ? args[configIndex + 1] : undefined;
 const filters = args.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
@@ -96,24 +97,29 @@ const vitest = await vitestNode.createVitest("test", {
   coverage: { enabled: false },
 }, { server: { watch: null } });
 try {
-  const specs = await vitest.globTestSpecifications(filters.length ? filters : undefined);
-  const byProject = new Map();
-  for (const spec of specs) {
-    const name = spec.project.name;
-    if (!byProject.has(name)) byProject.set(name, []);
-    byProject.get(name).push(spec);
-  }
-  const projects = vitest.projects.map((project) => serialiseProject(project, byProject.get(project.name) ?? []));
-  const processEnv = {};
-  for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
-    if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
-  }
-  const config = { schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
-  if (!serve) {
-    process.stdout.write(JSON.stringify(config, null, 1));
-  } else {
-    process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
+  if (workerOnly) {
+    process.stdout.write(PROTOCOL + JSON.stringify({ ready: true }) + "\n");
     await serveTransforms(vitest);
+  } else {
+    const specs = await vitest.globTestSpecifications(filters.length ? filters : undefined);
+    const byProject = new Map();
+    for (const spec of specs) {
+      const name = spec.project.name;
+      if (!byProject.has(name)) byProject.set(name, []);
+      byProject.get(name).push(spec);
+    }
+    const projects = vitest.projects.map((project) => serialiseProject(project, byProject.get(project.name) ?? []));
+    const processEnv = {};
+    for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
+      if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
+    }
+    const config = { schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
+    if (!serve) {
+      process.stdout.write(JSON.stringify(config, null, 1));
+    } else {
+      process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
+      await serveTransforms(vitest);
+    }
   }
 } finally {
   await vitest.close();
@@ -133,33 +139,64 @@ async function serveTransforms(vitest) {
     if (!environment) throw new Error(`unknown environment ${JSON.stringify(message.env)}`);
     return { project, environment };
   };
+  const prof = { fetch: 0, fetchMs: 0, transform: 0, transformMs: 0, readTmp: 0, readTmpMs: 0, resolve: 0, resolveMs: 0, stringifyMs: 0, uncoveredMs: 0, dedupHit: 0 };
+  const sentModules = new Set();
+  const nowMs = () => performance.now();
   const handlers = {
+    async profile() {
+      return prof;
+    },
     async fetch(message) {
       const { project, environment } = environmentOf(message);
+      const t0 = nowMs();
       const result = await project._transformService.fetch(message.url, message.importer, environment, false);
+      prof.fetch++; prof.fetchMs += nowMs() - t0;
       if ("externalize" in result) return { externalize: result.externalize, type: result.type };
-      // the map coverage-v8 reads for this module (its `onTransform`: the transform result)
-      const transformed = await project._transformService.transform(result.id, environment);
-      const coverageMap = transformed?.map && "version" in transformed.map ? transformed.map : null;
+      const modKey = `${message.project}\0${message.env}\0${result.id}`;
+      if (!message.includeMap && sentModules.has(modKey)) {
+        prof.dedupHit++;
+        return { cachedId: result.id };
+      }
+      let coverageMap = null;
+      if (message.needCovMap !== false) {
+        const modFile = result.file || result.id;
+        if (message.includeMap || (!modFile.includes("/node_modules/") && !result.id.includes("?") && !result.id.startsWith("\0"))) {
+          // the map coverage-v8 reads for this module (its `onTransform`: the transform result)
+          const t1 = nowMs();
+          const transformed = environment.moduleGraph.getModuleById(result.id)?.transformResult
+            ?? await project._transformService.transform(result.id, environment);
+          prof.transform++; prof.transformMs += nowMs() - t1;
+          coverageMap = transformed?.map && "version" in transformed.map ? transformed.map : null;
+        }
+      }
       if ("tmp" in result) {
         // Vitest's cached result file: the code, then its cache record and source map comments
         // (cli-api `cacheComment`, moduleSourceMap `SOURCE_MAP_SEPARATOR`), read as its worker does.
+        const t2 = nowMs();
         const text = readFileSync(result.tmp, "utf8");
+        prof.readTmp++; prof.readTmpMs += nowMs() - t2;
         const cacheAt = text.indexOf("\n//# vitestCache=");
-        const mapAt = text.indexOf("\n//# vitestSourceMap=");
         if (cacheAt < 0) throw new Error(`unreadable Vitest cache file ${result.tmp}`);
-        const mapText = mapAt >= 0 ? text.slice(mapAt + "\n//# vitestSourceMap=".length).trim() : "";
-        const map = mapText ? JSON.parse(mapText) : null;
+        let map = null;
+        if (message.includeMap) {
+          const mapAt = text.indexOf("\n//# vitestSourceMap=");
+          const mapText = mapAt >= 0 ? text.slice(mapAt + "\n//# vitestSourceMap=".length).trim() : "";
+          map = mapText ? JSON.parse(mapText) : null;
+        } else {
+          sentModules.add(modKey);
+        }
         return { id: result.id, file: result.file, url: result.url, code: text.slice(0, cacheAt), map, coverageMap, invalidate: result.invalidate };
       }
       if (!("code" in result)) throw new Error(`no code for ${message.url}: ${JSON.stringify(result)}`);
-      return { id: result.id, file: result.file, url: result.url, code: result.code, map: result.sourceMap ?? null, coverageMap, invalidate: result.invalidate };
+      if (!message.includeMap) sentModules.add(modKey);
+      return { id: result.id, file: result.file, url: result.url, code: result.code, map: message.includeMap ? (result.sourceMap ?? null) : null, coverageMap, invalidate: result.invalidate };
     },
     // Every coverage.include file under the coverage roots, transformed as Vitest's
     // createUncoveredFileTransformer does (first project whose root holds it, `client` for
     // jsdom/happy-dom, else `ssr`, `transformRequest` of its file:// URL). The consumer drops the
     // files a test loaded and the ones its isIncluded rejects.
     async uncovered(message) {
+      const tu0 = nowMs();
       const vitestRequire = createRequire(require.resolve("vitest/package.json"));
       const { glob } = await import(pathToFileURL(vitestRequire.resolve("tinyglobby")).href);
       const coverage = vitest.config.coverage;
@@ -192,11 +229,14 @@ async function serveTransforms(vitest) {
           if (!done) files.push({ file: filename, error: String(lastError?.message ?? "no project") });
         }
       }
+      prof.uncoveredMs += nowMs() - tu0;
       return { files };
     },
     async resolve(message) {
+      const tr0 = nowMs();
       const { environment } = environmentOf(message);
       const resolved = await environment.pluginContainer.resolveId(message.id, message.importer);
+      prof.resolve++; prof.resolveMs += nowMs() - tr0;
       return { id: resolved?.id ?? null, external: resolved?.external ?? null };
     },
   };
@@ -212,6 +252,9 @@ async function serveTransforms(vitest) {
     } catch (error) {
       reply = { error: { name: error?.name, message: String(error?.message ?? error), stack: error?.stack, code: error?.code, frame: error?.frame } };
     }
-    process.stdout.write(PROTOCOL + JSON.stringify(reply) + "\n");
+    const ts0 = nowMs();
+    const out = PROTOCOL + JSON.stringify(reply) + "\n";
+    prof.stringifyMs += nowMs() - ts0;
+    process.stdout.write(out);
   }
 }

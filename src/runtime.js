@@ -80,6 +80,7 @@ globalThis.process = {
   get execPath() { return globalThis.__ttNodeExecutable; },
   cwd: () => globalThis.__ttProcessCwd || globalThis.__cwd || '/',
   chdir: (directory) => __processChdir(directory),
+  dlopen: (module, filename) => __ttProcessDlopen(module, filename),
   nextTick: (fn, ...a) => __loop.nextTicks.push(__captureAsyncContext(() => fn(...a))),
   // the real clock (real time plus the drive loop's jumps) since the runtime started
   // (turbo-test#178; it was a constant [0, 0])
@@ -460,6 +461,7 @@ __loop.advanceAsync = async function (ms) {
 __loop.loopLimit = 10000;
 const __loopLimitError = () => new Error(`Aborting after running ${__loop.loopLimit} timers, assuming an infinite loop!`);
 __loop.runAll = function () {
+  __dropStaleTimers();
   __loop.drainFakeJobs();
   for (let i = 0; i < __loop.loopLimit; i++) {
     if (!__loop.fmacro.length) return;
@@ -471,6 +473,7 @@ __loop.runAll = function () {
 __loop.runAllAsync = async function () {
   for (let i = 0; i < __loop.loopLimit; i++) {
     await __realTick();
+    __dropStaleTimers();
     __loop.drainFakeJobs();
     if (!__loop.fmacro.length) return;
     __fireFake(__loop.fmacro.sort(__byDue)[0]);
@@ -662,10 +665,28 @@ function __applyFakeDate() {
   if (__loop.faked.has('Date')) __installFakeDate();
   else __restoreDate();
 }
+function __saveRealTimers() {
+  const saved = {};
+  for (const k of Object.keys(__fakeTimers)) {
+    saved[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+  }
+  __loop.savedTimers = saved;
+}
+function __restoreSavedTimers() {
+  const saved = __loop.savedTimers;
+  if (!saved) return;
+  for (const k of Object.keys(__fakeTimers)) {
+    const desc = saved[k];
+    if (desc) Object.defineProperty(globalThis, k, desc);
+    else globalThis[k] = __realTimers[k];
+  }
+  __loop.savedTimers = null;
+}
 function __installFake(cfg) {
   const c = Object.assign({}, cfg || {});
   const start = __fakeStart(c);
   if (__loop.fake) __uninstallFake();
+  __saveRealTimers();
   __loop.dateMocked = false;
   __loop.fake = true;
   __loop.faked = new Set(__fakeToFake(c));
@@ -683,7 +704,15 @@ function __installFake(cfg) {
   if (c.shouldAdvanceTime === true) __setTickMode('interval', c.advanceTimeDelta);
 }
 function __swapFakeTimers() {
-  for (const k of Object.keys(__fakeTimers)) globalThis[k] = __loop.faked.has(k) ? __fakeTimers[k] : __realTimers[k];
+  for (const k of Object.keys(__fakeTimers)) {
+    if (__loop.faked.has(k)) {
+      globalThis[k] = __fakeTimers[k];
+    } else if (__loop.savedTimers && __loop.savedTimers[k]) {
+      Object.defineProperty(globalThis, k, __loop.savedTimers[k]);
+    } else {
+      globalThis[k] = __realTimers[k];
+    }
+  }
 }
 // sinon's fake requestAnimationFrame / requestIdleCallback (and their cancels): frames at the
 // next 16 ms boundary since install, called with the fake performance.now(); an idle callback
@@ -749,6 +778,7 @@ function __setTickMode(mode, delta) {
 }
 // sinon's uninstall: the real functions back, the fake clock's pending timers dropped
 function __uninstallFake() {
+  const wasFake = __loop.fake;
   __v5RestoreTemporal();
   __loop.fake = false;
   __loop.dateMocked = false;
@@ -756,7 +786,7 @@ function __uninstallFake() {
   __restoreFakeJobs();
   __restoreFakeFrames();
   __restoreDate();
-  __installTimers(__realTimers);
+  if (wasFake) __restoreSavedTimers();
   if (__loop.realPerf) { Object.defineProperty(globalThis, 'performance', __loop.realPerf); __loop.realPerf = null; }
   if (__loop.realHrtime) { globalThis.process.hrtime = __loop.realHrtime; __loop.realHrtime = null; }
   __setTickMode('manual');
@@ -894,6 +924,7 @@ globalThis.__stepMacro = () => __loop.stepMacro();
 // ms until the earliest macrotask (user or internal) is due, -1 when none is queued: how long
 // the Rust drive loop waits for native addon work before firing it
 globalThis.__ttNextMacroDelay = () => {
+  __dropStaleTimers();
   let due = Infinity;
   for (const t of __loop.macro) due = Math.min(due, t.due);
   for (const t of __loop.internal) due = Math.min(due, t.due);
@@ -11951,9 +11982,11 @@ globalThis.__ttResetForNextFile = () => {
   globalThis.__TT_JEST_RETRY = undefined;
   // jest automock state is per-file (turbo-test#184): clear it so the next file starts fresh.
   __ttAutomockResetForNextFile();
-  // each file starts on real timers (vitest's fresh environment per file): fake timers a file
-  // left on would otherwise hold every timer of the next one (turbo-test#168)
+  // each file starts on real timers (vitest's fresh environment per file): fake timers or mocked
+  // Date a file left on would otherwise hold timers or pin Date for the next one (turbo-test#168)
   if (__loop.fake) __uninstallFake();
+  else if (__loop.dateMocked) { __loop.dateMocked = false; __restoreDate(); }
+  __jestLegacy = false;
   try { globalThis.vi && globalThis.vi.resetConfig && globalThis.vi.resetConfig(); } catch (e) {}
   __ttApplyConfigBaseline();
   // NOTE: we do NOT call restoreAllMocks() here. A spyOn spy's mockRestore() redefines a

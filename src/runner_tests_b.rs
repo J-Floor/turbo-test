@@ -2022,3 +2022,111 @@ fn dom_fallback_keeps_a_host_file_reader_without_touching_its_codec() {
         );
     });
 }
+
+#[test]
+fn fake_timers_restore_preserves_custom_setup_wrapper() {
+    with_context(|scope, _| {
+        assert_eq!(
+            eval(
+                scope,
+                r#"(() => {
+                  const orig = globalThis.setTimeout;
+                  const wrapped = function guarded(fn, ms, ...a) { return orig.call(this, fn, ms, ...a); };
+                  globalThis.setTimeout = wrapped;
+                  vi.useFakeTimers();
+                  const whileFake = globalThis.setTimeout !== wrapped;
+                  vi.useRealTimers();
+                  const afterReal = globalThis.setTimeout === wrapped;
+                  globalThis.setTimeout = orig;
+                  return String(whileFake && afterReal);
+                })()"#
+            ),
+            "true"
+        );
+    });
+}
+
+#[test]
+fn happy_dom_lazy_resource_hooks_stay_unwrapped_until_resource_or_iframe() {
+    with_context(|scope, _| {
+        let code = v8::String::new(
+            scope,
+            r#"(() => {
+              class Node { appendChild(c) { return c; } }
+              class Element extends Node {
+                constructor(tag) { super(); this.localName = tag; this.nodeType = 1; this.isConnected = true; this.attrs = new Map(); this.firstElementChild = null; }
+                getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+                setAttribute(k, v) { this.attrs.set(String(k), String(v)); }
+                dispatchEvent(ev) { (this._l?.[ev.type] || []).forEach(fn => fn(ev)); }
+                addEventListener(t, fn) { (this._l = this._l || {})[t] = (this._l[t] || []).concat(fn); }
+              }
+              class HTMLImageElement extends Element { get src() { return this.getAttribute('src') || ''; } set src(v) { this.setAttribute('src', v); } }
+              class HTMLIFrameElement extends Element { get src() { return this.getAttribute('src') || ''; } set src(v) { this.setAttribute('src', v); } get srcdoc() { return this.getAttribute('srcdoc'); } set srcdoc(v) { this.setAttribute('srcdoc', v); } }
+              class Document {
+                constructor() { this.URL = 'http://localhost:3000/'; this.body = new Element('body'); }
+                createElement(tag) { return tag === 'img' ? new HTMLImageElement('img') : tag === 'iframe' ? new HTMLIFrameElement('iframe') : new Element(tag); }
+              }
+              globalThis.Node = Node;
+              globalThis.Element = Element;
+              globalThis.HTMLImageElement = HTMLImageElement;
+              globalThis.HTMLIFrameElement = HTMLIFrameElement;
+              globalThis.Document = Document;
+              globalThis.Event = class Event { constructor(t) { this.type = t; } };
+              globalThis.document = new Document();
+              globalThis.window = globalThis;
+              globalThis.innerWidth = 1024;
+              const origAppend = Node.prototype.appendChild;
+              const origSetAttr = Element.prototype.setAttribute;
+              globalThis.__ttApplyEnvProfile('happy-dom');
+              const div = document.createElement('div');
+              document.body.appendChild(div);
+              const before = Node.prototype.appendChild === origAppend && Element.prototype.setAttribute === origSetAttr;
+              const img = document.createElement('img');
+              let imgErr = 0;
+              img.addEventListener('error', () => { imgErr++; });
+              img.src = 'http://[';
+              const afterImg = Node.prototype.appendChild === origAppend && Element.prototype.setAttribute !== origSetAttr;
+              const iframe = document.createElement('iframe');
+              const afterIframe = Node.prototype.appendChild !== origAppend;
+              return String(before && afterImg && afterIframe && imgErr === 1);
+            })()"#,
+        )
+        .unwrap();
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let scope = &mut tc.init();
+        let res = v8::Script::compile(scope, code, None)
+            .unwrap()
+            .run(scope)
+            .unwrap_or_else(|| {
+                let msg = scope
+                    .exception()
+                    .map(|e| e.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                panic!("JS threw: {msg}");
+            });
+        assert_eq!(res.to_rust_string_lossy(scope), "true");
+    });
+}
+
+#[test]
+fn reuse_reset_restores_mocked_date_and_ignores_stale_macro_delays() {
+    with_context(|scope, _| {
+        assert_eq!(
+            eval(
+                scope,
+                r#"(() => {
+                  const real = Date.now();
+                  vi.setSystemTime(1_000_000);
+                  const mocked = Date.now() === 1_000_000;
+                  setTimeout(() => {}, 50_000);
+                  const beforeResetDelay = globalThis.__ttNextMacroDelay();
+                  globalThis.__ttResetForNextFile();
+                  const restored = Date.now() >= real - 10;
+                  const afterResetDelay = globalThis.__ttNextMacroDelay();
+                  return String(mocked && beforeResetDelay > 0 && restored && afterResetDelay === -1);
+                })()"#
+            ),
+            "true"
+        );
+    });
+}
