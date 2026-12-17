@@ -11094,6 +11094,7 @@ function __hookArm(h, ctx) {
   const ms = __hookTimeout(h.timeout);
   if (!(ms > 0) || ms === Infinity) return undefined;
   return (reject) => {
+    __loop.lastWall = __loop.realNow();
     const timer = __scheduleInternal(() => {
       const err = new Error(`Hook timed out in ${ms}ms.\nIf this is a long-running hook, pass a timeout value as the last argument or configure it globally with "hookTimeout".`);
       err.stack = String(h.site.stack).replace('STACK_TRACE_ERROR', err.message);

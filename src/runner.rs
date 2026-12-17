@@ -7029,7 +7029,9 @@ fn is_thenable(scope: &mut v8::PinScope, val: v8::Local<v8::Value>) -> bool {
 /// ~1.5-2% faster, identical pass/fail on payroll+ui); disable with TURBO_NO_CODE_CACHE. Disabled
 /// under coverage (that path attaches a named origin + inspector and runs its own isolate).
 fn code_cache_enabled() -> bool {
-    std::env::var("TURBO_NO_CODE_CACHE").is_err() && !crate::coverage::enabled()
+    std::env::var("TURBO_NO_CODE_CACHE").is_err()
+        && !crate::coverage::enabled()
+        && !crate::jos_run::enabled()
 }
 
 fn cc_path(wrapped: &str) -> PathBuf {

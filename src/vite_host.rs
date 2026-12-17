@@ -32,6 +32,7 @@ fn node() -> String {
 pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
     let script = out_dir.join("vite-config-host.mjs");
     std::fs::write(&script, HOST).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
     let mut command = Command::new(node());
@@ -99,6 +100,7 @@ fn slot_spawned() -> &'static [AtomicBool; MAX_POOL_WORKERS] {
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static SERVE_SPEC: Mutex<Option<ServeSpec>> = Mutex::new(None);
+static HOST_OUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static POOL_THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 static PROJECT_ALIASES: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
 
@@ -235,6 +237,7 @@ pub fn serve(
     idle_queue().0.lock().unwrap().clear();
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
     let script = out_dir.join("vite-config-host.mjs");
     std::fs::write(&script, HOST).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
     let spec = ServeSpec {
@@ -368,6 +371,15 @@ pub fn request(message: &str) -> Result<String, String> {
         .as_mut()
         .ok_or("the Vite transform service is not running")?;
     let reply = send_locked(service, message);
+    if reply.is_err() {
+        slot_ready()[slot.idx].store(false, Ordering::Release);
+        if let Some(mut dead) = guard.take() {
+            drop(dead.stdin);
+            drop(dead.stdout);
+            let _ = dead._child.kill();
+            let _ = dead._child.wait();
+        }
+    }
     drop(guard);
     drop(slot);
     if let Some(rpc_t) = rpc_t {
@@ -1009,6 +1021,13 @@ pub fn shutdown() {
         flag.store(false, Ordering::Release);
     }
     *SERVE_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(dir) = HOST_OUT_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]

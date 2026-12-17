@@ -3,8 +3,9 @@
 //! This bounded bridge preserves ordinary own bindings and configurable builtin fallbacks.
 //! Immutable native global names accept only identical non-configurable, read-only data
 //! bindings. Other shadows throw ERR_VM_UNSUPPORTED_GLOBAL: a plain V8 global cannot model
-//! Node's contextifying proxy for those names. Window snapshots keep their DOM index zero
-//! and report VM-context unavailability rather than accidentally instantiating a DOM realm.
+//! Node's contextifying proxy for those names. When a single window snapshot serves mixed
+//! DOM+Node suites, `native_create_context` creates a fresh V8 context and strips runner
+//! globals so guest VM code executes in an isolated JS realm without DOM globals.
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -90,6 +91,20 @@ fn throw_error(scope: &mut v8::PinScope, message: &str) {
     scope.throw_exception(error);
 }
 
+const STRIP_RUNNER_GLOBALS: &str = r#"(() => {
+  const g = globalThis;
+  for (const k of ['vi', 'vitest', 'jest', 'describe', 'it', 'test', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'suite', 'bench']) {
+    if (Object.prototype.hasOwnProperty.call(g, k)) {
+      try { delete g[k]; } catch {}
+    }
+  }
+  for (const k of Object.getOwnPropertyNames(g)) {
+    if (k.startsWith('__tt') || k.startsWith('__vt')) {
+      try { delete g[k]; } catch {}
+    }
+  }
+})()"#;
+
 /// Return an inert function whose creation context retains one pristine VM realm.
 pub fn native_create_context(
     scope: &mut v8::PinScope,
@@ -97,9 +112,10 @@ pub fn native_create_context(
     mut rv: v8::ReturnValue,
 ) {
     let available = crate::runner::vm_context_snapshot_available();
-    let context = if !available && crate::runner::window_snapshot_active() {
-        // Window blobs reserve index zero for SNAPSHOT_WINDOW_CONTEXT; a fresh context creates a
-        // pristine JS realm with no DOM or framework globals while keeping one snapshot family.
+    let strip_runner = !available && crate::runner::window_snapshot_active();
+    let context = if strip_runner {
+        // Window blobs reserve index zero for SNAPSHOT_WINDOW_CONTEXT; create a fresh context
+        // and strip runner/framework globals while keeping one snapshot family per process.
         let parent = scope.get_current_context();
         let context = v8::Context::new(scope, Default::default());
         Some(configure_vm_context(scope, parent, context))
@@ -108,6 +124,10 @@ pub fn native_create_context(
     };
     if let Some(context) = context {
         let scope = &mut v8::ContextScope::new(scope, context);
+        if strip_runner {
+            let strip = v8::String::new(scope, STRIP_RUNNER_GLOBALS).unwrap();
+            let _ = v8::Script::compile(scope, strip, None).and_then(|s| s.run(scope));
+        }
         let code = v8::String::new(scope, ANCHOR).unwrap();
         if let Some(value) =
             v8::Script::compile(scope, code, None).and_then(|script| script.run(scope))

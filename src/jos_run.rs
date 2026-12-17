@@ -643,8 +643,19 @@ fn file_identity(file: &Path) -> (String, String) {
 /// Create the unit and write `run.json`. Called once, before any file runs.
 pub fn begin(files: &[PathBuf], shard: Option<(usize, usize)>) {
     let Some(dir) = dir() else { return };
+    for stale in [
+        "DONE",
+        "DONE.tmp",
+        "events.jsonl",
+        "events.jsonl.tmp",
+        "run.json",
+    ] {
+        let _ = std::fs::remove_file(dir.join(stale));
+    }
     for sub in ["sources", "coverage"] {
-        std::fs::create_dir_all(dir.join(sub))
+        let path = dir.join(sub);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)
             .unwrap_or_else(|e| panic!("turbo-test: cannot create {}: {e}", dir.display()));
     }
     let binary = std::env::current_exe()
@@ -858,7 +869,9 @@ pub fn finish(json_report: &str, exit_code: i32, wall_ns: u128) {
         text.push_str(&serde_json::to_string(line).unwrap());
         text.push('\n');
     }
-    std::fs::write(dir.join("events.jsonl"), &text)
+    let events_tmp = dir.join("events.jsonl.tmp");
+    std::fs::write(&events_tmp, &text)
+        .and_then(|()| std::fs::rename(&events_tmp, dir.join("events.jsonl")))
         .unwrap_or_else(|e| panic!("turbo-test: cannot write events.jsonl: {e}"));
     let mut artefacts: Vec<String> = Vec::new();
     let known_shas = artefact_shas().lock().unwrap();
