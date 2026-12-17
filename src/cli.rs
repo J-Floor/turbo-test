@@ -2230,13 +2230,43 @@ pub fn main_with_args(raw: Vec<String>) -> i32 {
     run(parse_args(crate::launcher::prepare(raw), jobs))
 }
 
+/// Write `bytes` to a stdio stream without panicking on `WouldBlock` (`EAGAIN` when a parent such
+/// as Bun or Node leaves `O_NONBLOCK` on an inherited pipe), `Interrupted`, or `BrokenPipe`.
+fn write_stdio_all(mut writer: impl std::io::Write, bytes: &[u8]) {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match writer.write(&bytes[offset..]) {
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = writer.flush();
+}
+
+fn write_stdout(text: &str) {
+    if !text.is_empty() {
+        write_stdio_all(std::io::stdout().lock(), text.as_bytes());
+    }
+}
+
+fn write_stderr(text: &str) {
+    if !text.is_empty() {
+        write_stdio_all(std::io::stderr().lock(), text.as_bytes());
+    }
+}
+
 /// Print a [`crate::launcher::meta_command`] text (stdout when it succeeded, else stderr) and
 /// return its exit code.
 fn print_meta(text: &str, code: i32) -> i32 {
     if code == 0 {
-        print!("{text}");
+        write_stdout(text);
     } else {
-        eprint!("{text}");
+        write_stderr(text);
     }
     code
 }
@@ -2363,7 +2393,7 @@ pub fn run(opts: Options) -> i32 {
     };
     // Opt-out affects only run errors; assertion, load, hook and coverage failures still fail.
     let unhandled = render_unhandled_errors(&res, &names);
-    eprint!("{unhandled}");
+    write_stderr(&unhandled);
     let code = code
         .max(i32::from(teardown_failed))
         .max(unhandled_exit_code(&opts, &files, !unhandled.is_empty()));
@@ -2675,8 +2705,8 @@ fn report_human(
     };
     let (out, err) = crate::human::render(kind, res, &run);
     // vitest's human reporters write no --outputFile
-    print!("{out}");
-    eprint!("{err}");
+    write_stdout(&out);
+    write_stderr(&err);
     let cov_ok = !coverage::enabled() || coverage::report();
     exit_code(t, cov_ok)
 }
@@ -2695,7 +2725,7 @@ fn report_machine(
     hist_path: &Path,
     hist: HashMap<String, f64>,
 ) -> i32 {
-    print!("{}", render_human(opts.reporter, res));
+    write_stdout(&render_human(opts.reporter, res));
     save_durations(hist_path, &update_history(hist, files, res));
 
     let did_update = opts.env.iter().any(|(k, _)| *k == "TURBO_UPDATE_SNAPSHOTS");
@@ -2706,8 +2736,8 @@ fn report_machine(
         opts.output_file.as_deref(),
         res,
     );
-    print!("{out}");
-    eprint!("{err}");
+    write_stdout(&out);
+    write_stderr(&err);
     let output_ok = err.is_empty();
 
     let summary = summary(
@@ -2762,3 +2792,43 @@ fn reporter_env(reporter: Reporter, human: bool) -> crate::colors::Colors {
 #[cfg(all(test, unix))]
 #[path = "cli_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stdio_tests {
+    use super::write_stdio_all;
+    use std::io::{self, Write};
+
+    struct FlakyWriter {
+        out: Vec<u8>,
+        step: usize,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.step += 1;
+            match self.step % 3 {
+                1 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                _ => {
+                    let take = buf.len().min(3);
+                    self.out.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_stdio_all_retries_would_block_and_interrupted() {
+        let mut w = FlakyWriter {
+            out: Vec::new(),
+            step: 0,
+        };
+        write_stdio_all(&mut w, b"hello nonblocking pipe");
+        assert_eq!(w.out, b"hello nonblocking pipe");
+    }
+}
