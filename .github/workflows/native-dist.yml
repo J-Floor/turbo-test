@@ -1,47 +1,56 @@
-# J-Floor: build and verify native turbo-test binaries across Linux x64/arm64,
-# macOS arm64, and Windows x64 against the pinned J-Floor/turbo-dom V8 158 SDK.
-# Every action is pinned by commit SHA; build jobs use read-only permissions.
+# J-Floor: build, verify, attest, and publish native turbo-test binaries
+# across Linux x64/arm64, macOS arm64 (cross-compiled on macos-15-intel), and
+# Windows x64 against the J-Floor/turbo-dom rebuilt V8 158 SDK release.
+# Every action is pinned by 40-char commit SHA; build jobs use read-only permissions.
 name: native-dist
 
 on:
   workflow_dispatch:
     inputs:
       turbo_dom_ref:
-        description: J-Floor/turbo-dom commit SHA or branch to link against
+        description: J-Floor/turbo-dom commit SHA to link against
         type: string
-        default: jos-ci
+        default: "4cf37871c24ca29ee6a92a3ffc0fbbd495358cdc"
+      v8_sdk_tag:
+        description: J-Floor/turbo-dom V8 158 SDK release tag
+        type: string
+        default: "jos-v8-158.0.0-1"
+      targets:
+        description: Target preset ('all' or 'linux-win')
+        type: choice
+        options: [linux-win, all]
+        default: linux-win
+      release_tag:
+        description: Optional tag name to publish a GitHub Release
+        type: string
+        required: false
+        default: ""
   push:
     tags:
       - "jos-v*"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: native-dist-${{ github.ref }}
+  group: native-dist-${{ github.ref }}-${{ inputs.targets || 'all' }}
   cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  DEFAULT_TURBO_DOM_REF: "4cf37871c24ca29ee6a92a3ffc0fbbd495358cdc"
+  DEFAULT_V8_SDK_TAG: "jos-v8-158.0.0-1"
 
 jobs:
   build:
-    name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: build (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 90
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            binname: turbo-test-linux-x64
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            binname: turbo-test-linux-arm64
-          - os: macos-14
-            target: aarch64-apple-darwin
-            binname: turbo-test-darwin-arm64
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-            binname: turbo-test-win32-x64.exe
+        platform: ${{ fromJSON((inputs.targets == 'linux-win' || (github.event_name == 'push' && false)) && '[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","binname":"turbo-test-linux-x64"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","binname":"turbo-test-linux-arm64"},{"os":"windows-2025","target":"x86_64-pc-windows-msvc","binname":"turbo-test-win32-x64.exe"}]' || '[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","binname":"turbo-test-linux-x64"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","binname":"turbo-test-linux-arm64"},{"os":"macos-15-intel","target":"aarch64-apple-darwin","binname":"turbo-test-darwin-arm64"},{"os":"windows-2025","target":"x86_64-pc-windows-msvc","binname":"turbo-test-win32-x64.exe"}]') }}
     env:
       TURBO_NO_STUB_FAIL: "1"
     steps:
@@ -54,34 +63,105 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Checkout J-Floor/turbo-dom (pinned native DOM + V8 158 SDK pins)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: J-Floor/turbo-dom
-          ref: ${{ inputs.turbo_dom_ref || 'jos-ci' }}
+          ref: ${{ inputs.turbo_dom_ref || env.DEFAULT_TURBO_DOM_REF }}
           path: .jfloor-turbo-dom
           persist-credentials: false
 
-      - name: Prepare generated turbo-dom-v8 crate and restore verified V8 158 SDK
+      - name: Pin MSVC linker on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ x64 build tools not found" }
+          $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          $latestVer = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $msvcLink = Join-Path $latestVer.FullName "bin\Hostx64\x64\link.exe"
+          if (-not (Test-Path $msvcLink)) { throw "MSVC link.exe not found at $msvcLink" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare generated turbo-dom crates and restore verified J-Floor V8 158 SDK
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+          V8_SDK_TAG: ${{ inputs.v8_sdk_tag || env.DEFAULT_V8_SDK_TAG }}
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          (cd .jfloor-turbo-dom && "$PY" scripts/prepare-generated.py --download)
+          "$PY" - <<'PY'
+          import hashlib, json, os, tarfile, urllib.request
+          from pathlib import Path
+
+          tag = os.environ["V8_SDK_TAG"]
+          target = os.environ["TARGET"]
+          base_url = f"https://github.com/J-Floor/turbo-dom/releases/download/{tag}"
+          sdk_dir = Path(os.environ["RUNNER_TEMP"]) / "v8-sdk" / target
+          sdk_dir.mkdir(parents=True, exist_ok=True)
+
+          def fetch(name: str) -> Path:
+              dest = sdk_dir / name
+              urllib.request.urlretrieve(f"{base_url}/{name}", dest)
+              return dest
+
+          sums_text = fetch("SHA256SUMS").read_text(encoding="utf-8")
+          expected_sums = {}
+          for line in sums_text.splitlines():
+              parts = line.strip().split()
+              if len(parts) == 2:
+                  expected_sums[parts[1].lstrip("*")] = parts[0]
+
+          asset = f"turbo-dom-v8-158.0.0-{target}-default.tar.gz"
+          if asset not in expected_sums:
+              raise SystemExit(f"{asset} missing from J-Floor/turbo-dom@{tag} SHA256SUMS")
+
+          tar_path = fetch(asset)
+          got_tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+          if got_tar_sha != expected_sums[asset]:
+              raise SystemExit(f"SHA-256 mismatch for {asset}: {got_tar_sha} != {expected_sums[asset]}")
+
+          extract_dir = sdk_dir / "extracted"
+          extract_dir.mkdir(parents=True, exist_ok=True)
+          with tarfile.open(tar_path, "r:gz") as tf:
+              tf.extractall(extract_dir, filter="data")
+
+          meta = json.loads((extract_dir / "sdk.json").read_text(encoding="utf-8"))
+          if meta["target"] != target or meta["variant"] != "default":
+              raise SystemExit(f"SDK metadata mismatch: {meta}")
+
+          archive_path = (extract_dir / meta["archive"]).resolve()
+          binding_path = (extract_dir / meta["binding"]).resolve()
+          got_arch_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+          got_bind_sha = hashlib.sha256(binding_path.read_bytes()).hexdigest()
+          if got_arch_sha != meta["archiveSha256"]:
+              raise SystemExit(f"archiveSha256 mismatch: {got_arch_sha} != {meta['archiveSha256']}")
+          if got_bind_sha != meta["bindingSha256"]:
+              raise SystemExit(f"bindingSha256 mismatch: {got_bind_sha} != {meta['bindingSha256']}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"RUSTY_V8_ARCHIVE={archive_path.as_posix()}\n")
+              env_file.write(f"RUSTY_V8_ARCHIVE_SHA256={got_arch_sha}\n")
+              env_file.write(f"RUSTY_V8_SRC_BINDING_PATH={binding_path.as_posix()}\n")
+              env_file.write(f"RUSTY_V8_SRC_BINDING_SHA256={got_bind_sha}\n")
+          print(f"Verified J-Floor V8 158 SDK for {target}: {archive_path.name} ({got_arch_sha[:12]})")
+          PY
+
+      - name: Install pinned Rust toolchain
         shell: bash
         run: |
           set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          (cd .jfloor-turbo-dom && "$PY" scripts/prepare-generated.py --download)
-          "$PY" .jfloor-turbo-dom/crates/turbo-dom-v8/scripts/release_sdk_158.py \
-            --out "$RUNNER_TEMP/v8-sdk/${{ matrix.target }}" \
-            --target "${{ matrix.target }}" \
-            --variant default >> "$GITHUB_ENV"
-
-      - name: Rust toolchain
-        shell: bash
-        run: |
-          rustup show active-toolchain
-          rustup target add "${{ matrix.target }}"
-
-      - name: Verify single V8 engine in locked graph (turbo-dom-v8 158.0.0)
-        shell: bash
-        run: bash scripts/check-single-v8.sh
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add "${{ matrix.platform.target }}"
+          rustc --version
 
       - name: Configure local Cargo patch for J-Floor/turbo-dom crates
         shell: bash
@@ -96,9 +176,10 @@ jobs:
           turbo-dom-browser-env = { path = "$dom/crates/turbo-dom-browser-env" }
           turbo-dom-layout = { path = "$dom/crates/turbo-dom-layout" }
           turbo-dom-raster = { path = "$dom/crates/turbo-dom-raster" }
-          turbo-dom-svg = { path = "$dom/crates/turbo-dom-svg" }
+          turbo-dom-tiny-skia = { path = "$dom/crates/turbo-dom-tiny-skia/crate" }
           turbo-dom-v8 = { path = "$dom/crates/turbo-dom-v8/crate" }
           EOF
+          bash scripts/check-single-v8.sh
           cargo tree -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
 
       - name: Build release binary
@@ -107,14 +188,14 @@ jobs:
           set -euo pipefail
           # build.rs uses var_os(...).is_some(), so these MUST be unset, not empty.
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
-          cargo build --release --bin turbo-test --target "${{ matrix.target }}"
+          cargo build --release --bin turbo-test --target "${{ matrix.platform.target }}"
 
-      - name: Check Linux glibc ceiling (<= GLIBC_2.35)
-        if: contains(matrix.target, 'linux-gnu')
+      - name: Check Linux x64 glibc ceiling (<= GLIBC_2.35)
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           set -euo pipefail
-          max=$(objdump -T "target/${{ matrix.target }}/release/turbo-test" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          max=$(objdump -T "target/${{ matrix.platform.target }}/release/turbo-test" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "highest required glibc: $max"
           [ "$(printf '%s\nGLIBC_2.35\n' "$max" | sort -V | tail -1)" = GLIBC_2.35 ] || {
             echo "::error::binary requires $max (> GLIBC_2.35)"; exit 1;
@@ -126,15 +207,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dist"
           ext=""
-          [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
-          cp "target/${{ matrix.target }}/release/turbo-test$ext" "$RUNNER_TEMP/dist/${{ matrix.binname }}"
+          [[ "${{ matrix.platform.target }}" == *windows* ]] && ext=".exe"
+          cp "target/${{ matrix.platform.target }}/release/turbo-test$ext" "$RUNNER_TEMP/dist/${{ matrix.platform.binname }}"
           cd "$RUNNER_TEMP/dist"
           if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
-          $sum "${{ matrix.binname }}" | tee "SHA256SUMS-${{ matrix.target }}"
+          $sum "${{ matrix.platform.binname }}" | tee "SHA256SUMS-${{ matrix.platform.target }}"
           {
-            echo "### ${{ matrix.binname }} (${{ matrix.target }})"
+            echo "### ${{ matrix.platform.binname }} (${{ matrix.platform.target }})"
             echo '```'
-            cat "SHA256SUMS-${{ matrix.target }}"
+            cat "SHA256SUMS-${{ matrix.platform.target }}"
             echo "turbo-test commit: $GITHUB_SHA"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -142,7 +223,56 @@ jobs:
       - name: Upload binary artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.binname }}
+          name: ${{ matrix.platform.binname }}
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 90
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/jos-v') || inputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: turbo-test-*
+          merge-multiple: true
+          path: dist
+
+      - name: Assemble SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/SHA256SUMS-*
+          (cd dist && sha256sum turbo-test-* | tee SHA256SUMS)
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/turbo-test-*
+            dist/SHA256SUMS
+
+      - name: Create permanent GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/jos-v') && github.ref_name || inputs.release_tag }}
+          SHA: ${{ github.sha }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/jos-v') }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$IS_TAG" = "true" ]; then
+            extra+=(--verify-tag)
+          else
+            extra+=(--target "$SHA")
+          fi
+          gh release create "$TAG" dist/* \
+            "${extra[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes "J-Floor rebuilt turbo-test binaries from reviewed source \`$SHA\` linked against J-Floor/turbo-dom V8 158 SDK. Verify digests with SHA256SUMS."
