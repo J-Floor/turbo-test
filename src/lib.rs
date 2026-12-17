@@ -90,4 +90,5 @@ mod fast_bytes;
 
 mod vitest_hoist;
 
+pub(crate) mod perf_profile;
 pub(crate) mod stable_file;

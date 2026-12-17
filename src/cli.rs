@@ -238,7 +238,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I, default_jobs: usize) 
             // `--retry N` → global default retry count; runtime reads __TT_DEFAULT_RETRY.
             "--retry" => push_u64_env(&mut o.env, "TURBO_TEST_RETRY", value()),
             // `--bail N` → stop the run after N failed tests total (cross-worker, file-granular).
-            "--bail" => o.bail = value().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--bail" => o.bail = value().as_deref().map(parse_bail_value).unwrap_or(0),
             // `--silent` → suppress test console.* output; runtime reads __TT_SILENT.
             "--dangerouslyIgnoreUnhandledErrors" => {
                 o.ignore_unhandled_errors = Some(inline.take().as_deref() != Some("false"));
@@ -394,6 +394,14 @@ fn parse_shard(v: &str) -> Option<(usize, usize)> {
     Some((i.parse().ok()?, n.parse().ok()?))
 }
 
+fn parse_bail_value(v: &str) -> usize {
+    match v {
+        "true" => 1,
+        "false" => 0,
+        _ => v.parse().unwrap_or(0),
+    }
+}
+
 /// A coverage value flag: enables coverage, and records `op(v)` when it has a value.
 fn push_coverage(ops: &mut Vec<CoverageOp>, op: fn(String) -> CoverageOp, v: Option<String>) {
     ops.push(CoverageOp::Enable);
@@ -480,6 +488,105 @@ pub fn schedule_order(files: &[PathBuf], hist: &HashMap<String, f64>) -> Vec<usi
         let db = hist.get(&history_key(&files[b])).copied().unwrap_or(0.0);
         db.total_cmp(&da)
     });
+    order
+}
+
+fn writable_durations_path() -> PathBuf {
+    let default = durations_path();
+    let dir = default.parent().unwrap();
+    let probe_ok = if dir.exists() {
+        let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            true
+        } else {
+            false
+        }
+    } else {
+        std::fs::create_dir_all(dir).is_ok()
+    };
+    if probe_ok {
+        return default;
+    }
+    if let Some(dir) = std::env::var_os("TURBO_CACHE_DIR") {
+        return PathBuf::from(dir).join("durations.tsv");
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| format!("u{}", std::process::id()));
+    std::env::temp_dir()
+        .join(format!("turbo-test-cache-{user}"))
+        .join("durations.tsv")
+}
+
+/// Duration-aware order with isolate/environment cohesion when a resolved Vitest config is active:
+/// keeps `isolate: false` files grouped by `(project, environment)` so reused worker isolates stay
+/// warm across the group instead of being torn down and rebuilt on mixed boundaries, and schedules
+/// both cohesive shared blocks and individual `isolate: true` files by descending weight (using
+/// duration history when available, else file-size + environment heuristics) so long DOM suites start
+/// immediately at t=0 without queueing behind fast Node tests or shorter shared files.
+fn schedule_order_for_run(files: &[PathBuf], hist: &HashMap<String, f64>) -> Vec<usize> {
+    let Some(resolved) = crate::resolved_config::active() else {
+        return schedule_order(files, hist);
+    };
+    let durs: Vec<f64> = files
+        .iter()
+        .map(|f| {
+            hist.get(&history_key(f)).copied().unwrap_or_else(|| {
+                let bytes = std::fs::metadata(f).map_or(0.0, |m| m.len() as f64);
+                let is_dom = resolved
+                    .schedule_group_of(f)
+                    .is_some_and(|(_, _, env)| crate::resolved_config::is_dom(&env));
+                if is_dom {
+                    bytes * 0.5
+                } else {
+                    bytes * 0.05
+                }
+            })
+        })
+        .collect();
+    let mut shared_groups: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+    struct Block {
+        max_d: f64,
+        is_shared: bool,
+        idxs: Vec<usize>,
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut ungrouped: Vec<usize> = Vec::new();
+    for (idx, file) in files.iter().enumerate() {
+        match resolved.schedule_group_of(file) {
+            Some((false, proj_idx, env)) => {
+                shared_groups.entry((proj_idx, env)).or_default().push(idx);
+            }
+            Some((true, _, _)) => {
+                blocks.push(Block {
+                    max_d: durs[idx],
+                    is_shared: false,
+                    idxs: vec![idx],
+                });
+            }
+            None => ungrouped.push(idx),
+        }
+    }
+    for (_, mut idxs) in shared_groups {
+        idxs.sort_by(|&a, &b| durs[b].total_cmp(&durs[a]));
+        let max_d = idxs.first().map_or(0.0, |&i| durs[i]);
+        blocks.push(Block {
+            max_d,
+            is_shared: true,
+            idxs,
+        });
+    }
+    blocks.sort_by(|a, b| {
+        b.max_d
+            .total_cmp(&a.max_d)
+            .then_with(|| b.is_shared.cmp(&a.is_shared))
+            .then_with(|| b.idxs.len().cmp(&a.idxs.len()))
+    });
+    ungrouped.sort_by(|&a, &b| durs[b].total_cmp(&durs[a]));
+    let mut order = Vec::with_capacity(files.len());
+    for block in blocks {
+        order.extend(block.idxs);
+    }
+    order.extend(ungrouped);
     order
 }
 
@@ -735,6 +842,7 @@ fn run_files_reporting(
     let ready = Condvar::new();
     let checkpointing = checkpoint.is_some();
     let failed_total = AtomicUsize::new(0);
+    let t_pool = crate::perf_profile::start();
     std::thread::scope(|s| {
         let reporter = checkpoint.map(|checkpoint| {
             let (results, ready) = (&results, &ready);
@@ -762,11 +870,16 @@ fn run_files_reporting(
                         crate::run_history::begin(file);
                         let r = execute_file(engine, file);
                         let dependencies = crate::run_history::finish();
+                        let elapsed_ns = t.elapsed().as_nanos() as u64;
+                        crate::perf_profile::WORKER_FILE.add(elapsed_ns, 0);
                         let mut fr =
-                            file_result(idx, &names[idx], r, t.elapsed().as_secs_f64() * 1000.0);
+                            file_result(idx, &names[idx], r, elapsed_ns as f64 / 1_000_000.0);
                         fr.dependencies = dependencies;
                         if bail > 0 {
-                            failed_total.fetch_add(fr.failed as usize, Ordering::Relaxed);
+                            failed_total.fetch_add(
+                                fr.failed.max(u32::from(fr.failed_file)) as usize,
+                                Ordering::Relaxed,
+                            );
                         }
                         record_file_result(results, ready, checkpointing, fr);
                     }
@@ -787,6 +900,7 @@ fn run_files_reporting(
             outcome.unwrap();
         }
     });
+    crate::perf_profile::stop(t_pool, &crate::perf_profile::POOL_WALL, 0);
     let (mut res, _) = results.into_inner().unwrap();
     res.sort_by_key(|r| r.idx);
     res
@@ -2127,6 +2241,31 @@ fn print_meta(text: &str, code: i32) -> i32 {
     code
 }
 
+fn effective_pool_jobs(
+    jobs: usize,
+    explicit: bool,
+    vite_modules: bool,
+    file_count: usize,
+) -> usize {
+    let adjusted = if vite_modules && !explicit && jobs > 16 {
+        // Reserve CPU headroom for concurrent Vite transform host processes on high-core SMT hosts.
+        (jobs * 4 / 5).max(16)
+    } else {
+        jobs
+    };
+    adjusted.min(file_count).max(1)
+}
+
+fn jobs_explicitly_set() -> bool {
+    std::env::var_os("TURBO_JOBS").is_some()
+        || std::env::args().any(|a| {
+            matches!(a.as_str(), "--jobs" | "-j" | "--maxWorkers")
+                || a.starts_with("--jobs=")
+                || a.starts_with("-j=")
+                || a.starts_with("--maxWorkers=")
+        })
+}
+
 /// Apply `opts` (env, coverage config), run every file and print the reports. Returns the exit
 /// code (2 = usage: no test files).
 pub fn run(opts: Options) -> i32 {
@@ -2141,6 +2280,13 @@ pub fn run(opts: Options) -> i32 {
     // (turbo-test#457).
     write_incomplete_run_placeholder(&opts);
     let files = apply_shard(opts.files.clone(), opts.shard);
+    let jobs = effective_pool_jobs(
+        opts.jobs,
+        jobs_explicitly_set(),
+        crate::vite_modules::enabled(),
+        files.len(),
+    );
+    crate::vite_host::warm_pool(jobs, files.len());
     crate::jos_run::begin(&files, opts.shard);
     // An artifact printed to stdout must be the ONLY thing there: test console output goes to
     // stderr then (like the summary line below).
@@ -2153,18 +2299,19 @@ pub fn run(opts: Options) -> i32 {
     let human = human_kind(opts.reporter, opts.reporter_explicit);
     let colors = reporter_env(opts.reporter, human.is_some());
 
-    runner::plan_worker_parallelism(opts.jobs);
+    runner::plan_worker_parallelism(jobs);
     runner::plan_window_snapshot(&files);
+    let t_v8 = crate::perf_profile::start();
     runner::init_v8(); // builds the framework snapshot once, before workers spawn
+    crate::perf_profile::stop(t_v8, &crate::perf_profile::INIT_V8, 0);
 
     let history_root = std::env::var_os("TURBO_RUN_HISTORY_ROOT")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let hist_path = durations_path();
+    let hist_path = writable_durations_path();
     let hist = load_durations(&hist_path);
-    let order = schedule_order(&files, &hist);
-    let jobs = opts.jobs.min(files.len()).max(1);
+    let order = schedule_order_for_run(&files, &hist);
 
     let start_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2224,6 +2371,8 @@ pub fn run(opts: Options) -> i32 {
         let report = render_json_state(&files, &res, start_ms, false, true);
         crate::jos_run::finish(&report, code, wall.elapsed().as_nanos());
     }
+    let node_profile = crate::vite_host::profile_summary();
+    crate::perf_profile::report(node_profile.as_deref());
     crate::vite_host::shutdown();
     code
 }

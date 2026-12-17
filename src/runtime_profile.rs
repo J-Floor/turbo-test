@@ -63,11 +63,20 @@ pub(crate) fn install_backend(scope: &mut v8::PinScope) {
         compile_backend(scope, code, &bytes)
     };
     script.run(scope).expect("backend runtime initialization");
-    if let Some(cache) = script.get_unbound_script(scope).create_code_cache() {
-        *CACHE.lock().unwrap() = cache.to_vec();
+    if bytes.is_empty() {
+        if let Some(cache) = script.get_unbound_script(scope).create_code_cache() {
+            *CACHE.lock().unwrap() = cache.to_vec();
+        }
     }
 }
 pub(crate) fn install_dom(scope: &mut v8::PinScope) {
+    install_dom_inner(scope, true);
+}
+pub(crate) fn install_dom_for_snapshot(scope: &mut v8::PinScope) {
+    install_dom_inner(scope, false);
+}
+fn install_dom_inner(scope: &mut v8::PinScope, allow_code_cache: bool) {
+    static CACHE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__ttRuntimeDomInstalled").unwrap();
     if global
@@ -76,11 +85,24 @@ pub(crate) fn install_dom(scope: &mut v8::PinScope) {
     {
         return;
     }
-    let code = v8::String::new(scope, crate::runtime_sources::dom_runtime_source()).unwrap();
-    v8::Script::compile(scope, code, None)
-        .expect("DOM runtime compilation")
-        .run(scope)
-        .expect("DOM runtime initialization");
+    let source = crate::runtime_sources::dom_runtime_source();
+    let code = v8::String::new(scope, source).unwrap();
+    let bytes = if allow_code_cache {
+        CACHE.lock().unwrap().clone()
+    } else {
+        Vec::new()
+    };
+    let script = if bytes.is_empty() {
+        v8::Script::compile(scope, code, None).expect("DOM runtime compilation")
+    } else {
+        compile_backend(scope, code, &bytes)
+    };
+    script.run(scope).expect("DOM runtime initialization");
+    if allow_code_cache && bytes.is_empty() {
+        if let Some(cache) = script.get_unbound_script(scope).create_code_cache() {
+            *CACHE.lock().unwrap() = cache.to_vec();
+        }
+    }
     let installed = v8::Boolean::new(scope, true);
     global.set(scope, key.into(), installed.into());
 }

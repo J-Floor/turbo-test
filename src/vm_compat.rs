@@ -97,7 +97,16 @@ pub fn native_create_context(
     mut rv: v8::ReturnValue,
 ) {
     let available = crate::runner::vm_context_snapshot_available();
-    if let Some(context) = pristine_context(scope, available) {
+    let context = if !available && crate::runner::window_snapshot_active() {
+        // Window blobs reserve index zero for SNAPSHOT_WINDOW_CONTEXT; a fresh context creates a
+        // pristine JS realm with no DOM or framework globals while keeping one snapshot family.
+        let parent = scope.get_current_context();
+        let context = v8::Context::new(scope, Default::default());
+        Some(configure_vm_context(scope, parent, context))
+    } else {
+        pristine_context(scope, available)
+    };
+    if let Some(context) = context {
         let scope = &mut v8::ContextScope::new(scope, context);
         let code = v8::String::new(scope, ANCHOR).unwrap();
         if let Some(value) =
@@ -119,23 +128,36 @@ fn required_context<'s>(
     })
 }
 
+fn configure_vm_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent: v8::Local<'s, v8::Context>,
+    context: v8::Local<'s, v8::Context>,
+) -> v8::Local<'s, v8::Context> {
+    // Node VM values can call caller-realm builtins without becoming a different origin.
+    context.set_security_token(parent.get_security_token(scope));
+    context
+}
+
 fn pristine_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     available: bool,
 ) -> Option<v8::Local<'s, v8::Context>> {
-    if !available {
-        return required_context(scope, None, "vm contexts require the Node framework snapshot; use TURBO_SNAPSHOT=0 for mixed DOM projects");
-    }
     let parent = scope.get_current_context();
-    let context = v8::Context::from_snapshot(scope, 0, Default::default());
+    let context = if available {
+        v8::Context::from_snapshot(scope, 0, Default::default())
+    } else {
+        return required_context(
+            scope,
+            None,
+            "vm contexts require the Node framework snapshot; use TURBO_SNAPSHOT=0 for mixed DOM projects",
+        );
+    };
     let context = required_context(
         scope,
         context,
         "The pristine VM context snapshot is unavailable",
     )?;
-    // Node VM values can call caller-realm builtins without becoming a different origin.
-    context.set_security_token(parent.get_security_token(scope));
-    Some(context)
+    Some(configure_vm_context(scope, parent, context))
 }
 
 /// A cancellation channel plus a joined watchdog prevents a successful evaluation's timeout

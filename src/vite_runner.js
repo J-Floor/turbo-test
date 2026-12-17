@@ -6,34 +6,59 @@
 // importActual, doMock / doUnmock and resetModules; automocking fails explicitly.
 const __viteRunner = (() => {
   const CODE_DEFINITION = "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{";
-  const state = { project: '', env: 'ssr', entry: '', stack: [] };
+  const state = { project: '', env: 'ssr', entry: '', stack: [], viteDebug: false };
   // id -> { exports, promise, evaluated, file, url }
   let modules = new Map();
   // resolved id -> { raw, factory } (factory undefined: automock)
   const mocks = new Map();
   const mockExports = new Map();
+  const fetchCache = new Map();
+  const resolveCache = new Map();
+  const externalCache = new Map();
 
+  function viteError(err) {
+    const error = new Error(err.message);
+    if (err.name) error.name = err.name;
+    if (err.stack) error.stack = err.stack;
+    if (err.code) error.code = err.code;
+    if (err.frame) error.frame = err.frame;
+    return error;
+  }
   function request(message) {
     const raw = globalThis.__ttViteRequest(JSON.stringify({ project: state.project, env: state.env, ...message }));
     let reply;
     try { reply = JSON.parse(raw); } catch (error) {
       throw new Error(`[turbo-test] unreadable Vite host reply to ${message.op} ${message.url ?? message.id}: ${error.message}: ${String(raw).slice(0, 200)}`);
     }
-    if (reply.error) {
-      const error = new Error(reply.error.message);
-      if (reply.error.name) error.name = reply.error.name;
-      if (reply.error.stack) error.stack = reply.error.stack;
-      if (reply.error.code) error.code = reply.error.code;
-      if (reply.error.frame) error.frame = reply.error.frame;
-      throw error;
-    }
+    if (reply.error) throw viteError(reply.error);
     return reply;
   }
   const fetchModule = (url, importer) => {
-    if (globalThis.process.env.TURBO_VITE_DEBUG) globalThis.log?.(`[vite] fetch ${url} from ${importer}`);
-    return request({ op: 'fetch', url, importer });
+    if (state.viteDebug) globalThis.log?.(`[vite] fetch ${url} from ${importer}`);
+    const imp = importer || '';
+    const globalUrl = url.charCodeAt(0) === 47 || url.startsWith('file://') || url.startsWith('data:') || url.startsWith('node:');
+    const key = `${state.project}\0${state.env}\0${globalUrl ? '' : imp}\0${url}`;
+    let reply = fetchCache.get(key);
+    if (!reply) {
+      reply = typeof globalThis.__ttViteFetch === 'function'
+        ? globalThis.__ttViteFetch(state.project, state.env, url, imp)
+        : request({ op: 'fetch', url, importer });
+      fetchCache.set(key, reply);
+    }
+    return reply;
   };
-  const resolveId = (raw, importer) => request({ op: 'resolve', id: raw, importer });
+  const resolveId = (raw, importer) => {
+    const imp = importer || '';
+    const key = `${state.project}\0${state.env}\0${imp}\0${raw}`;
+    let reply = resolveCache.get(key);
+    if (!reply) {
+      reply = typeof globalThis.__ttViteResolve === 'function'
+        ? globalThis.__ttViteResolve(state.project, state.env, raw, imp)
+        : request({ op: 'resolve', id: raw, importer });
+      resolveCache.set(key, reply);
+    }
+    return reply;
+  };
 
   const toPath = (value) => (String(value).startsWith('file://') ? globalThis.__fileURLToPath(value) : String(value));
   const isPrimitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
@@ -71,30 +96,50 @@ const __viteRunner = (() => {
     });
   }
 
-  async function importExternal(reply) {
+  function importExternal(reply) {
     const target = reply.externalize;
-    if (reply.type === 'builtin' || reply.type === 'network') return import(target);
-    const file = toPath(target);
-    if (/[\\/]node_modules[\\/]vitest[\\/]dist[\\/]index\.js$/.test(file)) return import('vitest');
-    if (/[\\/]node_modules[\\/](vitest|@vitest[\\/][^\\/]+)[\\/]/.test(file)) {
-      throw new Error(`[turbo-test] Vitest internal module ${file} is not available in the native runner`);
-    }
-    return interopExternal(file, await import(file));
+    const cached = externalCache.get(target);
+    if (cached !== undefined) return cached;
+    const pending = (async () => {
+      if (reply.type === 'builtin' || reply.type === 'network') return import(target);
+      const file = toPath(target);
+      if (/[\\/]node_modules[\\/]vitest[\\/]dist[\\/]index\.js$/.test(file)) return import('vitest');
+      if (/[\\/]node_modules[\\/](vitest|@vitest[\\/][^\\/]+)[\\/]/.test(file)) {
+        throw new Error(`[turbo-test] Vitest internal module ${file} is not available in the native runner`);
+      }
+      return interopExternal(file, await import(file));
+    })();
+    externalCache.set(target, pending);
+    return pending.then(
+      (ns) => { externalCache.set(target, Promise.resolve(ns)); return ns; },
+      (err) => { externalCache.delete(target); throw err; }
+    );
   }
 
-  function envProxy() {
-    const booleanKeys = ['DEV', 'PROD', 'SSR'];
-    return new Proxy(globalThis.process.env, {
-      get(_, key) { if (typeof key !== 'string') return; return booleanKeys.includes(key) ? !!globalThis.process.env[key] : globalThis.process.env[key]; },
-      set(_, key, value) { if (typeof key !== 'string') return true; globalThis.process.env[key] = booleanKeys.includes(key) ? (value ? '1' : '') : value; return true; },
-    });
-  }
+  const ENV_BOOLEAN_KEYS = new Set(['DEV', 'PROD', 'SSR']);
+  const SHARED_ENV_PROXY = new Proxy(Object.create(null), {
+    get(_, key) {
+      if (typeof key !== 'string') return;
+      const val = globalThis.process.env[key];
+      return ENV_BOOLEAN_KEYS.has(key) ? !!val : val;
+    },
+    set(_, key, value) {
+      if (typeof key !== 'string') return true;
+      globalThis.process.env[key] = ENV_BOOLEAN_KEYS.has(key) ? (value ? '1' : '') : value;
+      return true;
+    },
+    has(_, key) { return typeof key === 'string' && key in globalThis.process.env; },
+    ownKeys() { return Reflect.ownKeys(globalThis.process.env); },
+    getOwnPropertyDescriptor(_, key) {
+      const desc = Object.getOwnPropertyDescriptor(globalThis.process.env, key);
+      return desc ? { ...desc, configurable: true } : undefined;
+    },
+  });
+  const META_RESOLVE = () => { throw new Error('[module runner] "import.meta.resolve" is not supported.'); };
 
   function importMeta(file) {
     const url = globalThis.__pathToFileURL(file).href;
-    const meta = { url, filename: file, dirname: globalThis.__dirnameOf(file), env: envProxy() };
-    meta.resolve = () => { throw new Error('[module runner] "import.meta.resolve" is not supported.'); };
-    return meta;
+    return { url, filename: file, dirname: globalThis.__dirnameOf(file), env: SHARED_ENV_PROXY, resolve: META_RESOLVE };
   }
 
   // module-evaluator.js _createCJSGlobals
@@ -142,12 +187,16 @@ const __viteRunner = (() => {
     const meta = importMeta(file);
     if (file === state.entry) Object.defineProperty(meta, 'vitest', { get: () => globalThis.__vitest_index__ });
     const exports = node.exports;
-    const ssrImport = (url) => runImport(url, reply.id, [...callstack, reply.id]);
-    const ssrDynamicImport = (url) => runImport(url, reply.id, [...callstack, reply.id]);
+    let nextStack;
+    const getStack = () => nextStack || (nextStack = callstack.length === 0 ? [reply.id] : callstack.concat(reply.id));
+    const ssrImport = (url) => runImport(url, reply.id, getStack());
+    const ssrDynamicImport = (url) => runImport(url, reply.id, getStack());
     const ssrExportAll = (source) => exportAll(exports, source);
     const ssrExportName = (name, getter) => defineExport(exports, name, getter);
     const cjs = cjsGlobals(exports, file);
-    const fn = globalThis.__ttViteCompile(CODE_DEFINITION + reply.code + '\n}}', reply.id.startsWith('mock:') ? reply.id.slice(5) : reply.id, file, CODE_DEFINITION.length, reply.coverageMap ? JSON.stringify(reply.coverageMap) : '');
+    const fn = typeof reply.handle === 'number'
+      ? globalThis.__ttViteCompileHandle(reply.handle)
+      : globalThis.__ttViteCompile(CODE_DEFINITION + reply.code + '\n}}', reply.id.startsWith('mock:') ? reply.id.slice(5) : reply.id, file, CODE_DEFINITION.length, reply.coverageMap ? JSON.stringify(reply.coverageMap) : '');
     state.stack.push(file);
     try {
       await fn(exports, meta, ssrImport, ssrDynamicImport, ssrExportAll, ssrExportName, file, meta.dirname, cjs.module, cjs.exports, cjs.require);
@@ -156,18 +205,25 @@ const __viteRunner = (() => {
     }
   }
 
-  async function inlined(reply, callstack) {
+  function inlined(reply, callstack) {
     let node = modules.get(reply.id);
     if (node) {
-      if (node.evaluated) return node.exports;
-      if (callstack.includes(reply.id)) return node.exports;
+      if (node.resolved) return node.resolved;
+      if (node.evaluated) return (node.resolved = Promise.resolve(node.exports));
+      if (callstack.length > 0 && callstack.includes(reply.id)) return Promise.resolve(node.exports);
       return node.promise.then(() => node.exports);
     }
-    node = { exports: newExports(), evaluated: false, promise: null, file: reply.file, url: reply.url };
+    node = { exports: newExports(), evaluated: false, resolved: null, promise: null, file: reply.file, url: reply.url };
     modules.set(reply.id, node);
-    node.promise = evaluate(node, reply, callstack).then(() => { node.evaluated = true; }, (error) => { modules.delete(reply.id); throw error; });
-    await node.promise;
-    return node.exports;
+    node.promise = evaluate(node, reply, callstack).then(() => {
+      node.evaluated = true;
+      node.resolved = Promise.resolve(node.exports);
+      return node.exports;
+    }, (error) => {
+      modules.delete(reply.id);
+      throw error;
+    });
+    return node.promise;
   }
 
   function mockKey(reply) {
@@ -237,13 +293,19 @@ const __viteRunner = (() => {
     return inlined(reply, callstack);
   }
 
-  async function runImport(url, importer, callstack) {
-    const reply = fetchModule(url, importer);
-    const key = mockKey(reply);
-    const mock = mocks.get(key);
-    if (mock && !callstack.includes(key)) return resolveMock(key, mock, reply, callstack);
-    if (reply.externalize) return importExternal(reply);
-    return inlined(reply, callstack);
+  function runImport(url, importer, callstack) {
+    try {
+      const reply = fetchModule(url, importer);
+      if (mocks.size > 0) {
+        const key = mockKey(reply);
+        const mock = mocks.get(key);
+        if (mock && !callstack.includes(key)) return resolveMock(key, mock, reply, callstack);
+      }
+      if (reply.externalize) return importExternal(reply);
+      return inlined(reply, callstack);
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   function callerFile() {
@@ -301,11 +363,12 @@ const __viteRunner = (() => {
     state.project = project;
     state.env = env;
     state.entry = entry;
+    state.viteDebug = !!globalThis.process.env.TURBO_VITE_DEBUG;
     install(globalThis.vi);
     // Vitest's transform reads `globalThis.__vitest_worker__?.metaEnv ?? import.meta.env`
     // (its worker state's import.meta.env proxy over process.env).
     const worker = globalThis.__vitest_worker__ || (globalThis.__vitest_worker__ = {});
-    worker.metaEnv = envProxy();
+    worker.metaEnv = SHARED_ENV_PROXY;
   }
 
   // Run one test file: its setup files, then the file itself, each through the module runner.
@@ -326,7 +389,7 @@ const __viteRunner = (() => {
     await runImport(entry, undefined, []);
   }
 
-  function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); state.stack = []; }
+  function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); fetchCache.clear(); resolveCache.clear(); externalCache.clear(); state.stack = []; }
 
   return { runFile, runSetup, runEntry, reset, CODE_DEFINITION };
 })();
