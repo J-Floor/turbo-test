@@ -39,6 +39,7 @@ env:
   RUST_TOOLCHAIN: "1.100.1"
   DEFAULT_TURBO_DOM_REF: "4cf37871c24ca29ee6a92a3ffc0fbbd495358cdc"
   DEFAULT_V8_SDK_TAG: "jos-v8-158.0.0-1"
+  DEFAULT_V8_SDK_SHA256SUMS_SHA256: "244d82bc759f0a2cd54d494705f9ad49903d48cb638f02247c5b569c4484960c"
 
 jobs:
   build:
@@ -93,6 +94,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
           V8_SDK_TAG: ${{ inputs.v8_sdk_tag || env.DEFAULT_V8_SDK_TAG }}
+          V8_SDK_SHA256SUMS_SHA256: ${{ env.DEFAULT_V8_SDK_SHA256SUMS_SHA256 }}
         run: |
           set -euo pipefail
           PY=$(command -v python3 || command -v python)
@@ -103,6 +105,7 @@ jobs:
 
           tag = os.environ["V8_SDK_TAG"]
           target = os.environ["TARGET"]
+          expected_manifest_sha = os.environ["V8_SDK_SHA256SUMS_SHA256"]
           base_url = f"https://github.com/J-Floor/turbo-dom/releases/download/{tag}"
           sdk_dir = Path(os.environ["RUNNER_TEMP"]) / "v8-sdk" / target
           sdk_dir.mkdir(parents=True, exist_ok=True)
@@ -112,7 +115,14 @@ jobs:
               urllib.request.urlretrieve(f"{base_url}/{name}", dest)
               return dest
 
-          sums_text = fetch("SHA256SUMS").read_text(encoding="utf-8")
+          sums_bytes = fetch("SHA256SUMS").read_bytes()
+          got_manifest_sha = hashlib.sha256(sums_bytes).hexdigest()
+          if got_manifest_sha != expected_manifest_sha:
+              raise SystemExit(
+                  f"SHA256SUMS digest mismatch for J-Floor/turbo-dom@{tag}: "
+                  f"{got_manifest_sha} != {expected_manifest_sha}"
+              )
+          sums_text = sums_bytes.decode("utf-8")
           expected_sums = {}
           for line in sums_text.splitlines():
               parts = line.strip().split()
@@ -147,9 +157,9 @@ jobs:
               raise SystemExit(f"bindingSha256 mismatch: {got_bind_sha} != {meta['bindingSha256']}")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"RUSTY_V8_ARCHIVE={archive_path.as_posix()}\n")
+              env_file.write(f"RUSTY_V8_ARCHIVE={archive_path}\n")
               env_file.write(f"RUSTY_V8_ARCHIVE_SHA256={got_arch_sha}\n")
-              env_file.write(f"RUSTY_V8_SRC_BINDING_PATH={binding_path.as_posix()}\n")
+              env_file.write(f"RUSTY_V8_SRC_BINDING_PATH={binding_path}\n")
               env_file.write(f"RUSTY_V8_SRC_BINDING_SHA256={got_bind_sha}\n")
           print(f"Verified J-Floor V8 158 SDK for {target}: {archive_path.name} ({got_arch_sha[:12]})")
           PY
@@ -167,6 +177,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo fetch --locked --target "${{ matrix.platform.target }}"
           mkdir -p .cargo
           dom="$(cd .jfloor-turbo-dom && pwd -P)"
           if command -v cygpath >/dev/null 2>&1; then dom="$(cygpath -m "$dom")"; fi
@@ -214,7 +225,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dist"
           ext=""
-          [[ "${{ matrix.platform.target }}" == *windows* ]] && ext=".exe"
+          if [[ "${{ matrix.platform.target }}" == *windows* ]]; then ext=".exe"; fi
           cp "target/${{ matrix.platform.target }}/release/turbo-test$ext" "$RUNNER_TEMP/dist/${{ matrix.platform.binname }}"
           cd "$RUNNER_TEMP/dist"
           if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
@@ -256,7 +267,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -f dist/SHA256SUMS-*
-          (cd dist && sha256sum turbo-test-* | tee SHA256SUMS)
+          (cd dist && sha256sum turbo-test-* | LC_ALL=C sort | tee SHA256SUMS)
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
