@@ -10,16 +10,16 @@ on:
       turbo_dom_ref:
         description: J-Floor/turbo-dom commit SHA to link against
         type: string
-        default: "4cf37871c24ca29ee6a92a3ffc0fbbd495358cdc"
+        default: "34a75a72db56c7d24e3962dd5cfc6eb71a2e6836"
       v8_sdk_tag:
         description: J-Floor/turbo-dom V8 158 SDK release tag
         type: string
-        default: "jos-v8-158.0.0-1"
+        default: "jos-v8-158.0.0-2"
       targets:
         description: Target preset ('all' or 'linux-win')
         type: choice
-        options: [linux-win, all]
-        default: linux-win
+        options: [all, linux-win]
+        default: all
       release_tag:
         description: Optional tag name to publish a GitHub Release
         type: string
@@ -37,9 +37,9 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.1"
-  DEFAULT_TURBO_DOM_REF: "4cf37871c24ca29ee6a92a3ffc0fbbd495358cdc"
-  DEFAULT_V8_SDK_TAG: "jos-v8-158.0.0-1"
-  DEFAULT_V8_SDK_SHA256SUMS_SHA256: "244d82bc759f0a2cd54d494705f9ad49903d48cb638f02247c5b569c4484960c"
+  DEFAULT_TURBO_DOM_REF: "34a75a72db56c7d24e3962dd5cfc6eb71a2e6836"
+  DEFAULT_V8_SDK_TAG: "jos-v8-158.0.0-2"
+  DEFAULT_V8_SDK_SHA256SUMS_SHA256: "1b81a2f6873ab65850bd9cf4651cf4f0423496ab90008e1ecdf5b24330be2600"
 
 jobs:
   build:
