@@ -467,6 +467,44 @@ fn shard_partitions_by_index() {
 }
 
 #[test]
+fn shard_balances_heavy_tsx_files_across_buckets() {
+    let t = Tmp::new("shard-lpt");
+    let mut files = Vec::new();
+    for (name, len) in [
+        ("a.test.ts", 200usize),
+        ("b.test.tsx", 20_000),
+        ("c.test.ts", 300),
+        ("d.test.tsx", 18_000),
+        ("e.test.ts", 250),
+        ("f.test.tsx", 16_000),
+        ("g.test.ts", 400),
+        ("h.test.tsx", 14_000),
+    ] {
+        let p = t.0.join(name);
+        std::fs::write(&p, vec![b'x'; len]).unwrap();
+        files.push(p);
+    }
+
+    let mut seen = Vec::new();
+    let mut heavy_per_shard = Vec::new();
+    for i in 1..=4 {
+        let s = apply_shard(files.clone(), Some((i, 4)));
+        let heavy = s
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tsx"))
+            .count();
+        heavy_per_shard.push(heavy);
+        seen.extend(s);
+    }
+    // Each of the 4 heavy .tsx files lands on a distinct shard.
+    assert_eq!(heavy_per_shard, [1, 1, 1, 1]);
+    seen.sort();
+    let mut expected = files;
+    expected.sort();
+    assert_eq!(seen, expected);
+}
+
+#[test]
 fn durations_roundtrip_and_malformed_lines() {
     let t = Tmp::new("dur");
     let path = t.0.join("nested/cache/durations.tsv");

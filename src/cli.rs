@@ -429,14 +429,60 @@ pub fn display_names(files: &[PathBuf], root: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Sharding: deterministic partition by index (spec §M6). An out-of-range `i/n` keeps every file.
+/// Estimated relative weight of a test file for deterministic shard balancing.
+/// JSX/TSX suites render DOM/components and cost ~3x more per source byte than plain JS/TS suites.
+/// Missing files fall back to weight 1 so equal-weight / synthetic paths partition by `k % n`.
+fn shard_weight(path: &Path) -> u64 {
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if bytes == 0 {
+        return 1;
+    }
+    let is_jsx = matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("tsx" | "jsx")
+    );
+    if is_jsx {
+        bytes.saturating_mul(3)
+    } else {
+        bytes
+    }
+}
+
+/// Sharding: deterministic LPT partition by estimated file weight (spec §M6).
+/// Falls back to `k % n` when files have equal weight; an out-of-range `i/n` keeps every file.
 pub fn apply_shard(files: Vec<PathBuf>, shard: Option<(usize, usize)>) -> Vec<PathBuf> {
     if let Some((i, n)) = shard {
         if n >= 1 && i >= 1 && i <= n {
+            if n == 1 {
+                return files;
+            }
+            let target = i - 1;
+            let mut weighted: Vec<(usize, u64)> = files
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (idx, shard_weight(p)))
+                .collect();
+            weighted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut loads = vec![0u64; n];
+            let mut keep = vec![false; files.len()];
+            for (idx, weight) in weighted {
+                let bucket = loads
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &load)| load)
+                    .map(|(b, _)| b)
+                    .unwrap_or(0);
+                loads[bucket] = loads[bucket].saturating_add(weight);
+                if bucket == target {
+                    keep[idx] = true;
+                }
+            }
+
             return files
                 .into_iter()
                 .enumerate()
-                .filter(|(k, _)| k % n == i - 1)
+                .filter(|(idx, _)| keep[*idx])
                 .map(|(_, f)| f)
                 .collect();
         }
