@@ -21,7 +21,7 @@ const HOST: &str = include_str!("../scripts/vite-config-host.mjs");
 pub const CODE_DEFINITION: &str = "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{";
 pub const CODE_SUFFIX: &str = "\n}}";
 
-const MAX_POOL_WORKERS: usize = 8;
+const MAX_POOL_WORKERS: usize = 16;
 
 fn node() -> String {
     std::env::var("TURBO_NODE").unwrap_or_else(|_| "node".into())
@@ -302,8 +302,10 @@ pub fn warm_pool(jobs: usize, file_count: usize) {
     if file_count < 16 || jobs < 4 {
         return;
     }
-    let cap = if file_count >= 128 {
-        MAX_POOL_WORKERS
+    let cap = if file_count >= 256 {
+        (jobs / 2).clamp(8, MAX_POOL_WORKERS)
+    } else if file_count >= 128 {
+        8
     } else {
         6
     };

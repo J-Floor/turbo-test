@@ -158,6 +158,7 @@ const __loop = {
   now: 0,          // logical (real) clock (ms)
   fnow: 0,         // fake clock (ms): only vi.advanceTimersByTime / runAllTimers / ... move it
   gen: 0,          // file generation (isolate-reuse): timers from a prior file are dropped, unrun
+  droppedGen: 0,   // last generation whose stale timers were purged
   fake: false,
   faked: new Set(),  // what the current fake clock fakes (`toFake`)
   fstart: 0,       // fnow when the fake clock was installed (performance.now / hrtime count from it)
@@ -215,12 +216,15 @@ function __schedule(cb, delay, interval, fake, immediate, clamped) {
   return id;
 }
 const __byOrd = (a, b) => a.ord - b.ord || a.id - b.id;
+const __byInternal = (a, b) => a.due - b.due || a.id - b.id;
 // Isolate-reuse: drop timers left over from a PRIOR file (gen < current) WITHOUT running them.
 // A finished file's leaked setInterval / self-rescheduling setTimeout would otherwise fire in the
 // next file and re-arm itself → the loop never settles → the 2M guard spins (run crawls/hangs).
 // Dropping at fire-time (not at reset) lets the CURRENT file keep its own pending one-shots
 // (clearing those broke ~40 async tests).
 function __dropStaleTimers() {
+  if (__loop.droppedGen === __loop.gen) return;
+  __loop.droppedGen = __loop.gen;
   if (__loop.macro.length && __loop.macro.some((t) => t.gen < __loop.gen)) {
     __loop.macro = __loop.macro.filter((t) => t.gen >= __loop.gen);
   }
@@ -407,8 +411,8 @@ __loop.stepMacro = function () {
     __loop.lastWall = wall;
   }
   __dropStaleTimers();
-  __loop.macro.sort(__byOrd);
-  __loop.internal.sort((a, b) => a.due - b.due || a.id - b.id);
+  if (__loop.macro.length > 1) __loop.macro.sort(__byOrd);
+  if (__loop.internal.length > 1) __loop.internal.sort(__byInternal);
   const m = __loop.macro[0];
   const it = __loop.internal[0];
   const pick = __stepMacroPick(m, it);
