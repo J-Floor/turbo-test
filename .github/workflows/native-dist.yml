@@ -92,12 +92,34 @@ jobs:
           target: ${{ matrix.platform.target }}
           build-linux-x64-from-source: ${{ matrix.platform.target == 'x86_64-unknown-linux-gnu' }}
 
+      - name: Checkout J-Floor/turbo-dom (0.8.11 with our browser-env fixes)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: J-Floor/turbo-dom
+          ref: 4afe8c31c83552988416a2ff3df3fad8b4a3308f
+          path: .jfloor-turbo-dom
+          persist-credentials: false
+
+      - name: Patch turbo-dom-browser-env with the J-Floor build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "${{ matrix.platform.target }}"
+          dom="$(cd .jfloor-turbo-dom && pwd -P)"
+          if command -v cygpath >/dev/null 2>&1; then dom="$(cygpath -m "$dom")"; fi
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<EOF
+          [patch.crates-io]
+          turbo-dom-browser-env = { path = "$dom/crates/turbo-dom-browser-env" }
+          EOF
+          cargo update --offline -p turbo-dom-browser-env
+
       - name: Check single V8 in the registry graph
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/check-single-v8.sh
-          cargo tree --locked --target "${{ matrix.platform.target }}" -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
+          cargo tree --target "${{ matrix.platform.target }}" -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
 
       - name: Build release binary
         shell: bash
