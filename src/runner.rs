@@ -14751,9 +14751,6 @@ fn prepare_reused_environment(scope: &mut v8::PinScope, entry_abs: &Path) -> Res
         set_environment_modes(scope, entry_abs);
         apply_env_profile(scope, entry_abs);
     }
-    if crate::vite_modules::enabled() {
-        return run_vite_reused_file(scope, global, entry_abs, first_file);
-    }
     crate::plugin_matchers::install(scope)?;
     crate::plugin_canvas_axe::install(scope)?;
     Ok(())
@@ -14769,6 +14766,9 @@ fn run_reused_file(
     plan: &EntryPlan,
 ) -> Result<TestReport, String> {
     prepare_reused_environment(scope, entry_abs)?;
+    if crate::vite_modules::enabled() {
+        return run_vite_reused_file(scope, global, entry_abs, first_file);
+    }
     // Setup files run ONCE per worker (vitest isolate:false semantics): their hooks,
     // matchers and mocks persist across files. After the first run we snapshot the hook
     // baseline (restored each file) and the setup-registered mock paths (kept on reset).
