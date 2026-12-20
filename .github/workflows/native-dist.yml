@@ -100,6 +100,11 @@ jobs:
           path: .jfloor-turbo-dom
           persist-credentials: false
 
+      - name: Prepare turbo-dom's generated crates (checksum-pinned sources)
+        shell: bash
+        working-directory: .jfloor-turbo-dom
+        run: python3 scripts/prepare-generated.py --download
+
       - name: Patch the turbo-dom crates with the J-Floor build
         shell: bash
         run: |
