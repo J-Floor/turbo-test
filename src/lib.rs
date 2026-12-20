@@ -50,6 +50,11 @@ pub(crate) mod native_cancellation;
 pub mod node_compat;
 pub(crate) mod node_sqlite;
 pub mod parse_error;
+mod plugin_canvas_axe;
+pub(crate) mod plugin_deep_ws;
+pub(crate) mod plugin_matchers;
+mod plugin_mocks;
+pub(crate) mod plugin_transforms;
 pub mod pnpm_ancestor;
 pub mod resolved_config;
 pub mod rsa_compat;
@@ -57,6 +62,7 @@ mod run_history;
 pub mod runner;
 pub(crate) mod runtime_sources;
 pub mod structured_clone;
+mod svgr;
 pub mod text_decoder;
 pub mod transform;
 pub mod vite_asset;
@@ -68,6 +74,7 @@ pub mod zlib_stream;
 
 pub mod message_port;
 
+pub mod plugin_reporters;
 pub mod process_compat;
 pub mod process_usage;
 
