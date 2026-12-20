@@ -459,7 +459,7 @@ dependencies = [
 [[package]]
 name = "convex-test-core"
 version = "0.1.0"
-source = "git+https://github.com/J-Floor/convex-test?rev=0fe8d87bdd72b08f07d559b3ffdc38e65b6005dc#0fe8d87bdd72b08f07d559b3ffdc38e65b6005dc"
+source = "git+https://github.com/J-Floor/convex-test?rev=1f19bfb7bf836ca7f0843e944d87c29f66c57688#1f19bfb7bf836ca7f0843e944d87c29f66c57688"
 dependencies = [
  "base64",
  "serde",

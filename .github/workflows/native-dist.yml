@@ -10,7 +10,7 @@ on:
       turbo_dom_ref:
         description: J-Floor/turbo-dom commit SHA to link against
         type: string
-        default: "34a75a72db56c7d24e3962dd5cfc6eb71a2e6836"
+        default: "95c69d0037317ac4cda5f450845e1b4c91b42d3f"
       v8_sdk_tag:
         description: J-Floor/turbo-dom V8 158 SDK release tag
         type: string
@@ -37,7 +37,7 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.1"
-  DEFAULT_TURBO_DOM_REF: "34a75a72db56c7d24e3962dd5cfc6eb71a2e6836"
+  DEFAULT_TURBO_DOM_REF: "95c69d0037317ac4cda5f450845e1b4c91b42d3f"
   DEFAULT_V8_SDK_TAG: "jos-v8-158.0.0-2"
   DEFAULT_V8_SDK_SHA256SUMS_SHA256: "1b81a2f6873ab65850bd9cf4651cf4f0423496ab90008e1ecdf5b24330be2600"
 
