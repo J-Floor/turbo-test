@@ -100,7 +100,7 @@ jobs:
           path: .jfloor-turbo-dom
           persist-credentials: false
 
-      - name: Patch turbo-dom-browser-env with the J-Floor build
+      - name: Patch the turbo-dom crates with the J-Floor build
         shell: bash
         run: |
           set -euo pipefail
@@ -110,9 +110,18 @@ jobs:
           mkdir -p .cargo
           cat > .cargo/config.toml <<EOF
           [patch.crates-io]
+          turbo-dom = { path = "$dom/crates/turbo-dom" }
           turbo-dom-browser-env = { path = "$dom/crates/turbo-dom-browser-env" }
+          turbo-dom-layout = { path = "$dom/crates/turbo-dom-layout" }
+          turbo-dom-raster = { path = "$dom/crates/turbo-dom-raster" }
+          turbo-dom-tiny-skia = { path = "$dom/crates/turbo-dom-tiny-skia/crate" }
           EOF
-          cargo update --offline -p turbo-dom-browser-env
+          cargo update --offline \
+            -p turbo-dom \
+            -p turbo-dom-browser-env \
+            -p turbo-dom-layout \
+            -p turbo-dom-raster \
+            -p turbo-dom-tiny-skia
 
       - name: Check single V8 in the registry graph
         shell: bash
