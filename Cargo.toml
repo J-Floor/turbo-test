@@ -107,7 +107,7 @@ webpki-roots = "1"
 # Native `node:sqlite` (DatabaseSync/StatementSync) backed by bundled SQLite.
 rusqlite = { version = "0.37", features = ["bundled"] }
 # Rust mock backend engine for `convex-test` (`globalThis.__ttConvexCall`).
-convex-test-core = { git = "https://github.com/J-Floor/convex-test", rev = "1f19bfb7bf836ca7f0843e944d87c29f66c57688" }
+convex-test-core = { git = "https://github.com/J-Floor/convex-test", rev = "f6d4e7c6e14b38acba6e5d5aedd5f6b7d8065712" }
 
 # `cargo tarpaulin` builds with `--cfg tarpaulin` (napi_host's coverage flush before an abort).
 [lints.rust]
