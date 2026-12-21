@@ -100,15 +100,15 @@ fn node_environment_resolution_leaves_browser_out() {
     NODE_ENV_RESOLUTION.with(|c| c.set(false));
     assert_eq!(
         import.condition_names,
-        vec!["development", "import", "default"]
+        vec!["development", "node", "import", "default"]
     );
     assert_eq!(
         fallback.condition_names,
-        vec!["development", "import", "default", "require"]
+        vec!["development", "node", "import", "default", "require"]
     );
     assert_eq!(
         require.condition_names,
-        vec!["development", "require", "default"]
+        vec!["development", "node", "require", "default"]
     );
     assert_eq!(import.main_fields, vec!["main", "module"]);
     // CJS-first resolution keeps priority over the environment
