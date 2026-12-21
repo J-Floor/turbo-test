@@ -33,7 +33,7 @@ fn modules_of(out: &str) -> Vec<String> {
         };
         let rest = rest
             .strip_prefix(
-                "__commonJS((exports, module, __export, __toCommonJS, __toESM, __reExport) => {\n",
+                "__commonJS((exports, module, __export, __toCommonJS, __toESM, __reExport, require) => {\n",
             )
             .unwrap();
         assert_eq!(id, i.to_string(), "ids are dense and in order");
@@ -88,9 +88,9 @@ fn collect_relative_specs_finds_static_sources_only() {
     let specs = collect_relative_specs(
         "import a from './a'; import 'react'; export { b } from './b'; export * from '../c';\n\
          export const k = 1; const d = require('./d'); require('fs'); require(x); require('./e', 1);\n\
-         import('./dyn');",
+         import('./dyn'); module.require('./m'); other.require('./o');",
     );
-    assert_eq!(specs, vec!["./a", "./b", "../c", "./d"]);
+    assert_eq!(specs, vec!["./a", "./b", "../c", "./d", "./m"]);
 }
 
 #[test]
@@ -261,21 +261,23 @@ fn helpers_are_closure_params_except_those_a_module_declares_lexically() {
     let out = bundle(&dir.join("main.js")).unwrap();
     // `var` / `function` declarations keep the parameter (a redeclaration, not a new binding)
     assert!(
-        out.contains("var require_m0 = __commonJS((exports, module, __export, __toCommonJS, __toESM, __reExport) => {\n"),
+        out.contains("var require_m0 = __commonJS((exports, module, __export, __toCommonJS, __toESM, __reExport, require) => {\n"),
         "{out}"
     );
     // a lexical declaration (let / const / class / import) would clash: a placeholder takes its
     // place (the graph walk reaches fn.js, m1, before lex.js, m2)
     assert!(
-        out.contains(&format!("var require_m2 = __ttRegBundled(\"{}\", __commonJS((exports, module, __tt_helper0, __toCommonJS, __tt_helper2, __tt_helper3) => {{\n", dir.join("lex.js").display())),
+        out.contains(&format!("var require_m2 = __ttRegBundled(\"{}\", __commonJS((exports, module, __tt_helper0, __toCommonJS, __tt_helper2, __tt_helper3, require) => {{\n", dir.join("lex.js").display())),
         "{out}"
     );
     assert!(
-        out.contains(&format!("var require_m1 = __ttRegBundled(\"{}\", __commonJS((exports, module, __export, __toCommonJS, __tt_helper2, __reExport) => {{\n", dir.join("fn.js").display())),
+        out.contains(&format!("var require_m1 = __ttRegBundled(\"{}\", __commonJS((exports, module, __export, __toCommonJS, __tt_helper2, __reExport, require) => {{\n", dir.join("fn.js").display())),
         "{out}"
     );
     // __commonJS hands them over in that order
-    assert!(out.contains("cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport)"));
+    assert!(
+        out.contains("cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, require)")
+    );
 }
 
 #[test]
