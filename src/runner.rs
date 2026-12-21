@@ -3818,13 +3818,36 @@ fn set_environment_modes(scope: &mut v8::PinScope, entry: &Path) {
         set_computed_style_mode, set_touch_event_mode, ComputedStyleMode, TouchEventMode,
     };
     let src = std::fs::read_to_string(entry).unwrap_or_default();
-    let chrome = effective_file_environment(entry, &src).as_deref() == Some("turbo-dom");
+    let environment = effective_file_environment(entry, &src);
+    let chrome = environment.as_deref() == Some("turbo-dom");
     let (touch, style) = match chrome {
         true => (TouchEventMode::Chrome, ComputedStyleMode::Chrome),
         false => (TouchEventMode::Jsdom, ComputedStyleMode::Jsdom),
     };
     set_touch_event_mode(scope, touch);
     set_computed_style_mode(scope, style);
+    install_css_namespace(scope, css_flavour(environment.as_deref()));
+}
+
+/// Which library's `CSS` the file's environment shows: turbo-dom's is Chrome's, happy-dom's
+/// is happy-dom's, and jsdom (also the auto DOM, turbo-test's jsdom-parity default) is jsdom's.
+fn css_flavour(environment: Option<&str>) -> &'static str {
+    match environment {
+        Some("turbo-dom") => "turbo-dom",
+        Some("happy-dom") => "happy-dom",
+        _ => "jsdom",
+    }
+}
+
+/// The embedder's `CSS` namespace (runtime_dom.js), over the DOM binding's engine namespace
+/// (turbo-dom#322). Installed again for every file, so one that replaced `CSS` leaves nothing
+/// to the next on a reused isolate.
+fn install_css_namespace(scope: &mut v8::PinScope, flavour: &str) {
+    turbo_dom_browser_env::browser_env::run_engine_script(
+        scope,
+        &format!("globalThis.__ttInstallCssNamespace(__tsNs, '{flavour}');"),
+    )
+    .expect("the CSS namespace installs");
 }
 
 /// Transform a TS file to **ESM** JS using the PROJECT'S OWN TypeScript (`ts.transpileModule`),
