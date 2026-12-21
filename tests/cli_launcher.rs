@@ -74,16 +74,7 @@ fn subcommands_and_noop_flags_are_stripped() {
     for sub in ["run", "watch", "dev"] {
         let r = tt(
             &p,
-            &[
-                sub,
-                "--pool",
-                "threads",
-                "--sequence.seed",
-                "1",
-                "--globals",
-                "--reporter",
-                "json",
-            ],
+            &[sub, "--pool", "threads", "--globals", "--reporter", "json"],
         );
         assert_eq!(r.code, Some(0), "{sub}: {}", r.all());
         assert_eq!(json_report(&r)["numTotalTestSuites"], 1);
@@ -96,25 +87,21 @@ fn subcommands_and_noop_flags_are_stripped() {
 }
 
 #[test]
-fn trailing_value_flag_without_value_keeps_the_test_file() {
-    // turbo-test#32 item 3: `a.test.ts --reporter` printed the usage line (exit 2) because the
-    // runner took the file as --reporter's value; with `-t` the path became the name pattern.
+fn trailing_value_flag_without_value_is_an_error() {
+    // vitest: `option `--testTimeout <timeout>` value is missing`; turbo-test used to drop the flag
+    // (turbo-test#32 item 3) and run the file anyway
     let p = Project::new("launch-valueless");
     p.file("a.test.ts", PASS);
     for flag in ["--reporter", "-t", "--outputFile"] {
         let r = tt(&p, &["a.test.ts", flag]);
-        assert_eq!(r.code, Some(0), "{flag}: {}", r.all());
-        assert!(
-            r.stdout.contains("PASS  a.test.ts  (1 passed, 0 failed)"),
+        assert_eq!(r.code, Some(1), "{flag}: {}", r.all());
+        assert_eq!(
+            r.stderr,
+            format!("turbo-test: option `{flag}` value is missing\n"),
             "{flag}: {}",
             r.all()
         );
-        assert!(
-            r.stderr
-                .contains(&format!("turbo-test: ignoring '{flag}': missing value")),
-            "{flag}: {}",
-            r.all()
-        );
+        assert!(!r.stdout.contains("PASS"), "{flag}: {}", r.all());
     }
 }
 

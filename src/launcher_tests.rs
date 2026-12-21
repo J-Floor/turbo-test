@@ -1969,3 +1969,276 @@ fn reporter_metadata_protocol_rejects_bad_json_instead_of_accepting_defaults() {
     assert!(validate_reporter_metadata(r#"{"hasReporters":false}"#).is_ok());
     assert!(validate_reporter_metadata(r#"{"hasReporters":true}"#).is_err());
 }
+
+// ---- option errors ------------------------------------------------------------------------
+
+fn option_error_of(a: &[&str]) -> Option<String> {
+    option_error(&args(a))
+}
+
+#[test]
+fn an_unknown_option_is_an_error_as_in_vitest() {
+    for (a, key) in [
+        (&["--foo"][..], "--foo"),
+        (&["--tagsFiltr", "x"], "--tagsFiltr"),
+        (&["-Z"], "-Z"),
+        (&["--foo=bar"], "--foo"),
+        (&["--tags-filter !live"], "--tags-filter !live"),
+        (&["run", "a.test.ts", "--frobnicate"], "--frobnicate"),
+    ] {
+        assert_eq!(
+            option_error_of(a),
+            Some(format!("turbo-test: Unknown option `{key}`\n")),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn a_vitest_option_turbo_test_lacks_is_an_error_not_an_ignored_flag() {
+    for (a, key) in [
+        (&["--tagsFilter", "!live"][..], "--tagsFilter"),
+        (&["--tags-filter=!live"], "--tags-filter"),
+        (&["--no-cache"], "--no-cache"),
+        (&["--sequence.seed", "1"], "--sequence.seed"),
+        (&["--coverage.provider=v8"], "--coverage.provider"),
+        (&["--exclude", "x"], "--exclude"),
+        (&["--project", "x"], "--project"),
+        (&["-p", "x"], "-p"),
+        (&["--typecheck"], "--typecheck"),
+        (&["--browser.enabled"], "--browser.enabled"),
+        (&["--dom"], "--dom"),
+    ] {
+        assert_eq!(
+            option_error_of(a),
+            Some(format!(
+                "turbo-test: option `{key}` is a Vitest option that turbo-test does not support\n"
+            )),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn a_required_value_that_is_missing_is_an_error() {
+    for flag in [
+        "--testTimeout",
+        "--reporter",
+        "-t",
+        "--outputFile",
+        "--config",
+        "-c",
+        "--environment",
+        "--pool",
+    ] {
+        let expected = Some(format!("turbo-test: option `{flag}` value is missing\n"));
+        assert_eq!(option_error_of(&[flag]), expected, "{flag}");
+        assert_eq!(option_error_of(&[flag, "--silent"]), expected, "{flag}");
+        assert_eq!(option_error_of(&[flag, "v"]), None, "{flag} v");
+        if flag.starts_with("--") {
+            assert_eq!(option_error_of(&[&format!("{flag}=v")]), None, "{flag}=v");
+        }
+    }
+}
+
+#[test]
+fn optional_values_booleans_and_what_follows_the_double_dash_pass() {
+    for a in [
+        &["--bail"][..],
+        &["--bail", "2", "a.test.ts"],
+        &["--changed"],
+        &["--changed", "HEAD~1"],
+        &[
+            "--silent",
+            "--coverage",
+            "-u",
+            "--no-isolate",
+            "--globals",
+            "--run",
+        ],
+        &[
+            "--dangerouslyIgnoreUnhandledErrors=false",
+            "--since-last-run=false",
+        ],
+        &[
+            "--sequence.concurrent",
+            "--allowOnly",
+            "--no-file-parallelism",
+        ],
+        &[
+            "--reporter=json",
+            "--maxWorkers",
+            "2",
+            "-r",
+            "root",
+            "a.test.ts",
+        ],
+        &["a.test.ts", "--", "--not-an-option"],
+        &["bench", "--jobs=1"],
+        &["-"],
+    ] {
+        assert_eq!(option_error_of(a), None, "{a:?}");
+    }
+}
+
+#[test]
+fn a_boolean_flag_takes_no_inline_value_unless_the_runner_reads_it() {
+    for (arg, key, value, supported) in [
+        (
+            "--silent=passed-only",
+            "--silent",
+            "passed-only",
+            "true, false",
+        ),
+        ("--run=foo", "--run", "foo", "true, false"),
+        ("--update=new", "--update", "new", "true, false, all"),
+        (
+            "--sequence.concurrent=false",
+            "--sequence.concurrent",
+            "false",
+            "true",
+        ),
+        (
+            "--include-task-location=false",
+            "--includeTaskLocation",
+            "false",
+            "true",
+        ),
+    ] {
+        assert_eq!(
+            option_error_of(&[arg]),
+            Some(format!(
+                "turbo-test: option `{key}` does not support the value `{value}` (supported: {supported})\n"
+            )),
+            "{arg}"
+        );
+    }
+    assert_eq!(
+        option_error_of(&["--no-watch=x"]),
+        Some("turbo-test: option `--no-watch` does not take a value\n".to_string())
+    );
+    assert_eq!(
+        meta_command(&args(&["--nope"])),
+        Some(("turbo-test: Unknown option `--nope`\n".to_string(), 1))
+    );
+}
+
+#[test]
+fn every_accepted_flag_is_handled_by_the_launcher_or_the_runner() {
+    let all = BOOLEAN_FLAGS
+        .iter()
+        .chain(LAUNCHER_VALUE_FLAGS)
+        .chain(OPTIONAL_VALUE_FLAGS)
+        .chain(IGNORED_VALUE_OPTIONS)
+        .chain(VALUE_FLAGS.iter());
+    for flag in all.filter(|f| !matches!(**f, "-h" | "--help" | "-v" | "--version")) {
+        let mut opts = Opts {
+            config: None,
+            root: None,
+            name_root: None,
+            environment: None,
+            changed: None,
+            since_last_run: false,
+            isolate: None,
+            pass_with_no_tests: false,
+        };
+        let launcher = launcher_flag(flag, &mut opts, &mut || None);
+        let runner = !crate::cli::parse_args([flag.to_string()], 1)
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported flag"));
+        assert!(
+            launcher || runner,
+            "{flag} is accepted but nothing handles it"
+        );
+    }
+}
+
+fn canonical(a: &[&str]) -> Vec<String> {
+    canonical_argv(&args(a))
+}
+
+#[test]
+fn kebab_case_names_an_option_as_camel_case_does() {
+    for (typed, want) in [
+        ("--pass-with-no-tests", "--passWithNoTests"),
+        ("--test-timeout=5000", "--testTimeout=5000"),
+        ("--hook-timeout", "--hookTimeout"),
+        ("--max-workers", "--maxWorkers"),
+        ("--max-concurrency", "--maxConcurrency"),
+        ("--test-name-pattern", "--testNamePattern"),
+        ("--file-parallelism", "--fileParallelism"),
+        ("--allow-only", "--allowOnly"),
+        ("--include-task-location", "--includeTaskLocation"),
+        (
+            "--dangerously-ignore-unhandled-errors",
+            "--dangerouslyIgnoreUnhandledErrors",
+        ),
+        ("--log-heap-usage", "--logHeapUsage"),
+        ("--hide-skipped-tests", "--hideSkippedTests"),
+        ("--disable-console-intercept", "--disableConsoleIntercept"),
+        ("--print-console-trace", "--printConsoleTrace"),
+        ("--coverageDir", "--coverage-dir"),
+        ("--since-last-run", "--since-last-run"),
+        ("--tags-filter", "--tags-filter"),
+    ] {
+        assert_eq!(canonical(&[typed]), args(&[want]), "{typed}");
+    }
+}
+
+#[test]
+fn a_switch_value_and_a_no_prefix_take_effect() {
+    for (typed, want) in [
+        (&["--watch=false"][..], &["--no-watch"][..]),
+        (&["--watch", "false"], &["--no-watch"]),
+        (&["-w=false"], &["--no-watch"]),
+        (&["--isolate=false"], &["--no-isolate"]),
+        (&["--globals=false"], &["--no-globals"]),
+        (&["--fileParallelism=false"], &["--no-file-parallelism"]),
+        (&["--passWithNoTests=true"], &["--passWithNoTests"]),
+        (&["--passWithNoTests", "--passWithNoTests=false"], &[]),
+        (&["--silent", "--silent=false"], &[]),
+        (&["--silent=yes"], &["--silent"]),
+        (&["--silent=no"], &[]),
+        (&["--no-silent"], &[]),
+        (&["--coverage", "--no-coverage"], &[]),
+        (&["--coverage.enabled=false"], &[]),
+        (&["--coverage.enabled"], &["--coverage"]),
+        (&["--run="], &["--run"]),
+        (&["--coverage="], &["--coverage"]),
+        (&["-u", "false"], &[]),
+        (&["-t=x"], &["-t", "x"]),
+        (&["-r=."], &["-r", "."]),
+        (&["-c="], &[]),
+        (&["-uw"], &["--update", "--watch"]),
+        (&["-uw", "false"], &["--update", "--no-watch"]),
+        (&["a", "--", "--nope", "b"], &["a"]),
+        (&["--silent", "passed-only"], &["--silent=passed-only"]),
+        (&["-u", "all"], &["--update"]),
+        (&["--update=all"], &["--update"]),
+        (&["-u", "new"], &["--update=new"]),
+        (&["--silent", "a"], &["--silent", "a"]),
+        (&["-t=--foo"], &["--testNamePattern=--foo"]),
+    ] {
+        assert_eq!(canonical(typed), args(want), "{typed:?}");
+    }
+}
+
+#[test]
+fn the_canonical_argv_is_accepted_or_named_by_the_option_check() {
+    assert_eq!(option_error_of(&["-c="]), None);
+    for key in ["--retry.count", "--outputFile.junit"] {
+        assert_eq!(
+            option_error_of(&[&format!("{key}=1")]),
+            Some(format!(
+                "turbo-test: option `{key}` is a Vitest option that turbo-test does not support\n"
+            )),
+        );
+    }
+    assert_eq!(
+        option_error_of(&["-uZ"]),
+        Some("turbo-test: Unknown option `-Z`\n".to_string())
+    );
+    assert_eq!(option_error_of(&["-uw", "a.test.ts"]), None);
+    assert_eq!(meta_command(&args(&["-uh"])).map(|(_, code)| code), Some(0));
+}
