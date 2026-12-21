@@ -50,6 +50,7 @@ pub(crate) fn command(request: &Value) -> Command {
             .stderr(Stdio::piped());
     }
     configure_process_group(&mut command, request["detached"].as_bool().unwrap_or(false));
+    restore_child_signals(&mut command);
     command
 }
 
@@ -61,6 +62,53 @@ fn configure_environment(command: &mut Command, environment: &Value) {
         }
     }
 }
+
+/// A file size limit is set (the soft limit is not RLIM_INFINITY): only then can SIGXFSZ be
+/// raised in this process or a child that inherits the limit.
+#[cfg(unix)]
+fn is_limited(soft: libc::rlim_t) -> bool {
+    soft != libc::RLIM_INFINITY
+}
+
+/// Whether this process runs under a file size limit. Read once: nothing in-process can lower it
+/// (Node has no setrlimit), so the answer holds for the whole run.
+#[cfg(unix)]
+fn file_size_limited() -> bool {
+    static LIMITED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIMITED.get_or_init(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // a failed read counts as limited: restoring the default is the safe side
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 || is_limited(limit.rlim_cur)
+        }
+    })
+}
+
+/// libuv resets every signal to its default in a child, so a child gets the SIGXFSZ default (the
+/// runner itself ignores it, as Node does) and dies from it past its file size limit. Under no
+/// limit the spawn is left alone: a pre_exec hook would cost the posix_spawn fast path of every
+/// spawn from a large multi-threaded runner. (A child that lowers its own limit under an unlimited
+/// runner then sees EFBIG, not a kill.)
+#[cfg(unix)]
+fn restore_child_signals(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    if !file_size_limited() {
+        return;
+    }
+    // SAFETY: the hook runs between fork and exec and only calls libc::signal, which is
+    // async-signal-safe; it allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+}
+#[cfg(not(unix))]
+fn restore_child_signals(_command: &mut Command) {}
 
 #[cfg(unix)]
 fn configure_process_group(command: &mut Command, detached: bool) {

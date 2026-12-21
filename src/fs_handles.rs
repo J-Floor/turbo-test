@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
 fn text(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index: i32) -> String {
     args.get(index).to_rust_string_lossy(scope)
@@ -106,6 +106,184 @@ pub fn native_link(
     if let Err(error) = std::fs::hard_link(&existing, &new) {
         throw_fs_dest_error(scope, &error, "link", &existing, &new);
     }
+}
+
+fn number(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index: i32) -> f64 {
+    args.get(index).number_value(scope).unwrap_or(0.0)
+}
+
+/// libuv's uv__fs_to_timespec (the version Node 22 bundles): whole seconds truncated toward zero,
+/// the rest in microseconds. NaN (an Invalid Date) has no nanosecond count: -1 makes the kernel
+/// answer EINVAL, as Node 22 does on x86-64 Linux.
+fn timespec(seconds: f64) -> libc::timespec {
+    if seconds.is_nan() {
+        return libc::timespec {
+            tv_sec: 0,
+            tv_nsec: -1,
+        };
+    }
+    let whole = seconds.trunc();
+    let nanos = ((seconds - whole) * 1e9) as libc::c_long;
+    let nanos = nanos - nanos % 1000;
+    let (sec, nsec) = if nanos < 0 {
+        (whole as libc::time_t - 1, nanos + 1_000_000_000)
+    } else {
+        (whole as libc::time_t, nanos)
+    };
+    libc::timespec {
+        tv_sec: sec,
+        tv_nsec: nsec,
+    }
+}
+
+fn times(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> [libc::timespec; 2] {
+    [
+        timespec(number(scope, args, 1)),
+        timespec(number(scope, args, 2)),
+    ]
+}
+
+/// The destination of a copy gets, as in libuv's copyfile once it is emptied: the source's times,
+/// then (best effort, like `cp -p`) its owner, then its exact mode, the umask not applied. A
+/// refused mode is an error, except EPERM on an SMB share, where chmod never works.
+pub(crate) fn copy_attributes(output: &File, source: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let times = std::fs::FileTimes::new()
+        .set_accessed(source.accessed()?)
+        .set_modified(source.modified()?);
+    output.set_times(times)?;
+    // SAFETY: fchown reads only its integer arguments; the descriptor stays open as `output` lives.
+    let _ = unsafe { libc::fchown(output.as_raw_fd(), source.uid(), source.gid()) };
+    match output.set_permissions(std::fs::Permissions::from_mode(source.mode())) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) && on_smb(output) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)] // f_type's width differs by target
+fn on_smb(file: &File) -> bool {
+    // SAFETY: statfs is plain integers, for which all-zero bytes are a valid value.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatfs writes only into `buf`, which outlives the call; the descriptor is open.
+    let status = unsafe { libc::fstatfs(file.as_raw_fd(), &mut buf) };
+    status == 0 && matches!(buf.f_type as i64, 0xFF53_4D42 | 0xFE53_4D42)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_smb(_file: &File) -> bool {
+    false
+}
+
+/// native __fs_utimes(path, atime, mtime, nofollow): utimensat(2); a symlink itself when
+/// `nofollow` (fs.lutimes, whose Node syscall is `lutime`)
+pub fn native_utimes(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let path = text(scope, &args, 0);
+    let stamps = times(scope, &args);
+    let nofollow = args.get(3).boolean_value(scope);
+    let flags = if nofollow {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let syscall = if nofollow { "lutime" } else { "utime" };
+    // SAFETY: the path is a NUL-terminated copy and `stamps` two timespecs, both alive for the call.
+    let status = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path(&path).as_ptr(),
+            stamps.as_ptr(),
+            flags,
+        )
+    };
+    path_result(scope, os_result(status).map(drop), syscall, &path);
+}
+
+/// native __fs_futimes(fd, atime, mtime): futimens(2); Node reports it without a path
+pub fn native_futimes(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let fd = integer(scope, &args, 0) as libc::c_int;
+    let stamps = times(scope, &args);
+    // SAFETY: `stamps` is two timespecs alive for the call; a bad descriptor only fails with EBADF.
+    let status = unsafe { libc::futimens(fd, stamps.as_ptr()) };
+    if let Err(error) = os_result(status) {
+        throw_fs_error_at(scope, &error, "futime", None);
+    }
+}
+
+/// native __fs_chown(path, uid, gid, nofollow): fchownat(2); -1 leaves an id unchanged
+pub fn native_chown(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let path = text(scope, &args, 0);
+    let uid = integer(scope, &args, 1) as libc::uid_t;
+    let gid = integer(scope, &args, 2) as libc::gid_t;
+    let nofollow = args.get(3).boolean_value(scope);
+    let flags = if nofollow {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let syscall = if nofollow { "lchown" } else { "chown" };
+    // SAFETY: the path is a NUL-terminated copy alive for the call; the ids are plain integers.
+    let status = unsafe { libc::fchownat(libc::AT_FDCWD, c_path(&path).as_ptr(), uid, gid, flags) };
+    path_result(scope, os_result(status).map(drop), syscall, &path);
+}
+
+/// native __fs_fchown(fd, uid, gid): fchown(2), reported without a path
+pub fn native_fchown(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let fd = integer(scope, &args, 0) as libc::c_int;
+    let uid = integer(scope, &args, 1) as libc::uid_t;
+    let gid = integer(scope, &args, 2) as libc::gid_t;
+    // SAFETY: plain integers; a bad descriptor only fails with EBADF.
+    let result = os_result(unsafe { libc::fchown(fd, uid, gid) });
+    if let Err(error) = result {
+        throw_fs_error_at(scope, &error, "fchown", None);
+    }
+}
+
+/// native __fs_statfs(path) -> [type, bsize, blocks, bfree, bavail, files, ffree]
+pub fn native_statfs(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let path = text(scope, &args, 0);
+    // SAFETY: statfs is plain integers, for which all-zero bytes are a valid value.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: statfs writes only into `buf`; the path is a NUL-terminated copy alive for the call.
+    let status = unsafe { libc::statfs(c_path(&path).as_ptr(), &mut buf) };
+    if let Err(error) = os_result(status) {
+        throw_fs_error(scope, &error, "statfs", &path);
+        return;
+    }
+    let fields = [
+        buf.f_type as f64,
+        buf.f_bsize as f64,
+        buf.f_blocks as f64,
+        buf.f_bfree as f64,
+        buf.f_bavail as f64,
+        buf.f_files as f64,
+        buf.f_ffree as f64,
+    ];
+    let items: Vec<v8::Local<v8::Value>> = fields
+        .iter()
+        .map(|v| v8::Number::new(scope, *v).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &items).into());
 }
 
 /// Node's stringToFlags: the open(2) flags of an `fs.open` flag string (None when invalid).

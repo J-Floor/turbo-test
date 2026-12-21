@@ -12017,6 +12017,31 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         bind_fn(
             scope,
             global,
+            "__fs_utimes",
+            crate::fs_handles::native_utimes,
+        );
+        bind_fn(
+            scope,
+            global,
+            "__fs_futimes",
+            crate::fs_handles::native_futimes,
+        );
+        bind_fn(scope, global, "__fs_chown", crate::fs_handles::native_chown);
+        bind_fn(
+            scope,
+            global,
+            "__fs_fchown",
+            crate::fs_handles::native_fchown,
+        );
+        bind_fn(
+            scope,
+            global,
+            "__fs_statfs",
+            crate::fs_handles::native_statfs,
+        );
+        bind_fn(
+            scope,
+            global,
             "__fs_openFlags",
             crate::fs_handles::native_open_flags,
         );
@@ -12024,6 +12049,34 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         bind_fn(scope, global, "__fs_read", crate::fs_handles::native_read);
         bind_fn(scope, global, "__fs_write", crate::fs_handles::native_write);
         bind_fn(scope, global, "__fs_fdOp", crate::fs_handles::native_fd_op);
+    }
+    #[cfg(windows)]
+    {
+        bind_fn(
+            scope,
+            global,
+            "__fs_utimes",
+            crate::fs_windows::native_utimes,
+        );
+        bind_fn(
+            scope,
+            global,
+            "__fs_futimes",
+            crate::fs_windows::native_futimes,
+        );
+        bind_fn(scope, global, "__fs_chown", crate::fs_windows::native_chown);
+        bind_fn(
+            scope,
+            global,
+            "__fs_fchown",
+            crate::fs_windows::native_chown,
+        );
+        bind_fn(
+            scope,
+            global,
+            "__fs_statfs",
+            crate::fs_windows::native_statfs,
+        );
     }
     // process.uptime / memoryUsage / cpuUsage / resourceUsage / umask (turbo-test#419)
     crate::process_usage::mark_start();
@@ -12577,7 +12630,7 @@ fn fs_exists_sync(
 /// The Node error code and description of an OS error (`EEXIST`, "file already exists"), as
 /// libuv names them; None for an error that is not one of these.
 pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static str)> {
-    const NAMES: [(i32, &str, &str); 10] = [
+    const NAMES: [(i32, &str, &str); 12] = [
         (2, "ENOENT", "no such file or directory"),
         (13, "EACCES", "permission denied"),
         (17, "EEXIST", "file already exists"),
@@ -12588,6 +12641,8 @@ pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static s
         (libc::ENOTSUP, "ENOTSUP", "operation not supported"),
         (libc::ENAMETOOLONG, "ENAMETOOLONG", "name too long"),
         (libc::EBADF, "EBADF", "bad file descriptor"),
+        (libc::EINVAL, "EINVAL", "invalid argument"),
+        (libc::EFBIG, "EFBIG", "file too large"),
     ];
     // ENOTEMPTY's number differs by OS (66 on macOS, 39 on Linux)
     if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
@@ -12694,13 +12749,38 @@ fn fs_copy_source(path: &str) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn fs_copy_output(destination: &str, flags: i32) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+/// The destination of a copy, created with the source's mode as libuv does (not 0o666, which
+/// would leave a private file readable until the copy is done).
+fn fs_copy_output(
+    destination: &str,
+    flags: i32,
+    source: &std::fs::File,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options
         .write(true)
         .create(true)
         .truncate(false)
-        .create_new(flags & 1 != 0)
-        .open(destination)
+        .create_new(flags & 1 != 0);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(
+        &mut options,
+        std::os::unix::fs::MetadataExt::mode(&source.metadata()?),
+    );
+    #[cfg(not(unix))]
+    let _ = source;
+    options.open(destination)
+}
+
+/// libuv's copyfile attributes step: the source's times, owner and exact mode on the destination.
+#[cfg(unix)]
+fn fs_copy_attributes(output: &std::fs::File, source: &std::fs::Metadata) -> std::io::Result<()> {
+    crate::fs_handles::copy_attributes(output, source)
+}
+
+#[cfg(not(unix))]
+fn fs_copy_attributes(output: &std::fs::File, source: &std::fs::Metadata) -> std::io::Result<()> {
+    output.set_permissions(source.permissions())
 }
 
 fn fs_copy_stream(mut input: std::fs::File, mut output: std::fs::File) -> std::io::Result<()> {
@@ -12708,8 +12788,8 @@ fn fs_copy_stream(mut input: std::fs::File, mut output: std::fs::File) -> std::i
         return Ok(());
     }
     output.set_len(0)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.set_permissions(input.metadata()?.permissions())
+    fs_copy_attributes(&output, &input.metadata()?)?;
+    std::io::copy(&mut input, &mut output).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -12731,8 +12811,13 @@ fn fs_copy_bytes(source: &str, destination: &str, flags: i32) -> std::io::Result
     if flags & 1 == 0 {
         return fs_copy_windows(source, destination);
     }
-    let output = fs_copy_output(destination, flags)?;
-    fs_copy_stream(input, output)
+    let output = fs_copy_output(destination, flags, &input)?;
+    let result = fs_copy_stream(input, output);
+    if result.is_err() {
+        // libuv removes the destination of a copy that failed
+        let _ = std::fs::remove_file(destination);
+    }
+    result
 }
 
 /// Node's error for a two-path call (`copyfile`, `rename`): `CODE: description, syscall 'src' ->
@@ -12911,8 +12996,9 @@ fn fs_read_file(
     rv.set(v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into());
 }
 
-/// native fs.writeFile(path, data, append): write (or append) a string or a byte view; Node's
-/// `open` error (parents are not created).
+/// native fs.writeFile(path, data, append, mode): write (or append) a string or a byte view,
+/// creating the file with `mode` (default 0o666, less the umask); Node's `open` error (parents
+/// are not created), or its `write` error.
 fn fs_write_file(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -12930,38 +13016,59 @@ fn fs_write_file(
         Err(_) => data.to_rust_string_lossy(scope).into_bytes(),
     };
     let append = args.get(2).boolean_value(scope);
-    let file = std::fs::OpenOptions::new()
+    let mode = file_mode(scope, args.get(3), 0o666);
+    let mut options = std::fs::OpenOptions::new();
+    options
         .write(true)
         .create(true)
         .append(append)
-        .truncate(!append)
-        .open(&p);
-    // (a failing write itself — a full disk — is reported as the open)
-    if let Err(e) = file.and_then(|mut f| f.write_all(&bytes)) {
-        throw_fs_error(scope, &e, "open", &p);
+        .truncate(!append);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = match options.open(&p) {
+        Ok(file) => file,
+        Err(e) => return throw_fs_error(scope, &e, "open", &p),
+    };
+    // a failing write (EFBIG past RLIMIT_FSIZE, a full disk) is Node's `write` error: no path
+    if let Err(e) = file.write_all(&bytes) {
+        throw_fs_error_at(scope, &e, "write", None);
     }
 }
 
-/// native fs.mkdir(path, recursive): Node's `mkdir` error; recursive returns the first
-/// directory it created, as given (`w/q` for `w/q/r/s`), or undefined.
+/// The creation mode a call passed (a number), or `default` when it passed none.
+fn file_mode(scope: &mut v8::PinScope, value: v8::Local<v8::Value>, default: u32) -> u32 {
+    if value.is_number() {
+        value.uint32_value(scope).unwrap_or(default)
+    } else {
+        default
+    }
+}
+
+/// native fs.mkdir(path, recursive, mode): Node's `mkdir` error; every directory it creates gets
+/// `mode` (default 0o777, less the umask). Recursive returns the first directory it created, as
+/// given (`w/q` for `w/q/r/s`), or undefined.
 fn fs_mkdir(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let p = args.get(0).to_rust_string_lossy(scope);
-    if !args.get(1).boolean_value(scope) {
-        if let Err(e) = std::fs::create_dir(&p) {
-            throw_fs_error(scope, &e, "mkdir", &p);
-        }
-        return;
-    }
+    let recursive = args.get(1).boolean_value(scope);
+    let mode = file_mode(scope, args.get(2), 0o777);
     let first = Path::new(&p)
         .ancestors()
-        .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
+        .take_while(|a| recursive && !a.as_os_str().is_empty() && !a.exists())
         .last()
         .map(|a| a.to_string_lossy().into_owned());
-    if let Err(e) = std::fs::create_dir_all(&p) {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    if let Err(e) = builder.create(&p) {
         return throw_fs_error(scope, &e, "mkdir", &p);
     }
     if let Some(first) = first {
