@@ -209,3 +209,44 @@ fn write_env_packages(p: &Project, esbuild: bool) {
         "export const kind = 'default';\n",
     );
 }
+
+/// A file in the node environment takes a package's `node` condition (vitest hands node_modules
+/// to Node, whose conditions are `node`, `import` / `require`, `default`), before `default`; a
+/// package's `module` key is no condition. A DOM file resolves as a browser-like one, as before.
+#[test]
+fn the_node_condition_is_matched_in_the_node_environment() {
+    for esbuild in [true, false] {
+        for (env, want) in [("node", "node"), ("jsdom", "default")] {
+            let p = Project::new(&format!("cond-node-{esbuild}-{env}"));
+            p.file("package.json", "{\"type\":\"module\"}\n");
+            if esbuild {
+                p.with_esbuild();
+            }
+            p.file(
+                "vitest.config.mjs",
+                &format!("export default {{ test: {{ environment: '{env}' }} }}\n"),
+            );
+            p.file(
+                "node_modules/nodepkg/package.json",
+                r#"{"name":"nodepkg","exports":{".":{"module":"./module.mjs","node":{"import":"./node.mjs","default":"./node.cjs"},"default":"./default.mjs"}}}"#,
+            );
+            for (f, v) in [
+                ("node.mjs", "export const build = 'node';\n"),
+                ("node.cjs", "exports.build = 'node';\n"),
+                ("module.mjs", "export const build = 'module';\n"),
+                ("default.mjs", "export const build = 'default';\n"),
+            ] {
+                p.file(&format!("node_modules/nodepkg/{f}"), v);
+            }
+            p.file(
+                "a.test.ts",
+                &format!(
+                    "import {{ expect, it }} from 'vitest';\nimport {{ build }} from 'nodepkg';\n\
+                 it('condition', () => {{ expect(build).toBe('{want}'); }});\n"
+                ),
+            );
+            let r = turbo_test(&p.dir, &[], &[]);
+            assert_eq!(r.code, Some(0), "esbuild={esbuild} env={env}\n{}", r.all());
+        }
+    }
+}

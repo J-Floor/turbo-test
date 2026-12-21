@@ -423,9 +423,9 @@ fn base_resolve_options(
     // --format=cjs. Dropping `node` makes the resolver pick the package's `default`/`browser`
     // build, which is the right target there and CJS-compiles cleanly.
     //
-    // A file in the node environment (the one `needs_dom` decides) leaves `browser` out
-    // (`node_env_conditions`): a `{ browser, default }` package loads its `default` build, as it
-    // does under vitest. It still has no `node` (or `module`) condition, for the reasons above.
+    // A file in the node environment (the one `needs_dom` decides) leaves `browser` out and takes
+    // `node` (`node_env_conditions`): a `{ browser, default }` package loads its `default` build,
+    // a `{ node, default }` one its `node` build, as under vitest. It has no `module` condition.
     //
     // `development` is a condition (turbo-test#211): vitest runs in development mode and matches
     // it, for an import and a require() alike (@emotion/sheet's development build).
@@ -614,20 +614,22 @@ fn export_conditions(
 }
 
 /// `export_conditions` for a file in the node environment: the browser-like set without
-/// `browser`, `main` before `module`. Not vite's ssr set: vitest loads a package of node_modules
-/// through Node, whose conditions are `node`, `import` / `require`, `default` and never `module`
-/// (and only `main`), so `module` is no condition here. `node` stays out too: packages' `node`
-/// builds need node built-ins this runtime lacks (file-type's `node:stream/web`) or top-level
-/// await (see `base_resolve_options`).
+/// `browser` and with `node`, `main` before `module`. Not vite's ssr set: vitest loads a package
+/// of node_modules through Node, whose conditions are `node`, `import` / `require`, `default` and
+/// never `module` (and only `main`), so `module` is no condition here, and `node` comes before
+/// `import` / `default` as Node orders them.
 fn node_env_conditions(
     esm: bool,
     require_fallback: bool,
 ) -> (&'static [&'static str], &'static [&'static str]) {
     let mains: &'static [&'static str] = &["main", "module"];
     match (esm, require_fallback) {
-        (true, true) => (&["development", "import", "default", "require"], mains),
-        (true, false) => (&["development", "import", "default"], mains),
-        (false, _) => (&["development", "require", "default"], mains),
+        (true, true) => (
+            &["development", "node", "import", "default", "require"],
+            mains,
+        ),
+        (true, false) => (&["development", "node", "import", "default"], mains),
+        (false, _) => (&["development", "node", "require", "default"], mains),
     }
 }
 
