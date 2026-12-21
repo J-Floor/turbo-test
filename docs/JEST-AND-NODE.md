@@ -202,9 +202,11 @@ discrimination; construction and `tls.createServer` throw `ERR_TLS_UNSUPPORTED_S
 Standard HTTP/HTTPS Agent instances support Node option defaults, callable/subclass
 construction, basic destination keys and registered socket cleanup. Requests honor
 Agent protocol/default ports. Per-Agent keepalive pools, scheduling queues and custom
-`addRequest`/`createConnection` hooks remain unsupported. Callback `execFile` remains unsupported.
+`addRequest`/`createConnection` hooks remain unsupported. `http.Server` has
+`closeAllConnections()` and `closeIdleConnections()` (Node 18.2); `net` has the
+`get`/`setDefaultAutoSelectFamily` and `…AttemptTimeout` accessors (Node 18.18/19.4/19.8, Node 20+ defaults).
 
-On Unix, shell `exec` supports callbacks and `util.promisify`, `spawn` uses real asynchronous
+On Unix, shell `exec` and `execFile` support callbacks and `util.promisify` (the promise carries `child`), `spawn` uses real asynchronous
 child pipes, and `fork` exchanges JSON messages
 with an actual Node child over `NODE_CHANNEL_FD`. Standard pipe/ignore/inherit modes,
 stdin writes, output backpressure, exit/close/error events, SIGINT/SIGTERM/SIGKILL and timeouts are

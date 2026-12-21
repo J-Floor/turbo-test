@@ -29,6 +29,23 @@ fn spawn_error(error: &std::io::Error) -> Value {
         "error": error_json(error_code(error), &error.to_string(), error.raw_os_error().map(|n| -n)) })
 }
 
+/// The mode of one standard stream: `stdio` is a single mode or one mode per descriptor.
+fn stdio_mode(request: &Value, fd: usize) -> &str {
+    match &request["stdio"] {
+        Value::String(mode) => mode,
+        Value::Array(modes) => modes.get(fd).and_then(Value::as_str).unwrap_or("pipe"),
+        _ => "pipe",
+    }
+}
+
+fn stdio(request: &Value, fd: usize) -> Stdio {
+    match stdio_mode(request, fd) {
+        "ignore" => Stdio::null(),
+        "inherit" => Stdio::inherit(),
+        _ => Stdio::piped(),
+    }
+}
+
 pub(crate) fn command(request: &Value) -> Command {
     let mut command = Command::new(request["file"].as_str().unwrap_or_default());
     if let Some(arguments) = request["args"].as_array() {
@@ -38,17 +55,10 @@ pub(crate) fn command(request: &Value) -> Command {
         command.current_dir(cwd);
     }
     configure_environment(&mut command, &request["env"]);
-    if request["stdio"].as_str() == Some("ignore") {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-    } else {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-    }
+    command
+        .stdin(stdio(request, 0))
+        .stdout(stdio(request, 1))
+        .stderr(stdio(request, 2));
     configure_process_group(&mut command, request["detached"].as_bool().unwrap_or(false));
     command
 }
@@ -302,9 +312,10 @@ fn spawn_with_cancel(
         &cancelled,
     );
     let mut output = finish_child(child, pid, result, stdout, stderr, writer, overflow)?;
-    if request["stdio"].as_str() == Some("ignore") {
-        output["stdout"] = Value::Null;
-        output["stderr"] = Value::Null;
+    for (fd, name) in [(1, "stdout"), (2, "stderr")] {
+        if stdio_mode(request, fd) != "pipe" {
+            output[name] = Value::Null;
+        }
     }
     Ok(output)
 }

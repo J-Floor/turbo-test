@@ -60,8 +60,21 @@ function __processUnsupported(operation) {
 function __processShellOption(shell) {
   if (shell !== undefined && typeof shell !== 'boolean' && typeof shell !== 'string') throw __processType('shell must be a boolean or string');
 }
+// A descriptor number at its own index (0, 1, 2) is the parent's stream, i.e. inherit.
+function __processStdioMode(mode, stdio, fd) {
+  if (mode == null) return 'pipe';
+  if (mode === fd) return 'inherit';
+  if (mode !== 'pipe' && mode !== 'ignore' && mode !== 'inherit') __processUnsupported('stdio ' + stdio);
+  return mode;
+}
+// One mode for each of stdin, stdout and stderr; a single string applies to all three.
+function __processStdio(stdio) {
+  const modes = Array.isArray(stdio) ? stdio : [stdio, stdio, stdio];
+  if (modes.length > 3) __processUnsupported('stdio ' + stdio);
+  return [0, 1, 2].map((fd) => __processStdioMode(modes[fd], stdio, fd));
+}
 function __processExecOptions(options) {
-  if (options.stdio !== undefined && options.stdio !== 'pipe' && options.stdio !== 'ignore') __processUnsupported('stdio ' + options.stdio);
+  __processStdio(options.stdio);
   if (options.uid !== undefined || options.gid !== undefined) __processUnsupported('uid/gid');
   __processShellOption(options.shell);
 }
@@ -94,7 +107,7 @@ function __processRequest(file, args, options) {
   const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : options.maxBuffer;
   return { ...command, cwd: __processCwd(options.cwd),
     env: __processEnvironment(options.env === undefined ? process.env : options.env), timeout: __processLimit(options.timeout, 0, 'timeout'),
-    maxBuffer: __processLimit(maximum, 1048576, 'maxBuffer'), killSignal: __processSignal(options.killSignal), stdio: options.stdio };
+    maxBuffer: __processLimit(maximum, 1048576, 'maxBuffer'), killSignal: __processSignal(options.killSignal), stdio: __processStdio(options.stdio) };
 }
 function __processDecode(bytes, encoding) {
   if (bytes === null) return null;
@@ -129,14 +142,19 @@ function __processChecked(result, command) {
   for (const key of ['pid', 'status', 'signal', 'stdout', 'stderr', 'output']) error[key] = result[key];
   throw error;
 }
+// Unless stdio is given, execSync and execFileSync pass the child's stderr on to the parent's.
+function __processRelayStderr(options, result) {
+  if (options.stdio === undefined && result.stderr && result.stderr.length) process.stderr.write(result.stderr);
+  return result;
+}
 function __execFileSync(file, args = [], options = {}) {
   if (!Array.isArray(args) && args && typeof args === 'object') { options = args; args = []; }
-  return __processChecked(__spawnSync(file, args, options), file);
+  return __processChecked(__processRelayStderr(options || {}, __spawnSync(file, args, options)), file);
 }
 function __execSync(command, options = {}) {
   __processString(command, 'command');
   options = __processOptions(options);
-  return __processChecked(__spawnSync(command, [], { ...options, shell: options.shell || true }), command);
+  return __processChecked(__processRelayStderr(options, __spawnSync(command, [], { ...options, shell: options.shell || true })), command);
 }
 const __childProcess = {
   spawnSync: __spawnSync, execFileSync: __execFileSync, execSync: __execSync,
