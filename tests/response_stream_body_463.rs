@@ -36,7 +36,7 @@ test('Response.json() parses a ReadableStream JSON body', async () => {
 });
 
 test('Request.text() reads a ReadableStream body', async () => {
-  const req = new Request('https://example.test/', { method: 'POST', body: streamOf(['a', 'b', 'c']) });
+  const req = new Request('https://example.test/', { method: 'POST', body: streamOf(['a', 'b', 'c']), duplex: 'half' });
   expect(await req.text()).toBe('abc');
 });
 

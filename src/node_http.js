@@ -68,7 +68,7 @@ function __httpDispatchGroup(group) { for (const event of group) __httpEvent(eve
 function __httpReset() {
   if (__httpPollTimer !== null) __realTimers.clearTimeout(__httpPollTimer);
   __httpPollTimer = null;
-  __httpNative('reset'); __httpConnections.clear(); __httpServers.clear();
+  __fetchFailOpen(); __httpNative('reset'); __httpConnections.clear(); __httpServers.clear();
 }
 function __httpWrite(connection, bytes, finish, callback) {
   if (!bytes.length && !finish) { __httpLater(callback); return; }
@@ -183,7 +183,7 @@ function __httpOutgoingClosed(connection, error) {
 }
 function __httpIncomingClosed(incoming, error) {
   if (!incoming || incoming.destroyed) return;
-  if (!incoming.complete) { incoming.aborted = true; incoming.emit('aborted'); incoming.destroy(error || __streamError('ECONNRESET', 'Socket closed')); }
+  if (!incoming.complete) { incoming.aborted = true; incoming.emit('aborted'); incoming.destroy(incoming.listenerCount('error') ? error || __streamError('ECONNRESET', 'Socket closed') : undefined); }
   else __httpIncomingCompleteClose(incoming);
 }
 function __httpIncomingCompleteClose(incoming) {
@@ -318,7 +318,11 @@ function __httpFrame(bytes, chunked) {
   return Buffer.concat([Buffer.from(bytes.length.toString(16) + '\r\n'), bytes, Buffer.from('\r\n')]);
 }
 class __HttpResponse extends __HttpOutgoing {
-  constructor(connection, incoming) { super(connection); this.socket = connection.socket; this.connection = this.socket; this.req = incoming; this.statusCode = 200; this.statusMessage = undefined; }
+  constructor(connection, incoming) {
+    super(connection);
+    // A client that went away closes the response; as in Node it is not an 'error' to handle.
+    this.on('error', () => {});
+    this.socket = connection.socket; this.connection = this.socket; this.req = incoming; this.statusCode = 200; this.statusMessage = undefined; }
   _noBody() { return this.req.method === 'HEAD' || this.statusCode === 204 || this.statusCode === 304; }
   _firstLine() {
     if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 999) throw new RangeError('Invalid HTTP status');
