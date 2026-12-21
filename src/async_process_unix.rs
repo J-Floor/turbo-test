@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -147,19 +147,6 @@ fn read_output(id: u64, output: &mut Output, events: &mut Vec<Value>) -> bool {
             false
         }
     }
-}
-fn stdio(mode: &Value) -> Stdio {
-    match mode.as_str() {
-        Some("ignore") => Stdio::null(),
-        Some("inherit") => Stdio::inherit(),
-        _ => Stdio::piped(),
-    }
-}
-fn configure_stdio(command: &mut Command, args: &Value) {
-    command
-        .stdin(stdio(&args["stdio"][0]))
-        .stdout(stdio(&args["stdio"][1]))
-        .stderr(stdio(&args["stdio"][2]));
 }
 fn reserve_ipc_fd(fd: i32) -> std::io::Result<OwnedFd> {
     // stdio may be closed in the host; reserve outside 0..=3 before Command remaps it.
@@ -709,7 +696,6 @@ impl Table {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut command = crate::process_compat::command(args);
-        configure_stdio(&mut command, args);
         let channel = prepare_ipc(&mut command, args["ipc"].as_bool().unwrap_or(false))?;
         match command.spawn() {
             Ok(child) => self.register(id, child, channel, args),

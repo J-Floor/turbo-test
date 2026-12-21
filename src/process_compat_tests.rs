@@ -335,3 +335,29 @@ fn vm_timeout_interrupts_native_child_and_reaps_before_resuming() {
         std::fs::remove_file(marker).unwrap();
     });
 }
+
+#[test]
+fn stdio_modes_apply_per_descriptor_and_only_piped_output_is_captured() {
+    let mut request = shell("printf out; printf err >&2");
+    for (stdio, stdout, stderr) in [
+        (json!("pipe"), "b3V0", "ZXJy"),
+        (json!(["ignore", "pipe", "ignore"]), "b3V0", ""),
+        (json!([null, "ignore", "pipe"]), "", "ZXJy"),
+        (json!(["pipe", "pipe"]), "b3V0", "ZXJy"),
+    ] {
+        request["stdio"] = stdio;
+        let result = spawn(&request, Vec::new()).unwrap();
+        for (name, expected) in [("stdout", stdout), ("stderr", stderr)] {
+            if expected.is_empty() {
+                assert!(result[name].is_null(), "{request}: {result}");
+            } else {
+                assert_eq!(result[name], expected, "{request}");
+            }
+        }
+    }
+    // an inherited descriptor reaches the parent, so nothing is captured
+    request["stdio"] = json!(["inherit", "inherit", "inherit"]);
+    let result = spawn(&request, Vec::new()).unwrap();
+    assert_eq!(result["status"], 0);
+    assert!(result["stdout"].is_null() && result["stderr"].is_null());
+}
