@@ -942,6 +942,20 @@ fn bundled_require_calls_are_rewritten_only_for_static_bundled_specs() {
 }
 
 #[test]
+fn bundled_require_of_a_local_binding_is_left_alone() {
+    // a function's own `require` parameter (a browserify table's module function) or a local
+    // `var require` is that code's: its calls are not the module's, whatever the specifier
+    let p = parts(
+        "function inner(require, module, exports) { return require(\"./cjs\"); }\n\
+         function other() { var require = (s) => s; return require(\"./cjs\"); }\n\
+         const top = require(\"./cjs\");",
+    );
+    let b = &p.body_code;
+    assert_eq!(b.matches("require(\"./cjs\")").count(), 2, "{b}");
+    assert!(b.contains("const top = require_c();"), "{b}");
+}
+
+#[test]
 fn bundled_dynamic_imports_load_the_bundled_module_lazily() {
     // a relative `import()` whose target is in the bundle (it is also imported statically)
     // reads that bundled instance, like esbuild's bundle, instead of a second runtime require
