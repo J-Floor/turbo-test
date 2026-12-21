@@ -3217,6 +3217,7 @@ fn reset_pending_mocks(scope: &mut v8::PinScope) {
 fn load_setup_bundle_error(scope: &mut v8::PinScope, target: &Path) -> Option<String> {
     match load_entry_graph(scope, target) {
         Err(e) => Some(e),
+        Ok(module) if module_is_running(module) => Some(RUNNING_MODULE_ERROR.to_string()),
         Ok(module) => {
             let tc = std::pin::pin!(v8::TryCatch::new(scope));
             let tc = &mut tc.init();
@@ -3724,7 +3725,7 @@ fn run_entry_mocks_bundled(scope: &mut v8::PinScope, entry: &Path, p: &Path) {
         // (a load error the prepass throws is the entry's own, reported when the entry loads)
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();
-        if let Some(module) = load_graph(tc, &bundled) {
+        if let Some(module) = load_graph(tc, &bundled).filter(|m| !module_is_running(*m)) {
             if module.instantiate_module(tc, resolve_callback) == Some(true) {
                 let _ = module.evaluate(tc);
                 tc.perform_microtask_checkpoint();
@@ -10286,6 +10287,13 @@ fn variant_eval_view<'s>(
         }
         Err((module, path)) => {
             let module = v8::Local::new(scope, &module);
+            let unlinked = matches!(
+                module.get_status(),
+                v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating
+            );
+            if unlinked {
+                return throw_none(scope, &format!("{} is not linked yet", path.display()));
+            }
             let ns = module.get_module_namespace();
             ordered_namespace(scope, &path, ns)
         }
@@ -10323,6 +10331,16 @@ thread_local! {
 /// threw — a module of the graph that failed to compile gives V8's `SyntaxError: …`, as vitest
 /// reports it, where V8 printed an uncaught compile error to stdout (turbo-test#99) — else
 /// `graph load failed` (a specifier that does not resolve).
+fn load_idle_entry_graph<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+) -> Result<v8::Local<'s, v8::Module>, String> {
+    let module = load_entry_graph(scope, abs)?;
+    (!module_is_running(module))
+        .then_some(module)
+        .ok_or_else(|| RUNNING_MODULE_ERROR.to_string())
+}
+
 fn load_entry_graph<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     abs: &Path,
@@ -11163,12 +11181,124 @@ fn dynamic_import_namespace<'s>(
         import_load_target(scope, abs)?;
     }
     let module = prepare_import_module(scope, abs)?;
-    // evaluate() returns the module's evaluation promise (also for one already evaluated or
-    // still evaluating its top-level await): the import settles with it (turbo-test#82)
+    // A module whose synchronous body is running right now (it, or a module it imports, called
+    // `import()` on it) cannot be evaluated again, V8 aborts the process on that: the import
+    // waits until the body has returned.
+    if module_is_running(module) {
+        return defer_import(scope, module, abs, is_builtin);
+    }
+    finish_import(scope, module, abs, is_builtin)
+}
+
+/// What a site that would link or evaluate a running module reports instead of aborting.
+const RUNNING_MODULE_ERROR: &str = "the module is still evaluating; it cannot be loaded again";
+
+/// Whether the module's synchronous body is executing (V8 status `Evaluating`). Linking or
+/// evaluating such a module again aborts the process, so every call site that can see a module
+/// from inside its own evaluation checks this first.
+fn module_is_running(module: v8::Local<v8::Module>) -> bool {
+    module.get_status() == v8::ModuleStatus::Evaluating
+}
+
+/// Evaluate `module` (once its body is not running) and chain its evaluation onto its namespace.
+/// evaluate() returns the module's evaluation promise (also for one already evaluated or still
+/// evaluating its top-level await): the import settles with it (turbo-test#82).
+fn finish_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    abs: &Path,
+    is_builtin: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
     let evaluation = module.evaluate(scope)?;
     let ns = module.get_module_namespace();
     let ns = import_namespace(scope, abs, is_builtin, ns)?;
     chain_evaluation(scope, evaluation, ns)
+}
+
+/// An `import()` waiting for a module whose body is running.
+struct DeferredImport {
+    module: v8::Global<v8::Module>,
+    resolver: v8::Global<v8::PromiseResolver>,
+    abs: PathBuf,
+    is_builtin: bool,
+}
+
+thread_local! {
+    static DEFERRED_IMPORTS: RefCell<Vec<DeferredImport>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The promise of an `import()` of a running module. It settles like an import of any other
+/// module (the evaluation promise chained onto the namespace), from a microtask queued after the
+/// body returns.
+fn defer_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    abs: &Path,
+    is_builtin: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    let entry = DeferredImport {
+        module: v8::Global::new(scope, module),
+        resolver: v8::Global::new(scope, resolver),
+        abs: abs.to_path_buf(),
+        is_builtin,
+    };
+    DEFERRED_IMPORTS.with(|queue| queue.borrow_mut().push(entry));
+    let run = v8::Function::builder(run_deferred_imports).build(scope)?;
+    scope.enqueue_microtask(run);
+    Some(promise.into())
+}
+
+fn run_deferred_imports(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let pending = DEFERRED_IMPORTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    let mut waiting = Vec::new();
+    for entry in pending {
+        let module = v8::Local::new(scope, &entry.module);
+        if module_is_running(module) {
+            waiting.push(entry);
+        } else {
+            settle_deferred_import(scope, &entry);
+        }
+    }
+    if waiting.is_empty() {
+        return;
+    }
+    // A microtask checkpoint ran inside the body (a synchronous require of an ES module): retry
+    // from the macrotask queue, where the body has returned.
+    DEFERRED_IMPORTS.with(|queue| queue.borrow_mut().extend(waiting));
+    let _ = retry_deferred_imports_later(scope);
+}
+
+fn retry_deferred_imports_later(scope: &mut v8::PinScope) -> Option<()> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "setImmediate")?;
+    let schedule = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
+    let run = v8::Function::builder(run_deferred_imports).build(scope)?;
+    schedule.call(scope, global.into(), &[run.into()])?;
+    Some(())
+}
+
+fn settle_deferred_import(scope: &mut v8::PinScope, entry: &DeferredImport) {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let scope = &mut tc.init();
+    let resolver = v8::Local::new(scope, &entry.resolver);
+    let module = v8::Local::new(scope, &entry.module);
+    match finish_import(scope, module, &entry.abs, entry.is_builtin) {
+        Some(value) => {
+            resolver.resolve(scope, value);
+        }
+        None => {
+            let error = scope
+                .exception()
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            resolver.reject(scope, error);
+        }
+    }
 }
 
 /// Chain the module's evaluation promise onto `ns`. A legacy non-Promise result still settles
@@ -13815,7 +13945,7 @@ fn load_and_drive_entry(
     if mr_enabled() && mr_entry_transformable(entry_abs) {
         return load_and_drive_cjs_entry(scope, global, entry_abs);
     }
-    let module = load_entry_graph(scope, load_target)?;
+    let module = load_idle_entry_graph(scope, load_target)?;
     {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = &mut tc.init();
