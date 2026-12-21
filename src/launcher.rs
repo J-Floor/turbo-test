@@ -2420,6 +2420,493 @@ fn push_opts_env(opts: &Opts, proc_cwd: &Path, env: &mut Vec<(&'static str, Stri
     }
 }
 
+/// Plugins whose use leaves vite's resolve conditions alone.
+const NEUTRAL_PLUGINS: &[&str] = &[
+    "@vitejs/plugin-react",
+    "@vitejs/plugin-react-swc",
+    "@vitejs/plugin-react-oxc",
+    "@vitejs/plugin-vue",
+    "@vitejs/plugin-vue-jsx",
+    "vite-tsconfig-paths",
+    "vite-plugin-svgr",
+];
+
+/// The solid plugins: they add the `browser` condition (in every environment) unless
+/// `solid({ ssr: true })`. Their `solid` condition is left out: it selects untransformed Solid JSX.
+const SOLID_PLUGINS: &[&str] = &["vite-plugin-solid", "vitest-plugin-solid"];
+
+/// The objects of a config whose keys decide conditions, by their path from the config object.
+const OPTION_OBJECTS: &[&str] = &["", "resolve", "ssr", "ssr.resolve"];
+
+/// Imports a config can have that are not plugins.
+fn is_not_a_plugin(source: &str) -> bool {
+    matches!(source, "vite" | "vitest" | "path" | "url" | "fs" | "os")
+        || source.starts_with("node:")
+        || source.starts_with("vite/")
+        || source.starts_with("vitest/")
+}
+
+/// The sources the config imports (`from '…'`, `import '…'`, `import('…')`, `require('…')`).
+fn config_import_sources(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in ["from", "import", "import(", "require("] {
+        for (at, _) in text.match_indices(marker) {
+            let rest = text[at + marker.len()..].trim_start();
+            if rest.starts_with(['\'', '"', '`']) {
+                out.extend(extract_quoted(rest).into_iter().next());
+            }
+        }
+    }
+    out
+}
+
+/// A plugin whose conditions turbo-test knows, or an import that is no plugin.
+fn known_source(source: &str) -> bool {
+    is_not_a_plugin(source) || NEUTRAL_PLUGINS.contains(&source) || SOLID_PLUGINS.contains(&source)
+}
+
+/// The source of the default import named `name`.
+fn import_source(text: &str, name: &str) -> Option<String> {
+    text.match_indices("import ").find_map(|(at, found)| {
+        let rest = text[at + found.len()..].trim_start();
+        let rest = rest.strip_prefix(name)?.trim_start().strip_prefix("from")?;
+        extract_quoted(rest).into_iter().next()
+    })
+}
+
+/// A key of an object literal in the config text.
+struct ConfigKey<'a> {
+    /// the keys of the objects around it, from the config object's (`ssr.resolve`); `?` for an
+    /// object that is not a key's value
+    path: String,
+    key: &'a str,
+    /// the text after its `:`; `None` for a shorthand property or a spread
+    value: Option<&'a str>,
+}
+
+/// The scan of a config's brackets and object keys.
+#[derive(Default)]
+struct KeyScan<'a> {
+    /// the open brackets, each with the key it is the value of
+    open: Vec<(u8, &'a str)>,
+    keys: Vec<ConfigKey<'a>>,
+    quote: Option<u8>,
+    unbalanced: bool,
+}
+
+fn is_ident(c: u8) -> bool {
+    c == b'_' || c == b'$' || c.is_ascii_alphanumeric()
+}
+
+/// The identifier `s` ends with.
+fn ident_tail(s: &str) -> &str {
+    let start = s.bytes().rposition(|c| !is_ident(c)).map_or(0, |i| i + 1);
+    &s[start..]
+}
+
+/// What the bracket after `before` is the value of: a key, an import clause or destructuring
+/// pattern (`import`), or something else (`?`).
+fn opener_key(before: &str) -> &str {
+    let before = before.trim_end();
+    if let Some(key) = before.strip_suffix(':') {
+        return ident_tail(key.trim_end().trim_end_matches(['\'', '"']));
+    }
+    match ident_tail(before) {
+        "import" | "const" | "let" | "var" => "import",
+        _ => "?",
+    }
+}
+
+impl<'a> KeyScan<'a> {
+    /// The path of the object the scan is directly in; `None` outside an object, in a call's
+    /// arguments, or in an import clause.
+    fn path(&self) -> Option<String> {
+        if self.open.last()?.0 != b'{' {
+            return None;
+        }
+        let root = self.open.iter().position(|(c, _)| *c == b'{')?;
+        let inside = &self.open[root..];
+        if inside.iter().any(|(c, k)| *c == b'(' || *k == "import") {
+            return None;
+        }
+        let keys = inside[1..].iter().filter(|(c, _)| *c == b'{');
+        Some(keys.map(|(_, k)| *k).collect::<Vec<_>>().join("."))
+    }
+
+    fn push_key(&mut self, key: &'a str, value: Option<&'a str>) {
+        if let Some(path) = self.path() {
+            self.keys.push(ConfigKey { path, key, value });
+        }
+    }
+
+    /// The identifier `text[at..end]`, recorded when it is a property of an object.
+    fn word(&mut self, text: &'a str, at: usize, end: usize) {
+        if !text[..at].trim_end().ends_with(['{', ',']) {
+            return;
+        }
+        let next = skip_ws(text.as_bytes(), end);
+        match text.as_bytes().get(next) {
+            Some(b':') => self.push_key(&text[at..end], Some(text[next + 1..].trim_start())),
+            Some(b',' | b'}') => self.push_key(&text[at..end], None),
+            _ => {}
+        }
+    }
+
+    /// A quoted property name (`'conditions':`) at `at`, recorded like a bare one; the index after
+    /// it.
+    fn quoted_key(&mut self, text: &'a str, at: usize) -> Option<usize> {
+        let b = text.as_bytes();
+        let quote = *b.get(at).filter(|c| matches!(c, b'\'' | b'"'))?;
+        let end = at + 1 + b[at + 1..].iter().take_while(|c| is_ident(**c)).count();
+        let colon = skip_ws(b, end + 1);
+        let property = b.get(end) == Some(&quote) && b.get(colon) == Some(&b':');
+        if !property || !text[..at].trim_end().ends_with(['{', ',']) {
+            return None;
+        }
+        self.push_key(&text[at + 1..end], Some(text[colon + 1..].trim_start()));
+        Some(end + 1)
+    }
+
+    /// Scan the token at `at`; the index after it.
+    fn step(&mut self, text: &'a str, at: usize) -> usize {
+        let b = text.as_bytes();
+        if is_ident(b[at]) {
+            let end = at + b[at..].iter().take_while(|c| is_ident(**c)).count();
+            self.word(text, at, end);
+            return end;
+        }
+        if b[at..].starts_with(b"...") {
+            self.push_key("...", None);
+            return at + 3;
+        }
+        if let Some(next) = self.quoted_key(text, at) {
+            return next;
+        }
+        self.punctuation(text, at);
+        at + 1
+    }
+
+    /// A quote or bracket at `at`.
+    fn punctuation(&mut self, text: &'a str, at: usize) {
+        match text.as_bytes()[at] {
+            c @ (b'\'' | b'"' | b'`') => self.quote = Some(c),
+            c @ (b'{' | b'[' | b'(') => self.open.push((c, opener_key(&text[..at]))),
+            b'}' | b']' | b')' => self.unbalanced |= self.open.pop().is_none(),
+            _ => {}
+        }
+    }
+}
+
+/// The object keys of the comment-free config `text`, and whether its quotes and brackets
+/// balance (else the keys cannot be trusted).
+fn config_keys(text: &str) -> (Vec<ConfigKey<'_>>, bool) {
+    let b = text.as_bytes();
+    let mut scan = KeyScan::default();
+    let mut i = 0;
+    while i < b.len() {
+        i = match skip_non_code(b, i, &mut scan.quote) {
+            Some(next) => next,
+            None => scan.step(text, i),
+        };
+    }
+    let balanced = !scan.unbalanced && scan.open.is_empty() && scan.quote.is_none();
+    (scan.keys, balanced)
+}
+
+/// What the config's imports and `plugins` mean for package conditions.
+#[derive(Debug, PartialEq)]
+enum PluginConditions {
+    /// proven: no plugin, or only ones that leave them alone
+    Unchanged,
+    /// proven: a plugin that adds `browser`
+    Browser,
+    /// the text does not prove which plugins and conditions apply
+    Unknown,
+}
+
+/// The inside of the array literal `v` starts with, when nothing is done to it afterwards.
+fn whole_array(v: &str) -> Option<&str> {
+    let inner = array_inner(v)?;
+    let after = v[inner.len() + 2..].trim_start();
+    after.starts_with([',', '}']).then_some(inner)
+}
+
+/// The value of a solid plugin's `ssr` option as whether it adds `browser`: not with `true`;
+/// `None` when it is not a literal.
+fn ssr_browser(ssr: Option<String>) -> Option<bool> {
+    let Some(ssr) = ssr else {
+        return Some(true);
+    };
+    if ssr.starts_with("true") {
+        return Some(false);
+    }
+    ssr.starts_with("false").then_some(true)
+}
+
+/// Whether `solid(args)` adds `browser`; `None` when `args` cannot be read.
+fn solid_browser(args: &str) -> Option<bool> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Some(true);
+    }
+    let quoted = args.contains("'ssr'") || args.contains("\"ssr\"");
+    let literal = args.starts_with('{') && !args.contains("...") && !quoted;
+    let readable = literal && !shorthand_property(args, "ssr");
+    readable.then(|| ssr_browser(value_after_key(args, "ssr")))?
+}
+
+/// Whether the `plugins` element (a call of an imported plugin) adds `browser`; `None` when
+/// turbo-test does not know it.
+fn plugin_call(element: &str, text: &str) -> Option<bool> {
+    let (name, args) = element.strip_suffix(')')?.split_once('(')?;
+    let source = import_source(text, name.trim())?;
+    if SOLID_PLUGINS.contains(&source.as_str()) {
+        return solid_browser(args);
+    }
+    NEUTRAL_PLUGINS.contains(&source.as_str()).then_some(false)
+}
+
+/// Whether any plugin of the `plugins` array adds `browser`; `None` when one is unknown.
+fn plugin_list(inner: &str, text: &str) -> Option<bool> {
+    split_top_level(inner)
+        .iter()
+        .filter(|e| !e.is_empty())
+        .try_fold(false, |browser, e| Some(plugin_call(e, text)? || browser))
+}
+
+/// `value` is an array of string literals.
+fn is_string_array(value: Option<&str>) -> bool {
+    value
+        .and_then(array_inner)
+        .is_some_and(|inner| !has_code_outside_quotes(inner))
+}
+
+/// Whether an object key leaves the conditions readable from the text.
+fn object_proven(k: &ConfigKey) -> bool {
+    let path = k.path.as_str();
+    let object = k.value.is_some_and(|v| v.starts_with('{'));
+    match k.key {
+        "..." => !OPTION_OBJECTS.contains(&path),
+        "projects" | "extends" | "workspace" | "environments" => false,
+        "resolve" => ["", "ssr"].contains(&path) && object,
+        "ssr" => !path.is_empty() || object,
+        _ => true,
+    }
+}
+
+/// Whether the key leaves the conditions readable from the text.
+fn key_proven(k: &ConfigKey) -> bool {
+    match k.key {
+        "conditions" | "mainFields" => {
+            ["resolve", "ssr.resolve"].contains(&k.path.as_str()) && is_string_array(k.value)
+        }
+        _ => object_proven(k),
+    }
+}
+
+/// The `plugins` of the config: whether they add `browser`; `None` when they are not proven.
+fn proven_plugins(text: &str, keys: &[ConfigKey]) -> Option<bool> {
+    let mut lists = keys.iter().filter(|k| k.key == "plugins").peekable();
+    let imports_solid = config_import_sources(text)
+        .iter()
+        .any(|s| SOLID_PLUGINS.contains(&s.as_str()));
+    if imports_solid && lists.peek().is_none() {
+        return None;
+    }
+    lists.try_fold(false, |browser, k| {
+        let inner = k
+            .value
+            .filter(|_| k.path.is_empty())
+            .and_then(whole_array)?;
+        Some(plugin_list(inner, text)? || browser)
+    })
+}
+
+/// The text reaches into an option by member access (`config.resolve.conditions = …`,
+/// `config.plugins.push(…)`), which the keys do not show.
+fn reaches_into_options(text: &str) -> bool {
+    [".resolve", ".ssr", ".conditions", ".mainFields", ".plugins"]
+        .iter()
+        .any(|member| {
+            text.match_indices(member)
+                .any(|(at, _)| changes_member(member, &text[at + member.len()..]))
+        })
+}
+
+/// Whether `rest`, the text after the member access `member`, uses that option. `resolve` and `ssr`
+/// are also method and flag names (`path.resolve(…)`): only an assignment or a further access.
+fn changes_member(member: &str, rest: &str) -> bool {
+    if rest.bytes().next().is_some_and(is_ident) {
+        return false;
+    }
+    !matches!(member, ".resolve" | ".ssr") || rest.trim_start().starts_with(['=', '.', '['])
+}
+
+/// `rest`, what follows `import(` or `require(`, is one string literal.
+fn names_its_module(rest: &str) -> bool {
+    let mut chars = rest.trim_start().chars();
+    let Some(quote @ ('\'' | '"' | '`')) = chars.next() else {
+        return false;
+    };
+    chars
+        .as_str()
+        .split_once(quote)
+        .is_some_and(|(_, after)| after.trim_start().starts_with([')', ',']))
+}
+
+/// The config loads a module whose name is not in its text.
+fn loads_unnamed_module(text: &str) -> bool {
+    ["import(", "require("].iter().any(|call| {
+        text.match_indices(call)
+            .any(|(at, _)| !names_its_module(&text[at + call.len()..]))
+    })
+}
+
+/// Whether nothing in the config's text hides conditions from it.
+fn config_readable(text: &str, keys: &[ConfigKey]) -> bool {
+    !text.contains("mergeConfig")
+        && !reaches_into_options(text)
+        && !loads_unnamed_module(text)
+        && keys.iter().all(key_proven)
+        && config_import_sources(text).iter().all(|s| known_source(s))
+}
+
+fn plugin_conditions(text: &str) -> PluginConditions {
+    let (keys, balanced) = config_keys(text);
+    let readable = balanced && config_readable(text, &keys);
+    match proven_plugins(text, &keys).filter(|_| readable) {
+        None => PluginConditions::Unknown,
+        Some(true) => PluginConditions::Browser,
+        Some(false) => PluginConditions::Unchanged,
+    }
+}
+
+/// `key` is an object property written in its shorthand form (`{ conditions }`: the value is a
+/// variable).
+fn shorthand_property(text: &str, key: &str) -> bool {
+    let b = text.as_bytes();
+    text.match_indices(key).any(|(at, _)| {
+        let after = skip_ws(b, at + key.len());
+        value_key_prev_ok(b, at) && matches!(b.get(after), Some(b',' | b'}'))
+    })
+}
+
+/// `s` has an identifier or `.` outside its quoted strings.
+fn has_code_outside_quotes(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c.is_alphanumeric() || matches!(c, '.' | '_' | '$') => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// The inside of the array literal `v` starts with (up to its closing bracket); `None` when `v` is
+/// not one.
+fn array_inner(v: &str) -> Option<&str> {
+    let body = v.strip_prefix('[')?;
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    for (i, c) in body.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(&body[..i]);
+        }
+    }
+    None
+}
+
+/// The strings of the config object's `<path>.<key>` array (also of an object a function body
+/// returns), joined for the env.
+fn config_list(keys: &[ConfigKey], path: &str, key: &str) -> String {
+    keys.iter()
+        .filter(|k| k.key == key && k.path.trim_start_matches("?.") == path)
+        .find_map(|k| k.value.and_then(array_inner))
+        .map(|inner| extract_quoted(inner).join("\u{1f}"))
+        .unwrap_or_default()
+}
+
+/// The config's `ssr.noExternal` package names (`*` for `true`), which vitest inlines like
+/// `server.deps.inline`. RegExp entries are not read.
+fn no_external_list(keys: &[ConfigKey]) -> String {
+    let value = keys
+        .iter()
+        .find(|k| k.key == "noExternal" && k.path.trim_start_matches("?.") == "ssr")
+        .and_then(|k| k.value)
+        .unwrap_or_default();
+    if value.starts_with("true") {
+        return "*".to_string();
+    }
+    let one = value.split([',', '}']).next().unwrap_or_default();
+    extract_quoted(array_inner(value).unwrap_or(one)).join("\u{1f}")
+}
+
+/// The version of the `vite-plugin-solid` installed for the config in `dir`.
+fn solid_plugin_version(dir: &Path) -> Option<Vec<u32>> {
+    let manifest = dir.ancestors().find_map(|a| {
+        std::fs::read_to_string(a.join("node_modules/vite-plugin-solid/package.json")).ok()
+    })?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let version = manifest["version"].as_str()?;
+    version
+        .split(['.', '-'])
+        .take(3)
+        .map(|n| n.parse().ok())
+        .collect()
+}
+
+/// Before 2.11.15 the solid plugin's `browser` reaches what Node is given too, so the externalised
+/// packages of a DOM file get it as well (`TURBO_PLUGIN_BROWSER=all`).
+fn widen_plugin_browser(dir: &Path, env: &mut [(&'static str, String)]) {
+    if solid_plugin_version(dir).is_some_and(|v| v.as_slice() < [2, 11, 15].as_slice()) {
+        env.iter_mut()
+            .filter(|(name, _)| *name == "TURBO_PLUGIN_BROWSER")
+            .for_each(|(_, value)| *value = "all".to_string());
+    }
+}
+
+/// `resolve.conditions`, `resolve.mainFields` and `ssr.resolve.conditions` of the config, and the
+/// plugins' share, as the env the runner resolves packages with (vitest: a DOM environment reads
+/// `resolve.*`, the node one `ssr.resolve.*`). A config whose text does not prove which plugins
+/// and conditions apply keeps the browser-like DOM set (`TURBO_DOM_LEGACY_CONDITIONS`): a plugin
+/// may add the conditions a framework needs, and a browser build for a DOM test is a smaller fault
+/// than a framework's server build.
+fn package_condition_env(config_text: &str) -> Vec<(&'static str, String)> {
+    let text = strip_comments(config_text);
+    let (keys, _) = config_keys(&text);
+    let plugins = match plugin_conditions(&text) {
+        PluginConditions::Unknown => Some("TURBO_DOM_LEGACY_CONDITIONS"),
+        PluginConditions::Browser => Some("TURBO_PLUGIN_BROWSER"),
+        PluginConditions::Unchanged => None,
+    };
+    let lists = [
+        ("TURBO_RESOLVE_CONDITIONS", "resolve", "conditions"),
+        ("TURBO_RESOLVE_MAIN_FIELDS", "resolve", "mainFields"),
+        ("TURBO_SSR_RESOLVE_CONDITIONS", "ssr.resolve", "conditions"),
+    ]
+    .map(|(name, path, key)| (name, config_list(&keys, path, key)));
+    let lists = lists
+        .into_iter()
+        .chain([("TURBO_SSR_NO_EXTERNAL", no_external_list(&keys))]);
+    plugins
+        .map(|name| (name, "1".to_string()))
+        .into_iter()
+        .chain(lists.filter(|(_, value)| !value.is_empty()))
+        .collect()
+}
+
 /// Config-fed env: `environment`, `server.deps.inline`, aliases, `includeTaskLocation`.
 fn push_config_env(
     opts: &Opts,
@@ -2429,6 +2916,11 @@ fn push_config_env(
 ) {
     push_selected_config(cwd, forced, env);
     push_environment(opts, cwd, forced, env);
+    if let Some(config) = find_config(cwd, forced).filter(|c| c.source.is_some()) {
+        let mut conditions = package_condition_env(&config.text);
+        widen_plugin_browser(&config.dir, &mut conditions);
+        env.extend(conditions);
+    }
 
     // `server.deps.inline` → TURBO_DEPS_INLINE: the packages whose own imports see vi.mock
     // (vitest runs them through its module runner, turbo-test#216). `*` = `inline: true`.
