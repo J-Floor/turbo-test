@@ -126,3 +126,86 @@ fn a_package_bundle_is_cached_per_install() {
         );
     }
 }
+
+/// The export conditions follow the environment a file runs in (no `browser` in the node
+/// environment, the browser-like set in a DOM one), per file in one run. A `{ browser, default }`
+/// package loads `default` in node (pragma or no environment at all) and `browser` in jsdom.
+/// vitest 5.1.2: 3 passed.
+#[test]
+fn export_conditions_follow_the_file_environment() {
+    for esbuild in [true, false] {
+        let p = Project::new(&format!("cond-file-env-{esbuild}"));
+        write_env_packages(&p, esbuild);
+        for (name, header, want) in [
+            ("node", "// @vitest-environment node\n", "default"),
+            ("dom", "// @vitest-environment jsdom\n", "browser"),
+            ("unset", "", "default"),
+        ] {
+            p.file(
+                &format!("{name}.test.ts"),
+                &format!(
+                    "{header}import {{ expect, it }} from 'vitest';\nimport {{ kind }} from 'envpkg';\n\
+                     it('{name}', () => {{ expect(kind).toBe('{want}'); }});\n"
+                ),
+            );
+        }
+        let r = turbo_test(&p.dir, &["--jobs", "1"], &[]);
+        assert!(
+            r.stdout.contains("Tests  3 passed (3)"),
+            "esbuild={esbuild}\n{}",
+            r.all()
+        );
+    }
+}
+
+/// On a reused isolate a package a file loaded under one condition set is not served to a file
+/// of the other environment: node, then DOM, then node again on one worker, each through a
+/// package that imports a `{ browser, default }` dependency.
+#[test]
+fn reused_isolate_does_not_share_packages_across_condition_sets() {
+    let p = Project::new("cond-reuse-env");
+    write_env_packages(&p, false);
+    p.file(
+        "node_modules/wrap/package.json",
+        r#"{"name":"wrap","type":"module","exports":"./index.js"}"#,
+    );
+    p.file(
+        "node_modules/wrap/index.js",
+        "export { kind } from 'envpkg';\n",
+    );
+    for (name, env, want) in [
+        ("a-node", "node", "default"),
+        ("b-dom", "jsdom", "browser"),
+        ("c-node", "node", "default"),
+    ] {
+        p.file(
+            &format!("{name}.test.ts"),
+            &format!(
+                "// @vitest-environment {env}\nimport {{ expect, it }} from 'vitest';\nimport {{ kind }} from 'wrap';\n\
+                 it('{name}', () => {{ expect(kind).toBe('{want}'); }});\n"
+            ),
+        );
+    }
+    let r = turbo_test(&p.dir, &["--jobs", "1"], &[("TURBO_REUSE_ISOLATE", "1")]);
+    assert!(r.stdout.contains("Tests  3 passed (3)"), "{}", r.all());
+}
+
+/// `envpkg` is `{ browser, default }`; each build exports the name of the condition that picked it. The `browser` build needs a DOM to load.
+fn write_env_packages(p: &Project, esbuild: bool) {
+    p.file("package.json", "{\"type\":\"module\"}\n");
+    if esbuild {
+        p.with_esbuild();
+    }
+    p.file(
+        "node_modules/envpkg/package.json",
+        r#"{"name":"envpkg","type":"module","exports":{".":{"browser":"./dom.js","default":"./default.js"}}}"#,
+    );
+    p.file(
+        "node_modules/envpkg/dom.js",
+        "export const kind = 'browser';\nexport const el = document.createElement('i');\n",
+    );
+    p.file(
+        "node_modules/envpkg/default.js",
+        "export const kind = 'default';\n",
+    );
+}

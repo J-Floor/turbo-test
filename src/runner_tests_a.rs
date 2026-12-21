@@ -90,6 +90,70 @@ fn base_resolve_options_esm_first_and_cjs_first() {
     }
 }
 
+#[test]
+fn node_environment_resolution_leaves_browser_out() {
+    CJS_FIRST_RESOLUTION.with(|c| c.set(false));
+    NODE_ENV_RESOLUTION.with(|c| c.set(true));
+    let import = base_resolve_options(None, true, false);
+    let fallback = base_resolve_options(None, true, true);
+    let require = base_resolve_options(None, false, false);
+    NODE_ENV_RESOLUTION.with(|c| c.set(false));
+    assert_eq!(
+        import.condition_names,
+        vec!["development", "import", "default"]
+    );
+    assert_eq!(
+        fallback.condition_names,
+        vec!["development", "import", "default", "require"]
+    );
+    assert_eq!(
+        require.condition_names,
+        vec!["development", "require", "default"]
+    );
+    assert_eq!(import.main_fields, vec!["main", "module"]);
+    // CJS-first resolution keeps priority over the environment
+    CJS_FIRST_RESOLUTION.with(|c| c.set(true));
+    NODE_ENV_RESOLUTION.with(|c| c.set(true));
+    let cjs = base_resolve_options(None, true, false);
+    CJS_FIRST_RESOLUTION.with(|c| c.set(false));
+    NODE_ENV_RESOLUTION.with(|c| c.set(false));
+    assert_eq!(cjs.condition_names, vec!["require", "node", "default"]);
+}
+
+#[test]
+fn resolution_cache_separates_node_and_dom_environments() {
+    let d = tmp("node-env-resolve");
+    put(
+        &d,
+        "node_modules/envpkg/package.json",
+        r#"{"name":"envpkg","exports":{".":{"browser":"./dom.js","default":"./ssr.js"}}}"#,
+    );
+    for f in ["ssr.js", "dom.js"] {
+        put(&d, &format!("node_modules/envpkg/{f}"), "");
+    }
+    let resolve = |node: bool| {
+        NODE_ENV_RESOLUTION.with(|c| c.set(node));
+        resolve_spec_as("envpkg", &d, true).unwrap()
+    };
+    let (dom, node, dom_again) = (resolve(false), resolve(true), resolve(false));
+    NODE_ENV_RESOLUTION.with(|c| c.set(false));
+    assert!(dom.ends_with("dom.js") && dom_again == dom);
+    assert!(node.ends_with("ssr.js"));
+}
+
+#[test]
+fn node_env_flip_is_reported_once_per_change() {
+    DEPS_RESOLVED_NODE_ENV.with(|c| c.set(None));
+    let seen = |node: bool| {
+        NODE_ENV_RESOLUTION.with(|c| c.set(node));
+        node_env_flipped()
+    };
+    let flips = [seen(true), seen(true), seen(false), seen(true)];
+    NODE_ENV_RESOLUTION.with(|c| c.set(false));
+    DEPS_RESOLVED_NODE_ENV.with(|c| c.set(None));
+    assert_eq!(flips, [false, false, true, true]);
+}
+
 // ---- tsconfig / package type / ESM detection ---------------------------------------------
 
 #[test]
