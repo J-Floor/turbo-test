@@ -160,3 +160,34 @@ fn an_import_waits_when_a_synchronous_require_runs_microtasks_inside_the_body() 
         test,
     ));
 }
+
+/// Under the Vite module runner (`TURBO_VITE_MODULES=1`) a package of node_modules still loads
+/// through the native ES module graph, and its `import()` of itself from its own body takes the
+/// same route: it settles after the body, as under the native loader, and does not abort V8.
+#[test]
+fn a_package_importing_itself_under_the_vite_module_runner_settles_after_its_body() {
+    let body = format!(
+        "{LOG}export let x = 0;\nexport const p = import('./index.js');\n\
+         p.then((ns) => log.push('then x=' + ns.x + ' y=' + ns.y));\nx = 1;\nexport const y = 2;\n"
+    );
+    let test = "import { test, expect } from 'vitest';\nimport { p } from 'pkg-esm';\n\
+        test('self import', async () => { await p; expect(globalThis.__events).toEqual(['then x=1 y=2']); });\n";
+    let p = project("evaluating-vite-modules", &[("index.js", &body)], test);
+    // the Vite host loads vitest from the project: link the repo's installed packages beside
+    // the fixture package
+    let installed = common::repo_root().join("node_modules");
+    for entry in std::fs::read_dir(&installed).unwrap() {
+        let entry = entry.unwrap();
+        let link = p.path("node_modules").join(entry.file_name());
+        if !link.exists() {
+            std::os::unix::fs::symlink(entry.path(), link).unwrap();
+        }
+    }
+    let r = turbo_test(
+        &p.dir,
+        &["--reporter", "json"],
+        &[("TURBO_VITE_MODULES", "1")],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.all());
+    assert_eq!(json_report(&r)["numPassedTests"], 1, "{}", r.all());
+}
