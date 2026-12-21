@@ -433,3 +433,183 @@ fn a_config_tags_filter_must_be_an_array_and_tags_must_be_literal() {
         assert!(run.all().contains(message), "{name}: {}", run.all());
     }
 }
+
+#[test]
+fn run_if_and_skip_if_chain_into_each_and_for() {
+    let tests = "import { describe, it, test } from 'vitest'
+test.runIf(true).each([[1, 2], [3, 4]])('run each %i %i', { tags: ['fast'] }, (a, b) => {})
+test.skipIf(true).each([1, 2])('skip each $a %i', () => {})
+it.skipIf(false).each([{ a: 'x' }])('plain each $a', { tags: ['slow'] }, () => {})
+test.runIf(false).each([1])('not run each %i', () => {})
+it.runIf(true).for([[1, 2]])('run for %i', { tags: ['fast'] }, ([a, b]) => {})
+it.skipIf(true).for([1])('skip for %i', () => {})
+describe.runIf(true).each([1, 2])('suite each %i', () => { it('inner', { tags: ['slow'] }, () => {}) })
+describe.skipIf(true).each([1])('skipped suite %i', () => { it('inner', () => {}) })
+describe.skipIf(false).for([1])('suite for %i', () => { it('inner for', () => {}) })
+describe.runIf(false).for([1])('skipped suite for %i', () => { it('inner for', () => {}) })
+";
+    let p = project("tags-conditional-each", CONFIG, &[("e.test.ts", tests)]);
+    let (run, report) = run_json(&p, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert_eq!(
+        named(&report, "passed"),
+        strings(&[
+            "run each 1 2",
+            "run each 3 4",
+            "plain each x",
+            "run for 1",
+            "suite each 1 inner",
+            "suite each 2 inner",
+            "suite for 1 inner for",
+        ])
+    );
+    assert_eq!(
+        named(&report, "skipped"),
+        strings(&[
+            "skip each $a 1",
+            "skip each $a 2",
+            "not run each 1",
+            "skip for 1",
+            "skipped suite 1 inner",
+            "skipped suite for 1 inner for",
+        ])
+    );
+    let tests = report["testResults"][0]["assertionResults"]
+        .as_array()
+        .unwrap();
+    let tags_of =
+        |name: &str| tests.iter().find(|t| t["fullName"] == name).unwrap()["tags"].clone();
+    assert_eq!(tags_of("run each 3 4"), serde_json::json!(["fast"]));
+    assert_eq!(tags_of("suite each 2 inner"), serde_json::json!(["slow"]));
+    assert_eq!(
+        passed(&p, &["--tagsFilter=fast"]),
+        ["run each 1 2", "run each 3 4", "run for 1"]
+    );
+}
+
+const OPTION_CONFIG: &str = "export default { test: { tags: [
+  { name: 'off', skip: true },
+  { name: 'later', todo: true },
+  { name: 'inv', fails: true },
+  { name: 'lowprio', skip: true, priority: 2 },
+  { name: 'hiprio', skip: false, priority: 1 },
+  { name: 'meta', meta: { owner: 'qa' } },
+  { name: 'plain' },
+] } }\n";
+
+#[test]
+fn tag_definitions_apply_every_test_option_of_vitest() {
+    let tests = "import { describe, it } from 'vitest'
+it('skipped by tag', { tags: ['off'] }, () => { throw new Error('ran') })
+it('own option beats the tag', { tags: ['off'], skip: false }, () => {})
+it('todo by tag', { tags: ['later'] }, () => { throw new Error('ran') })
+it('fails by tag', { tags: ['inv'] }, () => { throw new Error('expected') })
+it('lowest priority number wins', { tags: ['lowprio', 'hiprio'] }, () => {})
+it.skipIf(false)('chain beats the tag', { tags: ['off'] }, () => {})
+it.runIf(false)('runIf false', { tags: ['plain'] }, () => {})
+describe('described', { tags: ['off'] }, () => { it('inherits the skip', () => { throw new Error('ran') }) })
+it('reads tag meta', { tags: ['meta'] }, (ctx) => { if (ctx.task.meta.owner !== 'qa') throw new Error('no meta') })
+it('own skip', { skip: true }, () => { throw new Error('ran') })
+it('own todo', { todo: true }, () => {})
+it('own fails', { fails: true }, () => { throw new Error('x') })
+";
+    let p = project("tags-modes", OPTION_CONFIG, &[("t.test.ts", tests)]);
+    let (run, report) = run_json(&p, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert_eq!(
+        named(&report, "passed"),
+        strings(&[
+            "own option beats the tag",
+            "fails by tag",
+            "lowest priority number wins",
+            "chain beats the tag",
+            "reads tag meta",
+            "own fails",
+        ])
+    );
+    assert_eq!(
+        named(&report, "skipped"),
+        strings(&[
+            "skipped by tag",
+            "runIf false",
+            "described inherits the skip",
+            "own skip"
+        ])
+    );
+    assert_eq!(named(&report, "todo"), ["todo by tag", "own todo"]);
+}
+
+#[test]
+fn a_tag_with_only_runs_only_its_tests() {
+    let config =
+        "export default { test: { tags: [{ name: 'solo', only: true }, { name: 'other' }] } }\n";
+    let tests = "import { it } from 'vitest'
+it('plain', () => {})
+it('other', { tags: ['other'] }, () => {})
+it('solo one', { tags: ['solo'] }, () => {})
+";
+    let p = project("tags-only", config, &[("s.test.ts", tests)]);
+    let (run, report) = run_json(&p, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert_eq!(named(&report, "passed"), ["solo one"]);
+    assert_eq!(named(&report, "skipped"), ["plain", "other"]);
+}
+
+#[test]
+fn tag_definitions_the_config_reader_cannot_evaluate_stop_the_run() {
+    let source = "import { it } from 'vitest'\nit('live', { tags: ['live'] }, () => {})\n";
+    for (name, config, message) in [
+        (
+            "computed",
+            "const LIVE = process.env.LIVE\nexport default { test: { tags: [{ name: 'live', skip: !LIVE }] } }\n",
+            "test.tags: tag `live` option `skip` is `!LIVE`, which this runner cannot evaluate (it parses the config and does not run it); write a literal value",
+        ),
+        (
+            "unknown",
+            "export default { test: { tags: [{ name: 'live', shuffle: true }] } }\n",
+            "test.tags: tag `live` option `shuffle` is not an option this runner applies to tagged tests; remove it",
+        ),
+        (
+            "type",
+            "export default { test: { tags: [{ name: 'live', skip: 'yes' }] } }\n",
+            "test.tags: tag `live` option `skip` must be true or false, not \"yes\"",
+        ),
+    ] {
+        let p = project(&format!("tags-unreadable-{name}"), config, &[("l.test.ts", source)]);
+        let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+        assert_eq!(run.code, Some(1), "{name}: {}", run.all());
+        assert!(run.all().contains(message), "{name}: {}", run.all());
+    }
+}
+
+#[test]
+fn a_function_config_with_numeric_separators_is_read() {
+    let config = "export default defineConfig(() => ({ test: { tags: [{ name: 'host', timeout: 600_000, skip: false }] } }))\n";
+    let source = "import { it } from 'vitest'\nit('host', { tags: ['host'] }, () => {})\n";
+    let p = project("tags-function-config", config, &[("h.test.ts", source)]);
+    assert_eq!(passed(&p, &["--tagsFilter=host"]), ["host"]);
+}
+
+#[test]
+fn definitions_from_the_environment_skip_or_run_the_tagged_tests() {
+    // the runner reads the definitions from `TURBO_TEST_TAGS`: a resolved config (already
+    // evaluated, `skip: !LIVE` a boolean by then) hands them over the same way
+    let source = "import { it } from 'vitest'\nit('live', { tags: ['live'] }, () => {})\n";
+    let p = project(
+        "tags-env-definitions",
+        "export default { test: {} }\n",
+        &[("l.test.ts", source)],
+    );
+    for (skip, expected_passed, expected_skipped) in [(true, 0, 1), (false, 1, 0)] {
+        let defs = format!("[{{\"name\":\"live\",\"skip\":{skip}}}]");
+        let run = turbo_test(
+            &p.dir,
+            &["--reporter", "json"],
+            &[("TURBO_TEST_TAGS", &defs)],
+        );
+        let report = json_report(&run);
+        assert_eq!(run.code, Some(0), "{}", run.all());
+        assert_eq!(report["numPassedTests"], expected_passed, "skip {skip}");
+        assert_eq!(report["numPendingTests"], expected_skipped, "skip {skip}");
+    }
+}

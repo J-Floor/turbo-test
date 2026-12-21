@@ -177,10 +177,17 @@ all of them. The JSON reporter lists them as each test's `tags`.
 `--strictTags` / `--no-strictTags` (default on; also `--strict-tags`) set whether a tag the
 config does not define is an error when the file is collected, as `test.strictTags` does.
 
-Not supported: `--list-tags`; a `test.tags` that is not an array of object literals with a literal
-`name` (the run stops with an error naming it);
-tag options other than `timeout`, `retry`, `repeats` and `priority`, and tags merged across
-projects.
+A tag definition takes Vitest's test options, which apply to the tests with the tag: `timeout`,
+`retry` (a number), `repeats`, `concurrent`, `skip`, `only`, `todo`, `fails` and `meta`, plus `name`,
+`description` and `priority`. A test's own options win over its tags', and the tags' win over its
+describes'; of two tags the lower `priority` number wins. `skip: true` on a tag skips its tests.
+
+The config is parsed, not run. Every value of `test.tags` must be a literal (numbers may use `_`
+separators), inside a plain object or a function that returns one; a value such as `skip: !LIVE`,
+an option this runner does not apply, or a value of the wrong type stops the run with an error naming
+the tag and the option. Nothing is skipped silently.
+
+Not supported: `--list-tags`, a `retry` object, and tags merged across projects.
 
 ## Benchmarks
 

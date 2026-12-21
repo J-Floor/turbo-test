@@ -84,3 +84,99 @@ fn an_undefined_tag_is_an_error_with_strict_tags_on() {
         "{message}"
     );
 }
+
+/// A function config: its tags depend on the environment, so only the evaluated config knows them.
+const LIVE_CONFIG: &str = "import { defineConfig } from 'vitest/config'
+const LIVE = !!process.env.LIVE
+export default defineConfig(() => ({ test: { tags: [{ name: 'live', skip: !LIVE, timeout: 600_000 }, { name: 'host' }] } }))
+";
+
+const LIVE_TESTS: &str = "import { it } from 'vitest'
+import { writeFileSync } from 'node:fs'
+it('live one', { tags: ['live'] }, () => { writeFileSync('ran-live', '1') })
+it('host one', { tags: ['host'] }, () => { writeFileSync('ran-host', '1') })
+";
+
+fn live_project(name: &str) -> Project {
+    let p = project(name, LIVE_CONFIG);
+    p.file("tags.test.ts", LIVE_TESTS);
+    p
+}
+
+fn ran(p: &Project, marker: &str) -> bool {
+    p.path(marker).exists()
+}
+
+fn statuses(run: &common::Run) -> Vec<(String, String)> {
+    json_report(run)["testResults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|file| file["assertionResults"].as_array().unwrap())
+        .map(|t| {
+            let text = |key: &str| t[key].as_str().unwrap().to_string();
+            (text("title"), text("status"))
+        })
+        .collect()
+}
+
+fn live_run(p: &Project, flags: &[&str], env: &[(&str, &str)]) -> common::Run {
+    let mut args = vec!["--reporter", "json"];
+    args.extend_from_slice(flags);
+    let mut all = vec![("TURBO_VITE_HOST", "1")];
+    all.extend_from_slice(env);
+    turbo_test(&p.dir, &args, &all)
+}
+
+#[test]
+fn a_function_configs_skipped_tag_never_runs_its_tests() {
+    let p = live_project("tags-resolved-live-off");
+    let run = live_run(&p, &[], &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(!ran(&p, "ran-live"), "the live test ran: {}", run.all());
+    assert!(ran(&p, "ran-host"), "{}", run.all());
+    let rows = statuses(&run);
+    assert!(
+        rows.contains(&("live one".into(), "skipped".into())),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&("host one".into(), "passed".into())),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_function_configs_tag_runs_when_its_condition_holds() {
+    let p = live_project("tags-resolved-live-on");
+    let run = live_run(&p, &[], &[("LIVE", "1")]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(ran(&p, "ran-live"), "{}", run.all());
+    assert!(ran(&p, "ran-host"), "{}", run.all());
+}
+
+#[test]
+fn tags_filter_runs_only_the_matching_tests_of_a_function_config() {
+    let p = live_project("tags-resolved-live-filter");
+    let run = live_run(&p, &["--tags-filter=host"], &[("LIVE", "1")]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(ran(&p, "ran-host"), "{}", run.all());
+    assert!(!ran(&p, "ran-live"), "the live test ran: {}", run.all());
+}
+
+/// Without `TURBO_VITE_HOST=1` (or `TURBO_VITE_MODULES=1`) the config is only parsed: a tag
+/// option that is not a literal is an error, and no test runs.
+#[test]
+fn without_the_vite_host_a_non_literal_tag_option_is_an_error() {
+    let p = live_project("tags-resolved-live-parsed");
+    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.all());
+    assert!(!ran(&p, "ran-live"), "the live test ran: {}", run.all());
+    assert!(!ran(&p, "ran-host"), "{}", run.all());
+    assert!(
+        run.all()
+            .contains("option `skip` is `!LIVE`, which this runner cannot evaluate"),
+        "{}",
+        run.all()
+    );
+}

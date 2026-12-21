@@ -35,7 +35,7 @@ fn definitions_read_name_description_and_options() {
     );
     assert_eq!(
         defs[2],
-        serde_json::json!({ "name": "flaky", "retry": 2.0, "repeats": 3.0 })
+        serde_json::json!({ "name": "flaky", "retry": 2.0, "repeats": 3.0, "meta": { "owner": "qa" } })
     );
 }
 
@@ -49,10 +49,26 @@ fn definitions_keep_infinity_for_the_runtime() {
 
 #[test]
 fn definitions_read_only_their_own_top_level_keys() {
-    let defs = defs("tags: [{ name: 'a', [dynamic]: 1, description: 'timeout: 5, retry: 9', meta: { timeout: 1, retry: 2 } }]");
+    let defs = defs("tags: [{ name: 'a', description: 'timeout: 5, retry: 9', meta: { timeout: 1, retry: 2 } }]");
     assert_eq!(
         defs[0],
-        serde_json::json!({ "name": "a", "description": "timeout: 5, retry: 9" })
+        serde_json::json!({ "name": "a", "description": "timeout: 5, retry: 9", "meta": { "timeout": 1.0, "retry": 2.0 } })
+    );
+}
+
+#[test]
+fn definitions_take_every_test_option_of_vitest() {
+    let defs = defs(
+        "tags: [{ name: 'live', description: 'd', priority: 1, timeout: 600_000, retry: 2, repeats: 3,
+            concurrent: true, skip: true, only: false, todo: false, fails: true,
+            meta: { owner: 'qa', list: [1, 'x', null, -2], nested: { ok: true } } }]",
+    );
+    assert_eq!(
+        defs[0],
+        serde_json::json!({ "name": "live", "description": "d", "priority": 1.0, "timeout": 600000.0,
+            "retry": 2.0, "repeats": 3.0, "concurrent": true, "skip": true, "only": false,
+            "todo": false, "fails": true,
+            "meta": { "owner": "qa", "list": [1.0, "x", null, -2.0], "nested": { "ok": true } } })
     );
 }
 
@@ -152,31 +168,64 @@ fn a_config_that_does_not_parse_is_an_error_only_when_it_mentions_tags() {
 
 #[test]
 fn definitions_that_are_not_literal_are_an_error() {
-    for (body, why) in [
-        ("tags: someTags", "not an array literal"),
-        (
-            "tags: [...base, { name: 'a' }]",
-            "must be an object literal",
-        ),
-        ("tags: [shared]", "must be an object literal"),
-        ("tags", "a shorthand property"),
-        ("tags: [{ name }]", "must be `key: value`"),
-        ("tags: [{ ...x }]", "must be `key: value`"),
-        ("tags: [{ name() {} }]", "must be `key: value`"),
-        ("tags: [{ name: PREFIX + 'a' }]", "`name` must be a literal"),
-        ("tags: [{ name: `a${b}` }]", "`name` must be a literal"),
-        (
-            "tags: [{ name: 'a', timeout: 5 * 1000 }]",
-            "`timeout` must be a literal",
-        ),
-        ("tags: [{ timeout: 5 }]", "needs a `name`"),
+    for (body, message) in [
+        ("tags: someTags", "(not an array literal)"),
+        ("tags: [...base, { name: 'a' }]", "(a tag definition must be an object literal)"),
+        ("tags: [shared]", "(a tag definition must be an object literal)"),
+        ("tags", "(a shorthand property)"),
+        ("tags: [{ name }]", "(a tag definition property must be `key: value`)"),
+        ("tags: [{ ...x }]", "(a tag definition property must be `key: value`)"),
+        ("tags: [{ name() {} }]", "(a tag definition property must be `key: value`)"),
+        ("tags: [{ [dynamic]: 1, name: 'a' }]", "(a tag definition property must be `key: value`)"),
+        ("tags: [{ name: PREFIX + 'a' }]", "tag `#1` option `name` is `PREFIX + 'a'`, which this runner cannot evaluate"),
+        ("tags: [{ name: `a${b}` }]", "tag `#1` option `name` is ``a${b}``"),
+        ("tags: [{ name: 'a', timeout: 5 * 1000 }]", "tag `a` option `timeout` is `5 * 1000`"),
+        ("tags: [{ name: 'live', skip: !LIVE }]", "tag `live` option `skip` is `!LIVE`, which this runner cannot evaluate (it parses the config and does not run it); write a literal value"),
+        ("tags: [{ name: 'a', meta: { k: process.env.K } }]", "tag `a` option `meta` is `{ k: process.env.K }`"),
+        ("tags: [{ name: 'a', skip: 1 }]", "tag `a` option `skip` must be true or false, not 1.0"),
+        ("tags: [{ name: 'a', timeout: '5' }]", "tag `a` option `timeout` must be a number, not \"5\""),
+        ("tags: [{ name: 'a', retry: { count: 2 } }]", "tag `a` option `retry` must be a number"),
+        ("tags: [{ name: 'a', shuffle: true }]", "tag `a` option `shuffle` is not an option this runner applies"),
+        ("tags: [{ name: 'a', tags: ['b'] }]", "tag `a` option `tags` is not an option"),
+        ("tags: [{ timeout: 5 }]", "tag #1 needs a `name`"),
     ] {
         let error = rejected(body);
-        assert!(error.contains(why), "{body}: {error}");
-        assert!(
-            error.starts_with("test.tags must be an array of object literals"),
-            "{error}"
-        );
+        assert!(error.contains(message), "{body}: {error}");
+        assert!(error.starts_with("test.tags"), "{error}");
+    }
+}
+
+#[test]
+fn a_function_config_returning_the_object_is_read() {
+    let source = "const LIVE = 1\nexport default defineConfig(() => ({ test: { tags: [{ name: 'host', timeout: 600_000 }] } }))";
+    assert_eq!(
+        config(source).unwrap().definitions.as_deref(),
+        Some(r#"[{"name":"host","timeout":600000.0}]"#)
+    );
+}
+
+#[test]
+fn resolved_definitions_get_the_same_check() {
+    let ok = serde_json::json!({ "name": "a", "skip": true, "timeout": "Infinity", "meta": {} });
+    assert_eq!(tag_definition(0, &ok), Ok(ok.clone()));
+    for (raw, message) in [
+        (serde_json::json!("a"), "must be an object literal"),
+        (serde_json::json!({ "skip": true }), "tag #3 needs a `name`"),
+        (
+            serde_json::json!({ "name": "a", "skip": "yes" }),
+            "option `skip` must be true or false",
+        ),
+        (
+            serde_json::json!({ "name": "a", "retry": "Infinity" }),
+            "option `retry` must be a number",
+        ),
+        (
+            serde_json::json!({ "name": "a", "bogus": 1 }),
+            "option `bogus` is not an option",
+        ),
+    ] {
+        let error = tag_definition(2, &raw).unwrap_err();
+        assert!(error.contains(message), "{raw}: {error}");
     }
 }
 
@@ -238,18 +287,21 @@ fn resolved(projects: &[serde_json::Value]) -> Result<TagsConfig, String> {
 }
 
 #[test]
-fn resolved_config_reads_tags_filter_and_strictness() {
+fn resolved_config_reads_every_option_filter_and_strictness() {
     let config = resolved(&[serde_json::json!({
-        "tags": [{ "name": "fast" }, { "name": "slow", "timeout": 30000, "retry": "Infinity", "meta": {} }],
+        "tags": [
+            { "name": "fast" },
+            { "name": "live", "skip": true, "timeout": 600000, "retry": 1, "meta": { "owner": "qa" } },
+            { "name": "slow", "priority": "Infinity" },
+        ],
         "tagsFilter": ["fast", "!slow"],
         "strictTags": false,
     })])
     .unwrap();
     let defs: serde_json::Value = serde_json::from_str(&config.definitions.unwrap()).unwrap();
-    assert_eq!(
-        defs,
-        serde_json::json!([{ "name": "fast" }, { "name": "slow", "timeout": 30000, "retry": "Infinity" }])
-    );
+    assert_eq!(defs[1]["skip"], true);
+    assert_eq!(defs[1]["meta"]["owner"], "qa");
+    assert_eq!(defs[2]["priority"], "Infinity");
     assert_eq!(config.filter, ["fast", "!slow"]);
     assert!(config.strict_off);
 }
@@ -261,7 +313,7 @@ fn resolved_config_without_tags_is_empty() {
 }
 
 #[test]
-fn resolved_config_errors_match_the_config_file_errors() {
+fn resolved_config_errors_are_the_config_file_errors() {
     let message = |project: serde_json::Value| resolved(&[project]).expect_err("rejected");
     assert!(message(serde_json::json!({ "tags": "fast" })).contains("not an array literal"));
     assert!(message(serde_json::json!({ "tags": ["fast"] })).contains("must be an object literal"));
@@ -269,7 +321,11 @@ fn resolved_config_errors_match_the_config_file_errors() {
         .contains("needs a `name` string literal"));
     assert!(
         message(serde_json::json!({ "tags": [{ "name": "a", "retry": "x" }] }))
-            .contains("option `retry` must be a literal")
+            .contains("option `retry` must be a number")
+    );
+    assert!(
+        message(serde_json::json!({ "tags": [{ "name": "a", "tags": [] }] }))
+            .contains("option `tags` is not an option")
     );
     assert_eq!(
         message(serde_json::json!({ "tagsFilter": "fast" })),

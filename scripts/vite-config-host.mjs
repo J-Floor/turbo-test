@@ -32,9 +32,15 @@ const serialiseAlias = (alias) =>
   (Array.isArray(alias) ? alias : Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement })))
     .map(({ find, replacement }) => ({ find: toPattern(find), replacement }));
 
-// JSON has no infinity: a tag's numeric option `Infinity` is written as that string.
-const serialiseTags = (tags) =>
-  Array.isArray(tags) ? tags.map((tag) => (tag && typeof tag === "object" ? Object.fromEntries(Object.entries(tag).map(([k, v]) => [k, v === Infinity ? "Infinity" : v])) : tag)) : tags;
+// A tag definition as the runner takes it: every option of Vitest's TestTagDefinition the runner
+// applies to the tagged tests. JSON has no infinity: a numeric option `Infinity` is written as
+// that string.
+const TAG_OPTIONS = ["name", "description", "priority", "timeout", "retry", "repeats", "concurrent", "skip", "only", "todo", "fails", "meta"];
+const serialiseTag = (tag) =>
+  tag && typeof tag === "object"
+    ? Object.fromEntries(TAG_OPTIONS.filter((key) => tag[key] !== undefined).map((key) => [key, tag[key] === Infinity ? "Infinity" : tag[key]]))
+    : tag;
+const serialiseTags = (tags) => (Array.isArray(tags) ? tags.map(serialiseTag) : tags);
 
 function serialiseProject(project, files) {
   const test = project.config;

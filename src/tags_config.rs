@@ -4,14 +4,19 @@
 //! never silently ignored.
 
 use oxc_allocator::Allocator;
+use oxc_ast::ast::UnaryOperator;
 use oxc_ast::ast::{Expression, ObjectProperty, ObjectPropertyKind};
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use std::path::Path;
 
-/// Numeric tag options the runtime applies to the tests that carry the tag.
-const NUMERIC_KEYS: [&str; 4] = ["priority", "timeout", "retry", "repeats"];
+/// The keys of a tag definition: Vitest's `TestTagDefinition` (every test option but `tags` and
+/// `shuffle`, plus `name`, `description` and `priority`). The runtime applies each of them to
+/// the tests that carry the tag; no other key is accepted.
+const TEXT_KEYS: [&str; 2] = ["name", "description"];
+const NUMBER_KEYS: [&str; 4] = ["priority", "timeout", "retry", "repeats"];
+const FLAG_KEYS: [&str; 5] = ["concurrent", "skip", "only", "todo", "fails"];
 
 const FILTER_NOT_ARRAY: &str =
     "test.tagsFilter must be an array of expression strings (a plain string is an error in Vitest)";
@@ -28,14 +33,14 @@ pub struct TagsConfig {
 }
 
 /// The first `tags`, `tagsFilter` and `strictTags` properties of the config, as they are met.
-#[derive(Default)]
-struct Finder {
+struct Finder<'s> {
+    source: &'s str,
     config: TagsConfig,
     error: Option<String>,
     seen: [bool; 3],
 }
 
-impl Finder {
+impl Finder<'_> {
     /// Keep the first error; `set` stores a value that was read.
     fn take<T>(&mut self, read: Result<T, String>, set: impl FnOnce(&mut TagsConfig, T)) {
         match read {
@@ -52,12 +57,14 @@ impl Finder {
     }
 }
 
-impl<'a> Visit<'a> for Finder {
+impl<'a> Visit<'a> for Finder<'_> {
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
         let name = it.key.static_name();
         match name.as_deref() {
             Some("tags") if self.first(0) => {
-                self.take(definitions(it), |c, defs| c.definitions = Some(defs));
+                self.take(definitions(it, self.source), |c, defs| {
+                    c.definitions = Some(defs)
+                });
             }
             Some("tagsFilter") if self.first(1) => {
                 self.take(filter(&it.value), |c, filter| c.filter = filter);
@@ -86,7 +93,12 @@ pub fn read(text: &str, path: &Path) -> Result<TagsConfig, String> {
             Ok(TagsConfig::default())
         };
     }
-    let mut finder = Finder::default();
+    let mut finder = Finder {
+        source: text,
+        config: TagsConfig::default(),
+        error: None,
+        seen: [false; 3],
+    };
     finder.visit_program(&parsed.program);
     match finder.error {
         Some(error) => Err(error),
@@ -114,126 +126,213 @@ fn string_value(expr: &Expression) -> Option<String> {
     }
 }
 
-/// A numeric literal (`30000`, `1.5`) or `Infinity`, as JSON (`Infinity` has none: a string).
-fn number_value(expr: &Expression) -> Option<serde_json::Value> {
+/// A literal of the config as JSON: strings (templates without substitutions too), numbers,
+/// `Infinity` (the string "Infinity": JSON has none), booleans, `null`, and arrays and objects of
+/// those.
+fn literal_json(expr: &Expression) -> Option<serde_json::Value> {
     match expr.get_inner_expression() {
+        Expression::ArrayExpression(list) => list
+            .elements
+            .iter()
+            .map(|element| element.as_expression().and_then(literal_json))
+            .collect::<Option<Vec<_>>>()
+            .map(Into::into),
+        Expression::ObjectExpression(object) => object_json(object),
+        other => scalar_json(other),
+    }
+}
+
+/// An object literal as JSON, when every property is a plain `key: literal`.
+fn object_json(object: &oxc_ast::ast::ObjectExpression) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = property else {
+            return None;
+        };
+        if p.shorthand || p.method {
+            return None;
+        }
+        map.insert(p.key.static_name()?.to_string(), literal_json(&p.value)?);
+    }
+    Some(map.into())
+}
+
+/// A string, number, boolean or `null` literal as JSON.
+fn scalar_json(expr: &Expression) -> Option<serde_json::Value> {
+    match expr {
+        Expression::BooleanLiteral(b) => Some(b.value.into()),
+        Expression::NullLiteral(_) => Some(serde_json::Value::Null),
+        other => string_value(other)
+            .map(Into::into)
+            .or_else(|| number_json(other)),
+    }
+}
+
+/// A numeric literal (`30000`, `600_000`, `-1`) or `Infinity`.
+fn number_json(expr: &Expression) -> Option<serde_json::Value> {
+    match expr {
         Expression::NumericLiteral(n) => serde_json::Number::from_f64(n.value).map(Into::into),
         Expression::Identifier(id) if id.name == "Infinity" => Some("Infinity".into()),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            negated(&number_json(u.argument.get_inner_expression())?)
+        }
         _ => None,
     }
 }
 
-/// The JSON of tag option `key` written as `value`: `name` and `description` must be string
-/// literals, the numeric options number literals; other keys are not read.
-fn option_value(key: &str, value: &Expression) -> Result<Option<serde_json::Value>, String> {
-    let invalid = || format!("the tag definition option `{key}` must be a literal");
-    if matches!(key, "name" | "description") {
-        return string_value(value)
-            .map(|v| Some(v.into()))
-            .ok_or_else(invalid);
-    }
-    if NUMERIC_KEYS.contains(&key) {
-        return number_value(value).map(Some).ok_or_else(invalid);
-    }
-    Ok(None)
+/// `-n` of a JSON number.
+fn negated(number: &serde_json::Value) -> Option<serde_json::Value> {
+    serde_json::Number::from_f64(-number.as_f64()?).map(Into::into)
 }
 
-/// One `key: value` property of a tag definition into `def`.
+/// What the option `key` of a tag definition must be, as words; `None` for a key that is not one.
+fn expected(key: &str) -> Option<&'static str> {
+    match key {
+        _ if TEXT_KEYS.contains(&key) => Some("a string"),
+        _ if NUMBER_KEYS.contains(&key) => Some("a number"),
+        _ if FLAG_KEYS.contains(&key) => Some("true or false"),
+        "meta" => Some("an object"),
+        _ => None,
+    }
+}
+
+/// Whether `value` is what option `key` takes (`expected` says in words).
+fn fits(key: &str, value: &serde_json::Value) -> bool {
+    match key {
+        _ if TEXT_KEYS.contains(&key) => value.is_string(),
+        "meta" => value.is_object(),
+        "retry" => value.is_number(),
+        _ if NUMBER_KEYS.contains(&key) => value.is_number() || value == "Infinity",
+        _ => value.is_boolean(),
+    }
+}
+
+/// Whether option `key` of tag `tag` is one Vitest takes in a tag definition, with a fitting value.
+fn check_option(tag: &str, key: &str, value: &serde_json::Value) -> Result<(), String> {
+    let Some(want) = expected(key) else {
+        return Err(format!("test.tags: tag `{tag}` option `{key}` is not an option this runner applies to tagged tests; remove it"));
+    };
+    if fits(key, value) {
+        return Ok(());
+    }
+    Err(format!(
+        "test.tags: tag `{tag}` option `{key}` must be {want}, not {value}"
+    ))
+}
+
+/// One tag definition, as JSON, checked: it needs a string `name`, and every option must be
+/// one Vitest takes in a tag definition with a value of its type. This is the single check of
+/// the definitions the runtime applies, whether the config was parsed or already resolved
+/// (`index` names an unnamed tag).
+pub fn tag_definition(index: usize, raw: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(object) = raw.as_object() else {
+        return Err(unsupported_definitions(
+            "a tag definition must be an object literal",
+        ));
+    };
+    let tag = object
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| format!("#{}", index + 1), str::to_string);
+    for (key, value) in object {
+        check_option(&tag, key, value)?;
+    }
+    if object.contains_key("name") {
+        return Ok(raw.clone());
+    }
+    Err(format!(
+        "test.tags: tag {tag} needs a `name` string literal"
+    ))
+}
+
+/// One `key: value` property of a tag definition, into `raw`; a value that is not a literal is
+/// an error naming the tag, the option and the source text.
 fn definition_property(
-    def: &mut serde_json::Map<String, serde_json::Value>,
+    raw: &mut serde_json::Map<String, serde_json::Value>,
     property: &ObjectPropertyKind,
+    source: &str,
+    tag: &str,
 ) -> Result<(), String> {
     let ObjectPropertyKind::ObjectProperty(p) = property else {
-        return Err("a tag definition property must be `key: value`".to_string());
+        return Err(unsupported_definitions(
+            "a tag definition property must be `key: value`",
+        ));
     };
-    if p.shorthand || p.method {
-        return Err("a tag definition property must be `key: value`".to_string());
-    }
-    let Some(key) = p.key.static_name() else {
-        return Ok(());
+    let key = p.key.static_name().filter(|_| !p.shorthand && !p.method);
+    let Some(key) = key else {
+        return Err(unsupported_definitions(
+            "a tag definition property must be `key: value`",
+        ));
     };
-    if let Some(value) = option_value(&key, &p.value)? {
-        def.insert(key.to_string(), value);
-    }
+    let Some(value) = literal_json(&p.value) else {
+        let text = &source[p.value.span().start as usize..p.value.span().end as usize];
+        return Err(format!("test.tags: tag `{tag}` option `{key}` is `{text}`, which this runner cannot evaluate (it parses the config and does not run it); write a literal value"));
+    };
+    raw.insert(key.to_string(), value);
     Ok(())
 }
 
-/// One tag definition (`{ name: 'slow', timeout: 30000 }`) as JSON.
-fn definition(expr: &Expression) -> Result<serde_json::Value, String> {
-    let Expression::ObjectExpression(object) = expr.get_inner_expression() else {
-        return Err("a tag definition must be an object literal".to_string());
-    };
-    let mut def = serde_json::Map::new();
-    for property in &object.properties {
-        definition_property(&mut def, property)?;
-    }
-    if def.contains_key("name") {
-        return Ok(def.into());
-    }
-    Err("a tag definition needs a `name` string literal".to_string())
+/// The `name` of the tag definition `object`, when it is a string literal (for messages).
+fn tag_label(index: usize, object: &oxc_ast::ast::ObjectExpression) -> String {
+    object
+        .properties
+        .iter()
+        .find_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(p)
+                if p.key.static_name().as_deref() == Some("name") =>
+            {
+                string_value(&p.value)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| format!("#{}", index + 1))
 }
 
-/// `test.tags` as a JSON array: `[{ name, description?, priority?, timeout?, retry?, repeats? }]`.
-fn definitions(property: &ObjectProperty) -> Result<String, String> {
-    let unsupported = unsupported_definitions;
+/// One tag definition (`{ name: 'slow', timeout: 30000 }`) as JSON.
+fn definition(index: usize, expr: &Expression, source: &str) -> Result<serde_json::Value, String> {
+    let Expression::ObjectExpression(object) = expr.get_inner_expression() else {
+        return Err(unsupported_definitions(
+            "a tag definition must be an object literal",
+        ));
+    };
+    let tag = tag_label(index, object);
+    let mut raw = serde_json::Map::new();
+    for property in &object.properties {
+        definition_property(&mut raw, property, source, &tag)?;
+    }
+    tag_definition(index, &raw.into())
+}
+
+/// The error for a `test.tags` of a shape this runner does not read.
+pub fn unsupported_definitions(why: &str) -> String {
+    format!("test.tags must be an array of object literals ({why}); this runner reads only literal tag definitions")
+}
+
+/// `test.tags` as a JSON array of checked definitions.
+fn definitions(property: &ObjectProperty, source: &str) -> Result<String, String> {
     let Expression::ArrayExpression(list) = property.value.get_inner_expression() else {
         let why = if property.shorthand {
             "a shorthand property"
         } else {
             "not an array literal"
         };
-        return Err(unsupported(why));
+        return Err(unsupported_definitions(why));
     };
     let mut defs = Vec::new();
-    for element in &list.elements {
+    for (index, element) in list.elements.iter().enumerate() {
         let Some(expr) = element.as_expression() else {
-            return Err(unsupported("a tag definition must be an object literal"));
+            return Err(unsupported_definitions(
+                "a tag definition must be an object literal",
+            ));
         };
-        defs.push(definition(expr).map_err(|why| unsupported(&why))?);
+        defs.push(definition(index, expr, source)?);
     }
     Ok(serde_json::Value::Array(defs).to_string())
 }
 
-fn unsupported_definitions(why: &str) -> String {
-    format!("test.tags must be an array of object literals ({why}); this runner reads only literal tag definitions")
-}
-
-/// A tag option of the resolved config: a number, or `"Infinity"` (JSON has no infinity, the
-/// config host writes it as that string).
-fn resolved_number(value: &serde_json::Value) -> Option<serde_json::Value> {
-    match value {
-        serde_json::Value::Number(_) => Some(value.clone()),
-        serde_json::Value::String(s) if s == "Infinity" => Some(value.clone()),
-        _ => None,
-    }
-}
-
-/// One tag definition of the resolved config, with the checks and messages of `definition`.
-fn resolved_definition(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let Some(object) = value.as_object() else {
-        return Err("a tag definition must be an object literal".to_string());
-    };
-    let mut def = serde_json::Map::new();
-    for (key, option) in object {
-        let invalid = || format!("the tag definition option `{key}` must be a literal");
-        if matches!(key.as_str(), "name" | "description") {
-            if !option.is_string() {
-                return Err(invalid());
-            }
-            def.insert(key.clone(), option.clone());
-        } else if NUMERIC_KEYS.contains(&key.as_str()) {
-            def.insert(key.clone(), resolved_number(option).ok_or_else(invalid)?);
-        }
-    }
-    if def.contains_key("name") {
-        return Ok(def.into());
-    }
-    Err("a tag definition needs a `name` string literal".to_string())
-}
-
 /// The tag settings of a resolved config's projects (`tags`, `tagsFilter`, `strictTags`), checked
-/// as `read` checks a config file. The settings are run-wide, so the projects that set one must
-/// agree on it.
+/// as `read` checks a config file: every definition goes through `tag_definition`. The settings
+/// are run-wide, so the projects that set one must agree on it.
 pub fn read_resolved<'a>(
     projects: impl Iterator<Item = &'a serde_json::Value> + Clone,
 ) -> Result<TagsConfig, String> {
@@ -256,7 +355,8 @@ pub fn read_resolved<'a>(
             .ok_or_else(|| unsupported_definitions("not an array literal"))?;
         let defs = list
             .iter()
-            .map(|d| resolved_definition(d).map_err(|why| unsupported_definitions(&why)))
+            .enumerate()
+            .map(|(index, raw)| tag_definition(index, raw))
             .collect::<Result<Vec<_>, _>>()?;
         if !defs.is_empty() {
             config.definitions = Some(serde_json::Value::Array(defs).to_string());

@@ -10562,23 +10562,41 @@ function __ownTags(own) {
   __tt.tagsFilter;
   return [...new Set([...__parentTags(), ...tags])];
 }
-// A tag's options (timeout / retry / repeats) apply to its tests: the lowest `priority` number
-// last, so it wins; a test's own options beat them all.
-const __TAG_OPTION_KEYS = ['timeout', 'retry', 'repeats'];
+// A tag's test options (vitest's TestTagDefinition: timeout, retry, repeats, concurrent, skip,
+// only, todo, fails, meta) apply to its tests: the lowest `priority` number last, so it wins; a
+// test's own options beat them all, and they beat its describes'.
+const __TAG_NUMBER_KEYS = ['timeout', 'retry', 'repeats'];
+const __TAG_FLAG_KEYS = ['concurrent', 'skip', 'only', 'todo', 'fails'];
 const __tagPriority = (def) => (def.priority === undefined ? Infinity : Number(def.priority));
 function __tagOptions(tags) {
   const defs = tags.map((name) => __tagDefs().find((d) => d.name === name)).filter(Boolean);
   const options = {};
-  for (const def of defs.sort((a, b) => __tagPriority(b) - __tagPriority(a))) {
-    for (const key of __TAG_OPTION_KEYS) if (def[key] !== undefined) options[key] = Number(def[key]);
-  }
+  for (const def of defs.sort((a, b) => __tagPriority(b) - __tagPriority(a))) __assignTagDef(options, def);
   return options;
+}
+// one tag definition's options over `options` (a defined value replaces, `meta` merges)
+function __assignTagDef(options, def) {
+  for (const key of __TAG_NUMBER_KEYS) if (def[key] !== undefined) options[key] = Number(def[key]);
+  for (const key of __TAG_FLAG_KEYS) if (def[key] !== undefined) options[key] = !!def[key];
+  if (def.meta) options.meta = { ...options.meta, ...def.meta };
 }
 function __applyTags(o) {
   const tags = __ownTags(o);
   const own = {};
   for (const key of Object.keys(o)) if (o[key] !== undefined) own[key] = o[key];
-  return { ...__tagOptions(tags), ...own, tags };
+  const tagged = __tagOptions(tags);
+  const merged = { ...tagged, ...own, tags };
+  if (tagged.meta || own.meta) merged.meta = { ...tagged.meta, ...own.meta };
+  return merged;
+}
+// the modes the options of a test (its own or its tags') set: `skip`, `todo` (also skips),
+// `fails` and `only` (the file then runs only its `.only` tasks)
+const __OPTION_MODES = [['skip', { skip: true }], ['todo', { skip: true, todo: true }], ['fails', { fails: true }], ['only', { only: true }]];
+function __applyOptionModes(t) {
+  const own = t.own;
+  if (!own) return;
+  for (const [key, patch] of __OPTION_MODES) if (own[key] === true) Object.assign(t, patch);
+  if (t.only) __tt.hasOnly = true;
 }
 // The filter expression language: `&&` / `and`, `||` / `or`, `!` / `not`, parentheses and `*`
 // wildcards in a tag. A lone `&` or `|` is an error here (vitest's tokenizer never returns).
@@ -10737,6 +10755,7 @@ describe.each = (cases, ...targs) => __each(describe, cases, targs);
 describe.only.each = (cases, ...targs) => __each(describe.only, cases, targs);
 describe.skip.each = (cases, ...targs) => __each(describe.skip, cases, targs);
 describe.for = (cases, ...targs) => __for(describe, cases, targs, true);
+describe.skip.for = (cases, ...targs) => __for(describe.skip, cases, targs, true);
 // Supports both vitest signatures: it(name, fn, opts) and it(name, opts, fn).
 function __normTestOptsForFn(b) {
   if (typeof b === 'object' && b) return b;
@@ -10789,6 +10808,7 @@ function __addTest(t) {
   t.concurrent = __testConcurrent(t.own || {}, __chain);
   // the tags: its own and its enclosing suites' (a test without options inherits only)
   t.tags = __ownTagList(t.own);
+  __applyOptionModes(t);
   current.tasks.push(t);
 }
 function it(name, a, b) {
@@ -10805,10 +10825,18 @@ it.for = (cases, ...targs) => __for(it, cases, targs);
 // skipIf / runIf take the same arguments as `it` (options with tags, timeout, retry included)
 const __conditionalTest = (skip) => (name, a, b) => {
   const { fn, o } = __normTest(a, b);
-  __addTest({ name, fn, skip, only: false, retry: o.retry || 0, repeats: o.repeats, own: o, timeout: o.timeout });
+  // the chain's own `skip` is a defined option: it beats a tag's (vitest's assignDefined)
+  __addTest({ name, fn, skip, only: false, retry: o.retry || 0, repeats: o.repeats, own: { ...o, skip }, timeout: o.timeout });
 };
-it.skipIf = (cond) => __conditionalTest(!!cond);
-it.runIf = (cond) => __conditionalTest(!cond);
+// the chain goes on as `it` does: `.each` / `.for` tables of the skipIf / runIf test
+function __conditionalChain(skip) {
+  const register = __conditionalTest(skip);
+  register.each = (cases, ...targs) => __each(register, cases, targs);
+  register.for = (cases, ...targs) => __for(register, cases, targs);
+  return register;
+}
+it.skipIf = (cond) => __conditionalChain(!!cond);
+it.runIf = (cond) => __conditionalChain(!cond);
 // it.fails: the test PASSES iff its body throws (runSuite inverts the outcome via `fails`).
 it.fails = (name, a, b) => { const { fn, o } = __normTest(a, b); __addTest({ name, fn, skip: false, only: false, retry: o.retry || 0, repeats: o.repeats, own: o, fails: true }); };
 // Jest's test.failing / test.only.failing / test.skip.failing and their `.each` (jest-circus
@@ -11211,6 +11239,8 @@ function __suiteTaskOf(s, chain) {
   s.task = task;
   return task;
 }
+// the `meta` a test's options (its own, its tags') give its task
+const __ownMeta = (t) => Object.assign(Object.create(null), t.own && t.own.meta);
 // A test's task (`ctx.task`), created once (it outlives retries).
 function __taskTimeout(t) {
   return typeof t.timeout === 'number' ? t.timeout : __defaultTimeout();
@@ -11223,7 +11253,7 @@ function __testTaskOf(t, chain) {
   const names = chain.slice(1).map((x) => x.name).concat(t.name);
   t.task = {
     type: 'test', name: t.name, id: `${(up || file).id}_${parent.tasks.indexOf(t)}`, mode: 'run', file, suite: up,
-    fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: Object.create(null),
+    fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __ownMeta(t),
     each: t.each || undefined, fails: t.fails || undefined, retry: t.retry || undefined, repeats: t.repeats,
     timeout: __taskTimeout(t), shuffle: undefined,
     tags: __taskTags(t), annotations: [], artifacts: [], benchmarks: [], result: undefined,
