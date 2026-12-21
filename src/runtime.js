@@ -2713,8 +2713,15 @@ const __readFile = (p, options) => {
   const buf = globalThis.Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   return enc ? buf.toString(enc) : buf;
 };
-const __writeFile = (p, data, append) => globalThis.__fs_writeFile(__fsPath(p), ArrayBuffer.isView(data) ? data : String(data), append);
-const __mkdir = (p, options) => globalThis.__fs_mkdir(__fsPath(p), !!(options && typeof options === 'object' && options.recursive));
+// the creation mode of a file written with { mode } (the umask applies, as for open)
+const __writeMode = (options) => __fsFileMode(options !== null && typeof options === 'object' ? options.mode : undefined, 'mode');
+const __writeFile = (p, data, append, options) => {
+  if (__writeNeedsFd(options)) return __writeThroughFd(p, data, append, options);
+  return globalThis.__fs_writeFile(__fsPath(p), ArrayBuffer.isView(data) ? data : String(data), append, __writeMode(options));
+};
+// mkdir(path, mode) or mkdir(path, { recursive, mode })
+const __mkdirMode = (options) => __fsFileMode(options !== null && typeof options === 'object' ? options.mode : options, 'mode');
+const __mkdir = (p, options) => globalThis.__fs_mkdir(__fsPath(p), !!(options && typeof options === 'object' && options.recursive), __mkdirMode(options));
 const __rm = (p, options) => {
   const path = __fsPath(p), o = options || {};
   const st = __rmStatOrNull(path, o);
@@ -2839,10 +2846,10 @@ const __fs = {
   existsSync: (p) => globalThis.__fs_existsSync(__fsPath(p)),
   realpathSync: __realpathSync,
   readFileSync: __readFile,
-  writeFileSync: (p, data) => __writeFile(p, data, false),
+  writeFileSync: (p, data, options) => __writeFile(p, data, false, options),
   // a real append (O_APPEND on the Rust side), not read + rewrite: parallel workers appending to
   // one file would otherwise overwrite each other's lines.
-  appendFileSync: (p, data) => __writeFile(p, data, true),
+  appendFileSync: (p, data, options) => __writeFile(p, data, true, options),
   mkdirSync: __mkdir,
   mkdtempSync: __mkdtempSync,
   mkdtemp: __mkdtemp,
@@ -2858,8 +2865,8 @@ const __fs = {
   promises: {
     symlink: (target, p) => { try { __fs.symlinkSync(target, p); return Promise.resolve(); } catch (e) { return Promise.reject(e); } },
     readFile: __promised(__readFile),
-    writeFile: __promised((p, data) => __writeFile(p, data, false)),
-    appendFile: __promised((p, data) => __writeFile(p, data, true)),
+    writeFile: __promised((p, data, options) => __writeFile(p, data, false, options)),
+    appendFile: __promised((p, data, options) => __writeFile(p, data, true, options)),
     mkdir: __promised(__mkdir),
     mkdtemp: __promised((prefix, options) => __tempOperation(prefix, options, false)()),
     copyFile: __promised(__copyFileSync),
@@ -2874,6 +2881,7 @@ const __fs = {
 /* __TT_NODE_FS_WALK__ */
 /* __TT_NODE_FS_HANDLES__ */
 /* __TT_NODE_FS_DIR__ */
+/* __TT_NODE_FS_MORE__ */
 /* __TT_NODE_FS_CALLBACKS__ */
 const __module = {
   // a require(): the `require` export condition (turbo-test#134)

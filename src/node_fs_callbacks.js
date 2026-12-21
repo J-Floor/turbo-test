@@ -55,6 +55,9 @@ function __fsInstallCallbacks() {
     fstat: [__fs.fstatSync, __cbValue], ftruncate: [__fs.ftruncateSync, __cbNone], fsync: [__fs.fsyncSync, __cbNone],
     fdatasync: [__fs.fdatasyncSync, __cbNone], fchmod: [__fs.fchmodSync, __cbNone],
     link: [__linkSync, __cbNone], truncate: [__truncateSync, __cbNone], opendir: [__opendirSync, __cbValue, path],
+    readlink: [__readlinkSync, __cbValue, path], statfs: [__statfsSync, __cbValue, path], utimes: [__utimesSync, __cbNone, path],
+    lutimes: [__lutimesSync, __cbNone, path], futimes: [__futimesSync, __cbNone], chown: [__chownSync, __cbNone, path],
+    lchown: [__lchownSync, __cbNone, path], fchown: [__fchownSync, __cbNone],
   };
   for (const [name, [sync, shape, checkPath]] of Object.entries(forms)) __fs[name] = __fsCallbackForm(sync, shape, checkPath);
   __fs.realpath.native = __fsCallbackForm(__realpathNative, __cbValue, path);
