@@ -215,6 +215,88 @@ test('TextEncoderStream stringifies a symbol chunk as Node does', async () => {
   await writer.close();
   expect(String.fromCharCode(...concat(await read))).toBe('Symbol(tag)');
 });
+const sourceOf = (...chunks) => new web.ReadableStream({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close(); } });
+test('a transform or flush that fails errors the readable', async () => {
+  const boom = new Error('boom');
+  const through = (transformer, ...chunks) => collect(sourceOf(...chunks).pipeThrough(new web.TransformStream(transformer)));
+  await expect(through({ transform() { throw boom; } }, 'x')).rejects.toBe(boom);
+  await expect(through({ async transform() { throw boom; } }, 'x')).rejects.toBe(boom);
+  await expect(through({ transform(chunk, c) { c.enqueue(chunk); throw boom; } }, 'x')).rejects.toBe(boom);
+  await expect(through({ flush() { throw boom; } })).rejects.toBe(boom);
+});
+test('terminate() closes the readable and rejects what was queued behind it', async () => {
+  const calls = [];
+  const first = () => new web.TransformStream({
+    transform(chunk, c) { calls.push(chunk); c.enqueue(chunk); c.terminate(); },
+    flush() { calls.push('flush'); },
+  });
+  const late = sourceOf(1, 2).pipeThrough(first());
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(await collect(late)).toEqual([1]);
+  const stream = first();
+  const writer = stream.writable.getWriter();
+  const settled = (promise) => promise.then(() => 'ok', (e) => e.constructor.name);
+  const results = [settled(writer.write(3)), settled(writer.write(4)), settled(writer.close())];
+  expect(await collect(stream.readable)).toEqual([3]);
+  expect(await Promise.all(results)).toEqual(['ok', 'TypeError', 'TypeError']);
+  expect(calls).toEqual([1, 3]);
+  const early = new web.TransformStream({ start(c) { c.terminate(); }, transform(chunk) { calls.push(chunk); } });
+  expect(await settled(early.writable.getWriter().write(5))).toBe('TypeError');
+  expect(await collect(early.readable)).toEqual([]);
+  expect(calls).toEqual([1, 3]);
+});
+const rejection = (promise) => promise.then(() => 'resolved', (e) => e);
+test('controller.error() in start() errors both sides', async () => {
+  const boom = new Error('boom');
+  const stream = new web.TransformStream({ start(c) { c.error(boom); } });
+  const writer = stream.writable.getWriter();
+  expect(await rejection(writer.closed)).toBe(boom);
+  expect(await rejection(writer.write(1))).toBe(boom);
+  expect(await rejection(stream.readable.getReader().read())).toBe(boom);
+});
+test('controller.error() in flush() rejects close(), closed and pipeTo()', async () => {
+  const boom = new Error('boom');
+  const failing = () => new web.TransformStream({ flush(c) { c.error(boom); } });
+  const writer = failing().writable.getWriter();
+  const closed = rejection(writer.closed);
+  expect(await rejection(writer.close())).toBe(boom);
+  expect(await closed).toBe(boom);
+  expect(await rejection(sourceOf().pipeTo(failing().writable))).toBe(boom);
+});
+test('terminate() in start() closes the writable side and cancels a piped source', async () => {
+  const stream = new web.TransformStream({ start(c) { c.terminate(); } });
+  let reason;
+  const source = new web.ReadableStream({ cancel(e) { reason = e; } });
+  source.pipeThrough(stream);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(reason.constructor).toBe(TypeError);
+  const writer = new web.TransformStream({ start(c) { c.terminate(); } }).writable.getWriter();
+  expect((await rejection(writer.closed)).constructor).toBe(TypeError);
+});
+test('an errored destination cancels the source of a pipe, even an idle one', async () => {
+  const boom = new Error('boom');
+  const pipe = (options) => {
+    const seen = { cancelled: [] };
+    let sink;
+    seen.source = new web.ReadableStream({ start(c) { seen.feed = c; }, cancel(e) { seen.cancelled.push(e); } });
+    const destination = new web.WritableStream({ start(c) { sink = c; } });
+    seen.piped = rejection(seen.source.pipeTo(destination, options));
+    seen.fail = () => sink.error(boom);
+    return seen;
+  };
+  const idle = pipe();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  idle.fail();
+  expect(await idle.piped).toBe(boom);
+  expect(idle.cancelled).toEqual([boom]);
+  const kept = pipe({ preventCancel: true });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  kept.fail();
+  expect(await kept.piped).toBe(boom);
+  expect(kept.cancelled).toEqual([]);
+  kept.feed.enqueue('next');
+  expect((await kept.source.getReader().read()).value).toBe('next');
+});
 "#;
 
 const COMPRESSION: &str = r#"
@@ -348,7 +430,7 @@ fn run_in(name: &str, env: &str, file: (&str, &str), passed: u64) {
 #[test]
 fn stream_web_classes_in_node_and_jsdom() {
     for env in ["node", "jsdom"] {
-        run_in("stream-web-classes", env, ("classes.test.ts", CLASSES), 13);
+        run_in("stream-web-classes", env, ("classes.test.ts", CLASSES), 19);
     }
 }
 
