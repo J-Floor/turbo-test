@@ -280,3 +280,22 @@ fn dom_environment_keeps_its_own_navigator() {
         );
     }
 }
+
+/// A run with enough DOM files builds the window snapshot, whose DOM is made before the file's
+/// own setup: every file still sees the DOM's navigator, and a node file the node one.
+#[test]
+fn window_snapshot_dom_keeps_its_own_navigator() {
+    let names: Vec<String> = (0..8).map(|i| format!("b_dom{i}.test.js")).collect();
+    let mut files = vec![("a_node.test.js", BUILTIN_CASES)];
+    files.extend(names.iter().map(|name| (name.as_str(), DOM_CASE)));
+    for reuse in ["0", "1"] {
+        let env = [("TURBO_REUSE_ISOLATE", reuse)];
+        run(
+            &format!("window-snapshot-navigator-{reuse}"),
+            &files,
+            &["--jobs", "1"],
+            &env,
+            11,
+        );
+    }
+}
