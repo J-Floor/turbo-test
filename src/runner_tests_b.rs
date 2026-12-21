@@ -2022,3 +2022,30 @@ fn dom_fallback_keeps_a_host_file_reader_without_touching_its_codec() {
         );
     });
 }
+
+#[test]
+fn deferred_imports_are_dropped_with_the_registry_and_leaked_when_forgotten() {
+    with_context(|scope, _| {
+        let resets: [fn(); 3] = [clear_registry, forget_registry_deferred, || {
+            reset_app_registry(&[])
+        }];
+        for reset in resets {
+            let module = make_synthetic(scope, &["x".to_string()]).unwrap();
+            let resolver = v8::PromiseResolver::new(scope).unwrap();
+            DEFERRED_IMPORTS.with(|queue| {
+                queue.borrow_mut().push(DeferredImport {
+                    module: v8::Global::new(scope, module),
+                    resolver: v8::Global::new(scope, resolver),
+                    abs: PathBuf::from("/waiting.js"),
+                    is_builtin: false,
+                })
+            });
+            reset();
+            assert!(DEFERRED_IMPORTS.with(|queue| queue.borrow().is_empty()));
+        }
+    });
+}
+
+fn forget_registry_deferred() {
+    clear_deferred_imports(true);
+}
