@@ -7,7 +7,38 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
+
+/// Set once an object is marked with `worker_threads.markAsUncloneable`. Only then does the
+/// serializer ask about every object it meets, so clones of unmarked data cost nothing extra.
+static MARKED: AtomicBool = AtomicBool::new(false);
+
+fn uncloneable_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, "turbo-test#uncloneable").unwrap();
+    v8::Private::for_api(scope, Some(name))
+}
+
+fn is_uncloneable(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+    let key = uncloneable_key(scope);
+    object.has_private(scope, key).unwrap_or(false)
+}
+
+/// native __ttMarkUncloneable(object): the structured clone of `object` (or of anything holding
+/// it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it.
+pub fn native_mark_uncloneable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let key = uncloneable_key(scope);
+    let on = v8::Boolean::new(scope, true);
+    object.set_private(scope, key, on.into());
+    MARKED.store(true, Ordering::Relaxed);
+}
 
 /// The SharedArrayBuffers met while serializing, by id, for the deserializer to share.
 type Shared = Rc<RefCell<Vec<v8::Global<v8::SharedArrayBuffer>>>>;
@@ -23,12 +54,29 @@ impl v8::ValueSerializerImpl for Serializer {
         throw_data_clone_error(scope, message);
     }
 
+    fn has_custom_host_object(&self, _isolate: &v8::Isolate) -> bool {
+        MARKED.load(Ordering::Relaxed)
+    }
+
+    /// V8's own rule (an object with embedder fields, a MessagePort) plus the marked objects.
+    fn is_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<bool> {
+        Some(object.internal_field_count() > 0 || is_uncloneable(scope, object))
+    }
+
     fn write_host_object<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
         serializer: &dyn ValueSerializerHelper,
     ) -> Option<bool> {
+        if is_uncloneable(scope, object) {
+            throw_message(scope, "Cannot clone object of unsupported type.");
+            return None;
+        }
         self.1.write(scope, object, serializer)
     }
 

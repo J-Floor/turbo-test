@@ -122,6 +122,16 @@ pub(crate) fn shared_runtime_source() -> String {
                 "/* __TT_NODE_DIAGNOSTICS_CHANNEL__ */",
                 include_str!("node_diagnostics_channel.js"),
             ),
+            ("/* __TT_NODE_ABORT__ */", include_str!("node_abort.js")),
+            (
+                "/* __TT_NODE_MODULE_STRIP__ */",
+                include_str!("node_module_strip.js"),
+            ),
+            (
+                "/* __TT_NODE_PATH_GLOB__ */",
+                include_str!("node_path_glob.js"),
+            ),
+            ("/* __TT_NODE_PERF__ */", include_str!("node_perf_hooks.js")),
         ],
     )
 }

@@ -165,6 +165,7 @@ let __perfOrigin = __loop.realNow();
 globalThis.__ttRunStart = () => {
   __perfOrigin = __loop.realNow();
   if (globalThis.performance && !__loop.fake) globalThis.performance.timeOrigin = __perfOrigin;
+  __perfReset();
 };
 // process.hrtime on the real clock (Node's [seconds, nanoseconds]; `prev` gives the difference)
 function __hrtimeOf(ms, prev) {
@@ -190,7 +191,7 @@ function __schedule(cb, delay, interval, fake, immediate, clamped) {
     const due = __loop.now + Math.max(0, delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
-    __loop.macro.push({ id, due, ord: clamped ? due + 1 : due, cb, interval, gen: __loop.gen });
+    __loop.macro.push({ id, due, ord: clamped ? due + 1 : due, cb, interval, gen: __loop.gen, immediate });
   }
   return id;
 }
@@ -1542,6 +1543,7 @@ if (typeof globalThis.AbortController === 'undefined') {
     abort(reason) { if (!this.signal || this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason || new DOMException('Aborted', 'AbortError'); this.signal._fire(); }
   };
 }
+/* __TT_NODE_ABORT__ */
 // Blob / File as Node 26's (turbo-test#120, #128): the parts' bytes are copied at construction
 // (strings as UTF-8, `endings: 'native'` turning CR / CRLF into LF), one chunk per non-empty
 // part, nested Blobs contributing their chunks; size / type / name / lastModified are prototype
@@ -2342,6 +2344,7 @@ if (typeof globalThis.Buffer === 'undefined') {
   }
   __bufferInstallIntOps(Buffer.prototype);
   __bufferInstallInternalOps(Buffer.prototype);
+  __bufferInstallSwaps(Buffer.prototype);
   // Node's public static methods are enumerable; safer-buffer copies them with for-in.
   for (const name of ['from', 'alloc', 'allocUnsafe', 'byteLength', 'isBuffer', 'isEncoding', 'concat', 'compare']) {
     Object.defineProperty(Buffer, name, { enumerable: true });
@@ -2349,11 +2352,7 @@ if (typeof globalThis.Buffer === 'undefined') {
   globalThis.Buffer = Buffer;
 }
 /* __TT_NODE_PORTS__ */
-if (typeof globalThis.performance === 'undefined') {
-  // now(): ms on the real clock since timeOrigin, the runtime's start (turbo-test#178; it was a
-  // constant 0)
-  globalThis.performance = { now: () => __loop.elapsed() - __perfOrigin, timeOrigin: __perfOrigin, mark() {}, measure() {}, getEntriesByName: () => [], clearMarks() {}, clearMeasures() {} };
-}
+/* __TT_NODE_PERF__ */
 if (typeof globalThis.btoa === 'undefined') {
   globalThis.btoa = (s) => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let o = '', i = 0; s = String(s); while (i < s.length) { const a = s.charCodeAt(i++), b = s.charCodeAt(i++), d = s.charCodeAt(i++); o += c[a >> 2] + c[((a & 3) << 4) | (b >> 4)] + (isNaN(b) ? '=' : c[((b & 15) << 2) | (d >> 6)]) + (isNaN(d) ? '=' : c[d & 63]); } return o; };
   globalThis.atob = (s) => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; s = String(s).replace(/=+$/, ''); let o = ''; for (let bc = 0, bs = 0, bu, i = 0; (bu = s.charAt(i++)); ) { const ci = c.indexOf(bu); if (ci < 0) continue; bs = bc % 4 ? bs * 64 + ci : ci; if (bc++ % 4) o += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6))); } return o; };
@@ -2627,6 +2626,7 @@ Object.defineProperty(__path.format, 'name', { value: 'bound _format', configura
 // glob-parent and others reach for path.posix / path.win32; expose both (posix is our default).
 __path.posix = __path;
 __path.win32 = Object.assign({}, __path, { sep: '\\', delimiter: ';' });
+/* __TT_NODE_PATH_GLOB__ */
 // A path argument as Node takes it: a `file:` URL (fileURLToPath), a Buffer, or a string.
 const __fsPathValue = (p) => {
   if (p !== null && typeof p === 'object' && typeof p.href === 'string' && typeof p.protocol === 'string') return globalThis.__fileURLToPath(p);
@@ -2879,6 +2879,7 @@ const __module = {
   Module: function () {},
   builtinModules: [],
 };
+/* __TT_NODE_MODULE_STRIP__ */
 let __seedCtr = 1;
 function __pseudoRandomBytes(n) {
   const b = new Uint8Array(n);
@@ -3196,7 +3197,7 @@ __EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
 /* __TT_NODE_FS_WATCH__ */
 /* __TT_NODE_WARNINGS__ */
 /* __TT_NODE_PROCESS_USAGE__ */
-const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, default: __EventEmitter, once: (em, e) => new Promise((res) => em.once(e, (...a) => res(a))) });
+const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, default: __EventEmitter, once: (em, e) => new Promise((res) => em.once(e, (...a) => res(a))), addAbortListener: __addAbortListener });
 /* __TT_NODE_STREAMS__ */
 /* __TT_NODE_FS_STREAMS__ */
 /* __TT_NODE_DIAGNOSTICS_CHANNEL__ */
@@ -4516,6 +4517,9 @@ const __worker_threads = {
   MessagePort: __NodeMessagePort,
   getEnvironmentData: (k) => __envData.get(k),
   setEnvironmentData: (k, v) => { if (v === undefined) __envData.delete(k); else __envData.set(k, v); },
+  // Node 22.10.0 (in 24 and 26): structuredClone and postMessage of the object, or of anything
+  // holding it, throw
+  markAsUncloneable: (o) => { globalThis.__ttMarkUncloneable(o); },
   markAsUntransferable: (o) => { if (o !== null && (typeof o === 'object' || typeof o === 'function')) __untransferable.add(o); },
   isMarkedAsUntransferable: (o) => o !== null && (typeof o === 'object' || typeof o === 'function') && __untransferable.has(o),
 };
@@ -4527,6 +4531,10 @@ globalThis.__nodeBuiltins = {
   'node:fs': __fs,
   path: __path,
   'node:path': __path,
+  'path/posix': __path.posix,
+  'node:path/posix': __path.posix,
+  'path/win32': __path.win32,
+  'node:path/win32': __path.win32,
   module: __module,
   'node:module': __module,
   os: __os,
@@ -4552,7 +4560,7 @@ globalThis.__nodeBuiltins = {
   'node:diagnostics_channel': __dc,
   assert: __assert,
   'assert/strict': __assertStrict,
-  perf_hooks: { performance: globalThis.performance || { now: () => 0 } },
+  perf_hooks: { performance: globalThis.performance || { now: () => 0 }, monitorEventLoopDelay: __monitorEventLoopDelay },
   buffer: __buffer,
   'fs/promises': __fs.promises,
   get process() { return globalThis.process; },
@@ -11519,6 +11527,7 @@ function __ttApplyConfigBaseline() {
 // ~100 files into a shared isolate — vitest proves none of that is needed.
 globalThis.__ttResetForNextFile = () => {
   __ttResetUnhandled();
+  __perfReset();
   // a file stopped mid-run holds no limiter slot into the next one (turbo-test#256)
   __maxLimiter = __testLimiter = undefined;
   __ttFileLogs = [];
