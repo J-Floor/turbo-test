@@ -175,9 +175,7 @@ fn definition(expr: &Expression) -> Result<serde_json::Value, String> {
 
 /// `test.tags` as a JSON array: `[{ name, description?, priority?, timeout?, retry?, repeats? }]`.
 fn definitions(property: &ObjectProperty) -> Result<String, String> {
-    let unsupported = |why: &str| {
-        format!("test.tags must be an array of object literals ({why}); this runner reads only literal tag definitions")
-    };
+    let unsupported = unsupported_definitions;
     let Expression::ArrayExpression(list) = property.value.get_inner_expression() else {
         let why = if property.shorthand {
             "a shorthand property"
@@ -194,6 +192,91 @@ fn definitions(property: &ObjectProperty) -> Result<String, String> {
         defs.push(definition(expr).map_err(|why| unsupported(&why))?);
     }
     Ok(serde_json::Value::Array(defs).to_string())
+}
+
+fn unsupported_definitions(why: &str) -> String {
+    format!("test.tags must be an array of object literals ({why}); this runner reads only literal tag definitions")
+}
+
+/// A tag option of the resolved config: a number, or `"Infinity"` (JSON has no infinity, the
+/// config host writes it as that string).
+fn resolved_number(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Number(_) => Some(value.clone()),
+        serde_json::Value::String(s) if s == "Infinity" => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// One tag definition of the resolved config, with the checks and messages of `definition`.
+fn resolved_definition(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(object) = value.as_object() else {
+        return Err("a tag definition must be an object literal".to_string());
+    };
+    let mut def = serde_json::Map::new();
+    for (key, option) in object {
+        let invalid = || format!("the tag definition option `{key}` must be a literal");
+        if matches!(key.as_str(), "name" | "description") {
+            if !option.is_string() {
+                return Err(invalid());
+            }
+            def.insert(key.clone(), option.clone());
+        } else if NUMERIC_KEYS.contains(&key.as_str()) {
+            def.insert(key.clone(), resolved_number(option).ok_or_else(invalid)?);
+        }
+    }
+    if def.contains_key("name") {
+        return Ok(def.into());
+    }
+    Err("a tag definition needs a `name` string literal".to_string())
+}
+
+/// The tag settings of a resolved config's projects (`tags`, `tagsFilter`, `strictTags`), checked
+/// as `read` checks a config file. The settings are run-wide, so the projects that set one must
+/// agree on it.
+pub fn read_resolved<'a>(
+    projects: impl Iterator<Item = &'a serde_json::Value> + Clone,
+) -> Result<TagsConfig, String> {
+    let shared = |key: &str| -> Result<Option<&'a serde_json::Value>, String> {
+        let mut values: Vec<&serde_json::Value> = Vec::new();
+        for value in projects.clone().filter_map(|p| p.get(key)) {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        if values.len() > 1 {
+            return Err(format!("resolved projects differ in {key}; unsupported"));
+        }
+        Ok(values.first().copied())
+    };
+    let mut config = TagsConfig::default();
+    if let Some(tags) = shared("tags")? {
+        let list = tags
+            .as_array()
+            .ok_or_else(|| unsupported_definitions("not an array literal"))?;
+        let defs = list
+            .iter()
+            .map(|d| resolved_definition(d).map_err(|why| unsupported_definitions(&why)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !defs.is_empty() {
+            config.definitions = Some(serde_json::Value::Array(defs).to_string());
+        }
+    }
+    if let Some(filter) = shared("tagsFilter")? {
+        let list = filter
+            .as_array()
+            .ok_or_else(|| FILTER_NOT_ARRAY.to_string())?;
+        config.filter = list
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| "test.tagsFilter must hold string literals".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    config.strict_off = shared("strictTags")?.is_some_and(|v| v == &serde_json::Value::Bool(false));
+    Ok(config)
 }
 
 /// `test.tagsFilter`: an array of expression strings, as Vitest requires (a string is an

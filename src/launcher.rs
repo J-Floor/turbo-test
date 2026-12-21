@@ -2195,6 +2195,7 @@ fn plan_files(
         push_opts_env(&opts, proc_cwd, &mut env);
         let files = resolved.files();
         if let Err(error) = resolved_config_env(resolved, &mut env, &mut forward)
+            .and_then(|()| push_resolved_tags_env(resolved, &mut env))
             .and_then(|()| check_resolved_environments(resolved, &files))
         {
             messages.push(format!("turbo-test: {error}"));
@@ -2682,6 +2683,21 @@ fn push_tags_env(
         .as_deref()
         .unwrap_or(Path::new("vitest.config.ts"));
     let tags = crate::tags_config::read(&config.text, path)?;
+    push_tags(tags, env);
+    Ok(())
+}
+
+/// The same tag settings from a resolved configuration, which is already evaluated.
+fn push_resolved_tags_env(
+    resolved: &crate::resolved_config::Resolved,
+    env: &mut Vec<(&'static str, String)>,
+) -> Result<(), String> {
+    let tags = crate::tags_config::read_resolved(resolved.projects.iter().map(|p| &p.raw))?;
+    push_tags(tags, env);
+    Ok(())
+}
+
+fn push_tags(tags: crate::tags_config::TagsConfig, env: &mut Vec<(&'static str, String)>) {
     if let Some(definitions) = tags.definitions {
         env.push((crate::cli::TAGS_ENV, definitions));
     }
@@ -2691,7 +2707,6 @@ fn push_tags_env(
     if tags.strict_off {
         env.push((crate::cli::STRICT_TAGS_ENV, "0".to_string()));
     }
-    Ok(())
 }
 
 fn push_global_selection(

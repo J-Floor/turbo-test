@@ -32,6 +32,10 @@ const serialiseAlias = (alias) =>
   (Array.isArray(alias) ? alias : Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement })))
     .map(({ find, replacement }) => ({ find: toPattern(find), replacement }));
 
+// JSON has no infinity: a tag's numeric option `Infinity` is written as that string.
+const serialiseTags = (tags) =>
+  Array.isArray(tags) ? tags.map((tag) => (tag && typeof tag === "object" ? Object.fromEntries(Object.entries(tag).map(([k, v]) => [k, v === Infinity ? "Infinity" : v])) : tag)) : tags;
+
 function serialiseProject(project, files) {
   const test = project.config;
   const vite = project.vite.config;
@@ -59,6 +63,9 @@ function serialiseProject(project, files) {
     sequence: { shuffle: test.sequence?.shuffle, concurrent: test.sequence?.concurrent, hooks: test.sequence?.hooks, setupFiles: test.sequence?.setupFiles },
     maxConcurrency: test.maxConcurrency,
     retry: test.retry,
+    tags: serialiseTags(test.tags),
+    tagsFilter: test.tagsFilter,
+    strictTags: test.strictTags,
     bail: test.bail,
     passWithNoTests: test.passWithNoTests,
     dangerouslyIgnoreUnhandledErrors: test.dangerouslyIgnoreUnhandledErrors,

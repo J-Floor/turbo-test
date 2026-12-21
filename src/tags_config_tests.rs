@@ -232,3 +232,63 @@ fn module_tags_match_the_regex_vitest_uses() {
         assert_eq!(module_tags(src), tags, "{src:?}");
     }
 }
+
+fn resolved(projects: &[serde_json::Value]) -> Result<TagsConfig, String> {
+    read_resolved(projects.iter())
+}
+
+#[test]
+fn resolved_config_reads_tags_filter_and_strictness() {
+    let config = resolved(&[serde_json::json!({
+        "tags": [{ "name": "fast" }, { "name": "slow", "timeout": 30000, "retry": "Infinity", "meta": {} }],
+        "tagsFilter": ["fast", "!slow"],
+        "strictTags": false,
+    })])
+    .unwrap();
+    let defs: serde_json::Value = serde_json::from_str(&config.definitions.unwrap()).unwrap();
+    assert_eq!(
+        defs,
+        serde_json::json!([{ "name": "fast" }, { "name": "slow", "timeout": 30000, "retry": "Infinity" }])
+    );
+    assert_eq!(config.filter, ["fast", "!slow"]);
+    assert!(config.strict_off);
+}
+
+#[test]
+fn resolved_config_without_tags_is_empty() {
+    let config = resolved(&[serde_json::json!({ "tags": [], "strictTags": true })]).unwrap();
+    assert_eq!(config, TagsConfig::default());
+}
+
+#[test]
+fn resolved_config_errors_match_the_config_file_errors() {
+    let message = |project: serde_json::Value| resolved(&[project]).expect_err("rejected");
+    assert!(message(serde_json::json!({ "tags": "fast" })).contains("not an array literal"));
+    assert!(message(serde_json::json!({ "tags": ["fast"] })).contains("must be an object literal"));
+    assert!(message(serde_json::json!({ "tags": [{ "timeout": 1 }] }))
+        .contains("needs a `name` string literal"));
+    assert!(
+        message(serde_json::json!({ "tags": [{ "name": "a", "retry": "x" }] }))
+            .contains("option `retry` must be a literal")
+    );
+    assert_eq!(
+        message(serde_json::json!({ "tagsFilter": "fast" })),
+        FILTER_NOT_ARRAY
+    );
+    assert_eq!(
+        message(serde_json::json!({ "tagsFilter": [1] })),
+        "test.tagsFilter must hold string literals"
+    );
+}
+
+#[test]
+fn resolved_projects_must_agree() {
+    let error = resolved(&[
+        serde_json::json!({ "tagsFilter": ["a"] }),
+        serde_json::json!({ "tagsFilter": ["b"] }),
+    ])
+    .expect_err("projects differ");
+    assert!(error.contains("differ in tagsFilter"), "{error}");
+    let same = serde_json::json!({ "tagsFilter": ["a"] });
+    assert_eq!(resolved(&[same.clone(), same]).unwrap().filter, ["a"]);
+}
