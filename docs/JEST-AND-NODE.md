@@ -335,9 +335,10 @@ SQLite, available only under the `node:` scheme. Booleans and `ArrayBuffer` bind
 only with `--node-features 24` or later, `undefined` only with `--node-features 26`. Custom functions, aggregates, sessions, backups
 and extension loading are not supported.
 
-The public filesystem surface remains a subset: `fs.readlinkSync` is not currently
-exposed. A native readlink helper used internally by copies does not establish support
-for every corresponding public Node API.
+The public filesystem surface remains a subset. `fs.readlink`, `statfs`, `utimes`, `futimes`,
+`lutimes`, `chown`, `fchown` and `lchown` (sync, callback and promise forms) and `fs.cp` /
+`fs.promises.cp` are available as in Node 22 (on Windows, as in libuv: `utimes` and `lutimes` set the file times, `statfs` reads the volume's cluster counts, `chown`, `fchown` and `lchown` succeed without doing anything, and `futimes` needs a descriptor, which this runtime does not open there); `fs.mkdtempDisposableSync` and
+`fs.promises.mkdtempDisposable` (Node 24.4) appear with `--node-features 24`.
 
 - Native HTML `document.write` streams support created documents and iframe documents.
   They reject scripts in browsing-context streams and reject template/custom-element markup.
@@ -369,8 +370,8 @@ for every corresponding public Node API.
   network requests remain unsupported. `fs.watch` drains OS notifications without waiting on the test thread; `persistent: false`
   and `unref()` currently report an unsupported-capability error. `fs.cpSync` supports recursive
   copies and symlinks, creates missing destination parents, and rejects directory copies into
-  a source alias before writing. It does not yet support `preserveTimestamps`. Its filter is synchronous;
-  returning a Promise is rejected. Glob exclusions prune matching directories as well as files. `fs.globSync` supports
+  a source alias before writing. It supports `preserveTimestamps`. The filter of `fs.cpSync` is synchronous;
+  returning a Promise is rejected (`fs.cp` and `fs.promises.cp` await it). Glob exclusions prune matching directories as well as files. `fs.globSync` supports
   common glob patterns and character classes but reports extglobs as unsupported. Hidden
   subtrees are pruned unless explicitly matched by a dot pattern; watcher options are
   validated before opening and abort listeners are detached on close.

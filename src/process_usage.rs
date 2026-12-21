@@ -163,3 +163,14 @@ pub fn native_umask(
     };
     rv.set_double(f64::from(previous));
 }
+
+/// Node ignores SIGXFSZ (node.cc: SIG_IGN for SIGPIPE and SIGXFSZ), so a write or truncate past
+/// RLIMIT_FSIZE fails with EFBIG instead of killing the process. Set once, before any file I/O;
+/// the disposition outlives exec, so worker processes inherit it.
+pub fn ignore_file_size_signal() {
+    #[cfg(unix)]
+    // SAFETY: signal(2) with SIG_IGN installs no handler code; called once before other threads run.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+}
