@@ -527,3 +527,27 @@ function __bufferInstallInternalOps(proto) {
     proto[encoding + 'Write'] = function(string, offset, length) { return write(this, string, offset, length, encoding); };
   }
 }
+
+// Buffer#swap16 / swap32 / swap64: reverse the bytes of every 2 / 4 / 8 byte group in place
+// (Node 5.10.0, in 22, 24 and 26; the length must be a whole number of groups).
+function __bufferSwapper(bits) {
+  const size = bits / 8;
+  return function () {
+    if (this.length % size !== 0) throw __bufferError(RangeError, 'ERR_INVALID_BUFFER_SIZE', `Buffer size must be a multiple of ${bits}-bits`);
+    for (let start = 0; start < this.length; start += size) {
+      for (let low = start, high = start + size - 1; low < high; low++, high--) {
+        const byte = this[low];
+        this[low] = this[high];
+        this[high] = byte;
+      }
+    }
+    return this;
+  };
+}
+function __bufferInstallSwaps(proto) {
+  for (const bits of [16, 32, 64]) {
+    const method = __bufferSwapper(bits);
+    Object.defineProperty(method, 'name', { value: 'swap' + bits, configurable: true });
+    proto['swap' + bits] = method;
+  }
+}

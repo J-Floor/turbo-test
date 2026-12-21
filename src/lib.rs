@@ -67,6 +67,8 @@ mod svgr;
 mod tags_config;
 pub mod text_decoder;
 pub mod transform;
+pub mod ts_strip;
+pub mod ts_strip_host;
 pub mod vite_asset;
 pub(crate) mod vite_host;
 pub(crate) mod vite_modules;

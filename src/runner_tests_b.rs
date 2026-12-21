@@ -281,6 +281,8 @@ fn builtin_and_test_api_module_names() {
         "node:fs",
         "fs/promises",
         "node:path",
+        "path/posix",
+        "node:path/win32",
         "worker_threads",
         "inspector",
         "node:sqlite",

@@ -1,0 +1,51 @@
+const failure = (f) => { try { f(); } catch (e) { return [e.name, e.code, e.message]; } return 'no error'; };
+beforeEach(() => { performance.clearMarks(); performance.clearMeasures(); });
+test('mark records an entry that getEntries* return in start order', () => {
+ const a = performance.mark('a', { startTime: 5, detail: { k: 1 } });
+ performance.mark('b', { startTime: 2 });
+ performance.mark('a', { startTime: 9 });
+ expect([a.name, a.entryType, a.startTime, a.duration, a.detail]).toEqual(['a', 'mark', 5, 0, { k: 1 }]);
+ expect(performance.getEntries().map((e) => e.name + e.startTime)).toEqual(['b2', 'a5', 'a9']);
+ expect(performance.getEntriesByName('a').map((e) => e.startTime)).toEqual([5, 9]);
+ expect(performance.getEntriesByType('mark').length).toBe(3);
+ expect(performance.getEntriesByType('measure')).toEqual([]);
+ expect(performance.getEntriesByType('nothing')).toEqual([]);
+ expect(a.toJSON()).toEqual({ name: 'a', entryType: 'mark', startTime: 5, duration: 0, detail: { k: 1 } });
+ expect(String(a)).toBe('[object PerformanceMark]');
+});
+test('measure spans marks, options or the clock, and is listed by type and name', () => {
+ performance.mark('s', { startTime: 10 });
+ performance.mark('e', { startTime: 25 });
+ const m = performance.measure('m', 's', 'e');
+ expect([m.name, m.entryType, m.startTime, m.duration, m.detail]).toEqual(['m', 'measure', 10, 15, null]);
+ expect(performance.measure('o', { start: 's', duration: 7 }).duration).toBe(7);
+ expect(performance.measure('d', { start: 's', end: 40, detail: 'x' }).detail).toBe('x');
+ const now = performance.measure('n');
+ expect(now.startTime).toBe(0);
+ expect(now.duration).toBeGreaterThanOrEqual(0);
+ expect(performance.getEntriesByType('measure').map((e) => e.name).sort()).toEqual(['d', 'm', 'n', 'o']);
+ expect(performance.getEntriesByName('m', 'measure').length).toBe(1);
+ expect(performance.getEntriesByName('m', 'mark').length).toBe(0);
+ expect(performance.getEntries().length).toBe(2 + 4);
+});
+test('clearMarks and clearMeasures remove entries by name or all of them', () => {
+ performance.mark('a');
+ performance.mark('b');
+ performance.measure('m', 'a', 'b');
+ performance.clearMarks('a');
+ expect(performance.getEntriesByType('mark').map((e) => e.name)).toEqual(['b']);
+ expect(failure(() => performance.measure('x', 'a'))[0]).toBe('SyntaxError');
+ performance.clearMeasures('m');
+ expect(performance.getEntriesByType('measure')).toEqual([]);
+ performance.clearMarks();
+ expect(performance.getEntries()).toEqual([]);
+});
+test('the timeline methods check their arguments as Node does', () => {
+ expect(failure(() => performance.mark())).toEqual(['TypeError', 'ERR_MISSING_ARGS', 'The "name" argument must be specified']);
+ expect(failure(() => performance.mark('x', { startTime: -1 }))).toEqual(['TypeError', 'ERR_PERFORMANCE_INVALID_TIMESTAMP', '-1 is not a valid timestamp']);
+ expect(failure(() => performance.mark('x', 5))[1]).toBe('ERR_INVALID_ARG_TYPE');
+ expect(failure(() => performance.measure(1))).toEqual(['TypeError', 'ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string. Received type number (1)']);
+ expect(failure(() => performance.measure('m', { start: 1 }, 'x'))).toEqual(['TypeError', 'ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS', 'endMark must not be specified']);
+ expect(failure(() => performance.getEntriesByName())[1]).toBe('ERR_MISSING_ARGS');
+ expect(failure(() => performance.getEntriesByType())[2]).toBe('The "type" argument must be specified');
+});
