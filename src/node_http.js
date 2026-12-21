@@ -459,6 +459,11 @@ function __httpServerTimeouts(server, options) {
   server.maxRequestsPerSocket = options.maxRequestsPerSocket ?? 0;
   server.timeout = 0;
 }
+// The server ends a connection as a peer reset would: the response only closes, it does not error.
+function __httpDropped(connection) {
+  __httpClosed(connection);
+  __httpNative('close', { id: connection.id });
+}
 class __HttpServer extends __EventEmitter {
   constructor(options, listener) {
     super(); this._id = 0; this._address = null; this._connections = new Set(); this._closing = false; this.listening = false;
@@ -487,6 +492,7 @@ class __HttpServer extends __EventEmitter {
   close(callback) {
     if (!this.listening) { if (callback) __httpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'Server is not running'))); return this; }
     if (callback) this.once('close', __httpCapture(callback));
+    this.closeIdleConnections();
     this.listening = false; this._closing = true; this._address = null;
     __httpNative('close', { id: this._id }); __httpServers.delete(this._id); this._checkClosed(); return this;
   }
@@ -494,6 +500,8 @@ class __HttpServer extends __EventEmitter {
     if (!this._closing || this._connections.size) return;
     this._closing = false; __httpLater(() => this.emit('close'));
   }
+  closeAllConnections() { for (const connection of [...this._connections]) __httpDropped(connection); }
+  closeIdleConnections() { for (const connection of [...this._connections]) if (!connection.incoming) __httpDropped(connection); }
   ref() { return this; }
   unref() { return this; }
 }

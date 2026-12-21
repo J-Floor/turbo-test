@@ -197,21 +197,22 @@ function __asyncChildValidateMessage(message) {
 function __asyncChildValidateHandle(args) {
   if (args.length > 2 && args[1] != null && typeof args[1] !== 'function') throw __asyncChildUnsupported('IPC handle transfer');
 }
-function __asyncChildMode(mode) {
+function __asyncChildMode(mode, fd) {
   if (mode === undefined || mode === null) return 'pipe';
+  if (mode === fd) return 'inherit';
   if (!['pipe', 'ignore', 'inherit'].includes(mode)) throw __asyncChildUnsupported('stdio ' + mode);
   return mode;
 }
 function __asyncChildDefaultMode(options, ipc) { return ipc && !options.silent ? 'inherit' : 'pipe'; }
 function __asyncChildStdio(options, ipc) {
   const modes = options.stdio === undefined ? __asyncChildDefaultMode(options, ipc) : options.stdio;
-  if (typeof modes === 'string') return [0, 1, 2].map(() => __asyncChildMode(modes));
+  if (typeof modes === 'string') return [0, 1, 2].map((fd) => __asyncChildMode(modes, fd));
   return __asyncChildArrayStdio(modes);
 }
 function __asyncChildArrayStdio(modes) {
   if (!Array.isArray(modes) || modes.length > 4) throw __asyncChildUnsupported('stdio configuration');
   if (modes[3] !== undefined && modes[3] !== 'ipc') throw __asyncChildUnsupported('extra stdio descriptors');
-  return [0, 1, 2].map((index) => __asyncChildMode(modes[index]));
+  return [0, 1, 2].map((index) => __asyncChildMode(modes[index], index));
 }
 function __asyncChildOptions(options) {
   if (options == null) options = {};
@@ -252,13 +253,10 @@ function __forkAsync(module, args, options) {
 }
 __childProcess.spawn = __spawnAsync;
 __childProcess.fork = __forkAsync;
-function __execAsync(command, options, callback) {
-  __processString(command, 'command');
-  if (typeof options === 'function') { callback = options; options = {}; }
-  options = __processOptions(options || {});
+// Buffers a child's output and reports it through callback(error, stdout, stderr) once it closes.
+function __execCapture(child, command, options, callback) {
   const encoding = __processEncoding(options.encoding === undefined ? 'utf8' : options.encoding);
   const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : __processLimit(options.maxBuffer, 1048576, 'maxBuffer');
-  const child = __spawnAsync(command, [], { ...options, shell: options.shell || true, stdio: 'pipe' });
   const state = { stdout: [], stderr: [], stdoutLength: 0, stderrLength: 0, error: null };
   for (const name of ['stdout', 'stderr']) child[name].on('data', (chunk) => __execCollect(child, state, name, chunk, maximum));
   child.on('error', (error) => { state.error = error; });
@@ -269,6 +267,30 @@ function __execAsync(command, options, callback) {
     if (typeof callback === 'function') callback(error, stdout, stderr);
   });
   return child;
+}
+function __execAsync(command, options, callback) {
+  __processString(command, 'command');
+  if (typeof options === 'function') { callback = options; options = {}; }
+  options = __processOptions(options || {});
+  const child = __spawnAsync(command, [], { ...options, shell: options.shell || true, stdio: 'pipe' });
+  return __execCapture(child, command, options, callback);
+}
+// execFile(file[, args][, options][, callback]): arguments may be omitted from the right of file.
+function __execFileShift(args, options, callback) {
+  if (typeof args === 'function') return [[], {}, args];
+  if (args != null && !Array.isArray(args)) return [[], args, options];
+  return [args, options, callback];
+}
+function __execFileArguments(...input) {
+  let [args, options, callback] = __execFileShift(...input);
+  if (typeof options === 'function') { callback = options; options = {}; }
+  return { args: args || [], options: options || {}, callback };
+}
+function __execFileAsync(file, ...rest) {
+  const request = __execFileArguments(...rest);
+  const options = __processOptions(request.options);
+  const child = __spawnAsync(file, request.args, { ...options, stdio: 'pipe' });
+  return __execCapture(child, [file, ...request.args].join(' '), options, request.callback);
 }
 function __execCollect(child, state, name, chunk, maximum) {
   const key = name + 'Length';
@@ -288,12 +310,17 @@ function __execError(error, command, code, signal, child, stdout, stderr) {
   error ||= Object.assign(new Error('Command failed: ' + command + (stderr ? '\n' + stderr : '')), { code, killed: child.killed, signal });
   return Object.assign(error, { cmd: command, stdout, stderr });
 }
-__execAsync[Symbol.for('nodejs.util.promisify.custom')] = (command, options) => {
-  let child;
-  const promise = new Promise((resolve, reject) => {
-    child = __execAsync(command, options, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }));
-  });
-  promise.child = child;
-  return promise;
-};
+function __execPromisified(execute) {
+  return (...args) => {
+    let child;
+    const promise = new Promise((resolve, reject) => {
+      child = execute(...args, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }));
+    });
+    promise.child = child;
+    return promise;
+  };
+}
+__execAsync[Symbol.for('nodejs.util.promisify.custom')] = __execPromisified(__execAsync);
+__execFileAsync[Symbol.for('nodejs.util.promisify.custom')] = __execPromisified(__execFileAsync);
 __childProcess.exec = __execAsync;
+__childProcess.execFile = __execFileAsync;

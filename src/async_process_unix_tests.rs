@@ -274,6 +274,7 @@ fn exited_leader_keeps_ownership_until_inherited_pipe_holders_are_terminated() {
     let mut args = request();
     args["file"] = json!("/bin/sh");
     args["args"] = json!(["-c", "printf ready; /bin/sleep 60 & exit 0"]);
+    args["stdio"] = json!(["pipe", "pipe", "ignore"]);
     let child = crate::process_compat::command(&args).spawn().unwrap();
     let mut process = Process::new(1, child, None, &args).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -523,7 +524,6 @@ fn externally_reaped_child_exit_query_reports_an_error_without_signalling() {
 
 fn piped_process(args: &Value) -> Process {
     let mut command = crate::process_compat::command(args);
-    configure_stdio(&mut command, args);
     Process::new(5, command.spawn().unwrap(), None, args).unwrap()
 }
 // Command's child can be reaped while a concurrent fork still holds a pre-exec

@@ -329,6 +329,19 @@ function __tcpReset() {
   for (const socket of __tcpOwnedSockets) { socket._tcpClearTimeout(); socket.destroyed = true; socket.closed = true; socket._tcpId = null; socket._tcpNativeClosed = true; }
   if (__tcpUsed) __tcpNative('reset');
   __tcpSockets.clear(); __tcpOwnedSockets.clear(); __tcpServers.clear(); __tcpUsed = false;
+  __tcpAutoSelectFamily = true; __tcpAutoSelectFamilyTimeout = 250;
 }
 function __tcpConnect(...args) { const { options } = __tcpArguments(args); const socket = new __TcpSocket(options); return socket.connect(...args); }
-const __nodeTcp = { Socket: __TcpSocket, Server: __TcpServer, createServer: (options, listener) => new __TcpServer(options, listener), createConnection: __tcpConnect, connect: __tcpConnect };
+// Node 20+ defaults (Node 18.18/19.4+ have the accessors, Node 20 flipped the default to true).
+let __tcpAutoSelectFamily = true;
+let __tcpAutoSelectFamilyTimeout = 250;
+function __tcpSetAutoSelectFamily(value) {
+  if (typeof value !== 'boolean') throw __streamError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type boolean');
+  __tcpAutoSelectFamily = value;
+}
+function __tcpSetAutoSelectFamilyTimeout(value) {
+  if (!Number.isInteger(value) || value < 1 || value > 2147483647) throw __streamError('ERR_OUT_OF_RANGE', 'The value of "value" is out of range. It must be >= 1 && <= 2147483647');
+  __tcpAutoSelectFamilyTimeout = Math.max(value, 10);
+}
+const __nodeTcp = { getDefaultAutoSelectFamily: () => __tcpAutoSelectFamily, setDefaultAutoSelectFamily: __tcpSetAutoSelectFamily,
+  getDefaultAutoSelectFamilyAttemptTimeout: () => __tcpAutoSelectFamilyTimeout, setDefaultAutoSelectFamilyAttemptTimeout: __tcpSetAutoSelectFamilyTimeout, Socket: __TcpSocket, Server: __TcpServer, createServer: (options, listener) => new __TcpServer(options, listener), createConnection: __tcpConnect, connect: __tcpConnect };
