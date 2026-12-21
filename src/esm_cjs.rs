@@ -419,21 +419,30 @@ impl<'a> EmitState<'a, '_> {
             .expression_call(SPAN, callee, NONE, self.ast.vec(), false)
     }
 
-    /// If `call` is a static `require("literal")`, return the specifier string.
-    fn require_spec(call: &CallExpression) -> Option<String> {
+    /// If `call` is a static `require("literal")` of the module wrapper's own `require`, return the
+    /// specifier string. A `require` that something in scope declares (a browserify table's
+    /// `function (require, module, exports)`, a local `var require`) is that code's, not ours.
+    fn require_spec(&self, call: &CallExpression) -> Option<String> {
         if call.arguments.len() != 1 {
             return None;
         }
         let Expression::Identifier(callee) = &call.callee else {
             return None;
         };
-        if callee.name != "require" {
+        if callee.name != "require" || self.declared_in_scope(callee) {
             return None;
         }
         match call.arguments.first() {
             Some(Argument::StringLiteral(s)) => Some(s.value.to_string()),
             _ => None,
         }
+    }
+
+    /// Whether `id` refers to a binding declared in the module (a parameter, `var`, import ...).
+    fn declared_in_scope(&self, id: &IdentifierReference) -> bool {
+        id.reference_id
+            .get()
+            .is_some_and(|rid| self.scoping.get_reference(rid).symbol_id().is_some())
     }
 
     /// Rewrite an imported-local identifier to its `import_x.name` access, returning whether a
@@ -460,7 +469,7 @@ impl<'a> EmitState<'a, '_> {
         let (Some(resolve), Expression::CallExpression(call)) = (self.resolve, &*expr) else {
             return false;
         };
-        let Some(spec) = Self::require_spec(call) else {
+        let Some(spec) = self.require_spec(call) else {
             return false;
         };
         match resolve(&spec) {
