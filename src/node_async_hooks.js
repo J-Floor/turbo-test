@@ -101,21 +101,33 @@ function __hookInvoke(record, callback, receiver, args) {
   try { return callback.apply(receiver, args); }
   finally { __hookAfter(record); }
 }
-function __hookTimerCallback(record, callback, repeating) {
+const __isTimerWaiting = (id) => [...__loop.macro, ...__loop.fmacro].some((timer) => timer.id === id);
+function __hookTimerOver(record) {
+  if (__isTimerWaiting(record.timer)) return; // (its callback has refreshed it)
+  __hookTimers.delete(record.timer);
+  __queueHookDestroy(record);
+  __maybeRestoreTimerClear();
+}
+function __hookTimerCallback(current, callback, repeating) {
   return function(...args) {
+    const { record } = current;
     try { return __hookInvoke(record, callback, this, args); }
-    finally {
-      if (!repeating) { __hookTimers.delete(record.timer); __queueHookDestroy(record); __maybeRestoreTimerClear(); }
-    }
+    finally { if (!repeating) __hookTimerOver(record); }
   };
 }
 function __hookSchedule(callback, delay, interval, fake, immediate, clamped) {
-  const resource = { _onTimeout: callback };
-  const record = __newHookRecord(immediate ? 'Immediate' : 'Timeout', resource);
+  const newRecord = () => __newHookRecord(immediate ? 'Immediate' : 'Timeout', { _onTimeout: callback });
+  const current = { record: newRecord() };
   const repeating = interval != null;
-  const timer = __hookOriginalSchedule(__hookTimerCallback(record, callback, repeating), delay, interval, fake, immediate, clamped);
-  record.timer = timer;
-  __hookTimers.set(timer, record);
+  const timer = __hookOriginalSchedule(__hookTimerCallback(current, callback, repeating), delay, interval, fake, immediate, clamped);
+  const track = () => { current.record.timer = timer; __hookTimers.set(timer, current.record); };
+  track();
+  // a timer that is refreshed after its end is a new resource
+  __lastSpec.renew = () => {
+    if (!current.record.destroyQueued) return;
+    current.record = newRecord();
+    track();
+  };
   return timer;
 }
 function __hookClear(timer) {
