@@ -1,0 +1,187 @@
+# J-Floor: the Rust, integration and CLI compatibility tests of upstream's x86_64 linux job,
+# run against the binary built exactly as native-dist.yml builds it (turbo-dom 0.8.11 with our
+# browser-env fixes, the checksum-pinned V8 158 SDK). No coverage, no other platforms.
+name: jos-tests
+
+on:
+  push:
+    branches: ["merge/**", "jos-ci"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jos-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  npm_config_fetch_retries: "5"
+  npm_config_fetch_retry_mintimeout: "1000"
+  npm_config_fetch_retry_maxtimeout: "10000"
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  test:
+    name: test (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      TURBO_NO_STUB_FAIL: "1"
+      RUSTFLAGS: -Clink-arg=-Wl,--compress-debug-sections=zlib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free Linux x64 build disk
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      - uses: actions/setup-node@v4
+        with:
+          # Node 26: the oracle tests run fixtures under `node --test` and assert the Node 26
+          # behaviour turbo-test implements (Buffer internals etc. differ in Node 22).
+          node-version: 26
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add "$TARGET"
+          rustc --version
+
+      - uses: ./.github/actions/release-sdk
+        with:
+          target: x86_64-unknown-linux-gnu
+          build-linux-x64-from-source: true
+
+      - name: Checkout J-Floor/turbo-dom (0.8.11 with our browser-env fixes)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: J-Floor/turbo-dom
+          ref: 5e9f9c5acf888d128d171964af7bf71114186675
+          path: .jfloor-turbo-dom
+          persist-credentials: false
+
+      - name: Prepare turbo-dom's generated crates (checksum-pinned sources)
+        shell: bash
+        working-directory: .jfloor-turbo-dom
+        run: python3 scripts/prepare-generated.py --download
+
+      - name: Patch the turbo-dom crates with the J-Floor build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "$TARGET"
+          dom="$(cd .jfloor-turbo-dom && pwd -P)"
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<EOF
+          [patch.crates-io]
+          turbo-dom = { path = "$dom/crates/turbo-dom" }
+          turbo-dom-browser-env = { path = "$dom/crates/turbo-dom-browser-env" }
+          turbo-dom-layout = { path = "$dom/crates/turbo-dom-layout" }
+          turbo-dom-raster = { path = "$dom/crates/turbo-dom-raster" }
+          turbo-dom-tiny-skia = { path = "$dom/crates/turbo-dom-tiny-skia/crate" }
+          EOF
+          cargo update --offline \
+            -p turbo-dom \
+            -p turbo-dom-browser-env \
+            -p turbo-dom-layout \
+            -p turbo-dom-raster \
+            -p turbo-dom-tiny-skia
+
+      - name: Check single V8 in the registry graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-single-v8.sh
+          cargo tree --target "$TARGET" -i turbo-dom-v8 | grep -q 'turbo-dom-v8 v158.0.0'
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # build.rs uses var_os(...).is_some(), so these MUST be unset, not empty.
+          unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          cargo build --release --locked --bin turbo-test --target "$TARGET"
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p bin
+          cp "target/$TARGET/release/turbo-test" bin/turbo-test-linux-x64
+
+      - name: Install test dependencies
+        run: |
+          npm ci
+          npm run plugin-fixtures:install
+
+      - name: Smoke test (startup + one real test file)
+        shell: bash
+        run: |
+          bin="$PWD/bin/turbo-test-linux-x64"
+          dir="$(mktemp -d)"
+          echo '{ "type": "module" }' > "$dir/package.json"
+          cat > "$dir/smoke.test.js" <<'EOF'
+          import { test, expect, assert } from 'vitest'
+          test('smoke', () => { expect([1, 2]).to.have.lengthOf(2).and.include(2); expect(1).toBe(1); assert.strictEqual(1, 1) })
+          EOF
+          set +e
+          out="$(cd "$dir" && TURBO_CHAI="$GITHUB_WORKSPACE/node_modules/chai/index.js" "$bin" smoke.test.js --reporter json </dev/null 2>&1)"
+          rc=$?
+          set -e
+          echo "$out"
+          echo "exit code = $rc"
+          if [ "$rc" -ge 128 ]; then
+            echo "::error::binary crashed at startup (exit $rc)"; exit 1
+          fi
+          if [ "$rc" -ne 0 ] || ! grep -q '"numPassedTests":1' <<<"$out"; then
+            echo "::error::binary did not pass the smoke test file (exit $rc)"; exit 1
+          fi
+
+      - name: Rust tests
+        shell: bash
+        run: |
+          unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          cargo test --locked --no-fail-fast --target "$TARGET"
+        env:
+          TURBO_CHAI: ${{ github.workspace }}/node_modules/chai/index.js
+
+      - name: CLI compatibility and type tests
+        if: always()
+        run: npm test
+
+      - name: Vue SFC plugin oracle
+        if: always()
+        run: npm run test:vue-oracle
+
+      - name: Opt-in Vue helper, source-map and serializer checks
+        if: always()
+        run: npm run test:plugin-vue
+        env:
+          TURBO_TEST_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/turbo-test
+          TURBO_CHAI: ${{ github.workspace }}/node_modules/chai/index.js
+          TURBO_ESBUILD: ${{ github.workspace }}/node_modules/.bin/esbuild
+
+      - name: Native DOM compatibility fixtures
+        if: always()
+        run: >-
+          node cli.js --reporter json
+          fixtures/compat/constructable-stylesheet.test.ts
+          fixtures/compat/control-dirty-values.test.ts
+          fixtures/compat/css-style-declaration.test.ts
+          fixtures/compat/css-stylesheet-contracts.test.ts
+          fixtures/compat/cssom-grammar.test.ts
+          fixtures/compat/dom-prototype.test.ts
+          fixtures/compat/namespace-attributes.test.ts
+          fixtures/compat/reflected-attributes.test.ts
+          fixtures/compat/ui-event-contracts.test.ts
