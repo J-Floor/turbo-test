@@ -2324,6 +2324,10 @@ if (typeof globalThis.TransformStream === 'undefined') {
     terminate() { try { this._ts.readable._ctrl.close(); } catch (_) {} }
   }
 
+  // A transform or flush that throws (or rejects) errors both sides of the stream, as the spec says.
+  const __tsFailing = async (ctrl, step) => {
+    try { await step(); } catch (e) { ctrl.error(e); throw e; }
+  };
   class TransformStream {
     constructor(transformer, writableStrategy, readableStrategy) {
       const t = transformer || {};
@@ -2333,8 +2337,8 @@ if (typeof globalThis.TransformStream === 'undefined') {
       const ctrl = new TransformStreamDefaultController(this);
       if (typeof t.start === 'function') t.start(ctrl);
       this.writable = new WritableStream({
-        write: (chunk) => (typeof t.transform === 'function' ? t.transform(chunk, ctrl) : ctrl.enqueue(chunk)),
-        close: () => Promise.resolve(typeof t.flush === 'function' ? t.flush(ctrl) : undefined)
+        write: (chunk) => __tsFailing(ctrl, () => (typeof t.transform === 'function' ? t.transform(chunk, ctrl) : ctrl.enqueue(chunk))),
+        close: () => __tsFailing(ctrl, () => (typeof t.flush === 'function' ? t.flush(ctrl) : undefined))
           .then(() => { try { this.readable._ctrl.close(); } catch (_) {} }),
         abort: (reason) => { try { this.readable._ctrl.error(reason instanceof Error ? reason : new Error(String(reason))); } catch (_) {} },
       }, writableStrategy);
@@ -2349,6 +2353,47 @@ if (typeof globalThis.TransformStream === 'undefined') {
   globalThis.WritableStreamDefaultController = WritableStreamDefaultController;
   globalThis.TransformStream = TransformStream;
   globalThis.TransformStreamDefaultController = TransformStreamDefaultController;
+}
+// TextDecoderStream / TextEncoderStream (Node 18): TextDecoder / TextEncoder over a TransformStream.
+if (typeof globalThis.TextDecoderStream === 'undefined' && typeof globalThis.TransformStream === 'function') {
+  class TextDecoderStream {
+    #decoder; #transform;
+    constructor(label = 'utf-8', options = {}) {
+      const decoder = new globalThis.TextDecoder(label, options);
+      this.#decoder = decoder;
+      this.#transform = new globalThis.TransformStream({
+        transform(chunk, controller) { const text = decoder.decode(chunk, { stream: true }); if (text) controller.enqueue(text); },
+        flush(controller) { const text = decoder.decode(); if (text) controller.enqueue(text); },
+      });
+    }
+    get encoding() { return this.#decoder.encoding; }
+    get fatal() { return this.#decoder.fatal; }
+    get ignoreBOM() { return this.#decoder.ignoreBOM; }
+    get readable() { return this.#transform.readable; }
+    get writable() { return this.#transform.writable; }
+  }
+  const surrogateEnd = (text) => { const last = text.charCodeAt(text.length - 1); return last >= 0xD800 && last <= 0xDBFF; };
+  class TextEncoderStream {
+    #transform;
+    constructor() {
+      const encoder = new globalThis.TextEncoder();
+      let pending = '';
+      this.#transform = new globalThis.TransformStream({
+        transform(chunk, controller) {
+          let text = pending + String(chunk);
+          pending = '';
+          if (text && surrogateEnd(text)) { pending = text.slice(-1); text = text.slice(0, -1); }
+          if (text) controller.enqueue(encoder.encode(text));
+        },
+        flush(controller) { if (pending) controller.enqueue(encoder.encode(pending)); },
+      });
+    }
+    get encoding() { return 'utf-8'; }
+    get readable() { return this.#transform.readable; }
+    get writable() { return this.#transform.writable; }
+  }
+  globalThis.TextDecoderStream = TextDecoderStream;
+  globalThis.TextEncoderStream = TextEncoderStream;
 }
 /* __TT_NODE_BUFFER_BYTE_LENGTH__ */
 /* __TT_NODE_BUFFER_OPS__ */
