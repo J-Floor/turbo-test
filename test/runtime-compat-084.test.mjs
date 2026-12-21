@@ -7,11 +7,16 @@ import * as diagnostics from 'node:diagnostics_channel';
 
 const mockRuntime = readFileSync(new URL('../src/plugin_mocks_runtime.js', import.meta.url), 'utf8');
 // Match the native runtime_sources expansion before extracting the fetch payload.
+const part = (name) => readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
 const source = readFileSync(new URL('../src/runtime.js', import.meta.url), 'utf8')
-  .replace('/* __TT_PLUGIN_MOCKS__ */', mockRuntime);
-assert.ok(!source.includes('/* __TT_PLUGIN_MOCKS__ */'), 'fetch helper marker is expanded');
+  .replace('/* __TT_PLUGIN_MOCKS__ */', mockRuntime)
+  .replace('/* __TT_NODE_FETCH_HEADERS__ */', () => part('node_fetch_headers.js'))
+  .replace('/* __TT_NODE_FETCH_BODY__ */', () => part('node_fetch_body.js'))
+  .replace('/* __TT_NODE_FETCH__ */', () => part('node_fetch.js'))
+  .replace('/* __TT_NODE_FORMDATA__ */', () => part('node_formdata.js'));
+assert.ok(!source.includes('/* __TT_PLUGIN_MOCKS__ */') && !source.includes('/* __TT_NODE_FETCH'), 'fetch helper markers are expanded');
 function between(start, end) { return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))); }
-const context = vm.createContext({ Blob, TextEncoder, TextDecoder, ReadableStream, URL, Uint8Array, Error, TypeError });
+const context = vm.createContext({ Blob, TextEncoder, TextDecoder, ReadableStream, URL, URLSearchParams, File, Uint8Array, Error, TypeError, AbortController });
 vm.runInContext(between('function __unhandledEventError', 'const __events =') + '\nglobalThis.Emitter = __EventEmitter;', context);
 // node:diagnostics_channel moved to its own runtime part (src/node_diagnostics_channel.js, #407).
 const dcSource = readFileSync(new URL('../src/node_diagnostics_channel.js', import.meta.url), 'utf8');

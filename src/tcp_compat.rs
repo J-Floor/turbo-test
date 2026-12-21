@@ -101,6 +101,7 @@ fn listening_socket(args: &Value) -> Result<(TcpListener, Value)> {
     }
     .map_err(io_error)?;
     socket.set_nonblocking(true).map_err(io_error)?;
+    crate::http_compat::raise_backlog(&socket);
     let address = match args["path"].as_str() {
         Some(path) => json!(path),
         None => address_value(socket.local_addr().map_err(io_error)?),

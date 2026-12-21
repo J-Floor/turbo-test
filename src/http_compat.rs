@@ -240,7 +240,9 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
         if !valid_header_name(key) {
             return Err(fail("HPE_INVALID_HEADER_TOKEN", "Invalid HTTP header name"));
         }
-        headers.push((key.to_owned(), value.trim().to_owned()));
+        // Only space and tab pad a value; any other byte is part of it, or makes it invalid.
+        let value = value.trim_matches([' ', '\t']);
+        headers.push((key.to_owned(), value.to_owned()));
     }
     Ok((first, headers))
 }
@@ -497,6 +499,7 @@ impl Transport {
     fn listen(&mut self, args: &Value) -> Result<Value> {
         let listener = TcpListener::bind(arg_address(args)?).map_err(io_error)?;
         listener.set_nonblocking(true).map_err(io_error)?;
+        raise_backlog(&listener);
         let address = listener.local_addr().map_err(io_error)?;
         let id = self.id()?;
         self.listeners.insert(id, listener);
@@ -725,6 +728,20 @@ pub fn has_pending_io() -> bool {
     })
 }
 
+/// Connections wait in the kernel until the guest accepts them, and a fetch connects before the
+/// server's callbacks can run: the default backlog of 128 refused the 129th parallel request.
+#[cfg(unix)]
+pub(crate) fn raise_backlog(listener: &TcpListener) {
+    use std::os::fd::AsRawFd;
+    // The descriptor belongs to `listener`, which outlives the call; listen() on a socket that
+    // already listens only changes its backlog.
+    unsafe {
+        libc::listen(listener.as_raw_fd(), 4096);
+    }
+}
+#[cfg(not(unix))]
+pub(crate) fn raise_backlog(_listener: &TcpListener) {}
+
 #[cfg(unix)]
 pub fn wait_for_io(timeout: Duration) {
     use std::os::fd::AsRawFd;
@@ -848,6 +865,22 @@ mod tests {
             .unwrap();
         let port = port.trim().parse::<u16>().unwrap();
         (server, port)
+    }
+
+    // Linux only: macOS caps every backlog at kern.ipc.somaxconn, 128 by default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_queues_far_more_unaccepted_connections_than_the_default_backlog() {
+        let mut transport = Transport::default();
+        let listening = transport
+            .listen(&json!({"host":"127.0.0.1","port":0}))
+            .unwrap();
+        let address =
+            SocketAddr::from(([127, 0, 0, 1], listening["port"].as_u64().unwrap() as u16));
+        let clients: Vec<TcpStream> = (0..400)
+            .map(|_| TcpStream::connect_timeout(&address, Duration::from_millis(250)).unwrap())
+            .collect();
+        assert_eq!(clients.len(), 400);
     }
 
     #[test]
@@ -1299,6 +1332,9 @@ mod tests {
                 .code,
             "HPE_INVALID_HEADER_TOKEN"
         );
+        let head = "HTTP/1.1 200 OK\r\nx-a: \t a\u{c} \t\r\nx-b: b\u{a0}\r\n";
+        let padded = parse_headers(head).unwrap().1;
+        assert_eq!([&padded[0].1, &padded[1].1], ["a\u{c}", "b\u{a0}"]);
         for status in ["HTTP/1.1 204 No Content", "HTTP/1.1 304 Not Modified"] {
             assert!(matches!(
                 body_phase(status, &[], false, false).unwrap(),

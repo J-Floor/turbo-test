@@ -71,7 +71,7 @@ it('clone tees a stream body and copies a buffered one', async () => {
   const buffered = new Response(bytes);
   const twin = buffered.clone();
   bytes[0] = 122;
-  expect([await buffered.text(), await twin.text()]).toEqual(['zb', 'ab']);
+  expect([await buffered.text(), await twin.text()]).toEqual(['ab', 'ab']);
 });
 it('Request.body is a stream or null and a stream body needs duplex half', async () => {
   const post = new Request('http://example.com/', { method: 'POST', body: 'abc' });
