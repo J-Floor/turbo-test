@@ -1800,26 +1800,94 @@ if (typeof globalThis.fetch === 'undefined') {
     if (body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
     return typeof body.getReader === 'function' ? __streamBodyBytes(body) : new TextEncoder().encode(String(body));
   }
+  // Bodies of Request and Response. The state lives in a WeakMap so that nothing internal shows up
+  // as a property: `body` is the raw value (null, string, bytes, Blob or a stream); the public
+  // `body` is a ReadableStream built on first access, and bodyUsed follows that stream being read
+  // or cancelled, or a text()/json()/arrayBuffer() call taking the body.
+  const __fetchState = new WeakMap();
+  const __isBodyStream = (body) => body != null && typeof body === 'object' && typeof body.getReader === 'function';
+  function __bodyStreamOf(body) {
+    if (__isBodyStream(body)) return body;
+    return new globalThis.ReadableStream({ async pull(controller) { controller.enqueue(await __consumeBodyBytes(body)); controller.close(); } });
+  }
+  // Marks the body used on its first read or cancel, however the stream is consumed; the reader
+  // a clone's tee takes is left alone.
+  function __trackBodyStream(state, stream) {
+    const getReader = stream.getReader.bind(stream);
+    stream.getReader = (...args) => {
+      const reader = getReader(...args);
+      if (state.cloning) return reader;
+      for (const name of ['read', 'cancel']) {
+        const method = reader[name].bind(reader);
+        reader[name] = (...values) => { state.used = true; return method(...values); };
+      }
+      return reader;
+    };
+    const cancel = stream.cancel.bind(stream);
+    stream.cancel = (...args) => { if (!stream.locked) state.used = true; return cancel(...args); };
+    return stream;
+  }
+  // A body taken before its stream was asked for shows up as a locked, disturbed stream.
+  function __openBodyStream(state) {
+    const stream = __bodyStreamOf(state.body);
+    if (!state.used) return __trackBodyStream(state, stream);
+    if (!stream.locked) stream.getReader();
+    return stream;
+  }
+  function __ownerBody(owner) {
+    const state = __fetchState.get(owner);
+    if (state.body == null) return null;
+    if (state.stream === undefined) state.stream = __openBodyStream(state);
+    return state.stream;
+  }
+  const __ownerUnusable = (state) => state.used || (state.stream != null && state.stream.locked);
+  function __ownerTake(owner) {
+    const state = __fetchState.get(owner);
+    if (state.body == null) return null;
+    if (__ownerUnusable(state)) throw new TypeError('Body is unusable');
+    state.used = true;
+    if (state.stream && state.stream !== state.body && !state.stream.locked) state.stream.getReader();
+    return state.body;
+  }
+  const __copyBody = (body) => (body instanceof ArrayBuffer ? body.slice(0) : ArrayBuffer.isView(body) ? new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)) : body);
+  // The body for a clone: a tee branch of a stream (the owner keeps the other), else a fresh copy.
+  function __ownerCloneBody(owner) {
+    const state = __fetchState.get(owner);
+    if (__ownerUnusable(state)) throw new TypeError('Body is unusable');
+    const source = state.stream != null ? state.stream : state.body;
+    if (!__isBodyStream(source)) return __copyBody(state.body);
+    state.cloning = true;
+    try {
+      const [kept, copy] = globalThis.ReadableStream.prototype.tee.call(source);
+      state.body = kept; state.stream = undefined;
+      return copy;
+    } finally { state.cloning = false; }
+  }
   globalThis.Request = class Request {
     constructor(url, init) {
       init = __fetchOptions(url, init);
       // define url as an own, writable, configurable prop — a plain `this.url = x` would invoke
       // a getter-only `url` on a subclass prototype (e.g. Next's NextRequest) and throw.
       const u = __requestUrl(url);
-      try { Object.defineProperty(this, 'url', { value: u, writable: true, configurable: true, enumerable: true }); }
+      try { Object.defineProperty(this, 'url', { value: u, writable: true, configurable: true, enumerable: false }); }
       catch (e) {}
-      this.method = init.method || 'GET';
-      this.headers = __requestHeaders(init.headers);
-      this._body = init.body;
-      this.signal = init.signal;
+      if (__isBodyStream(init.body) && init.duplex !== 'half') throw new TypeError('RequestInit: duplex option is required when sending a body.');
+      __fetchState.set(this, { body: init.body, stream: undefined, used: false, cloning: false, duplex: init.duplex,
+        method: init.method || 'GET', headers: __requestHeaders(init.headers), signal: init.signal });
     }
+    get method() { return __fetchState.get(this).method; }
+    get headers() { return __fetchState.get(this).headers; }
+    get signal() { return __fetchState.get(this).signal; }
+    get body() { return __ownerBody(this); }
+    get bodyUsed() { return __fetchState.get(this).used; }
     async json() {
-      const b = this._body;
-      if (b != null && typeof b === 'object' && typeof b.getReader !== 'function') return b;
-      return JSON.parse(await __consumeBodyText(b));
+      const b = __fetchState.get(this).body;
+      if (b != null && typeof b === 'object' && typeof b.getReader !== 'function') { __ownerTake(this); return b; }
+      return JSON.parse(await this.text());
     }
-    text() { return __consumeBodyText(this._body); }
-    clone() { return new globalThis.Request(this.url, { method: this.method, headers: this.headers, body: this._body }); }
+    async text() { return __consumeBodyText(__ownerTake(this)); }
+    async arrayBuffer() { return (await __consumeBodyBytes(__ownerTake(this))).buffer; }
+    clone() { return new globalThis.Request(this.url, { method: this.method, headers: this.headers, body: __ownerCloneBody(this), duplex: __fetchState.get(this).duplex, signal: this.signal }); }
   };
   /* __TT_PLUGIN_MOCKS__ */
   const __responseStatus = (init, body) => __ttFetchMockEnabled() ? __ttMockResponseStatus(init, body) : (init && init.status) || 200;
@@ -1828,34 +1896,40 @@ if (typeof globalThis.fetch === 'undefined') {
     if (init && init.headers instanceof globalThis.Headers) return init.headers;
     return new globalThis.Headers(init && init.headers);
   };
+  // A response with one of these statuses has no body; building one with a body is an error.
+  const __nullBodyStatus = (status) => status === 101 || status === 204 || status === 205 || status === 304;
   globalThis.Response = class Response {
     constructor(body, init) {
-      this.body = body;
-      this._body = body;
-      this.bodyUsed = false;
-      this.status = __responseStatus(init, body);
-      this.statusText = __responseStatusText(init, this.status);
-      this.ok = this.status >= 200 && this.status < 300;
-      this.headers = __responseHeaders(init);
+      const status = __responseStatus(init, body);
+      if (body != null && __nullBodyStatus(status)) throw new TypeError('Response constructor: Invalid response status code ' + status);
+      __fetchState.set(this, { body, stream: undefined, used: false, cloning: false, status, url: '',
+        statusText: __responseStatusText(init, status), headers: __responseHeaders(init) });
     }
+    get status() { return __fetchState.get(this).status; }
+    get statusText() { return __fetchState.get(this).statusText; }
+    get ok() { const status = __fetchState.get(this).status; return status >= 200 && status < 300; }
+    get headers() { return __fetchState.get(this).headers; }
+    get url() { return __fetchState.get(this).url; }
+    get type() { return 'default'; }
+    get redirected() { return false; }
+    get body() { return __ownerBody(this); }
+    get bodyUsed() { return __fetchState.get(this).used; }
     async json() {
-      const b = this._body;
+      const b = __fetchState.get(this).body;
       if (b != null && typeof b === 'object' && typeof b.getReader !== 'function' && !ArrayBuffer.isView(b) && !(b instanceof ArrayBuffer) && !(b instanceof Blob)) {
-        this._markBody(); return b;
+        __ownerTake(this); return b;
       }
       return JSON.parse(await this.text());
     }
-    _markBody() {
-      if (this.bodyUsed || (this.body && this.body.locked)) throw new TypeError('Body is unusable');
-      if (this._body != null) this.bodyUsed = true;
-    }
-    async text() { this._markBody(); return new TextDecoder().decode(await __consumeBodyBytes(this._body)); }
-    async arrayBuffer() { this._markBody(); return (await __consumeBodyBytes(this._body)).buffer; }
-    clone() { if (this.bodyUsed) throw new TypeError('Body is unusable'); return new globalThis.Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); }
+    async text() { return new TextDecoder().decode(await __consumeBodyBytes(__ownerTake(this))); }
+    async arrayBuffer() { return (await __consumeBodyBytes(__ownerTake(this))).buffer; }
+    async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get('content-type') || '' }); }
+    clone() { return new globalThis.Response(__ownerCloneBody(this), { status: this.status, statusText: this.statusText, headers: this.headers }); }
     static json(data, init) { const body = JSON.stringify(data); if (body === undefined) throw new TypeError('Value is not JSON serializable'); const r = new globalThis.Response(body, init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
     static error() { return new globalThis.Response(null, { status: 500 }); }
     static redirect(url, status) { const r = new globalThis.Response(null, { status: status || 302 }); r.headers.set('location', String(url)); return r; }
   };
+  globalThis.__ttSetResponseUrl = (response, url) => { __fetchState.get(response).url = url; };
   function __dataUrlBytes(payload) {
     const bytes = [];
     payload = Array.from(payload);
@@ -1887,54 +1961,26 @@ if (typeof globalThis.fetch === 'undefined') {
   }
   class __DataResponse extends globalThis.Response {
     constructor(bytes, type, url) {
-      super(null, { headers: { 'content-type': type } });
-      this._bytes = bytes;
-      this.url = url;
-      this.bodyUsed = false;
-      const self = this;
-      this.body = new ReadableStream({ start(controller) { controller.enqueue(bytes.slice()); controller.close(); } });
-      const cancel = this.body.cancel.bind(this.body);
-      this.body.cancel = (...args) => {
-        if (!this.body.locked) this.bodyUsed = true;
-        return cancel(...args);
-      };
-      const reader = this.body.getReader.bind(this.body);
-      this.body.getReader = (...args) => {
-        const result = reader(...args);
-        const read = result.read.bind(result);
-        result.read = (...values) => { self.bodyUsed = true; return read(...values); };
-        const cancel = result.cancel.bind(result);
-        result.cancel = (...values) => { self.bodyUsed = true; return cancel(...values); };
-        return result;
-      };
-    }
-    async arrayBuffer() {
-      if (this.bodyUsed || this.body.locked) throw new TypeError('Body is unusable');
-      const reader = this.body.getReader();
-      while (!(await reader.read()).done) {}
-      return this._bytes.slice().buffer;
-    }
-    async text() { return new TextDecoder().decode(await this.arrayBuffer()); }
-    async json() { return JSON.parse(await this.text()); }
-    async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get('content-type') }); }
-    clone() {
-      if (this.bodyUsed || this.body.locked) throw new TypeError('Body is unusable');
-      return new __DataResponse(this._bytes.slice(), this.headers.get('content-type'), this.url);
+      super(bytes, { headers: { 'content-type': type } });
+      globalThis.__ttSetResponseUrl(this, url);
     }
   }
+  globalThis.__ttBodyBytes = __consumeBodyBytes;
   function __fetchNonData(url, init) {
     if (url.startsWith('http:') && typeof globalThis.__ttFetchHttp !== 'function' && typeof globalThis.__ttActivateBackend === 'function') globalThis.__ttActivateBackend();
     if (url.startsWith('http:') && typeof globalThis.__ttFetchHttp === 'function') return globalThis.__ttFetchHttp(url, init);
     throw new TypeError('fetch is not supported for this URL in turbo-test env');
   }
-  function __requestInitFields(input) {
+  // A Request given as the source of a new one (or fetched) hands its body over: it is used up.
+  function __requestInitFields(input, takeBody = true) {
     if (!(input instanceof globalThis.Request)) return input || {};
-    return { method: input.method, headers: input.headers, body: input._body, signal: input.signal };
+    const state = __fetchState.get(input);
+    return { method: state.method, headers: state.headers, body: takeBody ? __ownerTake(input) : undefined, signal: state.signal, duplex: state.duplex };
   }
   function __fetchOptions(input, init) {
-    const options = input instanceof globalThis.Request ? __requestInitFields(input) : {};
     const explicit = __requestInitFields(init);
-    for (const key of ['method', 'headers', 'body', 'signal']) {
+    const options = input instanceof globalThis.Request ? __requestInitFields(input, explicit.body === undefined) : {};
+    for (const key of ['method', 'headers', 'body', 'signal', 'duplex']) {
       const value = explicit[key];
       if (value !== undefined) options[key] = value;
     }

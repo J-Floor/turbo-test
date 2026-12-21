@@ -35,21 +35,49 @@ const __https = Object.assign({}, __http, { Agent: __Agent, globalAgent: new __A
 /* __TT_NODE_HTTP__ */
 Object.assign(__http, __nodeHttp);
 // The HTTP transport is asynchronous so a server in the same isolate can make progress.
+// fetch resolves once the headers arrive and streams the body with backpressure; the streams
+// still open when a file's resources are reset fail with a TypeError, as a dropped connection does.
+const __fetchOpen = new Set();
+function __fetchFailOpen() { for (const fail of [...__fetchOpen]) fail(new TypeError('terminated')); }
+function __fetchBodyStream(incoming) {
+  let fail;
+  const stream = new ReadableStream({
+    start(controller) {
+      fail = (error) => { __fetchOpen.delete(fail); controller.error(error); incoming.destroy(); };
+      __fetchOpen.add(fail);
+      incoming.on('data', (chunk) => { controller.enqueue(new Uint8Array(chunk)); if (controller.desiredSize <= 0) incoming.pause(); });
+      incoming.on('end', () => { __fetchOpen.delete(fail); controller.close(); });
+      incoming.on('error', fail);
+    },
+    pull() { incoming.resume(); },
+    cancel() { __fetchOpen.delete(fail); incoming.destroy(); },
+  });
+  return { stream, fail };
+}
+function __fetchResponse(url, init, incoming) {
+  const method = String(init.method || 'GET').toUpperCase();
+  const bodyless = method === 'HEAD' || incoming.statusCode === 204 || incoming.statusCode === 205 || incoming.statusCode === 304;
+  const opened = bodyless ? { stream: null, fail: null } : __fetchBodyStream(incoming);
+  if (bodyless) incoming.resume();
+  const response = new Response(opened.stream, { status: incoming.statusCode, statusText: incoming.statusMessage, headers: incoming.headers });
+  globalThis.__ttSetResponseUrl(response, url);
+  return { response, fail: opened.fail };
+}
+function __fetchSend(request, body) {
+  if (body == null) { request.end(); return; }
+  Promise.resolve(globalThis.__ttBodyBytes(body)).then((bytes) => request.end(Buffer.from(bytes)), (error) => request.destroy(error));
+}
 globalThis.__ttFetchHttp = (url, init) => new Promise((resolve, reject) => {
   const headers = Object.fromEntries(new Headers(init.headers));
-  const request = __http.request(url, { method: init.method || 'GET', headers }, incoming => {
-    const chunks = [];
-    incoming.on('data', chunk => chunks.push(Buffer.from(chunk)));
-    incoming.on('error', reject);
-    incoming.on('end', () => {
-      const response = new Response(Buffer.concat(chunks), { status: incoming.statusCode, statusText: incoming.statusMessage, headers: incoming.headers });
-      response.url = url;
-      resolve(response);
-    });
+  let fail = null;
+  const request = __http.request(url, { method: init.method || 'GET', headers }, (incoming) => {
+    const opened = __fetchResponse(url, init, incoming);
+    fail = opened.fail; resolve(opened.response);
   });
   request.on('error', reject);
-  if (init.signal) init.signal.addEventListener('abort', () => request.destroy(init.signal.reason), { once: true });
-  request.end(init.body);
+  const signal = init.signal;
+  if (signal) signal.addEventListener('abort', () => { request.destroy(signal.reason); if (fail) fail(signal.reason); }, { once: true });
+  __fetchSend(request, init.body);
 });
 /* __TT_NODE_HTTPS__ */
 /* __TT_NODE_BLOCKLIST__ */
