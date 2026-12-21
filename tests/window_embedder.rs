@@ -66,6 +66,36 @@ fn jsdom_computed_style_reports_declared_values() {
     assert!(r.stdout.contains("Tests  2 passed (2)"), "{}", r.all());
 }
 
+/// turbo-test#210 with the DOM's `CSS.supports` (turbo-test#508): jsdom applies an `@supports`
+/// block to getComputedStyle when its condition holds and skips it when it does not (vitest
+/// 5.1.2 + jsdom 31.3 gives `7px`, `0px`, `4px`).
+#[test]
+fn jsdom_computed_style_applies_supported_at_supports_blocks() {
+    let p = Project::new("jsdom-computed-supports");
+    p.file(
+        "package.json",
+        r#"{"name":"jsdom-computed-supports","type":"module"}"#,
+    );
+    p.file(
+        "vitest.config.ts",
+        "export default { test: { environment: 'jsdom' } };\n",
+    );
+    p.file(
+        "a.test.js",
+        "import { expect, it } from 'vitest';\n\
+         it('supports', () => {\n\
+           const s = document.createElement('style');\n\
+           s.textContent = '.s{color:rgb(1, 2, 3)}@supports (display: grid){.s{padding-left:7px}}@supports (display: nope){.s{padding-top:9px}}@supports not (display: nope){.s{margin-left:4px}}';\n\
+           document.head.append(s);\n\
+           const el = document.createElement('div'); el.className = 's'; document.body.append(el);\n\
+           const cs = getComputedStyle(el);\n\
+           expect([cs.paddingLeft, cs.paddingTop, cs.marginLeft, cs.color]).toEqual(['7px', '0px', '4px', 'rgb(1, 2, 3)']);\n\
+         });\n",
+    );
+    let r = turbo_test(&p.dir, &[], &[("TURBO_JSDOM_QUIRKS", "1")]);
+    assert!(r.stdout.contains("Tests  1 passed (1)"), "{}", r.all());
+}
+
 /// turbo-test#210: jsdom applies an `@media` block to getComputedStyle only for a plain
 /// screen / all media list, never a feature query (vitest 4.1.12 + jsdom: 1 passed).
 #[test]
