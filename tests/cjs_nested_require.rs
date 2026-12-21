@@ -40,9 +40,10 @@ const MAIN: &str = r#"(function (f) {
 });
 "#;
 
-#[test]
-fn a_bundle_tables_own_require_is_not_resolved_against_the_package_files() {
-    let p = Project::new("cjs-nested-require");
+/// The fixture project; `vite` links the repo's installed packages beside the fixture's, as the
+/// Vite config host loads vitest from the project.
+fn table_project(name: &str, vite: bool) -> Project {
+    let p = Project::new(name);
     p.with_esbuild();
     p.file("package.json", "{\"type\":\"module\"}\n");
     p.file(
@@ -62,12 +63,39 @@ fn a_bundle_tables_own_require_is_not_resolved_against_the_package_files() {
            expect(pkg.which).toBe('table');\n\
          });\n",
     );
-    let r = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
+    if vite {
+        let installed = common::repo_root().join("node_modules");
+        for entry in std::fs::read_dir(&installed).unwrap() {
+            let entry = entry.unwrap();
+            let link = p.path("node_modules").join(entry.file_name());
+            if !link.exists() {
+                std::os::unix::fs::symlink(entry.path(), link).unwrap();
+            }
+        }
+    }
+    p
+}
+
+fn passes(p: &Project, env: &[(&str, &str)]) {
+    let r = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], env);
     let j = json_report(&r);
     assert_eq!(
         (j["numPassedTests"].as_u64(), j["numFailedTests"].as_u64()),
         (Some(1), Some(0)),
         "{}",
         r.all()
+    );
+}
+
+#[test]
+fn a_bundle_tables_own_require_is_not_resolved_against_the_package_files() {
+    passes(&table_project("cjs-nested-require", false), &[]);
+}
+
+#[test]
+fn the_same_table_works_under_the_vite_module_runner() {
+    passes(
+        &table_project("cjs-nested-require-vite", true),
+        &[("TURBO_VITE_MODULES", "1")],
     );
 }
