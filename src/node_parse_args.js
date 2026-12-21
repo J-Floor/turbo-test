@@ -297,26 +297,40 @@ To specify an option argument starting with a dash use ${example}.`;
 }
 
 /**
+ * The option a `--no-foo` token negates, when `foo` is a configured boolean option.
+ * @param {object} config - from config passed to parseArgs
+ * @param {string} name - token name
+ * @returns {string|undefined}
+ */
+function negatedBooleanName(config, name) {
+  if (!config.allowNegative || !StringPrototypeStartsWith(name, 'no-')) return undefined;
+  const base = StringPrototypeSlice(name, 3);
+  const isBoolean = ObjectHasOwn(config.options, base) && optionsGetOwn(config.options, base, 'type') === 'boolean';
+  return isBoolean ? base : undefined;
+}
+
+/**
+ * The configured option name a token refers to; throws for an unknown option.
+ * @param {object} config - from config passed to parseArgs
+ * @param {object} token - from tokens as available from parseArgs
+ * @returns {string}
+ */
+function resolveOptionName(config, token) {
+  if (ObjectHasOwn(config.options, token.name)) return token.name;
+  const base = negatedBooleanName(config, token.name);
+  if (base === undefined) {
+    throw new ERR_PARSE_ARGS_UNKNOWN_OPTION(token.rawName, config.allowPositionals);
+  }
+  return base;
+}
+
+/**
  * In strict mode, throw for usage errors.
  * @param {object} config - from config passed to parseArgs
  * @param {object} token - from tokens as available from parseArgs
  */
 function checkOptionUsage(config, token) {
-  let tokenName = token.name;
-  if (!ObjectHasOwn(config.options, tokenName)) {
-    // Check for negated boolean option.
-    if (config.allowNegative && StringPrototypeStartsWith(tokenName, 'no-')) {
-      tokenName = StringPrototypeSlice(tokenName, 3);
-      if (!ObjectHasOwn(config.options, tokenName) || optionsGetOwn(config.options, tokenName, 'type') !== 'boolean') {
-        throw new ERR_PARSE_ARGS_UNKNOWN_OPTION(
-          token.rawName, config.allowPositionals);
-      }
-    } else {
-      throw new ERR_PARSE_ARGS_UNKNOWN_OPTION(
-        token.rawName, config.allowPositionals);
-    }
-  }
-
+  const tokenName = resolveOptionName(config, token);
   const short = optionsGetOwn(config.options, tokenName, 'short');
   const shortAndLong = `${short ? `-${short}, ` : ''}--${tokenName}`;
   const type = optionsGetOwn(config.options, tokenName, 'type');
@@ -329,6 +343,29 @@ function checkOptionUsage(config, token) {
   }
 }
 
+/**
+ * Append to the array kept for a `multiple` option, creating it on first use.
+ * @param {object} values - option values returned in `values` by parseArgs
+ * @param {string} longOption - long option name e.g. 'foo'
+ * @param {string|boolean} newValue - the value to keep
+ */
+function appendOptionValue(values, longOption, newValue) {
+  if (values[longOption]) {
+    ArrayPrototypePush(values[longOption], newValue);
+  } else {
+    values[longOption] = [newValue];
+  }
+}
+
+/**
+ * Whether the token is a boolean option negation: --no-foo
+ * @param {object} token - from tokens as available from parseArgs
+ * @param {boolean} allowNegative - allow negative optinons if true
+ * @returns {boolean}
+ */
+function isNegation(token, allowNegative) {
+  return allowNegative && StringPrototypeStartsWith(token.name, 'no-') && token.value === undefined;
+}
 
 /**
  * Store the option value in `values`.
@@ -338,35 +375,18 @@ function checkOptionUsage(config, token) {
  * @param {boolean} allowNegative - allow negative optinons if true
  */
 function storeOption(token, options, values, allowNegative) {
-  let longOption = token.name;
-  let optionValue = token.value;
-  if (longOption === '__proto__') {
+  if (token.name === '__proto__') {
     return; // No. Just no.
   }
-
-  if (allowNegative && StringPrototypeStartsWith(longOption, 'no-') && optionValue === undefined) {
-    // Boolean option negation: --no-foo
-    longOption = StringPrototypeSlice(longOption, 3);
-    token.name = longOption;
-    optionValue = false;
-  }
-
+  const negated = isNegation(token, allowNegative);
+  if (negated) token.name = StringPrototypeSlice(token.name, 3);
   // We store based on the option value rather than option type,
   // preserving the users intent for author to deal with.
-  const newValue = optionValue ?? true;
-  if (optionsGetOwn(options, longOption, 'multiple')) {
-    // Always store value in array, including for boolean.
-    // values[longOption] starts out not present,
-    // first value is added as new array [newValue],
-    // subsequent values are pushed to existing array.
-    // (note: values has null prototype, so simpler usage)
-    if (values[longOption]) {
-      ArrayPrototypePush(values[longOption], newValue);
-    } else {
-      values[longOption] = [newValue];
-    }
+  const newValue = negated ? false : token.value ?? true;
+  if (optionsGetOwn(options, token.name, 'multiple')) {
+    appendOptionValue(values, token.name, newValue);
   } else {
-    values[longOption] = newValue;
+    values[token.name] = newValue;
   }
 }
 
@@ -388,6 +408,96 @@ function storeDefaultOption(longOption, optionValue, values) {
 }
 
 /**
+ * Push the token for an option and, when it took the next arg as its value, skip that arg.
+ * @param {object} state - the argsToTokens loop state
+ * @param {object} options - option configs, from parseArgs({ options })
+ * @param {string} arg - the arg as written
+ * @param {string} longOption - the option's long name
+ */
+function pushLoneOption(state, options, arg, longOption) {
+  let value;
+  let inlineValue;
+  if (optionsGetOwn(options, longOption, 'type') === 'string' &&
+      isOptionValue(state.remainingArgs[0])) {
+    // e.g. '-f', 'bar' or '--foo', 'bar'
+    value = ArrayPrototypeShift(state.remainingArgs);
+    inlineValue = false;
+  }
+  ArrayPrototypePush(
+    state.tokens,
+    { kind: 'option', name: longOption, rawName: arg,
+      index: state.index, value, inlineValue });
+  if (value != null) ++state.index;
+}
+
+/**
+ * Expand -fXzy to -f -X -z -y, and -abfFILE to -a -b -fFILE.
+ * @param {object} state - the argsToTokens loop state
+ * @param {object} options - option configs, from parseArgs({ options })
+ * @param {string} arg - the short option group
+ */
+function expandShortGroup(state, options, arg) {
+  const expanded = [];
+  for (let index = 1; index < arg.length; index++) {
+    const shortOption = StringPrototypeCharAt(arg, index);
+    const longOption = findLongOptionForShort(shortOption, options);
+    if (optionsGetOwn(options, longOption, 'type') !== 'string' ||
+      index === arg.length - 1) {
+      // Boolean option, or last short in group. Well formed.
+      ArrayPrototypePush(expanded, `-${shortOption}`);
+    } else {
+      // String option in middle. Yuck.
+      ArrayPrototypePush(expanded, `-${StringPrototypeSlice(arg, index)}`);
+      break; // finished short group
+    }
+  }
+  ArrayPrototypeUnshiftApply(state.remainingArgs, expanded);
+  state.groupCount = expanded.length;
+}
+
+/**
+ * Push the token for an option written with its value attached: -fFILE or --foo=bar.
+ * @param {object} state - the argsToTokens loop state
+ * @param {string} name - the option's long name
+ * @param {string} rawName - the option as written, without the value
+ * @param {string} value - the attached value
+ */
+function pushInlineOption(state, name, rawName, value) {
+  ArrayPrototypePush(
+    state.tokens,
+    { kind: 'option', name, rawName, index: state.index, value, inlineValue: true });
+}
+
+/**
+ * Turn one arg that is not the terminator into its token(s).
+ * @param {object} state - the argsToTokens loop state
+ * @param {object} options - option configs, from parseArgs({ options })
+ * @param {string} arg - the arg
+ */
+function argToTokens(state, options, arg) {
+  if (isLoneShortOption(arg)) {
+    return pushLoneOption(state, options, arg,
+                          findLongOptionForShort(StringPrototypeCharAt(arg, 1), options));
+  }
+  if (isShortOptionGroup(arg, options)) return expandShortGroup(state, options, arg);
+  if (isShortOptionAndValue(arg, options)) {
+    const shortOption = StringPrototypeCharAt(arg, 1);
+    return pushInlineOption(state, findLongOptionForShort(shortOption, options),
+                            `-${shortOption}`, StringPrototypeSlice(arg, 2));
+  }
+  if (isLoneLongOption(arg)) {
+    return pushLoneOption(state, options, arg, StringPrototypeSlice(arg, 2));
+  }
+  if (isLongOptionAndValue(arg)) {
+    const equalIndex = StringPrototypeIndexOf(arg, '=');
+    const longOption = StringPrototypeSlice(arg, 2, equalIndex);
+    return pushInlineOption(state, longOption, `--${longOption}`,
+                            StringPrototypeSlice(arg, equalIndex + 1));
+  }
+  ArrayPrototypePush(state.tokens, { kind: 'positional', index: state.index, value: arg });
+}
+
+/**
  * Process args and turn into identified tokens:
  * - option (along with value, if any)
  * - positional
@@ -397,211 +507,158 @@ function storeDefaultOption(longOption, optionValue, values) {
  * @returns {any[]}
  */
 function argsToTokens(args, options) {
-  const tokens = [];
-  let index = -1;
-  let groupCount = 0;
-
-  const remainingArgs = ArrayPrototypeSlice(args);
-  while (remainingArgs.length > 0) {
-    const arg = ArrayPrototypeShift(remainingArgs);
-    const nextArg = remainingArgs[0];
-    if (groupCount > 0)
-      groupCount--;
+  const state = { tokens: [], index: -1, groupCount: 0, remainingArgs: ArrayPrototypeSlice(args) };
+  while (state.remainingArgs.length > 0) {
+    const arg = ArrayPrototypeShift(state.remainingArgs);
+    if (state.groupCount > 0)
+      state.groupCount--;
     else
-      index++;
+      state.index++;
 
     // Check if `arg` is an options terminator.
     // Guideline 10 in https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap12.html
     if (arg === '--') {
       // Everything after a bare '--' is considered a positional argument.
-      ArrayPrototypePush(tokens, { kind: 'option-terminator', index });
+      ArrayPrototypePush(state.tokens, { kind: 'option-terminator', index: state.index });
       ArrayPrototypePushApply(
-        tokens, ArrayPrototypeMap(remainingArgs, (arg) => {
-          return { kind: 'positional', index: ++index, value: arg };
+        state.tokens, ArrayPrototypeMap(state.remainingArgs, (arg) => {
+          return { kind: 'positional', index: ++state.index, value: arg };
         }),
       );
       break; // Finished processing args, leave while loop.
     }
-
-    if (isLoneShortOption(arg)) {
-      // e.g. '-f'
-      const shortOption = StringPrototypeCharAt(arg, 1);
-      const longOption = findLongOptionForShort(shortOption, options);
-      let value;
-      let inlineValue;
-      if (optionsGetOwn(options, longOption, 'type') === 'string' &&
-          isOptionValue(nextArg)) {
-        // e.g. '-f', 'bar'
-        value = ArrayPrototypeShift(remainingArgs);
-        inlineValue = false;
-      }
-      ArrayPrototypePush(
-        tokens,
-        { kind: 'option', name: longOption, rawName: arg,
-          index, value, inlineValue });
-      if (value != null) ++index;
-      continue;
-    }
-
-    if (isShortOptionGroup(arg, options)) {
-      // Expand -fXzy to -f -X -z -y
-      const expanded = [];
-      for (let index = 1; index < arg.length; index++) {
-        const shortOption = StringPrototypeCharAt(arg, index);
-        const longOption = findLongOptionForShort(shortOption, options);
-        if (optionsGetOwn(options, longOption, 'type') !== 'string' ||
-          index === arg.length - 1) {
-          // Boolean option, or last short in group. Well formed.
-          ArrayPrototypePush(expanded, `-${shortOption}`);
-        } else {
-          // String option in middle. Yuck.
-          // Expand -abfFILE to -a -b -fFILE
-          ArrayPrototypePush(expanded, `-${StringPrototypeSlice(arg, index)}`);
-          break; // finished short group
-        }
-      }
-      ArrayPrototypeUnshiftApply(remainingArgs, expanded);
-      groupCount = expanded.length;
-      continue;
-    }
-
-    if (isShortOptionAndValue(arg, options)) {
-      // e.g. -fFILE
-      const shortOption = StringPrototypeCharAt(arg, 1);
-      const longOption = findLongOptionForShort(shortOption, options);
-      const value = StringPrototypeSlice(arg, 2);
-      ArrayPrototypePush(
-        tokens,
-        { kind: 'option', name: longOption, rawName: `-${shortOption}`,
-          index, value, inlineValue: true });
-      continue;
-    }
-
-    if (isLoneLongOption(arg)) {
-      // e.g. '--foo'
-      const longOption = StringPrototypeSlice(arg, 2);
-      let value;
-      let inlineValue;
-      if (optionsGetOwn(options, longOption, 'type') === 'string' &&
-          isOptionValue(nextArg)) {
-        // e.g. '--foo', 'bar'
-        value = ArrayPrototypeShift(remainingArgs);
-        inlineValue = false;
-      }
-      ArrayPrototypePush(
-        tokens,
-        { kind: 'option', name: longOption, rawName: arg,
-          index, value, inlineValue });
-      if (value != null) ++index;
-      continue;
-    }
-
-    if (isLongOptionAndValue(arg)) {
-      // e.g. --foo=bar
-      const equalIndex = StringPrototypeIndexOf(arg, '=');
-      const longOption = StringPrototypeSlice(arg, 2, equalIndex);
-      const value = StringPrototypeSlice(arg, equalIndex + 1);
-      ArrayPrototypePush(
-        tokens,
-        { kind: 'option', name: longOption, rawName: `--${longOption}`,
-          index, value, inlineValue: true });
-      continue;
-    }
-
-    ArrayPrototypePush(tokens, { kind: 'positional', index, value: arg });
+    argToTokens(state, options, arg);
   }
-  return tokens;
+  return state.tokens;
+}
+
+/**
+ * Read the config, applying the defaults.
+ * @param {object} config - from parseArgs(config)
+ * @returns {object}
+ */
+function readConfig(config) {
+  const strict = objectGetOwn(config, 'strict') ?? true;
+  return {
+    args: objectGetOwn(config, 'args') ?? getMainArgs(),
+    strict,
+    allowPositionals: objectGetOwn(config, 'allowPositionals') ?? !strict,
+    returnTokens: objectGetOwn(config, 'tokens') ?? false,
+    allowNegative: objectGetOwn(config, 'allowNegative') ?? false,
+    options: objectGetOwn(config, 'options') ?? { __proto__: null },
+  };
+}
+
+/**
+ * Validate the `short` property of an option config.
+ * @param {string} longOption - long option name e.g. 'foo'
+ * @param {object} optionConfig - the option's config
+ */
+function validateShortOption(longOption, optionConfig) {
+  if (!ObjectHasOwn(optionConfig, 'short')) return;
+  const shortOption = optionConfig.short;
+  validateString(shortOption, `options.${longOption}.short`);
+  if (shortOption.length !== 1) {
+    throw new ERR_INVALID_ARG_VALUE(
+      `options.${longOption}.short`,
+      shortOption,
+      'must be a single character',
+    );
+  }
+}
+
+/**
+ * Validate the `default` property of an option config.
+ * @param {string} longOption - long option name e.g. 'foo'
+ * @param {object} optionConfig - the option's config
+ */
+function validateDefaultOption(longOption, optionConfig) {
+  const defaultValue = objectGetOwn(optionConfig, 'default');
+  if (defaultValue === undefined) return;
+  const multipleOption = objectGetOwn(optionConfig, 'multiple');
+  const validators = {
+    string: multipleOption ? validateStringArray : validateString,
+    boolean: multipleOption ? validateBooleanArray : validateBoolean,
+  };
+  validators[objectGetOwn(optionConfig, 'type')](defaultValue, `options.${longOption}.default`);
+}
+
+/**
+ * Validate one entry of the `options` config.
+ * @param {string} longOption - long option name e.g. 'foo'
+ * @param {object} optionConfig - the option's config
+ */
+function validateOptionConfig(longOption, optionConfig) {
+  validateObject(optionConfig, `options.${longOption}`);
+
+  // type is required
+  const optionType = objectGetOwn(optionConfig, 'type');
+  validateUnion(optionType, `options.${longOption}.type`, ['string', 'boolean']);
+  validateShortOption(longOption, optionConfig);
+  if (ObjectHasOwn(optionConfig, 'multiple')) {
+    validateBoolean(objectGetOwn(optionConfig, 'multiple'), `options.${longOption}.multiple`);
+  }
+  validateDefaultOption(longOption, optionConfig);
+}
+
+/**
+ * Validate input configuration.
+ * @param {object} parseConfig - the result of readConfig
+ */
+function validateConfig(parseConfig) {
+  validateArray(parseConfig.args, 'args');
+  validateBoolean(parseConfig.strict, 'strict');
+  validateBoolean(parseConfig.allowPositionals, 'allowPositionals');
+  validateBoolean(parseConfig.returnTokens, 'tokens');
+  validateBoolean(parseConfig.allowNegative, 'allowNegative');
+  validateObject(parseConfig.options, 'options');
+  ArrayPrototypeForEach(
+    ObjectEntries(parseConfig.options),
+    ({ 0: longOption, 1: optionConfig }) => validateOptionConfig(longOption, optionConfig),
+  );
+}
+
+/**
+ * Phase 2: process one token into parsed option values and positionals.
+ * @param {object} parseConfig - the result of readConfig
+ * @param {object} result - `values` and `positionals` being filled in
+ * @param {object} token - from tokens as available from parseArgs
+ */
+function processToken(parseConfig, result, token) {
+  if (token.kind === 'option') {
+    if (parseConfig.strict) {
+      checkOptionUsage(parseConfig, token);
+      checkOptionLikeValue(token);
+    }
+    storeOption(token, parseConfig.options, result.values, parseConfig.allowNegative);
+  } else if (token.kind === 'positional') {
+    if (!parseConfig.allowPositionals) {
+      throw new ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL(token.value);
+    }
+    ArrayPrototypePush(result.positionals, token.value);
+  }
 }
 
 const parseArgs = (config = kEmptyObject) => {
-  const args = objectGetOwn(config, 'args') ?? getMainArgs();
-  const strict = objectGetOwn(config, 'strict') ?? true;
-  const allowPositionals = objectGetOwn(config, 'allowPositionals') ?? !strict;
-  const returnTokens = objectGetOwn(config, 'tokens') ?? false;
-  const allowNegative = objectGetOwn(config, 'allowNegative') ?? false;
-  const options = objectGetOwn(config, 'options') ?? { __proto__: null };
-  // Bundle these up for passing to strict-mode checks.
-  const parseConfig = { args, strict, options, allowPositionals, allowNegative };
-
-  // Validate input configuration.
-  validateArray(args, 'args');
-  validateBoolean(strict, 'strict');
-  validateBoolean(allowPositionals, 'allowPositionals');
-  validateBoolean(returnTokens, 'tokens');
-  validateBoolean(allowNegative, 'allowNegative');
-  validateObject(options, 'options');
-  ArrayPrototypeForEach(
-    ObjectEntries(options),
-    ({ 0: longOption, 1: optionConfig }) => {
-      validateObject(optionConfig, `options.${longOption}`);
-
-      // type is required
-      const optionType = objectGetOwn(optionConfig, 'type');
-      validateUnion(optionType, `options.${longOption}.type`, ['string', 'boolean']);
-
-      if (ObjectHasOwn(optionConfig, 'short')) {
-        const shortOption = optionConfig.short;
-        validateString(shortOption, `options.${longOption}.short`);
-        if (shortOption.length !== 1) {
-          throw new ERR_INVALID_ARG_VALUE(
-            `options.${longOption}.short`,
-            shortOption,
-            'must be a single character',
-          );
-        }
-      }
-
-      const multipleOption = objectGetOwn(optionConfig, 'multiple');
-      if (ObjectHasOwn(optionConfig, 'multiple')) {
-        validateBoolean(multipleOption, `options.${longOption}.multiple`);
-      }
-
-      const defaultValue = objectGetOwn(optionConfig, 'default');
-      if (defaultValue !== undefined) {
-        let validator;
-        switch (optionType) {
-          case 'string':
-            validator = multipleOption ? validateStringArray : validateString;
-            break;
-
-          case 'boolean':
-            validator = multipleOption ? validateBooleanArray : validateBoolean;
-            break;
-        }
-        validator(defaultValue, `options.${longOption}.default`);
-      }
-    },
-  );
+  const parseConfig = readConfig(config);
+  validateConfig(parseConfig);
 
   // Phase 1: identify tokens
-  const tokens = argsToTokens(args, options);
+  const tokens = argsToTokens(parseConfig.args, parseConfig.options);
 
   // Phase 2: process tokens into parsed option values and positionals
   const result = {
     values: { __proto__: null },
     positionals: [],
   };
-  if (returnTokens) {
+  if (parseConfig.returnTokens) {
     result.tokens = tokens;
   }
-  ArrayPrototypeForEach(tokens, (token) => {
-    if (token.kind === 'option') {
-      if (strict) {
-        checkOptionUsage(parseConfig, token);
-        checkOptionLikeValue(token);
-      }
-      storeOption(token, options, result.values, parseConfig.allowNegative);
-    } else if (token.kind === 'positional') {
-      if (!allowPositionals) {
-        throw new ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL(token.value);
-      }
-      ArrayPrototypePush(result.positionals, token.value);
-    }
-  });
+  ArrayPrototypeForEach(tokens, (token) => processToken(parseConfig, result, token));
 
   // Phase 3: fill in default values for missing args
-  ArrayPrototypeForEach(ObjectEntries(options), ({ 0: longOption,
-                                                   1: optionConfig }) => {
+  ArrayPrototypeForEach(ObjectEntries(parseConfig.options), ({ 0: longOption,
+                                                               1: optionConfig }) => {
     const mustSetDefault = useDefaultValueOption(longOption,
                                                  optionConfig,
                                                  result.values);
@@ -611,7 +668,6 @@ const parseArgs = (config = kEmptyObject) => {
                          result.values);
     }
   });
-
 
   return result;
 };
