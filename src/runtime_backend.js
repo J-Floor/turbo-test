@@ -165,9 +165,10 @@ Object.assign(globalThis.__nodeBuiltins, {
   'node:async_hooks': __async_hooks,
   vm: __vm,
   inspector: __inspector,
-  sqlite: __sqlite,
-  'node:sqlite': __sqlite,
 });
+for (const name of ['sqlite', 'node:sqlite']) {
+  Object.defineProperty(globalThis.__nodeBuiltins, name, { get: __sqliteLoad, enumerable: true, configurable: true });
+}
 // Prefix aliases must replace their DOM capability slots as well as the bare exports.
 for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(globalThis.__nodeBuiltins))) {
   if (!name.startsWith('node:') && Object.hasOwn(descriptor, 'value')) {
