@@ -79,7 +79,7 @@ fn an_undefined_tag_is_an_error_with_strict_tags_on() {
     let message = report["testResults"][0]["message"].as_str().unwrap();
     assert!(
         message.contains(
-            "The tag \"nope\" is not defined in the configuration. Available tags are:\n- fast"
+            "The tag \"slow\" is not defined in the configuration. Available tags are:\n- fast"
         ),
         "{message}"
     );
