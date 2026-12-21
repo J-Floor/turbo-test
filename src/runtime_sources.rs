@@ -121,6 +121,10 @@ pub(crate) fn shared_runtime_source() -> String {
             ),
             ("/* __TT_NODE_CONSOLE__ */", include_str!("node_console.js")),
             (
+                "/* __TT_NODE_WEB_STREAMS__ */",
+                include_str!("node_web_streams.js"),
+            ),
+            (
                 "/* __TT_NODE_CONSUMERS__ */",
                 include_str!("node_stream_consumers.js"),
             ),
@@ -166,6 +170,10 @@ pub(crate) fn backend_runtime_source() -> String {
             (
                 "/* __TT_NODE_ZLIB_CONSTANTS__ */",
                 include_str!("node_zlib_constants.js"),
+            ),
+            (
+                "/* __TT_NODE_COMPRESSION_STREAMS__ */",
+                include_str!("node_compression_streams.js"),
             ),
             (
                 "/* __TT_NODE_ASYNC_CONTEXT__ */",
