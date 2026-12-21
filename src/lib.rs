@@ -61,6 +61,8 @@ pub mod structured_clone;
 mod svgr;
 pub mod text_decoder;
 pub mod transform;
+pub mod ts_strip;
+pub mod ts_strip_host;
 pub mod vite_asset;
 mod vite_watch;
 pub mod vm_compat;

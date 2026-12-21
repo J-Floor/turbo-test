@@ -12127,6 +12127,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttMarkUncloneable",
+        crate::structured_clone::native_mark_uncloneable,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttStripTypes",
+        crate::ts_strip_host::native_strip_types,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttTextEncoding",
         crate::text_decoder::native_text_encoding,
     );
@@ -13106,7 +13118,7 @@ const NODE_BUILTINS: &[&str] = &[
     "console", "stream/consumers", "stream", "stream/promises", "assert", "assert/strict", "perf_hooks", "crypto", "buffer", "querystring",
     "string_decoder", "timers", "timers/promises", "http", "http2", "https", "net", "tls", "zlib",
     "dns", "dns/promises", "tty", "constants", "dgram", "readline", "v8", "diagnostics_channel",
-    "process", "async_hooks", "worker_threads", "vm", "inspector",
+    "process", "async_hooks", "worker_threads", "vm", "inspector", "path/posix", "path/win32",
 ];
 
 fn is_node_builtin(spec: &str) -> bool {
