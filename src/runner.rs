@@ -3277,15 +3277,25 @@ fn run_setup_file_mr(
 // Preserve ESM link errors when the synchronous transform is unavailable for another
 // reason. Only an actual module-level await requires the async CommonJS wrapper.
 fn async_setup_code(file: &Path) -> Option<String> {
-    let source = std::fs::read_to_string(file).ok()?;
-    let ty = oxc_span::SourceType::from_path(file)
-        .ok()?
-        .with_module(true);
+    has_top_level_await(file)
+        .then(|| native_transform_cjs(file))
+        .flatten()
+}
+
+/// Whether the module `file` awaits at its top level: it cannot load through the synchronous
+/// CommonJS wrapper, only as an ES module (`load_dep`).
+fn has_top_level_await(file: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let Ok(ty) = oxc_span::SourceType::from_path(file).map(|ty| ty.with_module(true)) else {
+        return false;
+    };
     let alloc = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&alloc, &source, ty).parse();
     let mut found = TopLevelAwait(false);
     oxc_ast_visit::Visit::visit_program(&mut found, &parsed.program);
-    found.0.then(|| native_transform_cjs(file)).flatten()
+    found.0
 }
 
 struct TopLevelAwait(bool);
@@ -11450,8 +11460,10 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
     if legacy_esm_loaded(abs) {
         return Some(());
     }
-    // The native oxc transform takes app modules through the module runner as esbuild does, so
-    // vi.resetModules() re-runs them on the next import() without a project esbuild.
+    // Under the Vite module runner the native oxc transform takes app modules through the module
+    // runner as esbuild does, so vi.resetModules() re-runs them on the next import() without a
+    // project esbuild. Elsewhere, and for a module with a top-level await, the ES module graph
+    // loads them (a project without esbuild keeps native ESM mock semantics).
     let in_node_modules = abs.components().any(|c| c.as_os_str() == "node_modules");
     if crate::vite_modules::enabled() && in_node_modules {
         load_dep(scope, abs)?;
@@ -11461,11 +11473,13 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
         }
         return Some(());
     }
-    let native = !in_node_modules
+    let native = crate::vite_modules::enabled()
+        && !in_node_modules
+        && !has_top_level_await(abs)
         && crate::esm_cjs::enabled()
         && !crate::coverage::enabled()
         && matches!(read_transformed_native(abs), Some(Some(_)));
-    if mr_enabled() && (native || esbuild_transform_cjs(abs, false).is_some()) {
+    if mr_enabled() && (esbuild_transform_cjs(abs, false).is_some() || native) {
         load_cjs(scope, abs, true)?;
     } else {
         load_dep(scope, abs)?;
@@ -16271,8 +16285,11 @@ fn background_jit_policy(jobs: usize, cores: usize, override_value: Option<&str>
 
 /// Reserve background compilation for runs that leave CPU headroom. Full-core worker pools
 /// keep compilation on the owning worker to avoid competing for already occupied cores.
-pub fn plan_worker_parallelism(jobs: usize) {
-    GLOBAL_WORKERS.store(jobs, std::sync::atomic::Ordering::Relaxed);
+///
+/// `requested` is the worker count the run asked for (jest's `globalConfig.maxWorkers`); `jobs`
+/// is the pool actually started, which a small file set or a Vite host run may shrink.
+pub fn plan_worker_parallelism(jobs: usize, requested: usize) {
+    GLOBAL_WORKERS.store(requested, std::sync::atomic::Ordering::Relaxed);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let override_value = std::env::var("TURBO_BACKGROUND_JIT").ok();
     BACKGROUND_JIT_WANTED.store(

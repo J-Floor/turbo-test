@@ -2428,7 +2428,7 @@ fn run_prepared(opts: Options) -> i32 {
     let human = human_kind(opts.reporter, opts.reporter_explicit);
     let colors = reporter_env(opts.reporter, human.is_some());
 
-    runner::plan_worker_parallelism(jobs);
+    runner::plan_worker_parallelism(jobs, opts.jobs);
     runner::plan_window_snapshot(&files);
     let t_v8 = crate::perf_profile::start();
     runner::init_v8(); // builds the framework snapshot once, before workers spawn

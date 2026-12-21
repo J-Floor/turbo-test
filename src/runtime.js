@@ -393,14 +393,9 @@ function __stepMacroPick(m, it) {
 }
 __loop.stepMacro = function () {
   __loop.ticks++;
-  // Advance real-mode virtual time by elapsed wall time so zero-delay/setImmediate loops
-  // (e.g. happy-dom requestAnimationFrame polling loops) cannot starve due timers or testTimeouts.
   const wall = __loop.realNow();
   const wallDelta = wall - __loop.lastWall;
-  if (wallDelta > 0) {
-    __loop.now += wallDelta;
-    __loop.lastWall = wall;
-  }
+  if (wallDelta > 0) __loop.lastWall = wall;
   __dropStaleTimers();
   if (__loop.macro.length > 1) __loop.macro.sort(__byOrd);
   if (__loop.internal.length > 1) __loop.internal.sort(__byInternal);
@@ -409,6 +404,12 @@ __loop.stepMacro = function () {
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
   if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
+  // A timer that is already due runs without the clock moving: advance real-mode virtual time by
+  // the wall time spent so zero-delay/setImmediate loops (e.g. happy-dom requestAnimationFrame
+  // polling loops) cannot starve due timers or testTimeouts. A wait jumps the clock to the timer
+  // instead; wall time on top of the jump would fire timers early (expect.poll's 1000 ms, a
+  // jest `advanceTimers` interval) and let a slow machine reorder a 1 ms timer after immediates.
+  else if (wallDelta > 0) __loop.now += wallDelta;
   if (pick.useInternal) __fireInternalTimer(it);
   else __fireMacroTimer(m);
   return true;
@@ -2015,8 +2016,8 @@ if (typeof globalThis.fetch === 'undefined') {
       // the Fetch standard's extract-a-body Content-Type for bodies that carry one
       if (!this.headers.has('content-type')) {
         const type = typeof body === 'string' ? 'text/plain;charset=UTF-8'
-          : body instanceof URLSearchParams ? 'application/x-www-form-urlencoded;charset=UTF-8'
-          : body instanceof Blob && body.type ? body.type : null;
+          : typeof URLSearchParams === 'function' && body instanceof URLSearchParams ? 'application/x-www-form-urlencoded;charset=UTF-8'
+          : typeof Blob === 'function' && body instanceof Blob && body.type ? body.type : null;
         if (type) this.headers.set('content-type', type);
       }
     }
