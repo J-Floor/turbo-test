@@ -108,6 +108,9 @@ fn import_var(source: &str, seq: usize) -> String {
 pub(crate) struct ExportEntry {
     name: String,
     value_js: String,
+    /// `value_js` is a top-level `let` / `const` / `class` of an app module: its getter answers
+    /// `undefined` while the binding is still in its temporal dead zone (see [`mark_tdz_exports`]).
+    tdz: bool,
 }
 
 /// How a module specifier should be referenced. App mode = everything `External` (runtime
@@ -975,8 +978,11 @@ fn plan<'a>(
         exports.push(ExportEntry {
             name: exported,
             value_js,
+            tdz: false,
         });
     }
+
+    mark_tdz_exports(scoping, ctx, &mut exports);
 
     Some(Plan {
         imports,
@@ -986,6 +992,22 @@ fn plan<'a>(
         body_stmts,
         default_needs_rewrite,
     })
+}
+
+/// Flag the exports that read a top-level `let` / `const` / `class`. A cycle can read such an
+/// export before its declaration ran; Vitest's module runner answers `undefined` then, where the
+/// bare getter would throw the TDZ `ReferenceError`. A bundled package keeps Node's behaviour: the
+/// real error.
+fn mark_tdz_exports(scoping: &Scoping, ctx: &LowerCtx, exports: &mut [ExportEntry]) {
+    if ctx.resolve.is_some() {
+        return;
+    }
+    let lexical = SymbolFlags::BlockScopedVariable | SymbolFlags::Class;
+    for entry in exports {
+        entry.tdz = scoping
+            .get_root_binding(entry.value_js.as_str().into())
+            .is_some_and(|id| scoping.symbol_flags(id).intersects(lexical));
+    }
 }
 
 /// Handle one `export * [as ns] from "src"` declaration: appends the right lines to `requires` /
@@ -1009,6 +1031,7 @@ fn collect_export_all(
             exports.push(ExportEntry {
                 name: module_export_name(name),
                 value_js: var,
+                tdz: false,
             });
         }
         // `export * from "s"` → live merge into this module's exports object AND its
@@ -1232,6 +1255,7 @@ fn collect_export_named<'a>(
             exports.push(ExportEntry {
                 name: exported,
                 value_js: member_js(&var, &local),
+                tdz: false,
             });
         }
         return true;
@@ -1263,6 +1287,7 @@ fn emit_export_decl<'a>(
         exports.push(ExportEntry {
             name: name.clone(),
             value_js: name,
+            tdz: false,
         });
     }
     match d {
@@ -1305,6 +1330,7 @@ fn collect_export_default<'a>(
         exports.push(ExportEntry {
             name: "default".into(),
             value_js: name,
+            tdz: false,
         });
         return false;
     }
@@ -1314,6 +1340,7 @@ fn collect_export_default<'a>(
     exports.push(ExportEntry {
         name: "default".into(),
         value_js: "__tt_default".into(),
+        tdz: false,
     });
     true
 }
@@ -1415,6 +1442,15 @@ var __esm = (fn) => { var done, res; return () => (done || (done = 1, res = fn()
 "#
 );
 
+/// The body of an export's getter: the binding, or `undefined` while a TDZ one is uninitialised.
+fn getter_body(e: &ExportEntry) -> String {
+    if e.tdz {
+        format!("{{ try {{ return {}; }} catch {{}} }}", e.value_js)
+    } else {
+        e.value_js.clone()
+    }
+}
+
 /// Assemble one module's CJS text from its parts — NO preamble (the caller emits that once).
 /// `module.exports = __toCommonJS(__tt_exports)` is written EARLY (before requires + body) so that
 /// under circular requires a re-entrant `require_<id>()` sees the live exports object. Order mirrors
@@ -1433,7 +1469,7 @@ pub(crate) fn assemble_module(
             out.push_str(&format!(
                 "  {}: () => {},\n",
                 quote_key(&e.name),
-                e.value_js
+                getter_body(e)
             ));
         }
         out.push_str("});\n");
@@ -1941,7 +1977,7 @@ mod tests {
     #[test]
     fn export_const_and_function_registered() {
         let o = e("export const x = 1; export function fn() { return 2; }");
-        assert!(o.contains("x: () => x"), "{o}");
+        assert!(o.contains("x: () => { try { return x; } catch {} }"), "{o}");
         assert!(o.contains("fn: () => fn"), "{o}");
         assert!(o.contains("var x = 1") || o.contains("const x = 1"), "{o}");
         assert!(o.contains("function fn()"), "{o}");
@@ -1964,8 +2000,8 @@ mod tests {
     #[test]
     fn export_named_local_and_aliased() {
         let o = e("const x = 1; export { x, x as y };");
-        assert!(o.contains("x: () => x"), "{o}");
-        assert!(o.contains("y: () => x"), "{o}");
+        assert!(o.contains("x: () => { try { return x; } catch {} }"), "{o}");
+        assert!(o.contains("y: () => { try { return x; } catch {} }"), "{o}");
     }
 
     #[test]

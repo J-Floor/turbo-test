@@ -10,6 +10,12 @@ fn e(src: &str) -> String {
     emit(Path::new("t.ts"), src).expect("emit should succeed")
 }
 
+/// The registration line of an app-mode `let` / `const` / `class` export: its getter answers
+/// `undefined` while the binding is in its temporal dead zone.
+fn tdz_getter(exported: &str, local: &str) -> String {
+    format!("  {exported}: () => {{ try {{ return {local}; }} catch {{}} }},\n")
+}
+
 /// The part of an app-mode module after the `module.exports = …` line (requires + body).
 fn after_exports(o: &str) -> &str {
     o.split("module.exports = __toCommonJS(__tt_exports);\n")
@@ -114,8 +120,11 @@ fn exports_of_a_renamed_binding_read_the_renamed_name() {
                export { module, exports as ex };\n",
     );
     let flat: String = o.split_whitespace().collect();
-    assert!(flat.contains("require:()=>_require"), "{o}");
-    assert!(flat.contains("ex:()=>_exports"), "{o}");
+    assert!(
+        flat.contains("require:()=>{try{return_require;}catch{}}"),
+        "{o}"
+    );
+    assert!(flat.contains("ex:()=>{try{return_exports;}catch{}}"), "{o}");
     assert!(flat.contains("module:()=>_module"), "{o}");
 }
 
@@ -490,8 +499,8 @@ fn dynamic_import_preserves_the_eager_specifier_and_native_deferred_load() {
 #[test]
 fn export_class_and_let_are_registered_by_name() {
     let o = e("export class C {} export let n = 1;");
-    assert!(o.contains("  C: () => C,\n"), "{o}");
-    assert!(o.contains("  n: () => n,\n"), "{o}");
+    assert!(o.contains(&tdz_getter("C", "C")), "{o}");
+    assert!(o.contains(&tdz_getter("n", "n")), "{o}");
     assert!(after_exports(&o).contains("class C {}"), "{o}");
     assert!(after_exports(&o).contains("let n = 1"), "{o}");
 }
@@ -502,10 +511,7 @@ fn destructuring_exports_register_every_binding() {
         "export const { a, b: [c, , ...d], ...e } = obj; export const [f = 1, { g }, ...h] = arr;",
     );
     for name in ["a", "c", "d", "e", "f", "g", "h"] {
-        assert!(
-            o.contains(&format!("  {name}: () => {name},\n")),
-            "{name} missing: {o}"
-        );
+        assert!(o.contains(&tdz_getter(name, name)), "{name} missing: {o}");
     }
     assert!(
         !o.contains("  b: () =>"),
@@ -527,7 +533,7 @@ fn anonymous_default_function_and_class_use_tt_default() {
 #[test]
 fn named_default_class_keeps_its_binding() {
     let o = e("export default class Foo {}");
-    assert!(o.contains("default: () => Foo"), "{o}");
+    assert!(o.contains(&tdz_getter("default", "Foo")), "{o}");
     assert!(after_exports(&o).contains("class Foo {}"), "{o}");
     assert!(!o.contains("__tt_default"), "{o}");
 }
@@ -543,14 +549,14 @@ fn local_reexport_of_an_import_points_at_the_require_var() {
     let o = e("import { a } from \"s\"; import D from \"d\"; const z = 1; export { a, D as dd, z as default };");
     assert!(o.contains("  a: () => import_s_1.a,\n"), "{o}");
     assert!(o.contains("  dd: () => import_d_2.default,\n"), "{o}");
-    assert!(o.contains("  default: () => z,\n"), "{o}");
+    assert!(o.contains(&tdz_getter("default", "z")), "{o}");
 }
 
 #[test]
 fn string_export_names_are_quoted_keys() {
     let o = e("const a = 1; export { a as \"b-c\", a as 'x\"y' };");
-    assert!(o.contains("  \"b-c\": () => a,\n"), "{o}");
-    assert!(o.contains("  \"x\\\"y\": () => a,\n"), "{o}");
+    assert!(o.contains(&tdz_getter("\"b-c\"", "a")), "{o}");
+    assert!(o.contains(&tdz_getter("\"x\\\"y\"", "a")), "{o}");
 }
 
 #[test]
@@ -674,8 +680,8 @@ fn enums_lower_like_tsc_in_both_decorator_modes() {
             assert!(o.contains(line), "legacy={legacy}: missing {line}:\n{o}");
         }
         assert!(!o.contains("S[S["), "legacy={legacy}: {o}");
-        assert!(o.contains("  X: () => X,\n"), "legacy={legacy}: {o}");
-        assert!(o.contains("  v: () => v,\n"), "legacy={legacy}: {o}");
+        assert!(o.contains("  X: () => "), "legacy={legacy}: {o}");
+        assert!(o.contains(&tdz_getter("v", "v")), "legacy={legacy}: {o}");
         assert!(
             o.contains("CE[CE[\"P\"] = 1] = \"P\";"),
             "legacy={legacy}: {o}"
@@ -692,7 +698,7 @@ fn tsx_lowers_jsx_to_the_automatic_runtime() {
     .unwrap();
     assert!(o.contains("require(\"react/jsx-runtime\")"), "{o}");
     assert!(o.contains(".jsx(\"b\", { children: p.n })"), "{o}");
-    assert!(o.contains("  C: () => C,\n"), "{o}");
+    assert!(o.contains(&tdz_getter("C", "C")), "{o}");
 }
 
 #[test]
@@ -709,7 +715,7 @@ fn legacy_decorators_lower_with_metadata_only_when_asked() {
         legacy.contains("\"design:paramtypes\", [String]"),
         "{legacy}"
     );
-    assert!(legacy.contains("  A: () => A,\n"), "{legacy}");
+    assert!(legacy.contains(&tdz_getter("A", "A")), "{legacy}");
 
     let standard = emit_with(Path::new("d.ts"), src, false).unwrap();
     assert!(!standard.contains("babelHelpers"), "{standard}");
