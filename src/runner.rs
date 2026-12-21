@@ -9287,6 +9287,11 @@ fn native_import_actual_scoped(
         throw_module_not_found(scope, &spec, args.get(0));
         return;
     };
+    let id = query_mock_variant(&spec, abs.clone());
+    if import_actual_asset(scope, &mut rv, &spec, &id, args.get(0)) {
+        return;
+    }
+
     if let Some(g) = actual_exports(scope, &abs) {
         rv.set(v8::Local::new(scope, &g));
     }
@@ -10459,6 +10464,54 @@ fn load_dep<'s>(scope: &mut v8::PinScope<'s, '_>, dep: &Path) -> Option<()> {
     }
 }
 
+/// The JS expression of the vite asset import `id`'s module (`default` is its text / URL; any
+/// other name reads as itself). `None` when `id` is not an asset import.
+fn asset_module_source(id: &Path, root: &Path) -> Option<String> {
+    let value = serde_json::to_string(&crate::vite_asset::value(id, root)?).ok()?;
+    Some(format!("new Proxy({{ default: {value} }}, {{ get: (t, p) => p in t ? t[p] : typeof p === 'string' ? p : undefined }})"))
+}
+
+/// The module of the vite asset import `id`, one per id: the first caller (a static import, an
+/// `import()` or `vi.importActual`) builds it and keeps it with the module's real exports, so
+/// every later one gets the same object. It is not a mock: a mock of the same id stays in place.
+fn asset_exports(scope: &mut v8::PinScope, id: &Path) -> Option<v8::Global<v8::Value>> {
+    if !crate::vite_asset::is_asset_id(id) {
+        return None;
+    }
+    if let Some(known) = REGISTRY.with(|r| r.borrow().real_exports.get(id).cloned()) {
+        return Some(known);
+    }
+    let root = std::env::current_dir().unwrap_or_default();
+    let source = v8::String::new(scope, &asset_module_source(id, &root)?)?;
+    let module = v8::Script::compile(scope, source, None)?.run(scope)?;
+    let exports = v8::Global::new(scope, module);
+    REGISTRY.with(|r| {
+        r.borrow_mut()
+            .real_exports
+            .insert(id.to_path_buf(), exports.clone())
+    });
+    Some(exports)
+}
+
+/// `vi.importActual('./a.txt?raw')`: when `id` is a vite asset import, return its module (see
+/// `asset_exports`) or throw when its file is gone; true when `id` is one.
+fn import_actual_asset(
+    scope: &mut v8::PinScope,
+    rv: &mut v8::ReturnValue,
+    spec: &str,
+    id: &Path,
+    importer: v8::Local<v8::Value>,
+) -> bool {
+    if !crate::vite_asset::is_asset_id(id) {
+        return false;
+    }
+    match asset_exports(scope, id) {
+        Some(exports) => rv.set(v8::Local::new(scope, &exports)),
+        None => throw_module_not_found(scope, spec, importer),
+    }
+    true
+}
+
 /// vite asset / stylesheet / JSON stubs. `None` when `dep` has no special-case loader.
 ///
 /// Assets are registered via register_mock, i.e. recorded in `mocks`, so an
@@ -10467,16 +10520,9 @@ fn load_dep<'s>(scope: &mut v8::PinScope<'s, '_>, dep: &Path) -> Option<()> {
 fn load_asset_stub(scope: &mut v8::PinScope, dep: &Path) -> Option<Option<()>> {
     // vite's asset imports (turbo-test#148): `default` is the `?raw` text / the URL / the inline
     // svg; any other name reads as itself, as the asset stub below
-    let root = std::env::current_dir().unwrap_or_default();
-    if let Some(v) = crate::vite_asset::value(dep, &root) {
-        return Some((|| {
-            let v = serde_json::to_string(&v).ok()?;
-            register_mock(
-                scope,
-                dep,
-                &format!("() => new Proxy({{ default: {v} }}, {{ get: (t, p) => p in t ? t[p] : typeof p === 'string' ? p : undefined }})"),
-            )
-        })());
+    if let Some(exports) = asset_exports(scope, dep) {
+        let exports = v8::Local::new(scope, &exports);
+        return Some(register_mock_value(scope, dep, exports));
     }
     // CSS/asset imports -> stub (CSS-module proxy: any class name -> its own string).
     // (every other asset type is one of vite's, served above)

@@ -7,6 +7,8 @@ fn dir() -> PathBuf {
     let d = d.canonicalize().unwrap();
     std::fs::write(d.join("a/t.txt"), "hi\n").unwrap();
     std::fs::write(d.join("a/m.ts"), "export {};").unwrap();
+    std::fs::write(d.join("a/p.png"), "png").unwrap();
+    std::fs::write(d.join("a/f.woff2"), "w").unwrap();
     std::fs::write(
         d.join("a/s.svg"),
         "<svg>\n  <g fill=\"#f\"> 5% </g>\n</svg>\n",
@@ -33,6 +35,21 @@ fn values_follow_vite() {
     assert_eq!(v("a/t.txt?raw=true").as_deref(), Some("/a/t.txt?raw=true"));
     assert_eq!(v("a/m.ts?url").as_deref(), Some("/a/m.ts"));
     assert_eq!(v("a/m.ts"), None);
+    // `?inline`: a base64 data URL of the file's mime type
+    assert_eq!(
+        v("a/t.txt?inline").as_deref(),
+        Some("data:text/plain;base64,aGkK")
+    );
+    assert_eq!(
+        v("a/p.png?inline").as_deref(),
+        Some("data:image/png;base64,cG5n")
+    );
+    assert_eq!(
+        v("a/f.woff2?inline").as_deref(),
+        Some("data:font/woff2;base64,dw==")
+    );
+    assert_eq!(v("a/nope.txt?inline"), None);
+    assert_eq!(mime("a/x.unknown"), "application/octet-stream");
     assert_eq!(v("a/m.ts?x=1"), None);
     assert_eq!(v("a/nope.txt?raw"), None);
     assert_eq!(

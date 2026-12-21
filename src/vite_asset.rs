@@ -79,22 +79,85 @@ pub fn value(id: &Path, root: &Path) -> Option<String> {
     let id = id.to_string_lossy();
     let (file, query) = split(&id);
     if has_flag(query, "raw") {
-        return Some(
-            String::from_utf8_lossy(&std::fs::read(crate::coverage::native_path(file)).ok()?)
-                .into_owned(),
-        );
+        return raw_text(file);
     }
-    let url_flag = has_flag(query, "url");
-    if !url_flag && !known(file) {
+    if !has_flag(query, "url") && !known(file) {
         return None;
     }
     if let Some(inline) = try_inline_svg(&id, file, query) {
         return Some(inline);
     }
+    if has_flag(query, "inline") {
+        return data_url(file);
+    }
     let rest = url_query_tail(query);
     let path = url_path_for(file, root);
     Some(format!("{path}{rest}"))
 }
+
+/// The file's text (vite's `?raw`); `None` when it cannot be read.
+fn raw_text(file: &str) -> Option<String> {
+    let bytes = std::fs::read(crate::coverage::native_path(file)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// vite's `?inline` form: the file's bytes as a base64 `data:` URL of its mime type. `None` when
+/// the file cannot be read.
+fn data_url(file: &str) -> Option<String> {
+    use base64::Engine;
+    let bytes = std::fs::read(crate::coverage::native_path(file)).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{};base64,{b64}", mime(file)))
+}
+
+/// The mime type vite (mrmime) gives a file of one of its known asset types.
+fn mime(file: &str) -> &'static str {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    MIMES
+        .iter()
+        .find(|(e, _)| *e == ext)
+        .map_or("application/octet-stream", |(_, m)| m)
+}
+
+const MIMES: &[(&str, &str)] = &[
+    ("apng", "image/apng"),
+    ("bmp", "image/bmp"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("jfif", "image/jpeg"),
+    ("pjpeg", "image/jpeg"),
+    ("pjp", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("svg", "image/svg+xml"),
+    ("ico", "image/x-icon"),
+    ("webp", "image/webp"),
+    ("avif", "image/avif"),
+    ("jxl", "image/jxl"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("ogg", "audio/ogg"),
+    ("mp3", "audio/mpeg"),
+    ("wav", "audio/wav"),
+    ("flac", "audio/flac"),
+    ("aac", "audio/aac"),
+    ("opus", "audio/ogg"),
+    ("mov", "video/quicktime"),
+    ("m4a", "audio/mp4"),
+    ("vtt", "text/vtt"),
+    ("woff", "font/woff"),
+    ("woff2", "font/woff2"),
+    ("eot", "application/vnd.ms-fontobject"),
+    ("ttf", "font/ttf"),
+    ("otf", "font/otf"),
+    ("webmanifest", "application/manifest+json"),
+    ("pdf", "application/pdf"),
+    ("txt", "text/plain"),
+];
 
 /// A `.svg` file imported without `?no-inline`/`#fragment` is inlined as a `data:` URL when it is
 /// small enough and not a git-lfs pointer. `None` for any other case (including read errors).
