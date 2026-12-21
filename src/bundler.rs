@@ -10,9 +10,9 @@
 //!     shared instance via the require cache, exactly like `--packages=external`);
 //!   - transform each module ESM→CJS via `esm_cjs::transform_to_parts`, rewriting relative
 //!     imports/`require`s to `require_<id>()` calls into the other bundled modules;
-//!   - wrap each module in `__commonJS((exports, module, <helpers>) => { ... })` — lazy, run-once
-//!     (the helpers are parameters so the module's own `var __export` cannot shadow them,
-//!     turbo-test#230). Because each
+//!   - wrap each module in `__commonJS((exports, module, <helpers>, require) => { ... })` — lazy,
+//!     run-once (the helpers are parameters so the module's own `var __export` cannot shadow them,
+//!     turbo-test#230; `require` is one as in Node, so a bare `var require` keeps it). Because each
 //!     module sets `module.exports = __toCommonJS(__tt_exports)` EARLY (live getters), a re-entrant
 //!     `require_<id>()` during a cycle sees the partially-filled live exports object. This is
 //!     esbuild's circular-safety mechanism, reusing our proven per-file emit verbatim inside the
@@ -86,9 +86,22 @@ fn resolve_rel(resolver: &oxc_resolver::Resolver, importer: &Path, spec: &str) -
     resolver.resolve(dir, spec).ok().map(|r| r.full_path())
 }
 
+/// `require` or `module.require`, by syntax.
+fn is_require_callee(callee: &Expression) -> bool {
+    match callee {
+        Expression::Identifier(id) => id.name == "require",
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "require"
+                && matches!(&member.object, Expression::Identifier(o) if o.name == "module")
+        }
+        _ => false,
+    }
+}
+
 /// Collect static relative specifiers from a module's (TS-stripped) JS: import/export-from/`export
-/// *` sources + `require("…")` literals. Dynamic `import()` is intentionally excluded (not walked:
-/// left to a runtime require, unless its target is bundled via a static edge anyway).
+/// *` sources + `require("…")` / `module.require("…")` literals. Dynamic `import()` is intentionally
+/// excluded (not walked: left to a runtime require, unless its target is bundled via a static edge
+/// anyway).
 struct SpecCollector {
     specs: Vec<String>,
 }
@@ -109,13 +122,9 @@ impl<'a> Visit<'a> for SpecCollector {
         walk::walk_export_all_declaration(self, it);
     }
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if it.arguments.len() == 1 {
-            if let Expression::Identifier(callee) = &it.callee {
-                if callee.name == "require" {
-                    if let Some(Argument::StringLiteral(s)) = it.arguments.first() {
-                        self.specs.push(s.value.to_string());
-                    }
-                }
+        if it.arguments.len() == 1 && is_require_callee(&it.callee) {
+            if let Some(Argument::StringLiteral(s)) = it.arguments.first() {
+                self.specs.push(s.value.to_string());
             }
         }
         walk::walk_call_expression(self, it);
@@ -247,10 +256,13 @@ fn assemble_bundle(
     id_of: &HashMap<PathBuf, usize>,
 ) -> Option<String> {
     let mut out = String::from(esm_cjs::PREAMBLE);
+    let own = esm_cjs::BUNDLE_REQUIRE;
+    out.push_str(&format!("var {own} = require;\n"));
     for (idx, module) in modules.iter().enumerate() {
         let (module_text, lexical) = module_text(module, &order[idx], id_of)?;
         let params = helper_params(&lexical);
-        let init = format!("__commonJS((exports, module, {params}) => {{\n{module_text}\n}})");
+        let init =
+            format!("__commonJS((exports, module, {params}, require) => {{\n{module_text}\n}})");
         out.push_str(&format!(
             "var require_m{idx} = {};\n",
             registered(idx, &order[idx], init)
