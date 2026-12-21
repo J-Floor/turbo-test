@@ -8311,7 +8311,8 @@ globalThis.vi = {
     cache[i] = v;
     return v;
   },
-  importActual: (p) => { try { return Promise.resolve(globalThis.__ttToESM(globalThis.__ttImportActual(globalThis.__ttDir || globalThis.__ttEntryDir, String(p)))); } catch (e) { return Promise.resolve(undefined); } },
+  // a vite id with a query (?raw, ?url) rejects when it fails, as vitest does
+  importActual: (p) => { try { return Promise.resolve(globalThis.__ttToESM(globalThis.__ttImportActual(globalThis.__ttDir || globalThis.__ttEntryDir, String(p)))); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
   importMock: __viImportMock,
   unstubAllEnvs: () => {
     const m = globalThis.__stubbedEnvs;
