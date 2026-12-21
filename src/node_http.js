@@ -301,9 +301,11 @@ function __httpBodyLength(chunk, encoding) {
   return Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined);
 }
 const __httpBodilessMethods = new Set(['GET', 'HEAD', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT']);
+// Every connection carries one message pair and then closes. A message that asks for keep-alive
+// is accepted (Node serves it) and goes out as `Connection: close`; the peer reconnects.
 function __httpConnectionFraming(message) {
   const connection = String(message.getHeader('connection') || 'close').toLowerCase();
-  if (connection !== 'close') throw __streamError('ERR_HTTP_UNSUPPORTED_KEEP_ALIVE', 'Persistent HTTP connections are not supported');
+  if (connection !== 'close' && connection !== 'keep-alive') throw __streamError('ERR_HTTP_UNSUPPORTED_KEEP_ALIVE', 'Only close and keep-alive connections are supported');
   message._headers.set('connection', { name: 'Connection', value: 'close' });
 }
 function __httpTransferFraming(message) {
@@ -448,10 +450,20 @@ function __httpListenOptions(args) {
   const port = __httpPort(options.port ?? 0); const host = options.host || '127.0.0.1';
   return { callback, host, port };
 }
+// Node 22 defaults, read from the constructor options. Connections close after one message
+// pair, so these are exposed for code that reads or sets them but do not delay a close.
+function __httpServerTimeouts(server, options) {
+  server.keepAliveTimeout = options.keepAliveTimeout ?? 5000;
+  server.headersTimeout = options.headersTimeout ?? 60000;
+  server.requestTimeout = options.requestTimeout ?? 300000;
+  server.maxRequestsPerSocket = options.maxRequestsPerSocket ?? 0;
+  server.timeout = 0;
+}
 class __HttpServer extends __EventEmitter {
   constructor(options, listener) {
     super(); this._id = 0; this._address = null; this._connections = new Set(); this._closing = false; this.listening = false;
     if (typeof options === 'function') listener = options;
+    __httpServerTimeouts(this, typeof options === 'object' && options ? options : {});
     if (listener) this.on('request', listener);
   }
   listen(...args) {
@@ -467,6 +479,11 @@ class __HttpServer extends __EventEmitter {
     return this;
   }
   address() { return this._address; }
+  setTimeout(delay, callback) {
+    this.timeout = delay;
+    if (callback) this.on('timeout', callback);
+    return this;
+  }
   close(callback) {
     if (!this.listening) { if (callback) __httpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'Server is not running'))); return this; }
     if (callback) this.once('close', __httpCapture(callback));
