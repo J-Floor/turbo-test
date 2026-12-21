@@ -117,6 +117,13 @@ thread_local! {
     /// Node's conditions, `import` for an import and `require` for a require(), turbo-test#134)
     /// for vitest/React projects.
     static CJS_FIRST_RESOLUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The file runs in the node environment (the one `needs_dom` decides: a `node` pragma, flag
+    /// or config, or no DOM signal): packages resolve with vite's server (ssr) conditions, not
+    /// the browser ones. Set per file by `prepare_entry_thread_locals`.
+    static NODE_ENV_RESOLUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The `NODE_ENV_RESOLUTION` value the kept node_modules of this worker's reused isolate were
+    /// evaluated under (`None` before its first file).
+    static DEPS_RESOLVED_NODE_ENV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The file belongs to a jest project (a jest config, no vitest config nearer or above it):
     /// jest's per-file environment (JEST_WORKER_ID) applies whatever its testEnvironment.
     static JEST_PROJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -310,7 +317,7 @@ fn unevaluated_modules(scope: &mut v8::PinScope) -> Vec<PathBuf> {
 /// evaluated node_modules modules so the next file reuses them (the whole point). Any node_modules
 /// path that was MOCKED in the prior file is evicted too, so the next file gets the real module,
 /// and so is every module in `stale` (unevaluated_modules).
-fn reset_app_registry(stale: &[PathBuf]) {
+fn reset_app_registry(stale: &[PathBuf], flipped: bool) {
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         let setup_mocks = SETUP_MOCKS.with(|s| s.borrow().clone());
@@ -327,7 +334,12 @@ fn reset_app_registry(stale: &[PathBuf]) {
             .filter(|p| !setup_mocks.contains(*p))
             .cloned()
             .collect();
-        let evict = |p: &PathBuf| test_mocked.contains(p) || stale.contains(p);
+        // the condition set changed since the kept modules loaded: every module, app and
+        // node_modules, may hold a dependency resolved under the other one — evict them all
+        // (a setup mock stays: its exports are the mock)
+        let evict = |p: &PathBuf| {
+            test_mocked.contains(p) || stale.contains(p) || (flipped && !setup_mocks.contains(p))
+        };
         reg.cjs_exports.retain(|p, _| !evict(p));
         reg.cjs_synth_by_path.retain(|p, _| !evict(p));
         reg.cjs_lazy.retain(|p, _| !evict(p));
@@ -404,13 +416,16 @@ fn base_resolve_options(
     // package's). `module` is not a condition (vitest 4.1.12 loads `{ module, default }`'s
     // `default` build, as Node); the `module` main field still covers packages without `main`.
     //
-    // NO "node" condition: turbo-test runs in a browser-like V8 (turbo-dom, esbuild
-    // --platform=browser), and packages' `node` builds target the real Node runtime — they pull
-    // node-only APIs and, worse, TOP-LEVEL AWAIT (e.g. lexical's *.node.mjs does
-    // `const mod = await import(...)`), which esbuild cannot emit as --format=cjs. That bundle
-    // then fails and falls back to a raw-.mjs CJS compile → "Unexpected token 'export'" load
-    // errors. Dropping `node` makes the resolver pick the package's `default`/`browser` build,
-    // which is the right target for this env and CJS-compiles cleanly.
+    // A DOM file resolves as a browser-like one: NO "node" condition, since turbo-test runs it in
+    // a browser-like V8 (turbo-dom, esbuild --platform=browser) and packages' `node` builds
+    // target the real Node runtime — they pull node-only APIs and TOP-LEVEL AWAIT (e.g.
+    // lexical's *.node.mjs does `const mod = await import(...)`), which esbuild cannot emit as
+    // --format=cjs. Dropping `node` makes the resolver pick the package's `default`/`browser`
+    // build, which is the right target there and CJS-compiles cleanly.
+    //
+    // A file in the node environment (the one `needs_dom` decides) leaves `browser` out
+    // (`node_env_conditions`): a `{ browser, default }` package loads its `default` build, as it
+    // does under vitest. It still has no `node` (or `module`) condition, for the reasons above.
     //
     // `development` is a condition (turbo-test#211): vitest runs in development mode and matches
     // it, for an import and a require() alike (@emotion/sheet's development build).
@@ -430,41 +445,7 @@ fn base_resolve_options(
     // Condition matching is by the package's own key order against this SET — so to make `require`
     // win we must OMIT `import`/`module`/`browser`, not merely reorder. `node`/`default` still
     // cover packages without a `require` condition.
-    let (conditions, mains): (&[&str], &[&str]) = if CJS_FIRST_RESOLUTION.with(|c| c.get()) {
-        (
-            &["require", "node", "default"],
-            &["main", "module", "browser"],
-        )
-    } else if crate::vite_modules::enabled() {
-        // Under TURBO_VITE_MODULES=1, Vite resolves all app/inlined modules with its own
-        // environment conditions; native import()/require() only handles externalized Node
-        // packages and must use Node.js's export conditions (matching Vitest's worker).
-        if esm && require_fallback {
-            (
-                &["node", "import", "default", "require"],
-                &["main", "module"],
-            )
-        } else if esm {
-            (&["node", "import", "default"], &["main", "module"])
-        } else {
-            (&["node", "require", "default"], &["main", "module"])
-        }
-    } else if esm && require_fallback {
-        (
-            &["development", "import", "browser", "default", "require"],
-            &["browser", "main", "module"],
-        )
-    } else if esm {
-        (
-            &["development", "import", "browser", "default"],
-            &["browser", "main", "module"],
-        )
-    } else {
-        (
-            &["development", "require", "browser", "default"],
-            &["browser", "main", "module"],
-        )
-    };
+    let (conditions, mains) = export_conditions(esm, require_fallback);
     // turbo-test#345: jest `customExportConditions` — additional conditions appended to the set.
     let mut cond_names = strs(conditions);
     CUSTOM_EXPORT_CONDITIONS.with(|c| cond_names.extend(c.borrow().iter().cloned()));
@@ -585,6 +566,87 @@ fn is_esm_module_uncached(abs: &Path) -> bool {
     }
 }
 
+/// The export conditions and main fields the resolver matches, by module kind and environment:
+/// CJS-first projects take `require`/`node`/`default`; a file in the node environment takes vite's
+/// set without `browser` (a `{ browser, default }` package resolves to its `default` build);
+/// every DOM file resolves as a browser-like one.
+fn export_conditions(
+    esm: bool,
+    require_fallback: bool,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    if CJS_FIRST_RESOLUTION.with(|c| c.get()) {
+        return (
+            &["require", "node", "default"],
+            &["main", "module", "browser"],
+        );
+    }
+    if crate::vite_modules::enabled() {
+        // Under TURBO_VITE_MODULES=1, Vite resolves all app/inlined modules with its own
+        // environment conditions; native import()/require() only handles externalized Node
+        // packages and must use Node.js's export conditions (matching Vitest's worker), in every
+        // environment.
+        return match (esm, require_fallback) {
+            (true, true) => (
+                &["node", "import", "default", "require"],
+                &["main", "module"],
+            ),
+            (true, false) => (&["node", "import", "default"], &["main", "module"]),
+            (false, _) => (&["node", "require", "default"], &["main", "module"]),
+        };
+    }
+    if NODE_ENV_RESOLUTION.with(|c| c.get()) {
+        return node_env_conditions(esm, require_fallback);
+    }
+    match (esm, require_fallback) {
+        (true, true) => (
+            &["development", "import", "browser", "default", "require"],
+            &["browser", "main", "module"],
+        ),
+        (true, false) => (
+            &["development", "import", "browser", "default"],
+            &["browser", "main", "module"],
+        ),
+        (false, _) => (
+            &["development", "require", "browser", "default"],
+            &["browser", "main", "module"],
+        ),
+    }
+}
+
+/// `export_conditions` for a file in the node environment: the browser-like set without
+/// `browser`, `main` before `module`. Not vite's ssr set: vitest loads a package of node_modules
+/// through Node, whose conditions are `node`, `import` / `require`, `default` and never `module`
+/// (and only `main`), so `module` is no condition here. `node` stays out too: packages' `node`
+/// builds need node built-ins this runtime lacks (file-type's `node:stream/web`) or top-level
+/// await (see `base_resolve_options`).
+fn node_env_conditions(
+    esm: bool,
+    require_fallback: bool,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    let mains: &'static [&'static str] = &["main", "module"];
+    match (esm, require_fallback) {
+        (true, true) => (&["development", "import", "default", "require"], mains),
+        (true, false) => (&["development", "import", "default"], mains),
+        (false, _) => (&["development", "require", "default"], mains),
+    }
+}
+
+/// Whether the worker's kept node_modules were evaluated under the other condition set than
+/// `entry`'s: they are then stale for it (a package resolved with one set is never reused under
+/// the other) and the reuse reset evicts them.
+fn node_env_flipped() -> bool {
+    // Under the Vite module runner every environment resolves its externals with Node's
+    // conditions (`export_conditions`), so a change of environment leaves nothing stale; Vite's
+    // own modules are keyed by project and environment.
+    if crate::vite_modules::enabled() {
+        return false;
+    }
+    let now = NODE_ENV_RESOLUTION.with(|c| c.get());
+    DEPS_RESOLVED_NODE_ENV
+        .with(|c| c.replace(Some(now)))
+        .is_some_and(|before| before != now)
+}
+
 /// The resolvers by (nearest tsconfig, ESM importer, CJS-first resolution, require_fallback,
 /// custom module dirs, custom export conditions).
 type ProjectResolver = oxc_resolver::ResolverGeneric<crate::ts_cjs_interop::ConfigFileSystem>;
@@ -597,6 +659,7 @@ type ResolverCache = HashMap<
         bool,
         Vec<String>,
         Vec<String>,
+        bool,
         bool,
     ),
     std::rc::Rc<ProjectResolver>,
@@ -627,6 +690,7 @@ fn resolver_with(
         CUSTOM_MODULE_DIRS.with(|m| m.borrow().clone()),
         CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow().clone()),
         crate::vue::enabled(from_dir),
+        NODE_ENV_RESOLUTION.with(|c| c.get()),
     );
     RESOLVERS.with(|m| {
         if let Some(r) = m.borrow().get(&key) {
@@ -830,7 +894,7 @@ pub fn resolve_spec(spec: &str, from_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Resolutions keyed by specifier, importer, module/condition mode, config and pnpm opt-in.
-type ResolveKey = (String, PathBuf, bool, bool, u64, bool, bool);
+type ResolveKey = (String, PathBuf, bool, bool, u64, bool, bool, bool);
 type ResolveMemo = HashMap<ResolveKey, Option<PathBuf>>;
 
 /// Project mappings must retain their original import/require conditions.
@@ -889,6 +953,7 @@ fn resolve_spec_recorded(spec: &str, from_dir: &Path, esm: bool) -> Option<PathB
             cfg,
             crate::pnpm_ancestor::enabled(),
             crate::vue::enabled(from_dir),
+            NODE_ENV_RESOLUTION.with(|c| c.get()),
         );
         if let Some(v) = RES_MEMO.with(|m| m.borrow().get(&key).cloned()) {
             if !crate::run_history::enabled() {
@@ -1924,18 +1989,22 @@ fn is_dom_env(env: &str) -> bool {
 /// DOM install even for a `.tsx` file; `jsdom`/`happy-dom` FORCE it on. With no explicit env we
 /// fall back to the content heuristic (extension + DOM-API mentions).
 fn needs_dom(file: &Path) -> bool {
+    needs_dom_source(file, &std::fs::read_to_string(file).unwrap_or_default())
+}
+
+/// `needs_dom` of a file whose source `s` the caller already read.
+fn needs_dom_source(file: &Path, s: &str) -> bool {
     if let Some(resolved) = crate::resolved_config::active() {
         if let Some(env) = resolved.file_env_of(file) {
             return crate::resolved_config::is_dom(&env);
         }
     }
-    let s = std::fs::read_to_string(file).unwrap_or_default();
     if let Some(project) = crate::resolved_config::project_for(file) {
         return crate::resolved_config::is_dom(&crate::resolved_config::file_environment(
-            project, &s,
+            project, s,
         ));
     }
-    match effective_file_environment(file, &s).as_deref() {
+    match effective_file_environment(file, s).as_deref() {
         Some("node") => return false,
         // turbo-dom is our single DOM impl; jsdom/happy-dom both map onto it.
         Some(e) if is_dom_env(e) => return true,
@@ -1947,7 +2016,7 @@ fn needs_dom(file: &Path) -> bool {
     ) {
         return true;
     }
-    source_mentions_dom(&s)
+    source_mentions_dom(s)
 }
 
 /// Whether `s` mentions any of the DOM-API fingerprints that make the content heuristic flip on.
@@ -14190,10 +14259,8 @@ fn build_entry_plan_pieces(
 /// Thread-local plumbing `run_test_file` sets before loading an entry: location state, the
 /// current test file, the lenient-load flag, and the CJS-first resolution switch.
 fn prepare_entry_thread_locals(entry_abs: &Path) {
-    crate::location::begin(
-        entry_abs,
-        &std::fs::read_to_string(entry_abs).unwrap_or_default(),
-    );
+    let source = std::fs::read_to_string(entry_abs).unwrap_or_default();
+    crate::location::begin(entry_abs, &source);
     TEST_FILE.with(|f| *f.borrow_mut() = entry_abs.to_path_buf());
     // e2e helper tests may import heavy Node-only deps they don't exercise — allow stubbing a
     // failed node_modules load for these files only (see stub_failed_deps).
@@ -14201,6 +14268,7 @@ fn prepare_entry_thread_locals(entry_abs: &Path) {
     // CommonJS-first resolution for jest/node backends (sequelize/tslib/lexical get their working
     // require-condition build). Decided once per file from the project; vitest/React → ESM-first.
     CJS_FIRST_RESOLUTION.with(|c| c.set(cjs_first_project(entry_abs)));
+    NODE_ENV_RESOLUTION.with(|c| c.set(!needs_dom_source(entry_abs, &source)));
     JEST_PROJECT.with(|c| c.set(jest_project(entry_abs)));
     // turbo-test#345: jest `moduleDirectories` and `customExportConditions` — read from the
     // nearest jest config and stash in thread-locals for the resolver.
@@ -14846,13 +14914,14 @@ fn prepare_reused_context(
     first_file: bool,
 ) {
     run_js(scope, "globalThis.__ttReuseWorker=true;");
+    let flipped = node_env_flipped();
     if first_file {
         install_natives(scope, global);
     } else {
         // drop app modules + test-file mocks (keep node_modules evals + setup mocks), then
         // wipe per-file framework state (tests/spies/timers/mocks/hoist/stubs/DOM document).
         let stale = unevaluated_modules(scope);
-        reset_app_registry(&stale);
+        reset_app_registry(&stale, flipped);
         // undo any prior file's re-mock of a setup path (analytics etc.)
         restore_setup_mocks(scope);
         if let Some(code) = v8::String::new(
