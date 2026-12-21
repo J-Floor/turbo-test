@@ -310,6 +310,7 @@ fn unevaluated_modules(scope: &mut v8::PinScope) -> Vec<PathBuf> {
 /// path that was MOCKED in the prior file is evicted too, so the next file gets the real module,
 /// and so is every module in `stale` (unevaluated_modules).
 fn reset_app_registry(stale: &[PathBuf]) {
+    clear_deferred_imports(false);
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         let setup_mocks = SETUP_MOCKS.with(|s| s.borrow().clone());
@@ -11227,6 +11228,15 @@ thread_local! {
     static DEFERRED_IMPORTS: RefCell<Vec<DeferredImport>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop the imports still waiting on a module (their handles belong to the isolate being reset
+/// or torn down). `forget` leaks them instead, for an isolate that may be unusable.
+fn clear_deferred_imports(forget: bool) {
+    let pending = DEFERRED_IMPORTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    if forget {
+        std::mem::forget(pending);
+    }
+}
+
 /// The promise of an `import()` of a running module. It settles like an import of any other
 /// module (the evaluation promise chained onto the namespace), from a microtask queued after the
 /// body returns.
@@ -15552,6 +15562,7 @@ pub fn forget_registry() {
             std::mem::forget(iso);
         }
     });
+    clear_deferred_imports(true);
     DOM_INSTALLED.with(|d| d.set(false));
     SETUP_MOCKS.with(|s| s.borrow_mut().clear());
     SETUP_MOCK_SNAPSHOT.with(|s| s.borrow_mut().clear());
@@ -15559,6 +15570,7 @@ pub fn forget_registry() {
 }
 
 fn clear_registry() {
+    clear_deferred_imports(false);
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         reg.esm_by_path.clear();
