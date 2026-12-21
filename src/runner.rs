@@ -3764,6 +3764,11 @@ fn set_mock_prepass(scope: &mut v8::PinScope, on: bool) {
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
 fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     crate::runtime_profile::install_dom(scope);
+    // the DOM environment brings its own navigator, not the node environment's
+    run_js(
+        scope,
+        "delete globalThis.navigator; delete globalThis.Navigator;",
+    );
     turbo_dom_browser_env::browser_env::install(scope);
     // The test host supplies its URL; a browser document starts at about:blank.
     let global = scope.get_current_context().global(scope);
@@ -11997,6 +12002,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
             "__fs_rename",
             crate::fs_handles::native_rename,
         );
+        bind_fn(scope, global, "__fs_link", crate::fs_handles::native_link);
         bind_fn(
             scope,
             global,
@@ -12992,16 +12998,19 @@ fn file_type_bits(t: std::fs::FileType) -> u32 {
         .map_or(0, |k| k.1)
 }
 
-/// native fs.readdir(path) -> [name, S_IFMT bits][] in Node's (byte) order; a failure throws
-/// Node's `scandir` error (runtime.js builds names or Dirents from it).
+/// native fs.readdir(path[, 'opendir']) -> [name, S_IFMT bits][] in Node's (byte) order; a failure throws
+/// Node's `scandir` (or the named syscall's) error (runtime.js builds names or Dirents from it).
 fn fs_readdir(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let p = args.get(0).to_rust_string_lossy(scope);
+    // fs.opendir names its own syscall, and Node's error for it carries no path
+    let opendir = args.get(1).is_string();
     let entries = match std::fs::read_dir(&p) {
         Ok(entries) => entries,
+        Err(e) if opendir => return throw_fs_error_at(scope, &e, "opendir", None),
         Err(e) => return throw_fs_error(scope, &e, "scandir", &p),
     };
     let mut list: Vec<(String, u32)> = entries
