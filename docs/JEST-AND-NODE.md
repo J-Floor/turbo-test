@@ -275,10 +275,12 @@ roots. Agent options and request overrides are supported. Verification stays on 
 default; explicit per-request opt-out is isolated to that request. Prefer a trusted
 local test CA. DNS/connection/handshake work does not run on the guest JS thread.
 
-A self-signed server certificate with `CA:TRUE` is accepted when `ca` (or `NODE_EXTRA_CA_CERTS`)
-contains that same certificate, or the root that issued it, as in Node; its dates, host name and
-purpose still count. As in Node, only a self-signed certificate of `ca` that is in date ends a
-chain. A certificate without a DNS name counts for its common name (exactly, over HTTPS).
+Certificates are judged by OpenSSL's rules, so that a test gets Node's verdict and code: how a path
+to a root in `ca` is found, and what every certificate of it must have (dates, purpose,
+`basicConstraints`, path length, key identifiers, name constraints, keys and digests of 112 bits,
+and a revocation list with `crl`). `tests/data/tls-chains` has the cases. Two things are not
+supported and refuse a certificate: resource extensions (RFC 3779) that are critical, and
+signatures with Ed448, DSA or RSA keys over 8192 bits.
 
 Responses use the existing readable-stream APIs. Requests support headers, bodies,
 Basic URL credentials, timeout notification and explicit destruction. HTTPS itself
@@ -297,8 +299,7 @@ connection or hostname-verification callbacks, proxy tunnels and connection pool
 `tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
 with the same certificate and version options, plus `checkServerIdentity`, `servername`,
 `secureContext`, `allowPartialTrustChain`, `handshakeTimeout` (none unless it is given),
-`addContext` and `setSecureContext`; the options of the TCP connection go to it. A `crl` must have
-version 2, as `openssl ca` writes it with a `crlNumber`. `socket` (TLS over an existing socket),
+`addContext` and `setSecureContext`; the options of the TCP connection go to it. `socket` (TLS over an existing socket),
 `session`, `pskCallback`, `pskIdentityHint`, `requestOCSP`, `SNICallback`, `ALPNCallback`, `pfx`,
 `passphrase`, `ciphers`, `sigalgs`, `ecdhCurve`, `dhparam`, `ticketKeys`, `secureOptions` and the
 engine options throw `ERR_TLS_UNSUPPORTED_OPTION`. `honorCipherOrder`, `minDHSize`,

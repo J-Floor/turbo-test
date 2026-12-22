@@ -1,220 +1,91 @@
-//! Who the peer is: both ends let the handshake finish with any certificate the peer proves to
-//! own, and judge it before any data goes out, as Node does. So the error has Node's code and the
-//! peer that is refused sees the connection close.
-use super::errors::certificate_code;
-use super::verifier::{self_issued, ClientCertificates, Named, ServerCertificates};
-use super::{config_error, fail, named_certificates, strings, trust, Result, Socket};
-use rustls::client::danger::HandshakeSignatureValid;
-use rustls::client::WebPkiServerVerifier;
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
-use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{
-    CertificateError, CommonState, DigitallySignedStruct, DistinguishedName, Error, RootCertStore,
-    ServerConnection, SignatureScheme,
-};
+//! What the options say of a peer, and what a finished handshake tells of it. Both ends let the
+//! handshake finish with any certificate the peer proves to own, and judge it before any data goes
+//! out, as Node does. So the error has Node's code and the peer that is refused sees the
+//! connection close.
+use super::revocation::List;
+use super::verifier::{with_issuers, Clients, ServerCertificates, Trust};
+use super::{fail, io_error, pem_certificates, strings, Certificates, Result, Socket};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::UnixTime;
+use rustls::CommonState;
 use serde_json::Value;
 use std::sync::Arc;
-use x509_parser::prelude::{CertificateRevocationList, FromDer};
 
-type Verdict = std::result::Result<(), Error>;
-
-/// `tls.connect`'s check of the server's chain.
-pub(crate) struct Judge(Arc<ServerCertificates>);
+/// `tls.connect`'s check of the server.
+pub(crate) struct Judge(ServerCertificates);
 impl Judge {
     pub(super) fn new(args: &Value, provider: Arc<CryptoProvider>) -> Result<Self> {
-        let roots = Arc::new(trust(args)?);
-        server_certificates(args, roots, provider).map(Self)
+        server_certificates(args, provider).map(Self)
     }
-    /// Why the server's certificate does not count, as `authorizationError` names it.
-    pub fn refusal(&self, socket: &Socket) -> Option<&'static str> {
+    /// Add to `terms` why the server's certificate does not count, as `authorizationError` names
+    /// it, and the issuers that the server did not send.
+    pub fn complete(&self, socket: &Socket, terms: &mut Value) {
         let Socket::Secure(tls) = socket else {
-            return None;
+            return;
         };
-        let (leaf, rest) = tls.conn.peer_certificates()?.split_first()?;
-        let verdict = self.0.chain(leaf, rest, UnixTime::now());
-        refusal_code(verdict, leaf, rest)
-    }
-}
-fn refusal_code(
-    verdict: Verdict,
-    leaf: &CertificateDer<'_>,
-    rest: &[CertificateDer<'_>],
-) -> Option<&'static str> {
-    match verdict.err()? {
-        Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
-            Some(unknown_code(leaf, rest))
-        }
-        Error::InvalidCertificate(error) => Some(certificate_code(&error)),
-        _ => Some("ERR_TLS_HANDSHAKE_FAILED"),
-    }
-}
-/// OpenSSL tells where the chain of an unknown issuer broke off.
-fn unknown_code(leaf: &CertificateDer<'_>, rest: &[CertificateDer<'_>]) -> &'static str {
-    if self_issued(leaf) {
-        return "DEPTH_ZERO_SELF_SIGNED_CERT";
-    }
-    match rest.last() {
-        None => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-        Some(last) if self_issued(last) => "SELF_SIGNED_CERT_IN_CHAIN",
-        Some(_) => "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+        let sent = tls.conn.peer_certificates().unwrap_or_default();
+        let Some((leaf, rest)) = sent.split_first() else {
+            return;
+        };
+        terms["authorizationError"] = self.0.refusal(leaf, rest, UnixTime::now()).into();
+        let last = rest.last().unwrap_or(leaf).clone().into_owned();
+        let above = with_issuers(last, &self.0.trust.store);
+        terms["issuers"] = encoded(&above[1..]);
     }
 }
 
-/// `crl`: the revocation lists, as DER.
-fn revocation_lists(args: &Value) -> Result<Vec<CertificateRevocationListDer<'static>>> {
-    let mut lists = Vec::new();
-    for pem in strings(&args["crl"]) {
-        lists.push(revocation_list(pem)?);
+/// The certificates of `ca`, or else the public roots and the ones of `NODE_EXTRA_CA_CERTS`.
+pub(super) fn store(args: &Value) -> Result<Certificates> {
+    if args.get("ca").is_some() {
+        return Ok(strings(&args["ca"]).flat_map(pem_certificates).collect());
     }
-    Ok(lists)
+    let mut roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec();
+    if let Some(file) = args["extraCa"].as_str() {
+        let pem = std::fs::read_to_string(file).map_err(io_error)?;
+        roots.extend(pem_certificates(&pem));
+    }
+    Ok(roots)
 }
-fn revocation_list(pem: &str) -> Result<CertificateRevocationListDer<'static>> {
-    let list = rustls_pemfile::crls(&mut pem.as_bytes())
+fn trust(args: &Value) -> Result<Trust> {
+    Ok(Trust {
+        store: store(args)?,
+        partial: args["allowPartialTrustChain"] == true,
+        lists: revocation_lists(args)?,
+    })
+}
+/// `crl`: the revocation lists, as DER.
+pub(super) fn revocation_lists(args: &Value) -> Result<Vec<Vec<u8>>> {
+    strings(&args["crl"]).map(revocation_list).collect()
+}
+/// As in Node, the first list of a text counts.
+fn revocation_list(pem: &str) -> Result<Vec<u8>> {
+    rustls_pemfile::crls(&mut pem.as_bytes())
         .next()
         .and_then(std::result::Result::ok)
-        .ok_or_else(|| fail("ERR_CRYPTO_OPERATION_FAILED", "Failed to parse CRL"))?;
-    match webpki::BorrowedCertRevocationList::from_der(&list) {
-        Ok(_) => Ok(list),
-        Err(_) if is_version_1(&list) => Err(fail(
-            "ERR_TLS_UNSUPPORTED_OPTION",
-            "a version 1 CRL is not supported; one with the crlNumber extension has version 2",
-        )),
-        Err(_) => Err(fail("ERR_CRYPTO_OPERATION_FAILED", "Failed to parse CRL")),
-    }
+        .map(|list| list.to_vec())
+        .filter(|list| List::read(list).is_some())
+        .ok_or_else(|| fail("ERR_CRYPTO_OPERATION_FAILED", "Failed to parse CRL"))
 }
-/// webpki reads only the version that has extensions.
-fn is_version_1(list: &[u8]) -> bool {
-    CertificateRevocationList::from_der(list).is_ok_and(|(_, list)| list.version().is_none())
-}
-pub(super) fn check_revocation_lists(args: &Value) -> Result<()> {
-    revocation_lists(args).map(drop)
-}
-fn named(args: &Value) -> Result<Named> {
-    Ok(Named {
-        certificates: named_certificates(args)?,
-        revocation: strings(&args["crl"]).next().is_some(),
-    })
-}
-
-/// The check of the server's certificate against `roots`.
 pub(super) fn server_certificates(
     args: &Value,
-    roots: Arc<RootCertStore>,
     provider: Arc<CryptoProvider>,
-) -> Result<Arc<ServerCertificates>> {
-    // rustls builds no verifier without a root
-    let webpki = match roots.is_empty() {
-        true => None,
-        false => Some(server_verifier(args, roots, Arc::clone(&provider))?),
-    };
-    Ok(Arc::new(ServerCertificates {
-        webpki,
-        named: named(args)?,
+) -> Result<ServerCertificates> {
+    Ok(ServerCertificates {
+        trust: trust(args)?,
         provider,
-    }))
-}
-fn server_verifier(
-    args: &Value,
-    roots: Arc<RootCertStore>,
-    provider: Arc<CryptoProvider>,
-) -> Result<Arc<WebPkiServerVerifier>> {
-    WebPkiServerVerifier::builder_with_provider(roots, provider)
-        .with_crls(revocation_lists(args)?)
-        .enforce_revocation_expiration()
-        .build()
-        .map_err(config_error)
-}
-/// `requestCert`: ask for a client certificate from the `ca` roots (the public ones without it).
-fn client_certificates(args: &Value, provider: &Arc<CryptoProvider>) -> Result<ClientCertificates> {
-    let roots = Arc::new(trust(args)?);
-    let webpki = match roots.is_empty() {
-        true => None,
-        false => Some(
-            rustls::server::WebPkiClientVerifier::builder_with_provider(
-                roots,
-                Arc::clone(provider),
-            )
-            .with_crls(revocation_lists(args)?)
-            .enforce_revocation_expiration()
-            .build()
-            .map_err(config_error)?,
-        ),
-    };
-    Ok(ClientCertificates {
-        webpki,
-        named: named(args)?,
     })
 }
-
-/// What a server with `requestCert` asks of its clients.
-#[derive(Debug)]
-pub(super) struct Clients {
-    checks: ClientCertificates,
-    provider: Arc<CryptoProvider>,
-    hints: Vec<DistinguishedName>,
-    /// `rejectUnauthorized`: a client without a certificate that counts is turned away.
-    pub required: bool,
-}
-impl Clients {
-    pub fn new(args: &Value, provider: &Arc<CryptoProvider>) -> Result<Option<Arc<Self>>> {
-        if args["requestCert"] != true {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(Self {
-            checks: client_certificates(args, provider)?,
-            provider: Arc::clone(provider),
-            hints: trust(args)?.subjects(),
-            required: args["rejectUnauthorized"] != false,
-        })))
+/// `requestCert`: what the server asks of its clients.
+pub(super) fn clients(
+    args: &Value,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Option<Arc<Clients>>> {
+    if args["requestCert"] != true {
+        return Ok(None);
     }
-    /// Why the client's certificate does not count, as Node's `authorizationError` names it.
-    pub fn refusal(&self, session: &ServerConnection) -> Option<&'static str> {
-        let Some((leaf, rest)) = session.peer_certificates().and_then(<[_]>::split_first) else {
-            return Some("UNABLE_TO_GET_ISSUER_CERT");
-        };
-        refusal_code(self.checks.chain(leaf, rest, UnixTime::now()), leaf, rest)
-    }
-}
-/// Any certificate the client proves to own completes the handshake; `refusal` judges it.
-impl ClientCertVerifier for Clients {
-    fn client_auth_mandatory(&self) -> bool {
-        self.required
-    }
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &self.hints
-    }
-    fn verify_client_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: UnixTime,
-    ) -> std::result::Result<ClientCertVerified, Error> {
-        Ok(ClientCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls12_signature(message, cert, dss, algorithms)
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls13_signature(message, cert, dss, algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    let required = args["rejectUnauthorized"] != false;
+    let clients = Clients::new(trust(args)?, Arc::clone(provider), required);
+    Ok(Some(Arc::new(clients)))
 }
 
 /// What either end learns from a finished handshake.
@@ -224,13 +95,16 @@ pub(super) fn terms(session: &CommonState) -> Value {
         _ => "TLSv1.3",
     };
     let suite = session.negotiated_cipher_suite();
-    let sent: Vec<_> = session.peer_certificates().into_iter().flatten().collect();
     serde_json::json!({
         "alpnProtocol": session.alpn_protocol().map(latin1),
         "protocol": protocol,
         "cipher": suite.map(|suite| format!("{:?}", suite.suite())),
-        "peerCertificates": sent.iter().map(|der| super::super::encoded(der)).collect::<Vec<_>>(),
+        "peerCertificates": encoded(session.peer_certificates().unwrap_or_default()),
     })
+}
+fn encoded(certificates: &[rustls::pki_types::CertificateDer<'_>]) -> Value {
+    let encoded = certificates.iter().map(|der| super::super::encoded(der));
+    encoded.collect::<Vec<_>>().into()
 }
 fn latin1(name: &[u8]) -> String {
     name.iter().map(|byte| char::from(*byte)).collect()
@@ -253,14 +127,30 @@ zj0EAwIDRwAwRAIgaiPyU6ycqnRACjESt3BrgrHugkdQysA/t+9G8b+yTOUCIG1z\n\
 BBytPWXrDhQfJbJSWyW3jmN2UAsMaronEj39jmBV\n\
 -----END X509 CRL-----\n";
     #[test]
-    fn a_revocation_list_that_cannot_be_used_is_refused_by_its_reason() {
-        for (list, code) in [
-            (VERSION_1, "ERR_TLS_UNSUPPORTED_OPTION"),
-            ("junk", "ERR_CRYPTO_OPERATION_FAILED"),
-        ] {
-            let error = check_revocation_lists(&json!({ "crl": [list] })).unwrap_err();
-            assert_eq!(error.code, code);
+    fn revocation_lists_of_both_versions_are_read_and_other_text_is_refused() {
+        let read = revocation_lists(&json!({ "crl": [VERSION_1] })).unwrap();
+        assert_eq!(read.len(), 1);
+        for text in ["junk", ""] {
+            let error = revocation_lists(&json!({ "crl": [text] })).unwrap_err();
+            assert_eq!(error.code, "ERR_CRYPTO_OPERATION_FAILED");
         }
-        check_revocation_lists(&json!({})).unwrap();
+        assert!(revocation_lists(&json!({})).unwrap().is_empty());
+    }
+    #[test]
+    fn ca_replaces_the_public_roots_and_what_it_cannot_read_is_skipped() {
+        let own = include_str!("../tests/data/https-089/ca.pem");
+        assert!(store(&json!({})).unwrap().len() > 100);
+        for (ca, count) in [
+            (json!([]), 0),
+            (json!([own]), 1),
+            (json!(["not-a-cert", own]), 1),
+            (json!([own.replace("CERTIFICATE", "X509 CERTIFICATE")]), 1),
+            (
+                json!(["-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"]),
+                0,
+            ),
+        ] {
+            assert_eq!(store(&json!({ "ca": ca })).unwrap().len(), count);
+        }
     }
 }

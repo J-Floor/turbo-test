@@ -1,34 +1,21 @@
 //! Node's codes for what goes wrong with a TLS connection: OpenSSL's reasons and its names for the
 //! verdicts on a certificate.
-use rustls::{AlertDescription, CertificateError, Error, InvalidMessage, PeerIncompatible};
+use super::verifier::Refused;
+use rustls::{
+    AlertDescription, CertificateError, Error, InvalidMessage, OtherError, PeerIncompatible,
+};
 use std::io::ErrorKind;
 
 const UNNAMED: &str = "ERR_TLS_HANDSHAKE_FAILED";
 
+/// A verdict carries Node's code itself.
 pub(super) fn certificate_code(error: &CertificateError) -> &'static str {
-    use CertificateError::*;
     match error {
-        UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-        NotValidForName | NotValidForNameContext { .. } => "ERR_TLS_CERT_ALTNAME_INVALID",
-        _ => certificate_use_code(error),
-    }
-}
-fn certificate_use_code(error: &CertificateError) -> &'static str {
-    use CertificateError::*;
-    match error {
-        Expired | ExpiredContext { .. } => "CERT_HAS_EXPIRED",
-        NotValidYet | NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
-        InvalidPurpose | InvalidPurposeContext { .. } => "INVALID_PURPOSE",
-        _ => revocation_code(error),
-    }
-}
-fn revocation_code(error: &CertificateError) -> &'static str {
-    use CertificateError::*;
-    match error {
-        Revoked => "CERT_REVOKED",
-        UnknownRevocationStatus => "UNABLE_TO_GET_CRL",
-        ExpiredRevocationList | ExpiredRevocationListContext { .. } => "CRL_HAS_EXPIRED",
-        BadSignature => "CERT_SIGNATURE_FAILURE",
+        CertificateError::NotValidForName => "ERR_TLS_CERT_ALTNAME_INVALID",
+        CertificateError::BadSignature => "ERR_SSL_BAD_SIGNATURE",
+        CertificateError::Other(OtherError(cause)) => cause
+            .downcast_ref::<Refused>()
+            .map_or(UNNAMED, |refused| refused.0),
         _ => UNNAMED,
     }
 }
@@ -137,10 +124,13 @@ mod tests {
     fn verdicts_and_reasons_have_nodes_names() {
         use CertificateError::*;
         for (error, code) in [
-            (Revoked, "CERT_REVOKED"),
-            (UnknownRevocationStatus, "UNABLE_TO_GET_CRL"),
-            (ExpiredRevocationList, "CRL_HAS_EXPIRED"),
-            (BadSignature, "CERT_SIGNATURE_FAILURE"),
+            (
+                Other(OtherError(std::sync::Arc::new(Refused("CERT_REVOKED")))),
+                "CERT_REVOKED",
+            ),
+            (NotValidForName, "ERR_TLS_CERT_ALTNAME_INVALID"),
+            (BadSignature, "ERR_SSL_BAD_SIGNATURE"),
+            (BadEncoding, UNNAMED),
         ] {
             assert_eq!(tls_code(&Error::InvalidCertificate(error)), code);
         }

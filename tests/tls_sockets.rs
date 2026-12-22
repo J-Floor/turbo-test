@@ -41,11 +41,27 @@ fn trust_is_nodes() {
 #[test]
 fn bytes_ends_errors_and_options_are_nodes() {
     let source = include_str!("data/tls-sockets/transport.test.cjs");
-    as_in_node("tls-transport", source, 10);
+    as_in_node("tls-transport", source, 15);
 }
 
 #[test]
 fn options_without_a_meaning_here_are_refused_by_name() {
     let source = include_str!("data/tls-sockets/refused.test.cjs");
     passes(&project("tls-refused", source), 2);
+}
+
+/// Many chains, each with the verdict that Node gave when `make-certificates.sh` ran.
+#[test]
+fn chains_get_nodes_verdict_from_clients_and_servers() {
+    let p = project(
+        "tls-chains",
+        include_str!("data/tls-chains/chains.test.cjs"),
+    );
+    p.file("cases.json", include_str!("data/tls-chains/cases.json"));
+    p.file(
+        "certificates.json",
+        include_str!("data/tls-chains/certificates.json"),
+    );
+    node_passes(&p, "tls.test.cjs");
+    passes(&p, 4);
 }

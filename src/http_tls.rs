@@ -1,19 +1,28 @@
 //! Node HTTPS uses rustls and the existing incremental HTTP decoder.
 //! DNS and the TLS handshake stay off the isolate thread. Plain HTTP does no TLS work.
+#[path = "http_tls_certificate.rs"]
+mod certificate;
+#[path = "http_tls_chain.rs"]
+mod chain;
 #[path = "http_tls_errors.rs"]
 mod errors;
+#[path = "http_tls_names.rs"]
+mod names;
 #[path = "http_tls_peers.rs"]
 mod peers;
+#[path = "http_tls_revocation.rs"]
+mod revocation;
+#[path = "http_tls_signature.rs"]
+mod signature;
 #[path = "http_tls_verifier.rs"]
 mod verifier;
 use super::{fail, io_error, Result};
 pub(crate) use errors::caused_code;
+use peers::terms;
 pub(crate) use peers::Judge;
-use peers::{server_certificates, terms, Clients};
-use rustls::pki_types::UnixTime;
 use rustls::{
-    ClientConfig, ClientConnection, ConnectionCommon, RootCertStore, ServerConfig,
-    ServerConnection, SideData, StreamOwned, SupportedProtocolVersion,
+    ClientConfig, ClientConnection, ConnectionCommon, ServerConfig, ServerConnection, SideData,
+    StreamOwned, SupportedProtocolVersion,
 };
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -24,6 +33,7 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
+use verifier::{AnyServer, Clients};
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 pub(crate) enum Socket {
@@ -174,7 +184,8 @@ pub(crate) fn connecting(args: &Value, tcp: TcpStream) -> Result<(Socket, Judge)
 }
 /// A server's side of a finished handshake; a client that does not count is hung up on.
 fn agreed(session: &ServerConnection, clients: Option<&Clients>) -> Result<Value> {
-    let refused = clients.and_then(|clients| clients.refusal(session));
+    let refused = clients
+        .and_then(|clients| clients.refusal(session.peer_certificates().unwrap_or_default()));
     if refused.is_some() && clients.is_some_and(|clients| clients.required) {
         return Err(fail("ECONNRESET", HUNG_UP));
     }
@@ -414,74 +425,6 @@ fn handshake_error(error: std::io::Error) -> Result<()> {
     };
     Err(fail(&code, &message))
 }
-/// Add the certificates that `counts` lets through.
-fn add_pem(
-    roots: &mut RootCertStore,
-    pem: &[u8],
-    counts: impl Fn(&Certificate) -> bool,
-) -> Result<()> {
-    let certificates = rustls_pemfile::certs(&mut &*pem)
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(io_error)?;
-    if certificates.is_empty() {
-        return Err(fail(
-            "ERR_TLS_INVALID_CA",
-            "CA contains no PEM certificates",
-        ));
-    }
-    for certificate in certificates.into_iter().filter(counts) {
-        roots
-            .add(certificate)
-            .map_err(|e| fail("ERR_TLS_INVALID_CA", &e.to_string()))?;
-    }
-    Ok(())
-}
-/// OpenSSL ends a chain only at a root, unless `allowPartialTrustChain` lets any named one do.
-fn is_anchor(args: &Value) -> impl Fn(&Certificate) -> bool {
-    let partial = args["allowPartialTrustChain"] == true;
-    let now = UnixTime::now();
-    move |certificate| partial || verifier::is_root(certificate, now)
-}
-fn custom_trust(args: &Value) -> Result<RootCertStore> {
-    let mut roots = RootCertStore::empty();
-    let certificates = args["ca"].as_array().ok_or_else(|| {
-        fail(
-            "ERR_INVALID_ARG_TYPE",
-            "HTTPS CA must be a list of PEM strings",
-        )
-    })?;
-    for pem in certificates {
-        let pem = pem
-            .as_str()
-            .ok_or_else(|| fail("ERR_INVALID_ARG_TYPE", "Invalid CA PEM"))?;
-        add_pem(&mut roots, pem.as_bytes(), is_anchor(args))?;
-    }
-    Ok(roots)
-}
-fn trust(args: &Value) -> Result<RootCertStore> {
-    if args.get("ca").is_some() {
-        return custom_trust(args);
-    }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(file) = args["extraCa"].as_str() {
-        let pem = std::fs::read(file).map_err(io_error)?;
-        add_pem(&mut roots, &pem, is_anchor(args))?;
-    }
-    Ok(roots)
-}
-/// The certificates of `trust` that are the caller's own, whole.
-fn named_certificates(args: &Value) -> Result<Certificates> {
-    if args.get("ca").is_some() {
-        return certificates(&args["ca"]);
-    }
-    let Some(file) = args["extraCa"].as_str() else {
-        return Ok(Vec::new());
-    };
-    rustls_pemfile::certs(&mut &*std::fs::read(file).map_err(io_error)?)
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(io_error)
-}
 fn config_error(error: impl std::fmt::Display) -> super::Failure {
     fail("ERR_TLS_CONFIG", &error.to_string())
 }
@@ -532,27 +475,48 @@ fn certificates(value: &Value) -> Result<Certificates> {
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(io_error)
 }
+/// The certificates of a text up to one that cannot be read, by either label they have.
+fn pem_certificates(text: &str) -> Certificates {
+    let text = text.replace("X509 CERTIFICATE-----", "CERTIFICATE-----");
+    rustls_pemfile::certs(&mut text.as_bytes())
+        .map_while(std::result::Result::ok)
+        .collect()
+}
 fn private_key(value: &Value) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
     let pem = strings(value).next().unwrap_or("");
-    rustls_pemfile::private_key(&mut pem.as_bytes())
-        .map_err(io_error)?
-        .ok_or_else(|| fail("ERR_OSSL_UNSUPPORTED", "No PEM private key"))
+    let read = rustls_pemfile::private_key(&mut pem.as_bytes());
+    read.ok().flatten().ok_or_else(|| {
+        fail(
+            "ERR_OSSL_UNSUPPORTED",
+            "error:1E08010C:DECODER routines::unsupported",
+        )
+    })
+}
+/// The certificates to send: a single one gets its issuers from `ca`, as OpenSSL does.
+fn own_chain(args: &Value) -> Result<Certificates> {
+    let mut chain = certificates(&args["cert"])?;
+    match chain.pop() {
+        Some(leaf) if chain.is_empty() && args.get("ca").is_some() => {
+            Ok(verifier::with_issuers(leaf, &peers::store(args)?))
+        }
+        last => {
+            chain.extend(last);
+            Ok(chain)
+        }
+    }
 }
 fn certified(args: &Value) -> Result<Arc<rustls::sign::CertifiedKey>> {
     let provider = rustls::crypto::ring::default_provider();
-    rustls::sign::CertifiedKey::from_der(
-        certificates(&args["cert"])?,
-        private_key(&args["key"])?,
-        &provider,
-    )
-    .map(Arc::new)
-    .map_err(key_error)
+    rustls::sign::CertifiedKey::from_der(own_chain(args)?, private_key(&args["key"])?, &provider)
+        .map(Arc::new)
+        .map_err(key_error)
 }
 fn key_error(error: rustls::Error) -> super::Failure {
     match error {
-        rustls::Error::InconsistentKeys(_) => {
-            fail("ERR_OSSL_X509_KEY_VALUES_MISMATCH", "key values mismatch")
-        }
+        rustls::Error::InconsistentKeys(_) => fail(
+            "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
+            "error:05800074:x509 certificate routines::key values mismatch",
+        ),
         other => config_error(other),
     }
 }
@@ -575,7 +539,7 @@ pub(crate) fn check_context(args: &Value) -> Result<()> {
         certified(args)?;
     }
     versions(args)?;
-    peers::check_revocation_lists(args)
+    peers::revocation_lists(args).map(drop)
 }
 fn has_identity(args: &Value) -> bool {
     ["cert", "key"].iter().all(|name| args.get(*name).is_some())
@@ -587,13 +551,22 @@ struct ByName {
     default: Option<Arc<rustls::sign::CertifiedKey>>,
     names: Vec<(String, Arc<rustls::sign::CertifiedKey>)>,
 }
+/// `*` stands for any part of one label.
+fn matches_label(pattern: &str, label: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == label;
+    };
+    let ends = |at: usize| label.is_char_boundary(at) && matches_label(rest, &label[at..]);
+    label.starts_with(start) && (start.len()..=label.len()).any(ends)
+}
 fn matches_name(pattern: &str, name: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(domain) => name
-            .split_once('.')
-            .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(domain)),
-        None => pattern.eq_ignore_ascii_case(name),
-    }
+    let (pattern, name) = (pattern.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let labels: Vec<_> = name.split('.').collect();
+    let patterns: Vec<_> = pattern.split('.').collect();
+    let mut pairs = patterns.iter().zip(&labels);
+    !name.is_empty()
+        && patterns.len() == labels.len()
+        && pairs.all(|(pattern, label)| matches_label(pattern, label))
 }
 impl rustls::server::ResolvesServerCert for ByName {
     fn resolve(
@@ -623,7 +596,7 @@ fn by_name(args: &Value) -> Result<Arc<ByName>> {
 }
 pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let clients = Clients::new(args, &provider)?;
+    let clients = peers::clients(args, &provider)?;
     let verifier = match &clients {
         None => rustls::server::WebPkiClientVerifier::no_client_auth(),
         Some(clients) => Arc::clone(clients) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
@@ -644,35 +617,30 @@ fn identified(
     builder: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
     args: &Value,
 ) -> Result<ClientConfig> {
-    if args.get("cert").is_none() {
+    if !has_identity(args) {
         return Ok(builder.with_no_client_auth());
     }
     builder
-        .with_client_auth_cert(certificates(&args["cert"])?, private_key(&args["key"])?)
+        .with_client_auth_cert(own_chain(args)?, private_key(&args["key"])?)
         .map_err(config_error)
 }
-/// How `config` checks the server.
-fn check_server(
-    config: &mut ClientConfig,
+/// How a client checks the server.
+fn server_check(
     args: &Value,
-    roots: Arc<RootCertStore>,
     provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<()> {
-    let mut checks = config.dangerous();
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
     if args["rejectUnauthorized"] == false {
-        checks.set_certificate_verifier(Arc::new(NoCertificateVerification(provider)));
-    } else {
-        checks.set_certificate_verifier(server_certificates(args, roots, provider)?);
+        return Ok(Arc::new(AnyServer(provider)));
     }
-    Ok(())
+    Ok(Arc::new(peers::server_certificates(args, provider)?))
 }
 fn config(args: &Value) -> Result<Arc<ClientConfig>> {
-    let roots = Arc::new(trust(args)?);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&versions(args)?)
         .map_err(config_error)?
-        .with_root_certificates(Arc::clone(&roots));
+        .dangerous()
+        .with_custom_certificate_verifier(server_check(args, provider)?);
     let mut config = identified(builder, args)?;
     // HTTPS requests speak HTTP/1.1; `tls.connect` names its own protocols
     config.alpn_protocols = match args["alpn"].as_array() {
@@ -680,53 +648,8 @@ fn config(args: &Value) -> Result<Arc<ClientConfig>> {
         None => vec![b"http/1.1".to_vec()],
     };
     config.enable_sni = args["servername"] != "";
-    check_server(&mut config, args, roots, provider)?;
     Ok(Arc::new(config))
 }
-#[derive(Debug)]
-struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
-impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,37 +672,10 @@ mod tests {
         );
     }
     #[test]
-    fn trust_replaces_default_roots_and_rejects_malformed_pem() {
-        assert!(!trust(&json!({})).unwrap().is_empty());
-        assert!(trust(&json!({"ca":[]})).unwrap().is_empty());
-        assert_eq!(
-            trust(&json!({"ca":[include_str!("../tests/data/https-089/ca.pem")]}))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            trust(&json!({"ca":"not-a-list"})).unwrap_err().code,
-            "ERR_INVALID_ARG_TYPE"
-        );
-        assert_eq!(
-            trust(&json!({"ca":[42]})).unwrap_err().code,
-            "ERR_INVALID_ARG_TYPE"
-        );
-        assert_eq!(
-            trust(&json!({"ca":["not-a-cert"]})).unwrap_err().code,
-            "ERR_TLS_INVALID_CA"
-        );
-    }
-    #[test]
     fn certificate_errors_keep_node_codes_without_parsing_display_messages() {
         use rustls::CertificateError::*;
         let cases = [
-            (UnknownIssuer, "UNABLE_TO_VERIFY_LEAF_SIGNATURE"),
             (NotValidForName, "ERR_TLS_CERT_ALTNAME_INVALID"),
-            (Expired, "CERT_HAS_EXPIRED"),
-            (NotValidYet, "CERT_NOT_YET_VALID"),
-            (InvalidPurpose, "INVALID_PURPOSE"),
             (BadEncoding, "ERR_TLS_HANDSHAKE_FAILED"),
         ];
         for (error, code) in cases {
@@ -806,6 +702,11 @@ mod tests {
         assert_eq!(key_error(other).code, "ERR_TLS_CONFIG");
         assert!(matches_name("*.example.test", "a.example.test"));
         assert!(!matches_name("*.example.test", "example.test"));
+        assert!(matches_name("*", "LOCALHOST"));
+        assert!(!matches_name("*", ""));
+        assert!(!matches_name("*", "a.test"));
+        assert!(matches_name("q*x*.test", "qaxb.test"));
+        assert!(!matches_name("q*x*.test", "qab.test"));
     }
     #[test]
     fn a_plain_socket_has_no_handshake_to_wait_for() {

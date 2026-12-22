@@ -55,14 +55,18 @@ function __tlsRecord(options) {
 // travel as one character to a byte.
 function __tlsProtocolName(name, index) {
   const bytes = typeof name === 'string' ? Buffer.from(name) : Buffer.from(name.buffer, name.byteOffset, name.byteLength);
+  if (!bytes.length) throw Object.assign(new TypeError(`The argument 'protocols[${index}]' must be a non-empty string. Received ''`), { code: 'ERR_INVALID_ARG_VALUE' });
   if (bytes.length > 255) throw Object.assign(new RangeError(`The byte length of the protocol at index ${index} exceeds the maximum length. It must be <= 255. Received ${bytes.length}`), { code: 'ERR_OUT_OF_RANGE' });
   return bytes.toString('latin1');
 }
+function __tlsProtocolError(fault, value) { return Object.assign(new TypeError(`The argument 'ALPNProtocols' ${fault}. Received ${__util.inspect(value)}`), { code: 'ERR_INVALID_ARG_VALUE' }); }
 function __tlsWireNames(bytes) {
   const names = [];
-  for (let at = 0; at < bytes.length; at += bytes[at] + 1) names.push(bytes.subarray(at + 1, at + 1 + bytes[at]).toString('latin1'));
-  const whole = names.reduce((size, name) => size + name.length + 1, 0) === bytes.length && !names.includes('');
-  return whole ? names : [];
+  let at = 0;
+  for (; at < bytes.length; at += bytes[at] + 1) names.push(bytes.subarray(at + 1, at + 1 + bytes[at]).toString('latin1'));
+  if (names.includes('')) throw __tlsProtocolError('must not contain zero-length protocol', bytes);
+  if (at !== bytes.length) throw __tlsProtocolError('contains truncated protocol', bytes);
+  return names;
 }
 function __tlsProtocols(names) {
   if (ArrayBuffer.isView(names)) return __tlsWireNames(Buffer.from(names.buffer, names.byteOffset, names.byteLength));
@@ -73,9 +77,15 @@ const __TLS_NET_OPTIONS = ['port', 'host', 'path', 'family', 'hints', 'lookup', 
 const __TLS_SOCKET_OPTIONS = ['allowHalfOpen', 'highWaterMark', 'readableHighWaterMark', 'writableHighWaterMark', 'noDelay', 'keepAlive', 'keepAliveInitialDelay', 'signal', 'onread'];
 const __TLS_LISTENER_OPTIONS = ['allowHalfOpen', 'highWaterMark', 'noDelay', 'keepAlive', 'keepAliveInitialDelay', 'pauseOnConnect', 'blockList'];
 const __tlsPick = (options, names) => Object.fromEntries(names.filter((name) => options[name] != null).map((name) => [name, options[name]]));
+// as Node: one that is there, even undefined, must be a function
+function __tlsIdentityCheck(options) {
+  if (!('checkServerIdentity' in options)) return __tlsCheckServerIdentity;
+  if (typeof options.checkServerIdentity !== 'function') throw __tlsType('options.checkServerIdentity', 'of type function', options.checkServerIdentity);
+  return options.checkServerIdentity;
+}
 function __tlsClientContext(options) {
   __tlsRefuse(options, __TLS_CLIENT_REFUSED);
-  if (typeof (options.checkServerIdentity ?? __tlsCheckServerIdentity) !== 'function') throw __tlsType('options.checkServerIdentity', 'of type function', options.checkServerIdentity);
+  __tlsIdentityCheck(options);
   if (options.servername && typeof options.servername !== 'string') throw __tlsType('name', 'of type string', options.servername);
   // only a servername that is given is sent
   return { ...__tlsRecord(options), servername: options.servername || '', extraCa: process.env.NODE_EXTRA_CA_CERTS, alpn: __tlsProtocols(options.ALPNProtocols) };
@@ -88,7 +98,8 @@ function __tlsServerContext(options) {
   if (options.ALPNCallback && options.ALPNProtocols) throw Object.assign(new TypeError('The ALPNCallback and ALPNProtocols TLS options are mutually exclusive'), { code: 'ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS' });
   __tlsRefuse(options, __TLS_SERVER_REFUSED);
   return {
-    ...__tlsRecord(options), requestCert: Boolean(options.requestCert), rejectUnauthorized: options.rejectUnauthorized !== false,
+    // (Node leaves allowPartialTrustChain to clients)
+    ...__tlsRecord(options), allowPartialTrustChain: false, requestCert: options.requestCert === true, rejectUnauthorized: options.rejectUnauthorized !== false,
     extraCa: process.env.NODE_EXTRA_CA_CERTS, alpn: __tlsProtocols(options.ALPNProtocols),
   };
 }

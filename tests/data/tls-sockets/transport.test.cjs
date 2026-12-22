@@ -164,3 +164,69 @@ test('handshakeTimeout and a Unix path', async () => {
   assert.equal(String(await event(socket, 'data')), 'over a path');
   await new Promise((resolve) => server.close(resolve));
 });
+
+test('a connection listener that destroys the socket keeps the client from being secure', () => using(tls.createServer(identity), async (port, server) => {
+  server.on('connection', (socket) => socket.destroy());
+  for (let round = 0; round < 12; round++) {
+    const seen = [];
+    const socket = connect(port);
+    for (const name of ['secureConnect', 'error']) socket.on(name, (error) => seen.push(error?.code ?? name));
+    await event(socket, 'close');
+    assert.deepEqual(seen, ['ECONNRESET']);
+  }
+}));
+
+test('the secure event and the issuer of a trusted certificate', () => {
+  const order = [];
+  const server = tls.createServer(identity, (socket) => { order.push('secureConnection'); socket.on('secure', () => order.push('server secure')); quiet(socket); socket.end(); });
+  return using(server, async (port) => {
+    const socket = connect(port);
+    socket.on('secure', () => order.push('secure'));
+    socket.on('secureConnect', () => order.push('secureConnect'));
+    socket.resume();
+    await event(socket, 'secureConnect');
+    assert.equal(socket.getPeerCertificate(true).issuerCertificate.fingerprint256, socket.getPeerCertificate().fingerprint256);
+    await event(socket, 'close');
+    assert.ok(order.indexOf('secureConnect') < order.indexOf('secure'));
+  });
+});
+
+test('contexts by a pattern', () => using(tls.createServer(identity, (socket) => socket.end()), async (port, server) => {
+  const named = async (servername) => {
+    const socket = connect(port, { servername, rejectUnauthorized: false });
+    socket.resume();
+    await event(socket, 'secureConnect');
+    const { CN } = socket.getPeerCertificate().subject;
+    await event(socket, 'close');
+    return CN;
+  };
+  server.addContext('q*.test', other);
+  assert.deepEqual([await named('QX.test'), await named('q.x.test'), await named('x.test')], ['other.test', 'localhost', 'localhost']);
+  server.addContext('*', other);
+  assert.deepEqual([await named('localhost'), await named('a.b'), await named('')], ['other.test', 'localhost', 'localhost']);
+}));
+
+test('values that ask for nothing, and values that are mistakes', async () => {
+  for (const requestCert of [1, {}, 'yes']) {
+    await using(tls.createServer({ ...identity, requestCert }, (socket) => socket.end('fine')), async (port) => {
+      assert.equal(String(await event(connect(port), 'data')), 'fine');
+    });
+  }
+  for (const [options, code] of [
+    [{ crl: '' }, 'ERR_CRYPTO_OPERATION_FAILED'], [{ checkServerIdentity: null }, 'ERR_INVALID_ARG_TYPE'], [{ ca: 5 }, 'ERR_INVALID_ARG_TYPE'],
+    [{ ALPNProtocols: Buffer.from([5, 97]) }, 'ERR_INVALID_ARG_VALUE'], [{ ALPNProtocols: Buffer.from([1, 97, 0]) }, 'ERR_INVALID_ARG_VALUE'], [{ ALPNProtocols: [''] }, 'ERR_INVALID_ARG_VALUE'],
+  ]) assert.throws(() => tls.connect({ port: 1, ...options }), { code });
+});
+
+test('ca with text that is no certificate, and rejectUnauthorized against the environment', () => using(https.createServer(identity, (request, response) => response.end()), async (port) => {
+  const ask = (options) => new Promise((resolve) => {
+    https.get({ port, host, servername: 'localhost', agent: false, ...options }, (response) => { response.resume(); response.on('end', () => resolve('answered')); }).on('error', (error) => resolve(error.code));
+  });
+  assert.equal(await ask({ ca: ['text', identity.cert] }), 'answered');
+  assert.equal(await ask({ ca: 'text' }), 'DEPTH_ZERO_SELF_SIGNED_CERT');
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    assert.equal(await ask({}), 'answered');
+    assert.equal(await ask({ rejectUnauthorized: undefined }), 'DEPTH_ZERO_SELF_SIGNED_CERT');
+  } finally { delete process.env.NODE_TLS_REJECT_UNAUTHORIZED; }
+}));

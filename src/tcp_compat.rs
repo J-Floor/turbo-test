@@ -138,7 +138,8 @@ struct Connection {
     socket: tls::Socket,
     /// A TLS connection whose handshake is not over.
     handshaking: bool,
-    /// A client's handshake is over, and nothing goes out until the guest trusts the server.
+    /// Nothing goes on until the guest has seen the connection (a server's), or has accepted the
+    /// other end's certificate (a client's).
     held: bool,
     judge: Option<tls::Judge>,
     connecting: bool,
@@ -195,14 +196,14 @@ impl Connection {
     }
     /// True once there is no handshake left to wait for.
     fn secured(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
-        if !self.handshaking {
+        if self.held || !self.handshaking {
             return Ok(!self.held);
         }
         let Some(mut terms) = self.socket.handshake().map_err(tls_error)? else {
             return Ok(false);
         };
         if let Some(judge) = &self.judge {
-            terms["authorizationError"] = judge.refusal(&self.socket).into();
+            judge.complete(&self.socket, &mut terms);
             self.held = true;
         }
         self.handshaking = false;
@@ -383,8 +384,8 @@ impl Transport {
         connection.ack = true;
         Ok(Value::Null)
     }
-    /// The guest has accepted the server's certificate.
-    fn trust(&mut self, args: &Value) -> Result<Value> {
+    /// The guest lets a held connection go on.
+    fn proceed(&mut self, args: &Value) -> Result<Value> {
         self.connection(args)?.held = false;
         Ok(Value::Null)
     }
@@ -512,6 +513,7 @@ fn accepted_secure(
     let socket = tls::Socket::accepted(listening, tcp).map_err(tls_error)?;
     let mut connection = Connection::new(socket, false)?;
     connection.handshaking = true;
+    connection.held = true;
     Ok(connection)
 }
 fn accept_completed(server: u64, result: Result<()>, events: &mut Vec<Value>) {
@@ -529,7 +531,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("listen", Transport::listen),
     ("connect", Transport::connect),
     ("send", Transport::send),
-    ("trust", Transport::trust),
+    ("proceed", Transport::proceed),
     ("secure", Transport::secure),
     ("context", |_, args| {
         tls::check_context(args)

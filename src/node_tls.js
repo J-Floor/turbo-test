@@ -14,9 +14,10 @@ function __tlsCipher(suite) {
   const name = suite.replace('TLS_', '').replace('_WITH_', '-').replace(/AES_(\d+)/, 'AES$1').replace(/(POLY1305)_SHA256/, '$1').replace(/_/g, '-');
   return { name, standardName: suite, version: 'TLSv1.2' };
 }
-// What the peer sent, as getPeerCertificate() gives it; `detailed` links each to its issuer.
-function __tlsPeerCertificate(sent, detailed) {
-  const certificates = sent.map((der) => new __X509Certificate(Buffer.from(der, 'base64')));
+// What the peer sent, as getPeerCertificate() gives it; `detailed` links each to its issuer, which
+// can also be one that this side trusts.
+function __tlsPeerCertificate(sent, detailed, issuers = []) {
+  const certificates = (detailed ? [...sent, ...issuers] : sent).map((der) => new __X509Certificate(Buffer.from(der, 'base64')));
   const legacy = certificates.map((certificate) => certificate.toLegacyObject());
   if (detailed) legacy.forEach((object, at) => __tlsLink(certificates, legacy, at));
   return legacy[0] || {};
@@ -30,28 +31,32 @@ class __TlsSocketState extends __TcpSocket {
     if (socket) __tlsRefuse({ socket }, ['socket']);
     super(__tlsPick(options, __TLS_SOCKET_OPTIONS));
     this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = null; this.secureConnecting = true;
-    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], required: true, identity: null, host: '' };
+    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '' };
   }
   _tcpConnectOptions(options) { return { ...options, tls: this._tls.context }; }
-  // the native side waits for `trust` before it answers the server
+  // the native side waits for `proceed` before it answers the server
   _tlsSecured(terms) {
     this._tlsTerms(terms);
-    if (this._tls.server) { __tlsAccepted(this, terms); return; }
+    if (this._tls.server) __tlsAccepted(this, terms);
+    else this._tlsConnected(terms);
+    this.emit('secure');
+  }
+  _tlsConnected(terms) {
     const error = this._tlsJudged(terms.authorizationError);
     this.authorized = !error; this.authorizationError = error ? error.code || error.message : null;
     if (error && this._tls.required) { this.destroy(error); return; }
     this._tls.secured = true; this.secureConnecting = false;
-    __tcpNative('trust', { id: this._tcpId });
+    __tcpNative('proceed', { id: this._tcpId });
     this.emit('secureConnect');
   }
   _tlsJudged(code) { return code ? __tlsVerdict(code) : this._tls.identity(this._tls.host, this.getPeerCertificate(true)); }
   _tlsTerms(terms) {
     this.alpnProtocol = terms.alpnProtocol ?? false;
-    Object.assign(this._tls, { protocol: terms.protocol, cipher: terms.cipher, sent: terms.peerCertificates });
+    Object.assign(this._tls, { protocol: terms.protocol, cipher: terms.cipher, sent: terms.peerCertificates, issuers: terms.issuers });
   }
   getProtocol() { return this._tls.protocol; }
   getCipher() { return this._tls.cipher && __tlsCipher(this._tls.cipher); }
-  getPeerCertificate(detailed) { return __tlsPeerCertificate(this._tls.sent, detailed); }
+  getPeerCertificate(detailed) { return __tlsPeerCertificate(this._tls.sent, detailed, this._tls.issuers); }
   getPeerX509Certificate() { return this._tls.sent.length ? new __X509Certificate(Buffer.from(this._tls.sent[0], 'base64')) : undefined; }
   // no session is resumed, and none is renegotiated
   getSession() { return undefined; }
@@ -78,7 +83,7 @@ function __tlsConnect(...args) {
   const context = __tlsClientContext(options);
   const socket = new __TlsSocket(null, options);
   Object.assign(socket._tls, {
-    context, required: __tlsRejects(options), identity: options.checkServerIdentity ?? __tlsCheckServerIdentity, host: options.servername || options.host || 'localhost',
+    context, required: __tlsRejects(options), identity: __tlsIdentityCheck(options), host: options.servername || options.host || 'localhost',
   });
   socket.servername = options.servername ?? null;
   if (callback) socket.once('secureConnect', callback);
@@ -127,11 +132,17 @@ class __TlsServerState extends __TcpServer {
   }
   setSecureContext(options) {
     const { contexts, requestCert, rejectUnauthorized, alpn, extraCa } = this._tlsContext;
-    this._tlsContext = { ...__tlsRecord(__tlsObject(options)), contexts, requestCert, rejectUnauthorized, alpn, extraCa };
+    this._tlsContext = { ...__tlsRecord(__tlsObject(options)), allowPartialTrustChain: false, contexts, requestCert, rejectUnauthorized, alpn, extraCa };
     this._tlsRenew();
   }
   _tlsRenew() { if (this.listening) __tcpNative('secure', { id: this._tcpId, tls: this._tlsContext }); }
   _tcpListenOptions(options) { return { ...options, tls: this._tlsContext }; }
+  // the handshake waits until the 'connection' listeners have seen the socket
+  _tcpEvent(event) {
+    super._tcpEvent(event);
+    const socket = __tcpSockets.get(event.id);
+    if (event.kind === 'accept' && socket && !socket._tcpNativeClosed) __tcpNative('proceed', { id: event.id });
+  }
   _tcpAccepted() {
     const socket = new __TlsSocket(null, this._tcpOptions);
     __tlsWatchHandshake(this, socket);
