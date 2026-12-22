@@ -2046,7 +2046,7 @@ fn an_unknown_option_is_an_error_as_in_vitest() {
 #[test]
 fn a_vitest_option_turbo_test_lacks_is_an_error_not_an_ignored_flag() {
     for (a, key) in [
-        (&["--no-cache"], "--no-cache"),
+        (&["--no-cache"][..], "--no-cache"),
         (&["--sequence.seed", "1"], "--sequence.seed"),
         (&["--coverage.provider=v8"], "--coverage.provider"),
         (&["--exclude", "x"], "--exclude"),
