@@ -35,9 +35,14 @@ function __webTransformTerminate(stream) {
   __webDefaultClose(stream.readable.controller);
   __webTransformErrorWritable(stream, __webStateError('TransformStream has been terminated'));
 }
+// Runs one of the transformer's algorithms. An error, a terminate() or the end of a side clears
+// them, and a write, an abort or a cancel that comes later has nothing left to run.
+function __webRunTransformer(controller, name, ...args) {
+  return controller[name] === undefined ? __webResolved(undefined) : controller[name](...args);
+}
 function __webPerformTransform(stream, chunk) {
   const { controller } = stream;
-  return __webReact(controller.transform(chunk, controller.object), undefined, (error) => {
+  return __webReact(__webRunTransformer(controller, 'transform', chunk, controller.object), undefined, (error) => {
     __webTransformError(stream, error);
     throw error;
   });
@@ -64,14 +69,14 @@ function __webTransformEnd(stream, algorithm, settled, failed) {
 }
 function __webTransformAbort(stream, reason) {
   const readable = stream.readable;
-  return __webTransformEnd(stream, () => stream.controller.cancel(reason), () => {
+  return __webTransformEnd(stream, () => __webRunTransformer(stream.controller, 'cancel', reason), () => {
     if (readable.state === 'errored') throw readable.storedError;
     __webDefaultError(readable.controller, reason);
   }, (error) => __webDefaultError(readable.controller, error));
 }
 function __webTransformClose(stream) {
   const readable = stream.readable;
-  return __webTransformEnd(stream, () => stream.controller.flush(stream.controller.object), () => {
+  return __webTransformEnd(stream, () => __webRunTransformer(stream.controller, 'flush', stream.controller.object), () => {
     if (readable.state === 'errored') throw readable.storedError;
     __webDefaultClose(readable.controller);
   }, (error) => __webDefaultError(readable.controller, error));
@@ -79,7 +84,7 @@ function __webTransformClose(stream) {
 function __webTransformCancel(stream, reason) {
   const { writable } = stream;
   const unblock = () => { if (stream.backpressure) __webSetBackpressure(stream, false); };
-  return __webTransformEnd(stream, () => stream.controller.cancel(reason), () => {
+  return __webTransformEnd(stream, () => __webRunTransformer(stream.controller, 'cancel', reason), () => {
     if (writable.state === 'errored') throw writable.storedError;
     __webWritableErrorIfNeeded(writable.controller, reason);
     unblock();
@@ -147,6 +152,7 @@ const __WebTransformStream = class TransformStream {
     const readable = __webStrategy(readableStrategy);
     const slots = { object: this, readable: undefined, writable: undefined, controller: undefined, backpressure: undefined, changed: undefined };
     this.#slots = slots;
+    __webMarkUncloneable(this);
     __webSetupTransform(slots, source, writable, readable);
   }
   get readable() { return __webSlots(__webTransformOf, this, 'TransformStream').readable.object; }

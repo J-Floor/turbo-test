@@ -4421,6 +4421,7 @@ const __worker_threads = {
 };
 /* __TT_NODE_WEB_STREAMS__ */
 /* __TT_WEB_STREAM_ADAPTERS__ */
+/* __TT_NODE_STREAM_PIPELINE__ */
 /* __TT_NODE_CONSUMERS__ */
 // node:stream/web (Node 16.5, stable 21; Node 22 baseline): the web stream classes are the same
 // objects as the globals, so re-export the ones this runtime provides.

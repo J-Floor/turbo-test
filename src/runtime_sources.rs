@@ -180,6 +180,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_web_stream_adapters.js"),
             ),
             (
+                "/* __TT_NODE_STREAM_PIPELINE__ */",
+                include_str!("node_stream_pipeline.js"),
+            ),
+            (
                 "/* __TT_NODE_CONSUMERS__ */",
                 include_str!("node_stream_consumers.js"),
             ),

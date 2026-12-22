@@ -314,6 +314,7 @@ const __webIteratorPrototype = Object.setPrototypeOf({
 function __webIterator(stream, preventCancel) {
   const reader = __webReaderOf(new __WebReadableStreamDefaultReader(stream.object));
   const iterator = Object.create(__webIteratorPrototype);
+  __webMarkUncloneable(iterator);
   __webIterators.set(iterator, { reader, preventCancel, finished: false, ongoing: undefined });
   return iterator;
 }

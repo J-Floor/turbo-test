@@ -50,7 +50,14 @@ function __csSource(pair) {
       pair.codec.on('end', () => __csTry(() => controller.close()));
       pair.codec.on('error', (error) => __csFail(pair, __csError(error)));
     },
-    cancel(reason) { pair.codec.destroy(); __csFailWritable(pair, reason); },
+    // the writable side fails once the codec has closed, as in Node: a close() made before that
+    // still rejects with the reason
+    cancel(reason) {
+      pair.failed = { error: reason };
+      if (pair.closing) pair.closing.reject(reason);
+      pair.codec.once('close', () => __csFailWritable(pair, reason));
+      pair.codec.destroy();
+    },
   });
 }
 const __csWrite = (pair, chunk) => new Promise((resolve, reject) => {

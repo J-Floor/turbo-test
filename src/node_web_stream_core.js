@@ -49,6 +49,18 @@ function __webRejectOrReplace(owner, key, error) {
   if (owner[key].pending) __webRejectDeferred(owner[key], error);
   else owner[key] = __webRejectedDeferred(error);
 }
+// What stream.finished() waits for: the end of a stream, made when somebody asks.
+function __webFinished(stream) {
+  if (stream.finished !== undefined) return stream.finished;
+  stream.finished = __webDeferred();
+  if (stream.state === 'closed' || stream.state === 'errored') __webSettleFinished(stream);
+  return stream.finished;
+}
+function __webSettleFinished(stream) {
+  if (stream.finished === undefined) return;
+  if (stream.state === 'closed') stream.finished.resolve(undefined);
+  else __webRejectDeferred(stream.finished, stream.storedError);
+}
 // ---- errors and argument checks ----
 const __webStateError = (message, Type = TypeError) => __codecError(Type, 'ERR_INVALID_STATE', `Invalid state: ${message}`);
 const __webThisError = (name) => __codecError(TypeError, 'ERR_INVALID_THIS', `Value of "this" must be of type ${name}`);
@@ -100,6 +112,8 @@ function __webHighWaterMark(value) {
   return number;
 }
 const __webSizeOf = (controller, chunk) => (controller.size === undefined ? 1 : +__webApply(controller.size, undefined, [chunk]));
+// A stream has no copy, only a transfer, which this runtime does not have.
+const __webMarkUncloneable = (object) => globalThis.__ttMarkUncloneable(object, 'Object that needs transfer was found in message but not listed in transferList');
 // ---- queue-with-sizes ----
 // Reading moves an index instead of shifting the array, so a long queue drains in linear time.
 class __WebQueue {

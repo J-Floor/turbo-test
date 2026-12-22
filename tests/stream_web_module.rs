@@ -359,12 +359,11 @@ test('abort() errors a pending read with the reason', async () => {
   await writer.abort(new Error('abort reason'));
   await expect(pending).rejects.toThrow('abort reason');
 });
-test('a cancel of the readable fails the writable with the reason', async () => {
+test('close() after the readable was cancelled rejects with the reason', async () => {
   const stream = new web.CompressionStream('gzip');
   const writer = stream.writable.getWriter();
   await stream.readable.getReader().cancel(new Error('cancel reason'));
-  await expect(writer.close()).rejects.toThrow('Invalid state: WritableStream is closed');
-  await expect(writer.closed).rejects.toThrow('cancel reason');
+  await expect(writer.close()).rejects.toThrow('cancel reason');
   const closing = new web.CompressionStream('gzip');
   const closingWriter = closing.writable.getWriter();
   const closingReader = closing.readable.getReader();

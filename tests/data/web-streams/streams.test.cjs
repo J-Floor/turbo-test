@@ -46,6 +46,59 @@ test('a cancel of the readable side reaches the writable side and the source', a
   assert.strictEqual(await failure(writer.write('late')), reason);
 });
 
+test('a write after a cancel of the readable side settles', async () => {
+  const reason = new Error('enough');
+  const stream = new TransformStream();
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
+  reader.read();
+  await sleep();
+  reader.cancel(reason);
+  const write = failure(writer.write(1));
+  assert.strictEqual(await write, 'fulfilled');
+  assert.strictEqual(await failure(writer.closed), reason);
+  await writer.abort();
+  for (let turns = 0; turns < 16; turns++) {
+    let made = 0;
+    const source = new ReadableStream({ async pull(c) { if (++made < 9) await null; c.enqueue(made); } });
+    const target = new TransformStream();
+    const piped = failure(source.pipeTo(target.writable));
+    const early = target.readable.getReader();
+    await early.read();
+    early.read();
+    for (let turn = 0; turn < turns; turn++) await null;
+    await early.cancel(reason);
+    assert.strictEqual(await piped, reason);
+  }
+});
+
+test('a stream cannot be cloned', () => {
+  for (const make of [() => new ReadableStream(), () => new WritableStream(), () => new TransformStream()]) {
+    for (const value of [make(), { inside: [make()] }]) {
+      const error = (() => { try { return structuredClone(value); } catch (e) { return e; } })();
+      assert.deepStrictEqual([error.name, error.code, error.message], ['DataCloneError', 25, 'Object that needs transfer was found in message but not listed in transferList']);
+    }
+  }
+});
+
+test('close() of a compression stream after a cancel reports the reason until the codec has closed', async () => {
+  const reason = new Error('enough');
+  for (const Codec of [CompressionStream, DecompressionStream]) {
+    for (const started of [false, true]) {
+      for (const [wait, late] of [[(cancelled) => cancelled, false], [() => undefined, false], [() => sleep(5), true]]) {
+        const stream = new Codec('gzip');
+        const writer = stream.writable.getWriter();
+        await null;
+        if (started) await new Promise((resolve) => setTimeout(() => resolve(null), 2)).then(() => null);
+        await wait(stream.readable.getReader().cancel(reason));
+        const error = await failure(writer.close());
+        assert.strictEqual(late ? error.code : error, late ? 'ERR_INVALID_STATE' : reason);
+        assert.strictEqual(await failure(writer.closed), reason);
+      }
+    }
+  }
+});
+
 test('an abort of the writable side runs cancel() and errors the readable side', async () => {
   const reason = new Error('stop');
   let given;

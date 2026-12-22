@@ -1089,9 +1089,53 @@ function __finishedDone(stream, state) {
 }
 function __finished(stream, options, callback) {
   if (typeof options === 'function') { callback = options; options = {}; }
-  options = options || {};
-  if (typeof callback !== 'function') throw new TypeError('callback must be a function');
-  return __finishedWatch(stream, options, callback);
+  options = __finishedOptions(options);
+  if (typeof callback !== 'function') throw __webTypeError('callback', 'of type function', callback);
+  const web = __webReadableOf(stream) ?? __webWritableOf(stream);
+  if (web !== undefined) return __finishedWeb(web, options.signal, callback);
+  if (!__isAnyNodeStream(stream)) throw __webTypeError('stream', 'an instance of ReadableStream, WritableStream, or Stream', stream);
+  if (options.signal === undefined) return __finishedWatch(stream, options, callback);
+  return __finishedAbortable(stream, options, callback);
+}
+function __finishedOptions(options) {
+  if (options === undefined || options === null) return {};
+  if (typeof options !== 'object') throw __webTypeError('options', 'of type object', options);
+  __validateAbortSignal(options.signal, 'options.signal');
+  return options;
+}
+// Reports the abort of `signal` through `report`, also one that came before, until released.
+function __finishedSignal(signal, report) {
+  if (signal === undefined) return __streamNoop;
+  const abort = () => report(__abortError(signal));
+  if (signal.aborted) { __streamTick(abort); return __streamNoop; }
+  signal.addEventListener('abort', abort, { once: true });
+  return () => signal.removeEventListener('abort', abort);
+}
+function __finishedAbortable(stream, options, callback) {
+  let release = __streamNoop, stop = __streamNoop, active = true;
+  const settle = (...args) => {
+    if (!active) return;
+    active = false;
+    release(); stop();
+    callback(...args);
+  };
+  stop = __finishedWatch(stream, options, settle);
+  release = __finishedSignal(options.signal, settle);
+  return () => { active = false; release(); stop(); };
+}
+// The cleanup of a web stream does nothing in Node: the callback still comes.
+function __finishedWeb(stream, signal, callback) {
+  let release = __streamNoop, active = true;
+  const settle = (...args) => {
+    if (!active) return;
+    active = false;
+    release();
+    callback(...args);
+  };
+  release = __finishedSignal(signal, settle);
+  const report = (value) => __streamTick(() => settle(value));
+  __webReact(__webFinished(stream).promise, report, report);
+  return __streamNoop;
 }
 function __finishedWatch(stream, options, callback) {
   const state = __finishedState(stream, options);
@@ -1121,16 +1165,11 @@ function __finishedInitial(stream, state, check, error, close) {
 function __finishedPromise(stream, options = {}) {
   return new Promise((resolve, reject) => {
     const cleanup = __finished(stream, options, (error) => {
-      if (options.cleanup) cleanup();
+      if (options?.cleanup) cleanup();
       if (error) reject(error);
       else resolve();
     });
   });
-}
-function __pipelineStreams(args) {
-  const streams = Array.isArray(args[0]) ? args[0] : args;
-  if (streams.length < 2) throw new TypeError('pipeline requires at least two streams');
-  return streams;
 }
 function __pipelineNeedsClose(stream) {
   if (!stream._autoDestroy) return false;
@@ -1181,16 +1220,6 @@ function __pipelineDestroy(streams, error, callback) {
   streams.forEach((stream) => {
     if (stream.closed) closed();
     else { stream.once('close', closed); stream.destroy(error); }
-  });
-}
-function __pipeline(...args) {
-  const callback = args.pop();
-  if (typeof callback !== 'function') throw new TypeError('pipeline callback must be a function');
-  return __pipelineRun(__pipelineStreams(args), callback);
-}
-function __pipelinePromise(...args) {
-  return new Promise((resolve, reject) => {
-    __pipelineRun(__pipelineStreams(args), (error) => error ? reject(error) : resolve());
   });
 }
 const __streamPromises = { pipeline: __pipelinePromise, finished: __finishedPromise };

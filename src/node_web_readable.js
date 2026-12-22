@@ -2,7 +2,7 @@
 // controller share. node_web_readable_bytes.js has the byte streams, node_web_readable_ops.js
 // tee, pipeTo, from and the async iterator.
 let __webReadableOf, __webReaderOf, __webByobReaderOf, __webDefaultControllerOf;
-const __webReadableSlots = () => ({ object: undefined, state: 'readable', reader: undefined, storedError: undefined, disturbed: false, controller: undefined });
+const __webReadableSlots = () => ({ object: undefined, state: 'readable', reader: undefined, storedError: undefined, disturbed: false, controller: undefined, finished: undefined });
 const __webReadableLocked = (stream) => stream.reader !== undefined;
 const __webHasReader = (stream, byob) => __webReadableLocked(stream) && stream.reader.byob === byob;
 const __webPendingReads = (stream, byob) => (__webHasReader(stream, byob) ? stream.reader.requests.length : 0);
@@ -18,6 +18,7 @@ function __webReadableCancel(stream, reason) {
 }
 function __webReadableClose(stream) {
   stream.state = 'closed';
+  __webSettleFinished(stream);
   if (!__webReadableLocked(stream)) return;
   stream.reader.closed.resolve(undefined);
   if (stream.reader.byob) return;
@@ -26,6 +27,7 @@ function __webReadableClose(stream) {
 function __webReadableError(stream, error) {
   stream.state = 'errored';
   stream.storedError = error;
+  __webSettleFinished(stream);
   if (!__webReadableLocked(stream)) return;
   __webRejectDeferred(stream.reader.closed, error);
   for (const request of stream.reader.requests.splice(0)) request.error(error);
@@ -257,6 +259,7 @@ const __WebReadableStream = class ReadableStream {
     const slots = internal ? strategy : __webReadableSlots();
     this.#slots = slots;
     slots.object = this;
+    __webMarkUncloneable(this);
     if (!internal) __webSetupReadable(slots, __webUnderlying(source, 'source'), strategy);
   }
   static from(iterable) { return __webReadableFrom(iterable).object; }

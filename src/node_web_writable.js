@@ -3,7 +3,7 @@
 let __webWritableOf, __webWriterOf, __webWritableControllerOf;
 const __webWritableSlots = () => ({
   object: undefined, state: 'writable', storedError: undefined, writer: undefined, controller: undefined,
-  requests: [], writing: undefined, closeRequest: undefined, closing: undefined, pendingAbort: undefined, backpressure: false,
+  requests: [], writing: undefined, closeRequest: undefined, closing: undefined, pendingAbort: undefined, backpressure: false, finished: undefined,
 });
 const __webCloseMark = Symbol('close');
 // The standard's WritableStreamCloseQueuedOrInFlight.
@@ -52,6 +52,7 @@ function __webFinishErroring(stream) {
 }
 // close() and `closed` report the stored error once the stream has failed for good.
 function __webRejectClosed(stream) {
+  __webSettleFinished(stream);
   if (stream.closeRequest !== undefined) {
     stream.closeRequest.reject(stream.storedError);
     stream.closeRequest = undefined;
@@ -68,6 +69,7 @@ function __webFinishClose(stream) {
     stream.pendingAbort = undefined;
   }
   stream.state = 'closed';
+  __webSettleFinished(stream);
   if (__webWriteLocked(stream)) stream.writer.closed.resolve(undefined);
 }
 function __webFinishCloseFailed(stream, error) {
@@ -287,6 +289,7 @@ const __WebWritableStream = class WritableStream {
     const slots = internal ? strategy : __webWritableSlots();
     this.#slots = slots;
     slots.object = this;
+    __webMarkUncloneable(this);
     if (!internal) __webSetupSink(slots, __webUnderlying(sink, 'sink'), strategy);
   }
   get locked() { return __webWriteLocked(__webSlots(__webWritableOf, this, 'WritableStream')); }
