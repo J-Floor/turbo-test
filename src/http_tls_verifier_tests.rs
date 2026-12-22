@@ -39,6 +39,8 @@ fn a_self_signed_ca_certificate_that_the_client_names_is_the_servers() {
         ("ca", "127.0.0.1"),
         ("usable", "localhost"),
         ("plain", "localhost"),
+        ("netscapeServer", "localhost"),
+        ("ownKeyId", "localhost"),
         ("otherHost", "other.example.com"),
     ] {
         assert_eq!(judged(server, server, host, UnixTime::now()), Ok(()));
@@ -51,12 +53,21 @@ fn every_other_check_still_applies_to_it() {
     assert_eq!(refused("otherKey", "ca", "localhost"), UnknownIssuer);
     // the same name and key, but not the certificate that the client named
     assert_eq!(refused("renewed", "ca", "localhost"), UnknownIssuer);
+    assert_eq!(
+        refused("unreadable", "unreadable", "localhost"),
+        UnknownIssuer
+    );
     assert_eq!(refused("signOnly", "signOnly", "localhost"), InvalidPurpose);
     assert_eq!(
         refused("clientOnly", "clientOnly", "localhost"),
         InvalidPurpose
     );
     assert_eq!(refused("anyUse", "anyUse", "localhost"), InvalidPurpose);
+    for name in ["netscapeClient", "netscapeCa"] {
+        assert_eq!(refused(name, name, "localhost"), InvalidPurpose, "{name}");
+    }
+    // its own name, but the key of another authority
+    assert_eq!(refused("sameName", "sameName", "localhost"), UnknownIssuer);
     let other = refused("otherHost", "otherHost", "localhost");
     assert!(matches!(
         other,

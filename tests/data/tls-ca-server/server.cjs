@@ -27,12 +27,12 @@ async function ask(name, trusted, options = {}) {
 const UNKNOWN = ['DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'];
 
 test('a self-signed CA certificate serves a client that names it in ca', async () => {
-  for (const name of ['ca', 'usable', 'plain', 'otherKey']) assert.equal(await ask(name, [name]), 'hello', name);
+  for (const name of ['ca', 'usable', 'plain', 'otherKey', 'netscapeServer', 'ownKeyId']) assert.equal(await ask(name, [name]), 'hello', name);
   assert.equal(await ask('ca', ['otherKey'], { rejectUnauthorized: false }), 'hello');
 });
 
 test('one that the client does not name is refused, also with the same name and key', async () => {
-  for (const [name, trusted] of [['ca', undefined], ['otherKey', ['ca']], ['ca', ['otherKey']], ['renewed', ['ca']]]) {
+  for (const [name, trusted] of [['ca', undefined], ['otherKey', ['ca']], ['ca', ['otherKey']], ['renewed', ['ca']], ['sameName', ['sameName']], ['unreadable', ['unreadable']]]) {
     const code = await ask(name, trusted);
     assert.ok(UNKNOWN.includes(code), `${name}: ${code}`);
   }
@@ -42,5 +42,5 @@ test('one that is named still needs its dates, its host name and its purpose', a
   assert.equal(await ask('expired', ['expired']), 'CERT_HAS_EXPIRED');
   assert.equal(await ask('future', ['future']), 'CERT_NOT_YET_VALID');
   assert.equal(await ask('otherHost', ['otherHost']), 'ERR_TLS_CERT_ALTNAME_INVALID');
-  for (const name of ['signOnly', 'clientOnly', 'anyUse']) assert.equal(await ask(name, [name]), 'INVALID_PURPOSE', name);
+  for (const name of ['signOnly', 'clientOnly', 'anyUse', 'netscapeClient', 'netscapeCa']) assert.equal(await ask(name, [name]), 'INVALID_PURPOSE', name);
 });

@@ -75,7 +75,10 @@ test('deriveKey makes a key that both sides share, and deriveBits cuts to its le
   const derive = (length) => subtle.deriveBits({ name: 'ECDH', public: two.publicKey }, one.privateKey, length);
   const all = Buffer.from(await derive(256));
   assert.equal(Buffer.from(await derive(128)).equals(all.subarray(0, 16)), true);
+  assert.equal((await derive(8.5)).byteLength, 1);
   await assert.rejects(derive(264), { name: 'OperationError' });
+  for (const length of [-8, 2 ** 32]) await assert.rejects(derive(length), { name: 'TypeError', code: 'ERR_OUT_OF_RANGE' });
+  for (const length of [NaN, Infinity, 'x']) await assert.rejects(derive(length), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
 });
 
 test('keys that do not belong together are refused', async () => {

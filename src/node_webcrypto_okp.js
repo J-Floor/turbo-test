@@ -133,9 +133,18 @@ function __webAgreementBase(key, usage, name, expected) {
   if (name(material) !== expected) __webOkpFail('Key algorithm mismatch', 'InvalidAccessError');
   return material;
 }
+// a length as WebIDL reads an unsigned long with EnforceRange
+function __webOkpLength(length) {
+  const fail = (code, text) => { throw Object.assign(new TypeError(`Failed to execute 'deriveBits' on 'SubtleCrypto': 3rd argument is ${text}.`), { code }); };
+  const whole = Math.trunc(Number(length));
+  if (!Number.isFinite(whole)) fail('ERR_INVALID_ARG_TYPE', 'not a finite number');
+  if (whole < 0 || whole > 4294967295) fail('ERR_OUT_OF_RANGE', 'outside the expected range of 0 to 4294967295');
+  return whole;
+}
 // the first `length` bits of the shared secret, or all of it
 function __webOkpTruncate(shared, length) {
   if (length === null || length === undefined) return __subtleCryptoBufferOf(shared);
+  length = __webOkpLength(length);
   const bytes = Math.ceil(length / 8);
   if (bytes > shared.length) __webOkpFail('derived bit length is too small', 'OperationError');
   const out = new Uint8Array(shared.subarray(0, bytes));
