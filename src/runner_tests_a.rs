@@ -2627,6 +2627,7 @@ fn a_package_manifest_is_judged_once_per_directory() {
 fn evaluated_conditions_drop_what_the_native_resolver_cannot_take() {
     let resolve = serde_json::json!({
         "ssrConditions": ["node", "development|production", "module"],
+        "isProduction": false,
         "clientConditions": ["solid", "browser", "development|production"],
         "clientMainFields": ["module", "main"],
         "ssrEnvironmentConditions": ["added"],
@@ -2635,18 +2636,28 @@ fn evaluated_conditions_drop_what_the_native_resolver_cannot_take() {
     assert_eq!(
         evaluated_overrides(&resolve, true, false),
         (
-            strings(&["browser"]),
+            strings(&["browser", "development"]),
             strings(&["module", "main"]),
-            Some(strings(&["node"]))
+            Some(strings(&["node", "development"]))
         )
     );
     assert_eq!(
         evaluated_overrides(&resolve, false, false),
-        (strings(&["added"]), vec![], Some(strings(&["node"])))
+        (
+            strings(&["added"]),
+            vec![],
+            Some(strings(&["node", "development"]))
+        )
     );
     assert_eq!(
         evaluated_overrides(&resolve, true, true),
-        (strings(&["node"]), vec![], None)
+        (strings(&["node", "development"]), vec![], None)
+    );
+    let built =
+        serde_json::json!({ "ssrConditions": ["development|production"], "isProduction": true });
+    assert_eq!(
+        evaluated_overrides(&built, false, true).0,
+        strings(&["production"])
     );
 }
 

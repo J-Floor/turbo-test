@@ -14688,12 +14688,20 @@ fn evaluated_list(value: &serde_json::Value) -> Vec<String> {
 }
 
 /// The conditions of an evaluated config as the native resolver takes them: Vite's
-/// `development|production` placeholder is dropped (the base sets name `development` themselves,
-/// except Node's under the Vite module runner), `module` is no condition of Node's, and `solid`
-/// selects untransformed JSX.
-fn evaluated_conditions(value: &serde_json::Value) -> Vec<String> {
+/// `development|production` placeholder becomes the one Vitest passes to Node, `module` is no
+/// condition of Node's, and `solid` selects untransformed JSX.
+fn evaluated_conditions(value: &serde_json::Value, production: bool) -> Vec<String> {
+    let mode = if production {
+        "production"
+    } else {
+        "development"
+    };
     let mut conditions = evaluated_list(value);
-    conditions.retain(|c| !matches!(c.as_str(), "development|production" | "module" | "solid"));
+    conditions.retain(|c| !matches!(c.as_str(), "module" | "solid"));
+    conditions
+        .iter_mut()
+        .filter(|c| *c == "development|production")
+        .for_each(|c| *c = mode.to_string());
     conditions
 }
 
@@ -14706,16 +14714,18 @@ fn evaluated_overrides(
     dom: bool,
     vite_modules: bool,
 ) -> PackageOverrides {
-    let node = evaluated_conditions(&resolve["ssrConditions"]);
+    let production = resolve["isProduction"] == true;
+    let list = |key: &str| evaluated_conditions(&resolve[key], production);
+    let node = list("ssrConditions");
     if vite_modules {
         return (node, Vec::new(), None);
     }
     if dom {
-        let conditions = evaluated_conditions(&resolve["clientConditions"]);
+        let conditions = list("clientConditions");
         let fields = evaluated_list(&resolve["clientMainFields"]);
         return (conditions, fields, Some(node));
     }
-    let conditions = evaluated_conditions(&resolve["ssrEnvironmentConditions"]);
+    let conditions = list("ssrEnvironmentConditions");
     (conditions, Vec::new(), Some(node))
 }
 

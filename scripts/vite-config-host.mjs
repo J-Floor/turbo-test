@@ -90,6 +90,7 @@ function serialiseProject(project, files) {
       clientConditions: client?.conditions,
       clientMainFields: client?.mainFields,
       ssrEnvironmentConditions: ssr?.conditions,
+      isProduction: vite.isProduction,
       mainFields: vite.resolve?.mainFields,
       extensions: vite.resolve?.extensions,
     },

@@ -208,3 +208,20 @@ fn shared_resolutions_are_kept_apart_by_conditions_across_workers() {
         assert_eq!(report["numPassedTests"], 12, "{variable}\n{}", run.all());
     }
 }
+
+/// Vitest runs Node with `--conditions development`: an externalised package's own import takes
+/// the development export, under the Vite module runner too.
+#[test]
+fn an_externalised_packages_imports_take_the_development_export() {
+    let p = project("conditions-evaluated-development");
+    passing_on(&p, "devouter", "devinner");
+    package(&p, "devinner", &["development", "default"]);
+    p.file("vitest.config.mjs", "export default {}\n");
+    p.file(
+        "dev.test.js",
+        "import { expect, it } from 'vitest'\n\
+         import got from 'devouter'\n\
+         it('develops', () => expect(got).toBe('development'))\n",
+    );
+    passes_in_both_modes(&p, 1);
+}
