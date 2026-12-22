@@ -10,10 +10,15 @@ function __asyncSetFrame(frame) {
   if (frame !== undefined) __asyncFrameActivated = true;
   globalThis.__ttAsyncFrameSet(frame);
 }
+// what the runner itself keeps on the frame (the vi.mock factories the code runs in)
+function __asyncKept() {
+  const raw = globalThis.__ttAsyncFrameGet();
+  return raw && { ttFactories: raw.ttFactories };
+}
 function __asyncCopyFrame() {
   const previous = __asyncFrame();
   const owner = globalThis.__ttJestProject ? globalThis.__ttUnhandledFrameGet()?.__ttUnhandledOwner : undefined;
-  return { generation: __asyncContextGeneration, stores: new Map(previous && previous.stores), ...owner && { __ttUnhandledOwner: owner } };
+  return { ...__asyncKept(), generation: __asyncContextGeneration, stores: new Map(previous && previous.stores), ...owner && { __ttUnhandledOwner: owner } };
 }
 function __asyncCallback(fn) {
   if (typeof fn !== 'function') throw Object.assign(new TypeError('callback must be a function'), { code: 'ERR_INVALID_ARG_TYPE' });

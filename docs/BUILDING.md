@@ -177,7 +177,10 @@ gate or cross-platform acceptance. Historical performance decisions are indexed 
   bound directly to V8 by the turbo-dom-browser-env crate.
 - **Mocks** — supported forms of `vi.mock` (sync/async factories), hoisting, `vi.spyOn`,
   `vi.fn`, `vi.hoisted`, `importActual` and jest-dom matchers. Exact contracts and
-  version limits are in [the compatibility guide](JEST-AND-NODE.md).
+  version limits are in [the compatibility guide](JEST-AND-NODE.md). Hoisted factories run before
+  the test file's imports, not at the first import of the mocked module as in Vitest. So when a
+  module that the factory loads imports the mocked module with `import()`, it gets the mock, also
+  where the test imports the mocked module first and Vitest gives it the original.
 - **Parallelism** — work-stealing across `--jobs` workers; duration-aware slowest-first ordering.
 
 ## Requirements

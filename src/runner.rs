@@ -3771,7 +3771,194 @@ fn run_entry_mocks(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String>
     let Some(root) = project_root(entry) else {
         return run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks);
     };
-    run_project_mock_prepass(scope, entry, &src, &root, &mocks)
+    mark_hoisted_mocks(entry, dir, &mocks);
+    let prepass = run_project_mock_prepass(scope, entry, &src, &root, &mocks);
+    keep_running_mocks(scope);
+    prepass
+}
+
+/// After the prepass only the mocks of factories still running are in the making.
+fn keep_running_mocks(scope: &mut v8::PinScope) {
+    let keys = MOCKS_IN_MAKING.with(|making| making.take());
+    let running = keys.into_iter().filter(|key| {
+        let of = format!(
+            "globalThis.__ttFactoryRunning({})",
+            js_string_literal(&key.to_string_lossy())
+        );
+        eval_string(scope, &of).as_deref() == Some("true")
+    });
+    let running = running.collect();
+    MOCKS_IN_MAKING.with(|making| making.replace(running));
+}
+
+thread_local! {
+    /// The mock-registry keys of the vitest mocks whose factory has started and that are not
+    /// registered yet.
+    static MOCKS_IN_MAKING: RefCell<std::collections::HashSet<PathBuf>> = RefCell::default();
+}
+
+/// vitest registers every hoisted mock before the first factory runs.
+fn mark_hoisted_mocks(entry: &Path, dir: &Path, mocks: &[(String, String)]) {
+    if jest_config_governs(entry) {
+        return;
+    }
+    let keys = mocks
+        .iter()
+        .filter_map(|(spec, _)| runtime_mock_key(spec, dir));
+    MOCKS_IN_MAKING.with(|making| making.borrow_mut().extend(keys));
+}
+
+/// __ttMockMaking(dir, spec): a factory is about to run (also a `vi.doMock`'s); the mock's key.
+fn native_mock_making(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let dir = args.get(0).to_rust_string_lossy(scope);
+    let spec = args.get(1).to_rust_string_lossy(scope);
+    let Some(key) = runtime_mock_key(&spec, Path::new(&dir)) else {
+        return;
+    };
+    if let Some(name) = v8::String::new(scope, &key.to_string_lossy()) {
+        rv.set(name.into());
+    }
+    MOCKS_IN_MAKING.with(|making| making.borrow_mut().insert(key));
+}
+
+/// The mock of `key` is there, or never will be: the imports waiting for it go on.
+fn end_making(scope: &mut v8::PinScope, key: &Path) {
+    MOCKS_IN_MAKING.with(|making| making.borrow_mut().remove(key));
+    let settled = format!(
+        "globalThis.__ttMockSettled({})",
+        js_string_literal(&key.to_string_lossy())
+    );
+    run_js(scope, &settled);
+}
+
+/// A module body about to run inside a factory is no longer that factory's own code: returns the
+/// frame to put back after it.
+fn enter_body<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Value>> {
+    if MOCKS_IN_MAKING.with(|making| making.borrow().is_empty()) {
+        return None;
+    }
+    let previous = scope.get_continuation_preserved_embedder_data();
+    run_js(scope, "globalThis.__ttEnterBody()");
+    Some(previous)
+}
+
+fn leave_body(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    if let Some(previous) = previous {
+        scope.set_continuation_preserved_embedder_data(previous);
+    }
+}
+
+/// What an `import()` of a module being mocked waits as: `Some(true)` from a module body the
+/// factory loaded, `Some(false)` from outside it; `None` when it does not wait.
+fn mock_wait(scope: &mut v8::PinScope, abs: &Path) -> Option<bool> {
+    if !MOCKS_IN_MAKING.with(|making| making.borrow().contains(abs)) {
+        return None;
+    }
+    let of = format!(
+        "globalThis.__ttFactoryUse({})",
+        js_string_literal(&abs.to_string_lossy())
+    );
+    match eval_string(scope, &of).as_deref() {
+        Some("own") => None,
+        used => Some(used == Some("body")),
+    }
+}
+
+/// The promise of an `import()` that waits for the mock of `abs`.
+fn await_mock<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    referrer: &str,
+    abs: &Path,
+    is_builtin: bool,
+    in_factory_body: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let wait = mock_wait_promise(scope, abs)?;
+    let data = pack_mock_wait(scope, referrer, abs, [is_builtin, in_factory_body])?;
+    let then = v8::Function::builder(import_after_mock)
+        .data(data)
+        .build(scope)?;
+    wait.then(scope, then).map(Into::into)
+}
+
+fn mock_wait_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let wait = format!(
+        "globalThis.__ttMockWait({})",
+        js_string_literal(&abs.to_string_lossy())
+    );
+    let code = v8::String::new(scope, &wait)?;
+    let wait = v8::Script::compile(scope, code, None)?.run(scope)?;
+    v8::Local::<v8::Promise>::try_from(wait).ok()
+}
+
+fn pack_mock_wait<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    referrer: &str,
+    abs: &Path,
+    [is_builtin, in_factory_body]: [bool; 2],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let data: [v8::Local<v8::Value>; 4] = [
+        v8::String::new(scope, &abs.to_string_lossy())?.into(),
+        v8::String::new(scope, referrer)?.into(),
+        v8::Boolean::new(scope, is_builtin).into(),
+        v8::Boolean::new(scope, in_factory_body).into(),
+    ];
+    Some(v8::Array::new_with_elements(scope, &data).into())
+}
+
+/// An `import()` waiting for a mock, as `await_mock` packed it.
+struct MockWait {
+    abs: PathBuf,
+    referrer: String,
+    is_builtin: bool,
+    in_factory_body: bool,
+}
+
+fn unpack_mock_wait(scope: &mut v8::PinScope, data: v8::Local<v8::Value>) -> Option<MockWait> {
+    let data = v8::Local::<v8::Array>::try_from(data).ok()?;
+    let abs = data.get_index(scope, 0)?.to_rust_string_lossy(scope);
+    let referrer = data.get_index(scope, 1)?.to_rust_string_lossy(scope);
+    let is_builtin = data.get_index(scope, 2)?.boolean_value(scope);
+    let in_factory_body = data.get_index(scope, 3)?.boolean_value(scope);
+    Some(MockWait {
+        abs: PathBuf::from(abs),
+        referrer,
+        is_builtin,
+        in_factory_body,
+    })
+}
+
+/// The end of a wait for a mock: the mock, or the real module where the key was unmocked. At the
+/// deadline the factory waits for this import itself: a module it loaded gets the original, as
+/// vitest breaks that cycle, and any other import fails.
+fn import_after_mock(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(wait) = unpack_mock_wait(scope, args.data()) else {
+        return;
+    };
+    let expired = args.get(0).boolean_value(scope);
+    let mocked = REGISTRY.with(|r| r.borrow().mocks.contains_key(&wait.abs));
+    if expired && !mocked && !wait.in_factory_body {
+        let message = format!(
+            "[turbo-test] import() of {} from {} waited for its vi.mock factory, which never finished",
+            wait.abs.display(),
+            wait.referrer
+        );
+        throw(scope, &message);
+        return;
+    }
+    if let Some(namespace) = dynamic_import_namespace(scope, &wait.abs, wait.is_builtin) {
+        rv.set(namespace);
+    }
 }
 
 fn run_project_mock_prepass(
@@ -7058,6 +7245,7 @@ fn register_mock_value<'s>(
     abs: &Path,
     exports_val: v8::Local<v8::Value>,
 ) -> Option<()> {
+    end_making(scope, abs);
     let global = scope.get_current_context().global(scope);
     let mut names = object_keys(scope, global, exports_val);
     extend_with_tt_mock_names(scope, global, exports_val, &mut names);
@@ -7310,12 +7498,15 @@ fn drain_one_pending_mock<'s>(
         retained.push(item.into()); // unresolved factory — defer to the outer drain
         return;
     }
+    let Some(key) = runtime_mock_key(&spec, base_dir) else {
+        return;
+    };
     if exports.is_undefined() {
-        return; // a factory that returned nothing (a throwing one left its error stand-in)
+        // a factory that returned nothing (a throwing one left its error stand-in)
+        end_making(scope, &key);
+        return;
     }
-    if let Some(key) = runtime_mock_key(&spec, base_dir) {
-        register_mock_value(scope, &key, exports);
-    }
+    register_mock_value(scope, &key, exports);
 }
 
 /// True if `val` is a non-promise object exposing a callable `then` (a thenable). Promises are
@@ -8273,7 +8464,9 @@ fn call_cjs_body<'s>(
     let undef = v8::undefined(scope).into();
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let tc = &mut tc.init();
+    let frame = enter_body(tc);
     let mut r = wrapper.call(tc, undef, args);
+    leave_body(tc, frame);
     if wrapper.is_async_function() {
         r = r.filter(|body| settle_required_module(tc, *body, abs));
     }
@@ -9656,12 +9849,14 @@ fn native_register_mock_scoped(
     let dir = args.get(0).to_rust_string_lossy(scope);
     let spec = args.get(1).to_rust_string_lossy(scope);
     let exports = args.get(2);
+    let Some(key) = runtime_mock_key(&spec, Path::new(&dir)) else {
+        return;
+    };
     if exports.is_undefined() {
+        end_making(scope, &key);
         return;
     }
-    if let Some(key) = runtime_mock_key(&spec, Path::new(&dir)) {
-        register_mock_value(scope, &key, exports);
-    }
+    register_mock_value(scope, &key, exports);
 }
 
 /// `jest.mock(spec, factory, { virtual: true })`: register the factory's exports without
@@ -9874,15 +10069,19 @@ fn native_unmock_scoped(
     let dir = args.get(0).to_rust_string_lossy(scope);
     let spec = args.get(1).to_rust_string_lossy(scope);
     let virtual_key = virtual_mock_key(&dir, &spec);
-    let keys = runtime_mock_key(&spec, Path::new(&dir))
+    let keys: Vec<PathBuf> = runtime_mock_key(&spec, Path::new(&dir))
         .into_iter()
-        .chain(std::iter::once(virtual_key));
+        .chain(std::iter::once(virtual_key))
+        .collect();
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        for key in keys {
-            remove_cached_mock(&mut registry, &key);
+        for key in &keys {
+            remove_cached_mock(&mut registry, key);
         }
     });
+    for key in &keys {
+        end_making(scope, key);
+    }
 }
 
 fn is_virtual_mock_path(path: &Path) -> bool {
@@ -11931,7 +12130,7 @@ fn dynamic_import<'s>(
     // not left pending on the host callback.
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let scope = &mut tc.init();
-    settle_dynamic_import(scope, &resolver, &abs, is_builtin, &spec)?;
+    settle_dynamic_import(scope, &resolver, (&abs, is_builtin), &referrer, &spec)?;
     Some(promise)
 }
 
@@ -11939,12 +12138,14 @@ fn dynamic_import<'s>(
 fn settle_dynamic_import(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     resolver: &v8::PromiseResolver,
-    abs: &Path,
-    is_builtin: bool,
+    (abs, is_builtin): (&Path, bool),
+    referrer: &str,
     spec: &str,
 ) -> Option<()> {
-    let ns = prepare_selected_legacy(scope, abs, spec)
-        .and_then(|_| dynamic_import_namespace(scope, abs, is_builtin));
+    let ns = prepare_selected_legacy(scope, abs, spec).and_then(|_| match mock_wait(scope, abs) {
+        Some(body) => await_mock(scope, referrer, abs, is_builtin, body),
+        None => dynamic_import_namespace(scope, abs, is_builtin),
+    });
     match ns {
         Some(ns) => {
             resolver.resolve(scope, ns);
@@ -12076,7 +12277,9 @@ fn evaluate_guarded<'s>(
         return None;
     }
     EVALUATING.set(EVALUATING.get() + 1);
+    let frame = enter_body(scope);
     let evaluation = module.evaluate(scope);
+    leave_body(scope, frame);
     EVALUATING.set(EVALUATING.get() - 1);
     evaluation
 }
@@ -13028,6 +13231,19 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(scope, global, "__nativeRequire", native_require);
     bind_fn(scope, global, "__ttRegBundled", native_reg_bundled);
     bind_fn(scope, global, "__ttRegisterMock", native_register_mock);
+    bind_fn(scope, global, "__ttMockMaking", native_mock_making);
+    bind_fn(
+        scope,
+        global,
+        "__ttFactoryFrameGet",
+        crate::async_context::native_get_frame,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttFactoryFrameSet",
+        crate::async_context::native_set_frame,
+    );
     bind_fn(
         scope,
         global,
@@ -15677,6 +15893,7 @@ fn prepare_reused_context(
         // wipe per-file framework state (tests/spies/timers/mocks/hoist/stubs/DOM document).
         let stale = unevaluated_modules(scope);
         reset_app_registry(&stale, flipped);
+        MOCKS_IN_MAKING.with(|making| making.borrow_mut().clear());
         // undo any prior file's re-mock of a setup path (analytics etc.)
         restore_setup_mocks(scope);
         if let Some(code) = v8::String::new(
@@ -17241,6 +17458,7 @@ pub fn forget_registry() {
 
 fn clear_registry() {
     clear_deferred_imports(false);
+    MOCKS_IN_MAKING.with(|making| making.borrow_mut().clear());
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         reg.esm_by_path.clear();
