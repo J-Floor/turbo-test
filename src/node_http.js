@@ -56,7 +56,7 @@ function __httpSocketActivity(connection) {
   connection.idleDue = delay > 0 ? __loop.now + delay : Infinity;
 }
 function __httpCheckIdle(connection) {
-  if (connection.idleDue <= __loop.now) __hostCallback(__httpIdle, connection);
+  if (connection.idleDue <= __loop.now) __deliverHostEvent(__httpIdle, connection);
 }
 function __httpIdle(connection) {
   connection.idleDue = Infinity;
@@ -83,7 +83,7 @@ function __httpEnsurePoll() {
 function __httpPoll() {
   __httpPollTimer = null;
   const events = __httpNative('poll');
-  for (const group of __httpEventGroups(events)) __hostCallback(__httpDispatchGroup, group);
+  for (const group of __httpEventGroups(events)) __deliverHostEvent(__httpDispatchGroup, group);
   for (const connection of __httpConnections.values()) __httpCheckIdle(connection);
   if (__httpConnections.size || __httpServers.size) __httpEnsurePoll();
 }
