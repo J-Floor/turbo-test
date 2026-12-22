@@ -52,6 +52,29 @@ function __bufferOffset(value, name, max) {
 }
 const __bufferOptionalOffset = (value, name, fallback, max) => (value === undefined ? fallback : __bufferOffset(value, name, max));
 
+// Buffer.concat: the result is exactly `totalLength` long when one is given, cut or zero-filled.
+function __bufferConcatItem(item, index) {
+  if (ArrayBuffer.isView(item) && __bufferByteTag.call(item) === 'Uint8Array') return item;
+  throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "list[${index}]" argument must be an instance of Buffer or Uint8Array. Received ${__bufferReceived(item)}`);
+}
+function __bufferConcatLength(list, totalLength) {
+  if (totalLength !== undefined) return __bufferOffset(totalLength, 'length', __bufferMaxLength);
+  return list.reduce((sum, item) => sum + ((item && item.length) || 0), 0);
+}
+function __bufferConcat(Buffer, list, totalLength) {
+  if (!Array.isArray(list)) throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "list" argument must be an instance of Array. Received ${__bufferReceived(list)}`);
+  if (list.length === 0) return new Buffer(0);
+  const length = __bufferConcatLength(list, totalLength);
+  const out = new Buffer(length);
+  let offset = 0;
+  list.forEach((item, index) => {
+    const bytes = __bufferConcatItem(item, index).subarray(0, length - offset);
+    out.set(bytes, offset);
+    offset += bytes.length;
+  });
+  return out;
+}
+
 function __bufferCompareBytes(source, sourceStart, sourceEnd, target, targetStart, targetEnd) {
   if (globalThis.__ttFastBytesEnabled) {
     const result = globalThis.__ttFastCompare(source.subarray(sourceStart, sourceEnd), target.subarray(targetStart, targetEnd));
