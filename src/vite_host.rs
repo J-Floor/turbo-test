@@ -662,7 +662,7 @@ fn build_inlined_module(
     } else {
         String::new()
     };
-    let map_bytes = if jos {
+    let map_bytes = if jos || crate::location::enabled() {
         coverage_map
             .filter(|v| !v.is_null())
             .and_then(|v| serde_json::to_vec(v).ok())
@@ -764,7 +764,8 @@ fn fetch_module_rpc(eff_project: String, env: &str, url: &str, importer: &str) -
         "op": "fetch",
         "url": url,
         "importer": importer,
-        "needCovMap": crate::jos_run::enabled(),
+        // the map also places a test file's tests (`--includeTaskLocation`)
+        "needCovMap": crate::jos_run::enabled() || crate::location::enabled(),
     })
     .to_string();
     let raw = send_locked(service, &msg).map_err(|msg| CachedViteError {

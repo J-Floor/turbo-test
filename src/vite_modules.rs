@@ -301,6 +301,7 @@ fn vite_compile_handle(
     if record_jos {
         crate::jos_run::record_vite_module(&module, script.script_id());
     }
+    record_location_map(&module.filename, module.map_bytes.as_deref());
     if let Some(function) = script.run(scope) {
         rv.set(function);
     }
@@ -361,9 +362,32 @@ fn vite_compile(
             (!map.is_empty()).then_some(map.as_bytes()),
         );
     }
+    record_location_map(&filename, (!map.is_empty()).then_some(map.as_bytes()));
     if let Some(function) = script.run(scope) {
         rv.set(function);
     }
+}
+
+/// The test file's map back to its source, for the call sites its tests are registered from
+/// (location.rs). Vite's code carries no inline map; `map` is the transform's.
+fn record_location_map(filename: &str, map: Option<&[u8]>) {
+    let path = Path::new(filename);
+    if !crate::location::is_entry(path) {
+        return;
+    }
+    let Some(segments) = map.and_then(map_segments) else {
+        return;
+    };
+    if let Ok(original) = std::fs::read_to_string(path) {
+        crate::location::set_map(path, segments, &original);
+    }
+}
+
+fn map_segments(map: &[u8]) -> Option<crate::location::Segments> {
+    let map: serde_json::Value = serde_json::from_slice(map).ok()?;
+    map["mappings"]
+        .as_str()
+        .map(crate::coverage::mappings_segments)
 }
 
 fn bind(
