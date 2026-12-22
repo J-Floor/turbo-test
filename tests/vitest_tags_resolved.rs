@@ -180,3 +180,20 @@ fn without_the_vite_host_a_non_literal_tag_option_is_an_error() {
         run.all()
     );
 }
+
+#[test]
+fn the_host_evaluates_the_config_named_inline() {
+    let p = project(
+        "tags-resolved-named",
+        "export default { test: { tags: [{ name: 'fast' }, { name: 'slow' }], strictTags: false } }\n",
+    );
+    p.file(
+        "other.config.ts",
+        "export default { test: { tags: [{ name: 'fast' }, { name: 'slow' }], \
+         strictTags: false, tagsFilter: ['slow'] } }\n",
+    );
+    for flag in ["--config=other.config.ts", "-c=other.config.ts"] {
+        let (_, names, all) = passed(&p, &[flag]);
+        assert_eq!(names, ["slow one"], "{flag}\n{all}");
+    }
+}

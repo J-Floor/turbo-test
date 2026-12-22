@@ -1879,22 +1879,454 @@ Options:
   --includeTaskLocation               Record each test's location in the JSON report
 ";
 
+/// Flags that take no value (their `--no-` forms included): the runner's own, the vitest ones with
+/// no effect on a native single run, and the launcher's.
+const BOOLEAN_FLAGS: &[&str] = &[
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-u",
+    "--update",
+    "-w",
+    "--watch",
+    "--no-watch",
+    "--run",
+    "--coverage",
+    "--coverage-per-file",
+    "--coverage-all",
+    "--silent",
+    "--chrome-media",
+    "--no-chrome-media",
+    "--css-transitions",
+    "--no-css-transitions",
+    "--zero-delay-timers",
+    "--no-zero-delay-timers",
+    "--allowOnly",
+    "--no-allowOnly",
+    "--includeTaskLocation",
+    "--strictTags",
+    "--strict-tags",
+    "--no-strictTags",
+    "--no-strict-tags",
+    "--no-file-parallelism",
+    "--fileParallelism",
+    "--sequence.concurrent",
+    "--dangerouslyIgnoreUnhandledErrors",
+    "--no-dangerouslyIgnoreUnhandledErrors",
+    "--passWithNoTests",
+    "--no-changed",
+    "--since-last-run",
+    "--sinceLastRun",
+    "--no-since-last-run",
+    "--no-sinceLastRun",
+    "--isolate",
+    "--no-isolate",
+    "--globals",
+    "--no-globals",
+    "--logHeapUsage",
+    "--hideSkippedTests",
+    "--disableConsoleIntercept",
+    "--segfaultRetry",
+    "--printConsoleTrace",
+    "--color",
+    "--no-color",
+];
+
+/// Flags that need a value: the runner's `VALUE_FLAGS` except `--bail`, and the launcher's.
+const LAUNCHER_VALUE_FLAGS: &[&str] = &["-c", "--config", "-r", "--root", "--dir", "--environment"];
+
+/// Flags whose value is optional (a following non-flag token is taken as it).
+const OPTIONAL_VALUE_FLAGS: &[&str] = &["--bail", "--changed"];
+
+/// Value-taking vitest flags with no effect on a native single run (their value is dropped).
+const IGNORED_VALUE_OPTIONS: &[&str] = &["--pool", "--mode"];
+
+/// Options vitest 5.1.2 has (`vitest --help`, in camelCase, without their dotted sub-options)
+/// that turbo-test does not support.
+const VITEST_ONLY_OPTIONS: &[&str] = &[
+    "ui",
+    "open",
+    "api",
+    "injectCjsGlobals",
+    "browser",
+    "execArgv",
+    "vmMemoryLimit",
+    "detectAsyncLeaks",
+    "lastFailed",
+    "sequence",
+    "inspect",
+    "inspectBrk",
+    "repeats",
+    "diff",
+    "expandSnapshotDiff",
+    "typecheck",
+    "slowTestThreshold",
+    "teardownTimeout",
+    "cache",
+    "fsModuleCache",
+    "fsModuleCachePath",
+    "expect",
+    "attachmentsDir",
+    "clearScreen",
+    "configLoader",
+    "standalone",
+    "mergeReports",
+    "listTags",
+    "clearCache",
+    "sharedViteServer",
+    "experimental",
+    "dom",
+    "project",
+    "p",
+    "exclude",
+    "coverage",
+];
+
+/// How a recognised flag takes its value.
+#[derive(Clone, Copy, PartialEq)]
+enum Arity {
+    None,
+    Required,
+    Optional,
+}
+
+/// The arity of a flag turbo-test acts on (or drops on purpose); `None` when it is not one.
+fn flag_arity(key: &str) -> Option<Arity> {
+    if BOOLEAN_FLAGS.contains(&key) {
+        return Some(Arity::None);
+    }
+    if OPTIONAL_VALUE_FLAGS.contains(&key) {
+        return Some(Arity::Optional);
+    }
+    let required = (VALUE_FLAGS.contains(&key) && key != "--bail")
+        || LAUNCHER_VALUE_FLAGS.contains(&key)
+        || IGNORED_VALUE_OPTIONS.contains(&key);
+    required.then_some(Arity::Required)
+}
+
+/// `key` in the camelCase vitest's CLI parser (cac) compares option names in: `-x` between two
+/// lowercase letters of the part before the first `.` becomes `X`.
+fn camel_case(key: &str) -> String {
+    let (head, tail) = key.split_at(key.find('.').unwrap_or(key.len()));
+    let mut out = String::new();
+    let mut chars = head.chars().peekable();
+    while let Some(c) = chars.next() {
+        let hump = c == '-'
+            && out.ends_with(|p: char| p.is_ascii_lowercase())
+            && chars.peek().is_some_and(char::is_ascii_lowercase);
+        match hump {
+            true => out.extend(chars.next().map(|n| n.to_ascii_uppercase())),
+            false => out.push(c),
+        }
+    }
+    out + tail
+}
+
+/// The spelling turbo-test lists the long option `key` under, whichever of kebab-case and
+/// camelCase was typed.
+fn known_spelling(key: &str) -> Option<&'static str> {
+    let all = || {
+        [
+            BOOLEAN_FLAGS,
+            OPTIONAL_VALUE_FLAGS,
+            LAUNCHER_VALUE_FLAGS,
+            IGNORED_VALUE_OPTIONS,
+            &VALUE_FLAGS,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+    };
+    let camel = camel_case(key);
+    all()
+        .find(|f| *f == key)
+        .or_else(|| all().find(|f| f.starts_with("--") && camel_case(f) == camel))
+}
+
+/// Switches a config can turn on and no flag turns off: an "off" value for them stays an error.
+const NO_OFF_FORM: &[&str] = &["--sequence.concurrent", "--includeTaskLocation"];
+
+/// The short forms of switches, which take a value like their long forms.
+const SHORT_SWITCHES: &[(&str, &str)] = &[("-u", "--update"), ("-w", "--watch")];
+
+/// Whether the listed flag `key` is an "on" switch (no value of its own, not a `--no-` form).
+fn is_switch(key: &str) -> bool {
+    key.starts_with("--") && !key.starts_with("--no-") && BOOLEAN_FLAGS.contains(&key)
+}
+
+/// Turn the switch `key` off: its `--no-` form where the runner has one, else (the default is off)
+/// drop the earlier mentions of it.
+fn switch_off(key: &str, out: &mut Vec<String>) {
+    match known_spelling(&format!("--no-{}", &key[2..])) {
+        Some(no) => out.push(no.to_string()),
+        None => out.retain(|t| t != key),
+    }
+}
+
+/// The switch an unlisted `--no-x` turns off (`--no-coverage`, `--no-silent`).
+fn negated_switch(token: &str) -> Option<&'static str> {
+    let name = token.strip_prefix("--no-")?;
+    if known_spelling(token).is_some() {
+        return None;
+    }
+    known_spelling(&format!("--{name}")).filter(|k| is_switch(k) && !NO_OFF_FORM.contains(k))
+}
+
+type Tokens = std::iter::Peekable<std::vec::IntoIter<String>>;
+
+/// The value of the switch `key`: its inline one, else a following value word.
+fn switch_value(key: &str, inline: Option<&str>, rest: &mut Tokens) -> Option<String> {
+    match inline {
+        Some(v) => Some(v.to_string()),
+        None => rest.next_if(|n| value_words(key).contains(&n.as_str())),
+    }
+}
+
+/// The switch values that have words of their own: `--silent`'s for on and off, and `--update all`
+/// (vitest's `--update`).
+fn switch_word<'a>(key: &str, value: Option<&'a str>) -> Option<&'a str> {
+    match (key, value) {
+        ("--silent", Some("yes")) | ("--update", Some("all")) => Some("true"),
+        ("--silent", Some("no")) => Some("false"),
+        (_, v) => v,
+    }
+}
+
+/// The words that are the value of the switch `key` when they follow it, as vitest reads them
+/// (the ones turbo-test cannot act on included, so they are refused instead of read as a file).
+fn value_words(key: &str) -> &'static [&'static str] {
+    match key {
+        "--silent" => &["true", "false", "yes", "no", "passed-only"],
+        "--update" => &["true", "false", "all", "new", "none"],
+        _ => &["true", "false"],
+    }
+}
+
+/// The values turbo-test can act on for the switch `key`, for the error message.
+fn supported_values(key: &str) -> &'static str {
+    if NO_OFF_FORM.contains(&key) {
+        return "true";
+    }
+    match key {
+        "--update" => "true, false, all",
+        _ => "true, false",
+    }
+}
+
+/// The error for the value `value` on the flag `key`, which takes none or not this one.
+fn refused_value_message(key: &str, value: &str) -> String {
+    if !is_switch(key) {
+        return format!("turbo-test: option `{key}` does not take a value\n");
+    }
+    let supported = supported_values(key);
+    format!("turbo-test: option `{key}` does not support the value `{value}` (supported: {supported})\n")
+}
+
+/// The switch `key` with its value applied to `out`; a value that is neither on nor off stays
+/// inline, for the option check to refuse.
+fn push_switch(key: &str, value: Option<String>, out: &mut Vec<String>) {
+    match switch_word(key, value.as_deref()) {
+        None | Some("true") => out.push(key.to_string()),
+        Some("false") if !NO_OFF_FORM.contains(&key) => switch_off(key, out),
+        Some(v) => out.push(format!("{key}={v}")),
+    }
+}
+
+/// One `--long[=value]` token in its canonical form. A switch's empty inline value reads as none.
+fn push_long(token: &str, rest: &mut Tokens, out: &mut Vec<String>) {
+    let (typed, inline) = match token.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (token, None),
+    };
+    if let Some(key) = negated_switch(typed).filter(|_| inline.is_none()) {
+        return switch_off(key, out);
+    }
+    let typed = match camel_case(typed).as_str() {
+        "--coverage.enabled" => "--coverage",
+        _ => typed,
+    };
+    let key = known_spelling(typed).unwrap_or(typed);
+    if is_switch(key) {
+        let inline = inline.filter(|v| !v.is_empty());
+        return push_switch(key, switch_value(key, inline, rest), out);
+    }
+    out.push(match inline {
+        Some(v) => format!("{key}={v}"),
+        None => key.to_string(),
+    });
+}
+
+/// The long forms of the short flags that take a value.
+const SHORT_VALUE_FLAGS: &[(&str, &str)] = &[
+    ("-t", "--testNamePattern"),
+    ("-c", "--config"),
+    ("-r", "--root"),
+    ("-j", "--jobs"),
+];
+
+/// A short flag that is not a switch, with its inline value: two tokens, or the long inline form
+/// for a value that would read as an option on its own (`-t=--foo`).
+fn push_value_flag(short: String, value: Option<&str>, out: &mut Vec<String>) {
+    let long = SHORT_VALUE_FLAGS.iter().find(|(s, _)| *s == short);
+    match (long, value) {
+        (Some((_, long)), Some(v)) if v.starts_with('-') => out.push(format!("{long}={v}")),
+        _ => {
+            out.push(short);
+            out.extend(value.map(String::from));
+        }
+    }
+}
+
+/// One letter of a short token; `value` is the inline one, `last` marks the group's last letter
+/// (the only one that takes a value).
+fn push_letter(
+    letter: char,
+    value: Option<&str>,
+    last: bool,
+    rest: &mut Tokens,
+    out: &mut Vec<String>,
+) {
+    let short = format!("-{letter}");
+    let value = value.filter(|_| last);
+    match SHORT_SWITCHES.iter().find(|(s, _)| *s == short) {
+        Some((_, long)) if !last => out.push(long.to_string()),
+        Some((_, long)) => {
+            let long = value.map_or(long.to_string(), |v| format!("{long}={v}"));
+            push_long(&long, rest, out);
+        }
+        None => push_value_flag(short, value, out),
+    }
+}
+
+/// A `-x`, `-x=value` or grouped `-xy` token: one token per letter.
+fn push_short(token: &str, rest: &mut Tokens, out: &mut Vec<String>) {
+    // `-c=` names no config: the default one, as in vitest
+    if token == "-c=" {
+        return;
+    }
+    let (letters, value) = match token[1..].split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (&token[1..], None),
+    };
+    let mut letters = letters.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let last = letters.peek().is_none();
+        push_letter(letter, value, last, rest, out);
+    }
+}
+
+/// The argv the rest of the CLI reads, each option in the one spelling turbo-test matches, as
+/// vitest's parser reads it: kebab-case or camelCase, `--flag=true` / `false`, `--no-flag`,
+/// `-x=value` and grouped short flags. What follows `--` is dropped (vitest ignores it). An unknown
+/// option stays as typed, for [`option_error`] to name.
+pub(crate) fn canonical_argv(raw: &[String]) -> Vec<String> {
+    let mut rest: Tokens = raw
+        .iter()
+        .take_while(|a| *a != "--")
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    let mut out = Vec::new();
+    while let Some(token) = rest.next() {
+        if token.starts_with("--") {
+            push_long(&token, &mut rest, &mut out);
+        } else if token.starts_with('-') && token.len() > 1 {
+            push_short(&token, &mut rest, &mut out);
+        } else {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// `key` (`--no-cache`, `--tags-filter`, `--sequence.seed`, `--retry.count`) names a vitest option
+/// turbo-test does not support, or a sub-option of one it does.
+fn is_vitest_only(key: &str) -> bool {
+    let name = key.trim_start_matches('-');
+    let name = name.strip_prefix("no-").unwrap_or(name);
+    let (head, sub) = match name.split_once('.') {
+        Some((head, _)) => (head, true),
+        None => (name, false),
+    };
+    let head = camel_case(head);
+    VITEST_ONLY_OPTIONS.contains(&head.as_str())
+        || (sub && known_spelling(&format!("--{head}")).is_some())
+}
+
+/// The error for a flag no part of turbo-test recognises: vitest's wording for an unknown one, and
+/// a plain statement for a vitest option that exists but is not supported.
+fn unknown_option_message(key: &str) -> String {
+    if is_vitest_only(key) {
+        format!("turbo-test: option `{key}` is a Vitest option that turbo-test does not support\n")
+    } else {
+        format!("turbo-test: Unknown option `{key}`\n")
+    }
+}
+
+/// Check the option at `args[*i]` (and move `*i` past a value it takes): the error message of an
+/// unknown option, an unsupported vitest option, or a missing value.
+fn check_option(args: &[&str], i: &mut usize) -> Result<(), String> {
+    let a = args[*i];
+    let (key, inline) = match a.split_once('=') {
+        Some((k, v)) if a.starts_with("--") => (k, Some(v)),
+        _ => (a, None),
+    };
+    let next_is_value = args.get(*i + 1).is_some_and(|n| !n.starts_with('-'));
+    match flag_arity(key) {
+        None => Err(unknown_option_message(key)),
+        Some(Arity::None) if inline.is_some() => {
+            Err(refused_value_message(key, inline.unwrap_or_default()))
+        }
+        Some(Arity::Required) if inline.is_none() && !next_is_value => {
+            Err(format!("turbo-test: option `{key}` value is missing\n"))
+        }
+        Some(Arity::None) => Ok(()),
+        Some(_) => {
+            *i += usize::from(inline.is_none() && next_is_value);
+            Ok(())
+        }
+    }
+}
+
+/// The first option error among `raw` (the argv without the program name), as vitest's CLI throws
+/// on an option it does not know: nothing is run for it, the exit code is 1 (turbo-test used to
+/// warn and ignore it, running tests the user meant to leave out).
+pub fn option_error(raw: &[String]) -> Option<String> {
+    let args = canonical_argv(raw);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut i = usize::from(
+        args.first()
+            .is_some_and(|c| matches!(*c, "run" | "watch" | "dev" | "bench")),
+    );
+    while i < args.len() {
+        if args[i].starts_with('-') && args[i].len() > 1 {
+            if let Err(message) = check_option(&args, &mut i) {
+                return Some(message);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// What the CLI does instead of a run, as (text, exit code): `--help` / `-h` print the usage and
 /// `--version` / `-v` the version (stdout, 0), like vitest's; a vitest command turbo-test does not
 /// implement is an error (stderr, 1) instead of a run (turbo-test#427). Tokens after `--` are
-/// arguments, not options.
+/// ignored.
 pub fn meta_command(raw: &[String]) -> Option<(String, i32)> {
-    let args: Vec<&str> = raw
-        .iter()
-        .map(String::as_str)
-        .take_while(|a| *a != "--")
-        .collect();
+    let args = canonical_argv(raw);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let version = format!("turbo-test/{}\n", env!("CARGO_PKG_VERSION"));
     if args.iter().any(|a| matches!(*a, "-h" | "--help")) {
         return Some((format!("{version}{HELP}"), 0));
     }
     if args.iter().any(|a| matches!(*a, "-v" | "--version")) {
         return Some((version, 0));
+    }
+    if let Some(message) = option_error(raw) {
+        return Some((message, 1));
     }
     let cmd = args.first().filter(|c| UNSUPPORTED_COMMANDS.contains(c))?;
     Some((
@@ -1941,6 +2373,24 @@ pub fn prepare(raw: Vec<String>) -> Vec<String> {
     }
 }
 
+/// The config file a canonical argv names (the last one wins, as in the plan).
+fn named_config(args: &[String]) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(i, a)| {
+        if a == "--config" || a == "-c" {
+            return args.get(i + 1).filter(|v| !v.starts_with('-')).cloned();
+        }
+        a.strip_prefix("--config=").map(String::from)
+    })
+}
+
+/// Whether the command line sets the number of workers, in any spelling the CLI accepts.
+pub(crate) fn names_jobs(raw: &[String]) -> bool {
+    canonical_argv(raw).iter().any(|a| {
+        let key = a.split_once('=').map_or(a.as_str(), |(key, _)| key);
+        matches!(key, "--jobs" | "-j" | "--maxWorkers")
+    })
+}
+
 /// `TURBO_VITE_HOST=1`: resolve the configuration through the project's Vite/Vitest host and
 /// run from it alone (`TURBO_RESOLVED_CONFIG`). An already named resolved config is used as is.
 fn run_vite_host(raw: &[String], cwd: &Path) {
@@ -1949,11 +2399,7 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
     if !host || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some() {
         return;
     }
-    let config = raw
-        .iter()
-        .position(|a| a == "--config" || a == "-c")
-        .and_then(|i| raw.get(i + 1))
-        .map(|c| absolute_in(cwd, Path::new(c)));
+    let config = named_config(&canonical_argv(raw)).map(|c| absolute_in(cwd, Path::new(&c)));
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
     let resolved = if crate::vite_modules::enabled() {
@@ -2126,7 +2572,8 @@ fn strip_run_subcommand(raw: &mut Vec<String>) {
 
 /// The side-effect-free body of `prepare`: `proc_cwd` is the process cwd (relative file args,
 /// `-c` and `--root` resolve against it). Env vars / stderr lines / the exit decision are returned.
-pub fn plan(mut raw: Vec<String>, proc_cwd: &Path) -> Plan {
+pub fn plan(raw: Vec<String>, proc_cwd: &Path) -> Plan {
+    let mut raw = canonical_argv(&raw);
     let mut env: Vec<(&'static str, String)> = Vec::new();
     let mut messages: Vec<String> = Vec::new();
     // Accept-and-strip a leading vitest subcommand (`run`/`watch`/`dev`) — turbo-test is always a
@@ -2371,12 +2818,6 @@ fn plan_arg(
         Some(eq) if a.starts_with("--") => (&a[..eq], Some(a[eq + 1..].to_string())),
         _ => (a.as_str(), None),
     };
-    if matches!(key, "--since-last-run" | "--sinceLastRun")
-        && inline_val.as_deref() == Some("false")
-    {
-        opts.since_last_run = false;
-        return i;
-    }
     if launcher_flag(key, opts, &mut || take_val(raw, &mut i, &inline_val)) {
         return i;
     }
@@ -2469,9 +2910,9 @@ fn launcher_flag(key: &str, opts: &mut Opts, take_val: &mut dyn FnMut() -> Optio
         // vitest distinguishes --root (project root) from --dir (test scan dir); turbo-test
         // scans the project root, so both override the discovery directory (last wins). Only
         // --root moves the base the files are named from (vitest's root).
-        "--root" | "--dir" => {
+        "--root" | "-r" | "--dir" => {
             opts.root = take_val();
-            if key == "--root" {
+            if key != "--dir" {
                 opts.name_root = opts.root.clone();
             }
         }
@@ -2487,7 +2928,7 @@ fn launcher_flag(key: &str, opts: &mut Opts, take_val: &mut dyn FnMut() -> Optio
         "--isolate" => opts.isolate = Some(true),
         "--no-isolate" => opts.isolate = Some(false),
         // Globals are ALWAYS on in turbo-test; accept both spellings as no-ops.
-        "--globals" | "--no-globals" => {}
+        "--globals" | "--no-globals" | "--fileParallelism" => {}
         // vitest VALUE-taking flags with no effect on a native single-run runner. Consume the
         // flag AND its value HERE (inline `=v` or the next non-flag token) and drop both, so the
         // runner never sees them — the runner must NOT re-consume a value that may be absent

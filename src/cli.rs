@@ -2379,12 +2379,7 @@ fn effective_pool_jobs(
 
 fn jobs_explicitly_set() -> bool {
     std::env::var_os("TURBO_JOBS").is_some()
-        || std::env::args().any(|a| {
-            matches!(a.as_str(), "--jobs" | "-j" | "--maxWorkers")
-                || a.starts_with("--jobs=")
-                || a.starts_with("-j=")
-                || a.starts_with("--maxWorkers=")
-        })
+        || crate::launcher::names_jobs(&std::env::args().skip(1).collect::<Vec<_>>())
 }
 
 /// Apply `opts` (env, coverage config), run every file and print the reports. Returns the exit
