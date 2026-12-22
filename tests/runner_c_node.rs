@@ -164,7 +164,7 @@ test('vm', () => {
 test('worker_threads', () => {
   expect([isMainThread, parentPort, threadId, workerData]).toEqual([true, null, 0, null]);
   expect(wt.resourceLimits).toEqual({});
-  expect(() => new Worker('./w.js')).toThrow('worker_threads.Worker is not available');
+  expect(() => new Worker('w.js')).toThrow('must be an absolute path or a relative path');
   expect(MessageChannel).toBe(globalThis.MessageChannel);
   setEnvironmentData('k', 1);
   expect(getEnvironmentData('k')).toBe(1);

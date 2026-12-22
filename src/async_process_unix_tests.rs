@@ -103,26 +103,63 @@ fn truncated_ipc_eof_disconnects_instead_of_spinning_on_a_partial_message() {
 }
 
 #[test]
-fn asynchronous_spawn_failures_have_a_bounded_pending_event_queue() {
+fn every_failed_spawn_reports_its_events_at_the_next_poll() {
     reset();
     let mut args = request();
     args["file"] = json!("/turbo-test-nonexistent-process-371");
-    for _ in 0..MAX_CHILDREN {
+    for _ in 0..100 {
         assert!(operation("spawn", &args).get("value").is_some());
     }
-    assert_eq!(
-        operation("spawn", &args)["error"]["code"],
-        "ERR_CHILD_PROCESS_LIMIT"
-    );
     assert_eq!(
         operation("poll", &json!({}))["value"]
             .as_array()
             .unwrap()
             .len(),
-        MAX_CHILDREN * 2
+        200
     );
     assert!(!has_pending_io());
     reset();
+}
+
+#[test]
+fn an_ipc_burst_above_the_message_limit_waits_in_the_socket_and_loses_nothing() {
+    let (mut process, mut peer) = socket_process();
+    process.maximum = 64;
+    let burst: String = (0..5000).map(|n| format!("{n}\n")).collect();
+    let writer = std::thread::spawn(move || peer.write_all(burst.as_bytes()).unwrap());
+    let mut events = Vec::new();
+    while process.channel.is_some() {
+        process.read_ipc(&mut events);
+        assert!(process.ipc_bytes.len() <= CHUNK + process.maximum);
+        if process.has_message() {
+            assert_ne!(process.descriptors()[0].events & libc::POLLOUT, 0);
+        }
+    }
+    writer.join().unwrap();
+    let messages = events.iter().filter(|event| event["kind"] == "message");
+    assert!(messages
+        .map(|event| &event["message"])
+        .eq(&(0..5000).map(|n| json!(n)).collect::<Vec<_>>()));
+    assert!(events.iter().all(|event| event["kind"] != "error"));
+}
+
+#[test]
+fn queued_ipc_sends_are_bounded_per_message_only() {
+    let (mut process, mut peer) = socket_process();
+    process.maximum = 16;
+    let mut events = Vec::new();
+    for serial in 0..200 {
+        let sent = process.queue_message(&json!({"message":"0123456789","serial":serial}));
+        assert!(sent.is_ok());
+    }
+    let large = process.queue_message(&json!({"message":"0123456789abcdef"}));
+    assert_eq!(large.unwrap_err().code, "ENOBUFS");
+    while !process.messages.is_empty() {
+        process.write_ipc(&mut events);
+    }
+    assert_eq!(events.len(), 200);
+    let mut bytes = vec![0; 200 * 13];
+    peer.read_exact(&mut bytes).unwrap();
 }
 
 #[test]

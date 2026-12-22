@@ -5,6 +5,18 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ## [Unreleased]
 
+### Added
+
+- `worker_threads.Worker` runs workers, each in a Node process of its own. A
+  `SharedArrayBuffer` or `MessagePort` cannot be sent to one and throws.
+
+### Fixed
+
+- A burst of `child_process` IPC messages, in either direction, no longer fails with `IPC message
+  limit exceeded` or `Child process queue limit exceeded`: reading stops until the test has taken
+  what arrived, so the child waits instead of losing messages. The limit applies to one message.
+- A test file can have more than 32 live child processes, as in Node.
+
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
 ### Added
