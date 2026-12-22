@@ -196,6 +196,10 @@ IPv4-mapped addresses; this does not itself provide socket transport.
 The host I/O surface supports synchronous `spawnSync`/`execFileSync`/`execSync` and
 loopback HTTP/1.0–1.1 with content-length or chunked bodies. HTTP uses one request per
 connection, shared message/socket identity, socket close events and native TCP_NODELAY.
+A `keep-alive` request or response header is accepted and sent as `close`. Idle socket
+timeouts (`server.setTimeout`, `socket`, request and response `setTimeout`, all in the
+Node 22 baseline) fire as there; server header, request and keep-alive timeouts are validated but not enforced,
+and an HTTP socket's `setKeepAlive` has no effect.
 HTTP socket state reflects the real connection. Node mode also has native HTTPS clients
 with certificate verification and streamed responses. `tls.Server` supports type
 discrimination; construction and `tls.createServer` throw `ERR_TLS_UNSUPPORTED_SERVER`.
