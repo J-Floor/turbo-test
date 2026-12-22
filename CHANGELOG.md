@@ -41,6 +41,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A loop that awaits `fs.promises` operations no longer keeps timers, sockets and watchers waiting.
 - A test can replace a stream in `child.stdio`: the pipe that was there still gets the data.
 - A process that a child left in the background lives on after the child has ended.
+- A child that lowers its own file size limit is ended by `SIGXFSZ` past it, as in Node.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

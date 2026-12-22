@@ -164,13 +164,21 @@ pub fn native_umask(
     rv.set_double(f64::from(previous));
 }
 
+/// A handler that does nothing: a write past the limit fails with EFBIG either way.
+#[cfg(unix)]
+extern "C" fn file_size_exceeded(_signal: libc::c_int) {}
+
 /// Node ignores SIGXFSZ (node.cc: SIG_IGN for SIGPIPE and SIGXFSZ), so a write or truncate past
-/// RLIMIT_FSIZE fails with EFBIG instead of killing the process. Set once, before any file I/O;
-/// the disposition outlives exec, so worker processes inherit it.
-pub fn ignore_file_size_signal() {
+/// RLIMIT_FSIZE fails with EFBIG instead of killing the process, and libuv gives every child the
+/// default back. A caught signal does both: exec resets it to the default, where an ignored one
+/// would stay ignored in the child. Set once, before any file I/O.
+pub fn survive_file_size_signal() {
     #[cfg(unix)]
-    // SAFETY: signal(2) with SIG_IGN installs no handler code; called once before other threads run.
+    // SAFETY: the handler is empty, so async-signal-safe; called once before other threads run.
     unsafe {
-        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        libc::signal(
+            libc::SIGXFSZ,
+            file_size_exceeded as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
     }
 }

@@ -13,7 +13,7 @@
 fn main() {
     // process.uptime() counts from here (turbo-test#419)
     turbo_test::process_usage::mark_start();
-    turbo_test::process_usage::ignore_file_size_signal();
+    turbo_test::process_usage::survive_file_size_signal();
     std::process::exit(turbo_test::cli::main_with_args(
         std::env::args().skip(1).collect(),
     ));

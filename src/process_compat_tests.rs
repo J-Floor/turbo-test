@@ -362,26 +362,6 @@ fn stdio_modes_apply_per_descriptor_and_only_piped_output_is_captured() {
     assert!(result["stdout"].is_null() && result["stderr"].is_null());
 }
 
-#[test]
-fn only_a_finite_file_size_limit_needs_the_signal_restored() {
-    assert!(!is_limited(libc::RLIM_INFINITY));
-    assert!(is_limited(0));
-    assert!(is_limited(2048 * 512));
-}
-
-#[test]
-fn this_process_reads_its_own_file_size_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) },
-        0
-    );
-    assert_eq!(file_size_limited(), limit.rlim_cur != libc::RLIM_INFINITY);
-}
-
 fn fake_node(name: &str, output: &str) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::temp_dir().join(format!("tt-fake-node-{name}-{}", std::process::id()));
