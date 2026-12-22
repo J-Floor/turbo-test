@@ -4,7 +4,12 @@
 const __pipelineHas = (value, name) => typeof value?.[name] === 'function';
 const __isAnyNodeStream = (value) => Boolean(value) && (__isNodeStream(value) || (__pipelineHas(value, 'on') && (__pipelineHas(value, 'pipe') || __pipelineHas(value, 'write'))));
 const __pipelineReads = (value) => __isAnyNodeStream(value) && Boolean(value._rs || !value._ws);
-const __isWebStream = (value) => [__webReadableOf, __webWritableOf, __webTransformOf].some((slotsOf) => slotsOf(value) !== undefined);
+// By their methods, as Node tells them: a CompressionStream, a TextDecoderStream or any object with
+// a readable and a writable side is a transform, and a polyfill's stream is a stream.
+const __isWebReadable = (value) => !__isAnyNodeStream(value) && ['pipeThrough', 'getReader', 'cancel'].every((name) => __pipelineHas(value, name));
+const __isWebWritable = (value) => !__isAnyNodeStream(value) && ['getWriter', 'abort'].every((name) => __pipelineHas(value, name));
+const __isWebTransform = (value) => Boolean(value) && !__isAnyNodeStream(value) && typeof value.readable === 'object' && typeof value.writable === 'object';
+const __isWebStream = (value) => __isWebReadable(value) || __isWebWritable(value) || __isWebTransform(value);
 const __isAsyncIterable = (value) => __pipelineHas(value, Symbol.asyncIterator);
 const __isAnyIterable = (value) => __isAsyncIterable(value) || __pipelineHas(value, Symbol.iterator);
 const __pipelineReturnError = (expected, name, value) => __codecError(TypeError, 'ERR_INVALID_RETURN_VALUE', `Expected ${expected} to be returned from the "${name}" function but got ${__bufferReceived(value)}.`);
@@ -94,29 +99,33 @@ function __pipelinePipe(run, source, target) {
 }
 // ---- steps ----
 // What a step reads: the readable side of a transform, or the value itself.
-const __pipelineOutput = (value) => (__webTransformOf(value) === undefined ? value : value.readable);
+const __pipelineOutput = (value) => (__isWebTransform(value) ? value.readable : value);
 function __pipelineIterable(value) {
   const output = __pipelineOutput(value);
   if (!__isAnyIterable(output)) throw __webTypeError('val', 'an instance of Readable, Iterable, AsyncIterable, ReadableStream, or TransformStream', value);
   return output;
 }
-const __pipelineEmpty = () => new __WebReadableStream({ start(controller) { controller.close(); } });
-const __pipelineSide = (value, slotsOf, toWeb) => (slotsOf(value) === undefined ? toWeb(value) : value);
-function __pipelinePair(body) {
-  const readable = body.readable === undefined ? __pipelineEmpty() : __pipelineSide(body.readable, __webReadableOf, __readableToWeb);
-  const writable = body.writable === undefined ? __adaptClosedWritable() : __pipelineSide(body.writable, __webWritableOf, __writableToWeb);
-  return __duplexFromWeb({ readable, writable }, { objectMode: true });
+// The value of a promise as the one chunk of a stream, which has then ended, read or not.
+function __pipelineLater(promise) {
+  const stream = new __Readable({ objectMode: true, read() {} });
+  promise.then((value) => {
+    if (value !== null && value !== undefined) stream.push(value);
+    stream.push(null);
+  }, (error) => __destroyStream(stream, error));
+  return stream;
 }
-async function* __pipelineOnce(value) {
-  const settled = await value;
-  if (settled !== null && settled !== undefined) yield settled;
+const __pipelineIsSource = (value) => __isAnyIterable(value) || __pipelineReads(value) || __isWebTransform(value);
+// A pair with one side: what its readable side gives, which is nothing for a writable side alone.
+function __pipelineHalf(readable) {
+  if (!readable) return [];
+  return __pipelineIsSource(readable) ? readable : __pipelineBody(readable);
 }
 // The other things that can stand for a stream, as Node's Duplex.from takes them.
 function __pipelineBody(body) {
-  if (__pipelineHas(body, 'then')) return __readableFrom(__pipelineOnce(body), {});
-  if (body instanceof globalThis.Blob) return __readableFrom(__pipelineOnce(body.arrayBuffer()), {});
-  if (__webWritableOf(body) !== undefined) return __pipelinePair({ writable: body });
-  if ([body?.readable, body?.writable].some((side) => typeof side === 'object')) return __pipelinePair(body);
+  if (body instanceof globalThis.Blob) return __pipelineLater(body.arrayBuffer());
+  if (__isWebWritable(body)) { __writableFromWeb(body); return []; }
+  if ([body?.readable, body?.writable].some((side) => typeof side === 'object')) return __pipelineHalf(body.readable);
+  if (__pipelineHas(body, 'then')) return __pipelineLater(body);
   throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "body" argument must be of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or { readable, writable } pair. Received ${__bufferReceived(body)}`);
 }
 function __pipelineFirst(run, step) {
@@ -125,8 +134,7 @@ function __pipelineFirst(run, step) {
     if (!__isAnyIterable(value)) throw __pipelineReturnError('Iterable, AsyncIterable or Stream', 'source', value);
     return value;
   }
-  const readable = __isAnyIterable(step) || __pipelineReads(step) || __webTransformOf(step) !== undefined;
-  return readable ? step : __pipelineBody(step);
+  return __pipelineIsSource(step) ? step : __pipelineBody(step);
 }
 // The value of a final function that returned a promise is the result, and the one chunk of the
 // stream that pipeline() returns.
@@ -195,7 +203,7 @@ function __pipelineIntoNode(run, input, stream, place) {
 }
 function __pipelineIntoWeb(run, input, stream) {
   const iterable = __pipelineIterable(input);
-  const target = __webTransformOf(stream) === undefined ? stream : stream.writable;
+  const target = __isWebTransform(stream) ? stream.writable : stream;
   const writer = target.getWriter();
   run.pending++;
   __pipelineToWeb(run, iterable, writer);
@@ -212,9 +220,10 @@ function __pipelineStep(run, input, step, place) {
 function __pipelineSteps(steps, callback, options) {
   const run = __pipelineNewRun(callback, options);
   const abort = () => __pipelineSettle(run, __abortError(run.outer), false);
-  if (run.outer !== undefined && !run.outer.aborted) {
-    run.outer.addEventListener('abort', abort, { once: true });
-    run.release = () => run.outer.removeEventListener('abort', abort);
+  // a signal that is aborted already is heard in the next microtask, before a chunk has moved
+  if (run.outer !== undefined) {
+    const listening = __addAbortListener(run.outer, abort);
+    run.release = () => listening[Symbol.dispose]();
   }
   let value;
   steps.forEach((step, index) => {

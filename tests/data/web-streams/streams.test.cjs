@@ -81,6 +81,36 @@ test('a stream cannot be cloned', () => {
   }
 });
 
+test('Headers, Request, Response and FormData cannot be cloned', () => {
+  class Own extends Headers {}
+  for (const value of [new Headers(), new Own(), new Request('http://example.com/'), new Request('http://example.com/').clone(), new Response('x'), new Response('x').clone(), Response.error(), new FormData(), [new Headers()]]) {
+    const error = (() => { try { return structuredClone(value); } catch (e) { return e; } })();
+    assert.deepStrictEqual([error.name, error.message], ['DataCloneError', 'Cannot clone object of unsupported type.']);
+  }
+});
+
+test('a write that a compression stream took is not taken back by a cancel', async () => {
+  const stream = new CompressionStream('gzip');
+  const write = failure(stream.writable.getWriter().write(Buffer.from('a')));
+  await stream.readable.cancel(new Error('enough'));
+  assert.strictEqual(await write, 'fulfilled');
+});
+
+test('close() of a duplex as a web stream waits for its readable side too', async () => {
+  const got = [];
+  const duplex = new Duplex({ read() {}, write(chunk, encoding, callback) { got.push(chunk.toString()); callback(); } });
+  const { readable, writable } = Duplex.toWeb(duplex);
+  const writer = writable.getWriter();
+  writer.write(new Uint16Array([0x6161]));
+  let closed = false;
+  const close = writer.close().then(() => { closed = true; });
+  await sleep(5);
+  assert.deepStrictEqual([got, closed], [['aa'], false]);
+  duplex.push(null);
+  assert.deepStrictEqual(await collect(readable), []);
+  await close;
+});
+
 test('close() of a compression stream after a cancel reports the reason until the codec has closed', async () => {
   const reason = new Error('enough');
   for (const Codec of [CompressionStream, DecompressionStream]) {

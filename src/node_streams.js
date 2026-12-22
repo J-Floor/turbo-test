@@ -520,24 +520,77 @@ function __readableOnReadable(stream) {
   if (!state.reading) __streamTick(() => { if (!stream.destroyed) stream.read(0); });
 }
 function __readableFrom(iterable, options) {
-  const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]?.();
-  if (!iterator) throw new TypeError('iterable must be an Iterable');
-  const stream = new __Readable({ objectMode: true, ...options });
+  if (typeof iterable === 'string' || Buffer.isBuffer(iterable)) {
+    return new __Readable({ objectMode: true, ...options, read() { this.push(iterable); this.push(null); } });
+  }
+  const source = __readableFromIterator(iterable);
+  const stream = new __Readable({ objectMode: true, highWaterMark: 1, ...options });
+  let reading = false;
   stream._read = () => {
-    Promise.resolve().then(() => iterator.next()).then((item) => {
-      if (stream.destroyed) return;
-      stream.push(item.done ? null : item.value);
-    }, (error) => stream.destroy(error));
+    if (reading) return;
+    reading = true;
+    __readableFromPump(stream, source, () => { reading = false; });
   };
   const destroy = stream._destroy;
-  stream._destroy = (error, callback) => {
-    const close = iterator.return;
-    if (!close) return destroy.call(stream, error, callback);
-    Promise.resolve().then(() => close.call(iterator)).then(
-      () => destroy.call(stream, error, callback),
-      (failure) => destroy.call(stream, error || failure, callback));
+  stream._destroy = function(error, callback) {
+    destroy.call(this, error, (failure) => {
+      const reason = failure || error;
+      __readableFromClose(source.iterator, reason).then(() => __streamTick(() => callback(reason)), (closing) => __streamTick(() => callback(reason || closing)));
+    });
   };
   return stream;
+}
+function __readableFromIterator(iterable) {
+  if (iterable?.[Symbol.asyncIterator]) return { iterator: iterable[Symbol.asyncIterator](), later: true };
+  if (iterable?.[Symbol.iterator]) return { iterator: iterable[Symbol.iterator](), later: false };
+  throw __webTypeError('iterable', 'an instance of Iterable', iterable);
+}
+const __isThenable = (value) => Boolean(value) && typeof value.then === 'function';
+// Pushes until the stream has enough. The values of a sync iterator go in the same turn, until one
+// of them is a promise.
+function __readableFromPump(stream, source, rest) {
+  try {
+    while (!source.later) {
+      const item = source.iterator.next();
+      if (!item.done && __isThenable(item.value)) {
+        source.later = true;
+        __readableFromLater(stream, source, rest, item);
+        return;
+      }
+      if (!__readableFromPush(stream, item, rest)) return;
+    }
+  } catch (error) { stream.destroy(error); return; }
+  __readableFromLater(stream, source, rest);
+}
+async function __readableFromLater(stream, source, rest, first) {
+  try {
+    for (let item = first ?? await source.iterator.next(); ; item = await source.iterator.next()) {
+      const { done } = item;
+      const value = !done && __isThenable(item.value) ? await item.value : item.value;
+      if (!__readableFromPush(stream, { done, value }, rest)) return;
+    }
+  } catch (error) { stream.destroy(error); }
+}
+function __readableFromPush(stream, { done, value }, rest) {
+  if (done) { stream.push(null); return false; }
+  if (value === null) {
+    rest();
+    throw __codecError(TypeError, 'ERR_STREAM_NULL_VALUES', 'May not write null values to stream');
+  }
+  if (stream.push(value)) return true;
+  rest();
+  return false;
+}
+// The iterator hears the error of the stream, and is told to return if it goes on after that.
+async function __readableFromClose(iterator, error) {
+  if (error && typeof iterator.throw === 'function') {
+    const { value, done } = await iterator.throw(error);
+    await value;
+    if (done) return;
+  }
+  if (typeof iterator.return !== 'function') return;
+  const { value } = await iterator.return();
+  await value;
 }
 // As Node's pipe: a destination that finishes, closes or fails is unpiped (emitting 'unpipe'
 // on it); the source's end ends it, or unpipes it with { end: false }.
@@ -761,7 +814,7 @@ function __writableChunk(state, chunk, encoding) {
   encoding = __writableEncoding(state, encoding);
   if (typeof chunk === 'string') return __writableString(state, chunk, encoding);
   if (Buffer.isBuffer(chunk)) return { chunk, encoding: 'buffer' };
-  if (chunk instanceof Uint8Array) return { chunk: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength), encoding: 'buffer' };
+  if (ArrayBuffer.isView(chunk)) return { chunk: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength), encoding: 'buffer' };
   throw Object.assign(new TypeError('The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView'), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __writableIsWritable(stream) {

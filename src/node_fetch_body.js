@@ -6,6 +6,10 @@
 // is a byte stream built on first access, and bodyUsed follows that stream being read or cancelled,
 // or a reader taking the body.
 const __fetchState = new WeakMap();
+function __fetchOwn(owner, state) {
+  __fetchState.set(owner, state);
+  __fetchMarkUncloneable(owner);
+}
 const __isBodyStream = (body) => body != null && typeof body === 'object' && typeof body.getReader === 'function';
 const __textType = 'text/plain;charset=UTF-8';
 const __formType = 'application/x-www-form-urlencoded;charset=UTF-8';

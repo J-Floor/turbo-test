@@ -91,24 +91,35 @@ function __adaptWritableEnd(adapter, error) {
   if (adapter.controller !== undefined) adapter.controller.error(error || __abortError());
   adapter.controller = undefined;
 }
-function __adaptWrite(stream, adapter, objectMode, chunk) {
+// A chunk that the stream refuses fails the stream too when `hooks` say so: its readable side would
+// wait for ever.
+function __adaptWrite(stream, adapter, hooks, chunk) {
+  if (hooks.validate === undefined) return __adaptWriteChunk(stream, adapter, chunk);
+  try {
+    hooks.validate(chunk);
+    return __adaptWriteChunk(stream, adapter, chunk);
+  } catch (error) { __destroyStream(stream, error); throw error; }
+}
+function __adaptWriteChunk(stream, adapter, chunk) {
+  const { objectMode } = stream._ws;
   const value = !objectMode && __adaptIsBuffer(chunk) ? new Uint8Array(chunk) : chunk;
   if (!stream.writableNeedDrain && stream.write(value)) return undefined;
   if (!stream.writableNeedDrain) return undefined;
   adapter.drain = __webDeferred();
   return adapter.drain.promise;
 }
-function __writableToWeb(stream) {
+function __writableToWeb(stream) { return __writableToWebWith(stream, {}); }
+function __writableToWebWith(stream, hooks) {
   if (!stream?._ws) throw __webTypeError('streamWritable', 'an instance of stream.Writable', stream);
   if (!__isStreamWritable(stream)) return __adaptClosedWritable();
   const { objectMode } = stream._ws;
   const highWaterMark = stream.writableHighWaterMark;
   const adapter = { controller: undefined, drain: undefined, closing: undefined };
-  __adaptFinished(stream, { readable: false }, (error) => __adaptWritableEnd(adapter, error));
+  __adaptFinished(stream, {}, (error) => __adaptWritableEnd(adapter, error));
   stream.on('drain', () => __adaptSettle(adapter, 'drain'));
   return new __WebWritableStream({
     start(controller) { adapter.controller = controller; },
-    write: (chunk) => __adaptWrite(stream, adapter, objectMode, chunk),
+    write: (chunk) => __adaptWrite(stream, adapter, hooks, chunk),
     abort(reason) { __destroyStream(stream, reason); },
     close() {
       if (stream.writableEnded) { adapter.controller = undefined; return undefined; }
@@ -124,12 +135,13 @@ function __adaptClosedReadable(type) {
   web.cancel();
   return web;
 }
-function __duplexToWeb(stream, options = undefined) {
+function __duplexToWeb(stream, options = undefined) { return __duplexToWebWith(stream, options, {}); }
+function __duplexToWebWith(stream, options, hooks) {
   if (!stream?._ws || !stream._rs) throw __webTypeError('duplex', 'an instance of stream.Duplex', stream);
   options = __adaptOptions(options);
   const type = __adaptReadableType(options.readableType ?? options.type);
   return {
-    writable: __writableToWeb(stream),
+    writable: __writableToWebWith(stream, hooks),
     readable: __isStreamReadable(stream) ? __readableToWeb(stream, { type }) : __adaptClosedReadable(type),
   };
 }

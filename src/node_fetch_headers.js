@@ -47,6 +47,7 @@ globalThis.Headers = class Headers {
   #map = new Map();
   constructor(init = undefined) {
     __headerGuards.set(this, 'none');
+    __fetchMarkUncloneable(this);
     if (init !== undefined) __headersFill(this, init);
   }
   #mutable() {

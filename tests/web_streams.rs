@@ -9,12 +9,12 @@ const FIXTURES: [(&str, &str, u64); 2] = [
     (
         "streams.test.cjs",
         include_str!("data/web-streams/streams.test.cjs"),
-        29,
+        32,
     ),
     (
         "pipeline.test.cjs",
         include_str!("data/web-streams/pipeline.test.cjs"),
-        17,
+        23,
     ),
 ];
 

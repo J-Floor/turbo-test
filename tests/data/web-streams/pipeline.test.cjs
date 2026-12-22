@@ -279,3 +279,111 @@ test('a Node source that closes early fails the pipeline', async () => {
     assert.strictEqual((await done).code, 'ERR_STREAM_PREMATURE_CLOSE');
   }
 });
+
+// Every kind of step, by its place. Each passes its chunks on, or fails at the first with `boom`.
+const { Duplex } = require('node:stream');
+const zlib = require('node:zlib');
+const boom = new Error('boom');
+async function* letters(fails) { yield Buffer.from('a'); if (fails) throw boom; yield Buffer.from('b'); }
+const relay = (fails) => async function* (source) { for await (const chunk of source) { if (fails) throw boom; yield chunk; } };
+const webRelay = (fails) => new TransformStream(fails ? { transform() { throw boom; } } : {});
+const pairOf = ({ readable, writable }) => ({ readable, writable });
+const firsts = {
+  'a Node stream': (fails) => Readable.from(letters(fails)),
+  'a web stream': (fails) => ReadableStream.from(letters(fails)),
+  'a web transform': (fails) => { const stream = webRelay(false); ReadableStream.from(letters(fails)).pipeTo(stream.writable).catch(() => {}); return stream; },
+  'a pair': (fails) => pairOf(firsts['a web transform'](fails)),
+  'a pair with a Node source only': (fails) => ({ readable: Readable.from(letters(fails)) }),
+  'a pair with a web source only': (fails) => ({ readable: ReadableStream.from(letters(fails)) }),
+  'a generator function': (fails) => () => letters(fails),
+  'an async iterable': (fails) => letters(fails),
+  'a promise': (fails) => (fails ? Promise.reject(boom) : Promise.resolve(Buffer.from('ab'))),
+};
+const middles = {
+  'a Node transform': (fails) => new Transform({ transform(chunk, encoding, callback) { callback(fails ? boom : null, chunk); } }),
+  'a web transform': webRelay,
+  'a pair': (fails) => pairOf(webRelay(fails)),
+  'a duplex of a web pair': (fails) => Duplex.fromWeb(webRelay(fails)),
+  'a generator function': relay,
+  'a function that returns a web stream': (fails) => (source) => ReadableStream.from(relay(fails)(source)),
+  'a function that returns a Node stream': (fails) => (source) => Readable.from(relay(fails)(source)),
+};
+const lasts = {
+  'a Node stream': (fails, seen) => new Writable({ write(chunk, encoding, callback) { seen.push(chunk); callback(fails ? boom : null); } }),
+  'a web stream': (fails, seen) => new WritableStream({ write(chunk) { if (fails) throw boom; seen.push(chunk); } }),
+  'a web transform': (fails, seen) => { const stream = webRelay(fails); stream.readable.pipeTo(lasts['a web stream'](false, seen)).catch(() => {}); return stream; },
+  'a pair': (fails, seen) => pairOf(lasts['a web transform'](fails, seen)),
+  'an async function': (fails, seen) => async (source) => { for await (const chunk of source) { if (fails) throw boom; seen.push(chunk); } },
+  'a generator function': (fails, seen) => async function* (source) { for await (const chunk of source) { if (fails) throw boom; seen.push(chunk); } },
+};
+// Runs `make(seen)` and gives how it ended with what the last step got; a hang is an answer too.
+async function outcome(make, options) {
+  const seen = [];
+  const steps = make(seen);
+  const late = sleep(1500).then(() => 'hung');
+  const result = await Promise.race([failure(options ? promises.pipeline(...steps, options) : promises.pipeline(...steps)), late]);
+  return [result, Buffer.concat(seen.map((chunk) => Buffer.from(chunk))).toString()];
+}
+const every = async (cases) => assert.deepStrictEqual((await Promise.all(cases.map(async ([name, run, expected]) => {
+  const answer = await run();
+  return answer.every((part, index) => expected[index] === undefined || part === expected[index]) ? null : [name, ...answer];
+}))).filter(Boolean), []);
+const triples = () => Object.keys(firsts).flatMap((first) => Object.keys(middles).flatMap((middle) => Object.keys(lasts).map((last) => [first, middle, last])));
+
+test('every kind of step works at every place', () => every([
+  ...triples().map(([first, middle, last]) => [`${first}, ${middle}, ${last}`, () => outcome((seen) => [firsts[first](), middles[middle](), lasts[last](false, seen)]), ['fulfilled', 'ab']]),
+  ...Object.keys(firsts).flatMap((first) => Object.keys(lasts).map((last) => [`${first}, ${last}`, () => outcome((seen) => [firsts[first](), lasts[last](false, seen)]), ['fulfilled', 'ab']])),
+]));
+
+test('the error of every kind of step ends the pipeline at every place', () => every([
+  ...Object.keys(firsts).flatMap((first) => Object.keys(middles).map((middle) => [`${first} fails before ${middle}`, () => outcome((seen) => [firsts[first](true), middles[middle](), lasts['an async function'](false, seen)]), [boom]])),
+  ...Object.keys(middles).flatMap((middle) => Object.keys(lasts).map((last) => [`${middle} fails before ${last}`, () => outcome((seen) => [firsts['a generator function'](), middles[middle](true), lasts[last](false, seen)]), [boom, '']])),
+  ...Object.keys(firsts).filter((first) => !first.includes('only')).flatMap((first) => Object.keys(lasts).map((last) => [`${last} fails after ${first}`, () => outcome((seen) => [firsts[first](), lasts[last](true, seen)]), [boom]])),
+]));
+
+test('a signal that is aborted before stops a pipeline of any steps, before a Node sink gets a chunk', async () => {
+  const ended = async (make) => {
+    const [error, seen] = await outcome(make, { signal: AbortSignal.abort('why') });
+    return [error.name, error.cause, seen];
+  };
+  const cases = Object.keys(firsts).filter((first) => first !== 'a promise' && !first.includes('only'))
+    .flatMap((first) => [['a Node stream', ''], ['a web stream', undefined]].map(([last, got]) => [`${first}, ${last}`, () => ended((seen) => [firsts[first](), lasts[last](false, seen)]), ['AbortError', 'why', got]]));
+  await every(cases);
+});
+
+test('the codec streams are steps', async () => {
+  const text = async (source) => { const chunks = []; for await (const chunk of source) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks).toString(); };
+  assert.strictEqual(await promises.pipeline(letters(), new CompressionStream('gzip'), new DecompressionStream('gzip'), text), 'ab');
+  assert.strictEqual(await promises.pipeline(letters(), new TextDecoderStream(), new TextEncoderStream(), text), 'ab');
+  const seen = [];
+  await promises.pipeline(letters(), new CompressionStream('deflate'), lasts['a Node stream'](false, seen));
+  assert.strictEqual(zlib.inflateSync(Buffer.concat(seen)).toString(), 'ab');
+  const error = await failure(promises.pipeline(letters(), new DecompressionStream('gzip'), text));
+  assert.deepStrictEqual([error.name, error.code], ['TypeError', 'Z_DATA_ERROR']);
+});
+
+test('the sink is destroyed before a source that comes from an iterator', async () => {
+  for (const make of [relay, webRelay]) {
+    const closed = [];
+    const source = Readable.from(letters()).on('close', () => closed.push('source'));
+    const sink = nodeSink().stream.on('close', () => closed.push('sink'));
+    assert.strictEqual(await failure(promises.pipeline(source, make(true), sink)), boom);
+    await sleep(10);
+    assert.deepStrictEqual(closed, ['sink', 'source']);
+  }
+});
+
+test('Readable.from() tells its iterator the error and keeps a string whole', async () => {
+  const heard = [];
+  const iterator = { i: 0, next() { return { value: this.i++, done: false }; }, throw(error) { heard.push(error); return { done: false }; }, return() { heard.push('return'); return {}; }, [Symbol.iterator]() { return this; } };
+  const stream = Readable.from(iterator);
+  stream.on('error', () => {});
+  stream.destroy(boom);
+  await new Promise((resolve) => stream.on('close', resolve));
+  assert.deepStrictEqual(heard, [boom, 'return']);
+  const all = async (source) => { const chunks = []; for await (const chunk of source) chunks.push(chunk); return chunks; };
+  assert.deepStrictEqual(await all(Readable.from('abc')), ['abc']);
+  assert.deepStrictEqual(await all(Readable.from([1, Promise.resolve(2), 3])), [1, 2, 3]);
+  assert.strictEqual((await failure(all(Readable.from([1, null])))).code, 'ERR_STREAM_NULL_VALUES');
+  assert.strictEqual(thrown(() => Readable.from(5)).code, 'ERR_INVALID_ARG_TYPE');
+});

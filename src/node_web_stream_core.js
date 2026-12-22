@@ -114,6 +114,8 @@ function __webHighWaterMark(value) {
 const __webSizeOf = (controller, chunk) => (controller.size === undefined ? 1 : +__webApply(controller.size, undefined, [chunk]));
 // A stream has no copy, only a transfer, which this runtime does not have.
 const __webMarkUncloneable = (object) => globalThis.__ttMarkUncloneable(object, 'Object that needs transfer was found in message but not listed in transferList');
+// The classes of fetch have no copy either, and Node says so in other words.
+const __fetchMarkUncloneable = (object) => globalThis.__ttMarkUncloneable?.(object);
 // ---- queue-with-sizes ----
 // Reading moves an index instead of shifting the array, so a long queue drains in linear time.
 class __WebQueue {
