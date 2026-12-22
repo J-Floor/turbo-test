@@ -1309,7 +1309,7 @@ if (typeof globalThis.URLSearchParams === 'undefined') {
     sort() { this._.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._update(); }
     // a URL's searchParams writes its serialization back as the URL's query (WHATWG update steps:
     // an empty list leaves no query)
-    _update() { if (this._url) { const q = this.toString(); this._url._query = q === '' ? null : q; } }
+    _update() { if (this._writeQuery) this._writeQuery(this.toString()); }
     toString() { return this._.map(([k, v]) => `${enc(k)}=${enc(v)}`).join('&'); }
     get [Symbol.toStringTag]() { return 'URLSearchParams'; }
     // Node's util.inspect rendering (vitest's loupe hands it the value): `URLSearchParams { 'a' => '1' }`,
@@ -1332,369 +1332,117 @@ if (typeof globalThis.URLSearchParams === 'undefined') {
   });
 }
 if (typeof globalThis.URL === 'undefined') {
-  const __urlNormalizeInput = (url, base) => {
-    url = String(url).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').replace(/[\t\n\r]/g, '');
-    if (base !== undefined && !/^[a-z][a-z0-9+.-]*:/i.test(url)) {
-      url = globalThis.URL._resolve(url, new globalThis.URL(String(base)));
-    }
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) throw Object.assign(new TypeError('Invalid URL: ' + url), { code: 'ERR_INVALID_URL', input: url });
-    return url;
+  const missing = (got) => { if (got < 1) throw __urlError('ERR_MISSING_ARGS', 'The "url" argument must be specified'); };
+  const text = (value) => (value === undefined ? undefined : `${value}`);
+  // [href, ...offsets of its parts] from the native parser (src/whatwg_url.rs)
+  const parse = (input, base) => {
+    const parts = globalThis.__ttUrlParse(input, base);
+    if (parts) return parts;
+    const error = Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL', input });
+    throw base === undefined ? error : Object.assign(error, { base });
   };
-  globalThis.URL = class URL {
-    constructor(url, base) {
-      // leading/trailing C0 controls and spaces go, tabs and newlines anywhere (WHATWG);
-      // for base-relative inputs, resolve against the parsed base; reject inputs without a
-      // valid scheme (matches real URL for validators like zod's .url()).
-      url = __urlNormalizeInput(url, base);
-      // protocol is the scheme up to the first ':' (works for opaque schemes like
-      // javascript:/data:/mailto: that have no '//' authority).
-      const scheme = /^([a-z][a-z0-9+.-]*:)/i.exec(url);
-      this._protocol = scheme ? scheme[1].toLowerCase() : 'http:';
-      const m = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(url);
-      const searchStr = m ? this._parseAuthority(url, m) : this._parseOpaque(url);
-      // the query as parsed, percent-encoded with the query set (null: none); searchParams is
-      // parsed from it and writes back to it when changed (turbo-test#115)
-      this._query = searchStr ? URL._encode(searchStr.slice(1), URL._querySet(this.protocol)) : null;
-      this._sp = URL._params(this._query || '', this);
-      // the parts live in non-enumerable slots: a real URL has no own enumerable keys
-      for (const k of Object.keys(this)) Object.defineProperty(this, k, { enumerable: false });
+  // the parts of a parse, by their place in it
+  const HREF = 0, SCHEME_END = 1, USER_START = 2, USER_END = 3, HOST_START = 4, HOST_END = 5, PORT_END = 6, PATH_START = 7, PATH_END = 8, QUERY_END = 9;
+  // `?` or `#` alone reads as empty
+  const marked = (part) => (part.length > 1 ? part : '');
+  const blobOrigin = (path) => {
+    const inner = URL.parse(path);
+    return inner && /^https?:$/.test(inner.protocol) ? inner.origin : 'null';
+  };
+  // As Node's URL: a parse in a private field, so there are no own keys, and getters that slice it.
+  class URL {
+    #parts;
+    #params;
+    constructor(url, base = undefined) {
+      missing(arguments.length);
+      this.#parts = parse(`${url}`, text(base));
     }
-    // the constructor's parse of a hierarchical URL (scheme://authority/path?query#hash); returns
-    // the search string
-    _rejectBadAuthority(url, hp) {
-      if (this._special && !this._isFile && URL._badHostPort(hp)) {
-        throw Object.assign(new TypeError('Invalid URL: ' + url), { code: 'ERR_INVALID_URL', input: url });
+    #slice(from, to) { return this.#parts[HREF].slice(this.#parts[from], this.#parts[to]); }
+    #set(member, value) { this.#parts = globalThis.__ttUrlSet(this.#parts[HREF], member, `${value}`) || this.#parts; }
+    // the searchParams object stays the same for the URL's lifetime
+    #refreshParams() { if (this.#params) this.#params._ = new globalThis.URLSearchParams(this.search)._; }
+    toString() { return this.#parts[HREF]; }
+    get href() { return this.#parts[HREF]; }
+    set href(value) {
+      this.#parts = parse(`${value}`);
+      this.#refreshParams();
+    }
+    get origin() {
+      const protocol = this.protocol;
+      if (/^(https?|wss?|ftp):$/.test(protocol)) return protocol + '//' + this.host;
+      return protocol === 'blob:' ? blobOrigin(this.pathname) : 'null';
+    }
+    get protocol() { return this.#parts[HREF].slice(0, this.#parts[SCHEME_END]); }
+    set protocol(value) { this.#set('protocol', value); }
+    get username() { return this.#slice(USER_START, USER_END); }
+    set username(value) { this.#set('username', value); }
+    // between the `:` after the username and the `@` before the host
+    get password() { return this.#slice(USER_END, HOST_START).slice(1, -1); }
+    set password(value) { this.#set('password', value); }
+    get host() { return this.#slice(HOST_START, PORT_END); }
+    set host(value) { this.#set('host', value); }
+    get hostname() { return this.#slice(HOST_START, HOST_END); }
+    set hostname(value) { this.#set('hostname', value); }
+    get port() { return this.#slice(HOST_END, PORT_END).slice(1); }
+    set port(value) { this.#set('port', value); }
+    get pathname() { return this.#slice(PATH_START, PATH_END); }
+    set pathname(value) { this.#set('pathname', value); }
+    get search() { return marked(this.#slice(PATH_END, QUERY_END)); }
+    set search(value) {
+      this.#set('search', value);
+      this.#refreshParams();
+    }
+    get searchParams() {
+      if (!this.#params) {
+        this.#params = new globalThis.URLSearchParams(this.search);
+        Object.defineProperty(this.#params, '_writeQuery', { value: (query) => this.#set('search', query) });
       }
-      if (URL._badIpv6(hp) || this._badIpv4(hp)) throw Object.assign(new TypeError('Invalid URL: ' + url), { code: 'ERR_INVALID_URL', input: url });
+      return this.#params;
     }
-    // any scheme: a host opening with `[` must be a whole valid IPv6 address (WHATWG host parser)
-    static _badIpv6(hp) {
-      const name = hp ? hp[1] : '';
-      return name.startsWith('[') && URL._ipv6(name) === null;
+    get hash() { return marked(this.#parts[HREF].slice(this.#parts[QUERY_END])); }
+    set hash(value) { this.#set('hash', value); }
+    // JSON.stringify and pretty-format (vitest's diffs) show the href
+    toJSON() { return this.#parts[HREF]; }
+    static canParse(url, base = undefined) {
+      missing(arguments.length);
+      return globalThis.__ttUrlParse(`${url}`, text(base)) !== undefined;
     }
-    _badIpv4(hp) {
-      return this._special && !!hp && !hp[1].startsWith('[') && URL._ipv4(URL._idnAscii(hp[1])) === null;
-    }
-    // WHATWG numeric hosts may use one to four decimal, octal, or hexadecimal pieces.
-    static _ipv4Radix(piece) {
-      if (/^0x/i.test(piece)) return [16, piece.slice(2)];
-      if (piece.length > 1 && piece[0] === '0') return [8, piece.slice(1)];
-      return [10, piece];
-    }
-    static _ipv4Number(piece) {
-      const [base, digits] = URL._ipv4Radix(piece);
-      const pattern = base === 16 ? /^[0-9a-f]*$/i : base === 8 ? /^[0-7]*$/ : /^[0-9]+$/;
-      if (!pattern.test(digits)) return null;
-      const number = digits ? parseInt(digits, base) : 0;
-      return Number.isSafeInteger(number) ? number : null;
-    }
-    static _ipv4EndsInNumber(piece) {
-      return /^\d+$/.test(piece) || /^0x[0-9a-f]*$/i.test(piece);
-    }
-    static _ipv4Address(parts) {
-      if (parts.length > 4) return null;
-      const numbers = parts.map(URL._ipv4Number);
-      if (numbers.some(n => n === null)) return null;
-      const last = numbers.pop();
-      if (numbers.some(n => n > 255) || last >= 256 ** (4 - numbers.length)) return null;
-      const address = numbers.reduce((sum, n, i) => sum + n * 256 ** (3 - i), last);
-      return [24, 16, 8, 0].map(shift => Math.floor(address / 2 ** shift) % 256).join('.');
-    }
-    static _ipv4(name) {
-      const parts = name.split('.');
-      if (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
-      if (!URL._ipv4EndsInNumber(parts[parts.length - 1])) return name;
-      return URL._ipv4Address(parts);
-    }
-    _parseAuthority(url, m) {
-      this._hierarchical = true;
-      // `user:pass@` before the last '@' is the userinfo, percent-encoded (WHATWG; turbo-test#114)
-      const at = m[2].lastIndexOf('@');
-      const info = at < 0 ? '' : m[2].slice(0, at);
-      const hostport = at < 0 ? m[2] : m[2].slice(at + 1);
-      this._parseUserInfo(info);
-      // a special host takes no forbidden code point, and a port is digits up to 65535 (WHATWG)
-      this._rejectBadAuthority(url, /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(hostport));
-      // a file URL's `localhost` host is the empty host (WHATWG)
-      this._hostname = '';
-      this._port = '';
-      this._setHost(hostport, true);
-      this.pathname = m[3] || '/';
-      this.hash = m[5] || '';
-      return m[4] || '';
-    }
-    _parseUserInfo(info) {
-      const colon = info.indexOf(':');
-      this._username = URL._encode(colon < 0 ? info : info.slice(0, colon), URL._USERINFO);
-      this._password = colon < 0 ? '' : URL._encode(info.slice(colon + 1), URL._USERINFO);
-    }
-    // the constructor's parse of an opaque URL; returns the search string
-    _parseOpaque(url) {
-      // opaque URL (no authority): everything after the scheme is the path (sans query/hash).
-      this._hierarchical = false;
-      this._username = ''; this._password = '';
-      this._hostname = ''; this._port = '';
-      const rest = url.slice(this.protocol.length);
-      const qi = rest.indexOf('?'); const hi = rest.indexOf('#');
-      let cut = rest.length;
-      if (qi >= 0) cut = Math.min(cut, qi);
-      if (hi >= 0) cut = Math.min(cut, hi);
-      this._path = URL._encode(rest.slice(0, cut), URL._C0);
-      const after = rest.slice(cut);
-      const am = /^(\?[^#]*)?(#.*)?$/.exec(after) || [];
-      this.hash = am[2] || '';
-      return am[1] || '';
-    }
-    // a special URL's host has no forbidden code point, and its port is digits up to 65535
-    static _badHostPort(hp) {
-      if (!hp || !hp[1] || /[\x00-\x20#/:<>?@[\\\]^|]/.test(hp[1].replace(/^\[.*\]$/, ''))) return true;
-      return !!hp[2] && (!/^\d+$/.test(hp[2]) || Number(hp[2]) > 65535);
-    }
-    // host, hostname and port are views of _hostname/_port, so a set reaches href and origin
-    // (WHATWG host/hostname/port setters, as Node; turbo-test#201)
-    get host() { return this._hostname + (this._port ? ':' + this._port : ''); }
-    set host(v) { if (this._hierarchical) this._setHost(String(v), true); }
-    get hostname() { return this._hostname; }
-    set hostname(v) { if (this._hierarchical) this._setHost(String(v), false); }
-    get port() { return this._port; }
-    set port(v) {
-      if (!this._hierarchical || this._isFile || this._hostname === '') return;
-      v = String(v);
-      if (v === '') { this._port = ''; return; }
-      this._setPort(v);
-    }
-    // protocol/username/password are views too: a set is validated and encoded (WHATWG setters)
-    get protocol() { return this._protocol; }
-    _rejectProtocolChange(next) {
-      const special = (p) => /^(https?|wss?|ftp|file):$/.test(p);
-      if (special(next) !== special(this._protocol)) return true;
-      if (next === 'file:' && (this._userinfo || this._port)) return true;
-      if (this._isFile && this._hostname === '') return true;
-      return false;
-    }
-    set protocol(v) {
-      const m = /^([a-z][a-z0-9+.-]*)(?::|$)/i.exec(String(v));
-      if (!m) return;
-      const next = m[1].toLowerCase() + ':';
-      if (this._rejectProtocolChange(next)) return;
-      this._protocol = next;
-      if (this._port) this._setPort(this._port);
-    }
-    get username() { return this._username; }
-    set username(v) { if (this._hierarchical && this._hostname !== '' && !this._isFile) this._username = URL._encode(String(v), URL._USERINFO); }
-    get password() { return this._password; }
-    set password(v) { if (this._hierarchical && this._hostname !== '' && !this._isFile) this._password = URL._encode(String(v), URL._USERINFO); }
-    get origin() { return !this._special || this._isFile ? 'null' : this.protocol + '//' + this.host; }
-    get _isFile() { return this.protocol.toLowerCase() === 'file:'; }
-    get _special() { return /^(https?|wss?|ftp|file):$/i.test(this.protocol); }
-    // WHATWG host parsing for the setters: the value ends at / ? # (and \ for a special
-    // scheme); a special non-file URL keeps its host when the value is empty; `withPort` (host)
-    // also takes a `:port`, the hostname setter leaves the URL alone when the value has one.
-    _setHost(v, withPort) {
-      const end = v.search(this._special ? /[\/?#\\]/ : /[\/?#]/);
-      if (end >= 0) v = v.slice(0, end);
-      const m = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/.exec(v);
-      if (!m) return;
-      const port = m[2];
-      const name = this._setHostName(m[1], port, withPort);
-      if (name === null) return;
-      this._hostname = name;
-      if (port !== undefined && port !== '') this._setPort(port);
-    }
-    // Normalises the host part for _setHost. Returns null to reject the whole set (port present
-    // when withPort=false or on a file URL; empty name on a special non-file URL).
-    _rejectHostName(name, port, withPort) {
-      if (port !== undefined && (!withPort || this._isFile)) return true;
-      if (name === '' && this._special && !this._isFile) return true;
-      return false;
-    }
-    _setHostName(name, port, withPort) {
-      if (this._rejectHostName(name, port, withPort)) return null;
-      if (name.startsWith('[')) return URL._ipv6(name);
-      if (this._special) name = URL._ipv4(URL._idnAscii(name));
-      if (name === null) return null;
-      if (this._isFile && name === 'localhost') return '';
-      return name;
-    }
-    // WHATWG `domain to ASCII` for a special URL's host (turbo-test#259): Node runs an IDN
-    // hostname through UTS#46 ToASCII (`new URL('http://ü.com').host === 'xn--tda.com'`); the
-    // lowercase that was here before did the ASCII half of that. IPv6 brackets never reach the
-    // IDN pass (_setHostName parses them with _ipv6); a pure-printable-ASCII name without an
-    // `xn--`-anchored label is lower-cased directly (ToASCII is a no-op on it, and the native
-    // call isn't free); otherwise ToASCII runs through `__ttIdnaToAscii`, with a fallback to
-    // the lower-cased name if the native is missing or rejects the input — the upstream
-    // `_parseHost` step (NOT the thin `_rejectHostName` helper, which only checks port /
-    // empty-special-host) rejects forbidden code points, and the fast-path only trusts
-    // printable ASCII so a control byte that ever slipped through still crosses the native
-    // UTS#46 boundary.
-    static _idnAscii(name) {
-      const lower = name.toLowerCase();
-      if (/^[\x21-\x7e]*$/.test(lower) && !/(^|\.)xn--/.test(lower)) return lower;
-      const ascii = globalThis.__ttIdnaToAscii ? globalThis.__ttIdnaToAscii(lower) : undefined;
-      return ascii === undefined ? lower : ascii;
-    }
-    // WHATWG IPv6 host (turbo-test#425): `[...]` parsed into eight 16-bit pieces (one `::` run of
-    // zeros, an optional dotted IPv4 tail without leading zeros) and serialized as Node does:
-    // lower-case hex without leading zeros, the first longest run of two or more zero pieces as
-    // `::`. Null for an invalid address (the constructor throws, a setter leaves the URL alone).
-    static _ipv6(name) {
-      const pieces = URL._ipv6Pieces(name.slice(1, -1));
-      return name.endsWith(']') && pieces ? '[' + URL._ipv6Text(pieces) + ']' : null;
-    }
-    static _ipv6Pieces(text) {
-      const halves = URL._ipv4Tail(text).split('::');
-      if (halves.length > 2) return null;
-      const part = (s) => (s === '' ? [] : s.split(':'));
-      const head = part(halves[0]), tail = halves.length === 2 ? part(halves[1]) : [];
-      const all = head.concat(tail);
-      if (!URL._ipv6Fits(all, halves.length === 2)) return null;
-      const zeros = new Array(8 - all.length).fill('0');
-      return head.concat(zeros, tail).map((p) => parseInt(p, 16));
-    }
-    // every piece 1-4 hex digits; eight of them, or at most seven around a `::`
-    static _ipv6Fits(all, compressed) {
-      if (!all.every((p) => /^[0-9a-f]{1,4}$/i.test(p))) return false;
-      return compressed ? all.length <= 7 : all.length === 8;
-    }
-    // `a.b.c.d` ending the address becomes two hex pieces; a malformed one leaves a `.` behind,
-    // which then fails the hex-piece check
-    static _ipv4Tail(text) {
-      const m = /^(.*:)((?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3})$/.exec(text);
-      const bytes = m ? m[2].split('.').map(Number) : [];
-      if (!m || bytes.some((b) => b > 255)) return text;
-      return m[1] + ((bytes[0] << 8) | bytes[1]).toString(16) + ':' + ((bytes[2] << 8) | bytes[3]).toString(16);
-    }
-    static _ipv6Text(pieces) {
-      let start = -1, len = 1;
-      for (let i = 0; i < 8; i++) {
-        let n = 0;
-        while (pieces[i + n] === 0) n++;
-        if (n > len) { start = i; len = n; }
-      }
-      const hex = (list) => list.map((p) => p.toString(16)).join(':');
-      return start < 0 ? hex(pieces) : hex(pieces.slice(0, start)) + '::' + hex(pieces.slice(start + len));
-    }
-    // the leading digits of `v`; a scheme's default port serializes as no port
-    _setPort(v) {
-      const d = /^\d*/.exec(v)[0];
-      if (d === '') return;
-      const n = Number(d);
-      if (n > 65535) return;
-      const dflt = { 'http:': 80, 'https:': 443, 'ws:': 80, 'wss:': 443, 'ftp:': 21 }[this.protocol.toLowerCase()];
-      this._port = n === dflt ? '' : String(n);
-    }
-    // `user:pass@` in href (empty parts left out, as WHATWG serializes them)
-    get _userinfo() { return this.username || this.password ? this.username + (this.password ? ':' + this.password : '') + '@' : ''; }
-    // The path and fragment keep the WHATWG percent-encode sets (turbo-test#85): a hierarchical
-    // path is dot-normalised and encoded on every set, as Node's URL does.
-    get pathname() { return this._path; }
-    set pathname(v) { this._path = this._hierarchical ? URL._encode(URL._removeDots(String(v).replace(/^(?!\/)/, '/')), URL._PATH) : this._path; }
-    get hash() { return this._hash === '#' ? '' : this._hash; }
-    set hash(v) { v = String(v); this._hash = v === '' ? '' : '#' + URL._encode(v.replace(/^#/, ''), URL._FRAGMENT); }
-    // Percent-encode the code points of `s` in `set` (and every non-ASCII one, as UTF-8); an
-    // existing `%XX` stays as written.
-    static _encode(s, set) {
-      let out = '';
-      for (const ch of s) {
-        const c = ch.codePointAt(0);
-        if (c > 0x7e) { let e; try { e = encodeURIComponent(ch); } catch { e = '%EF%BF%BD'; } out += e; }
-        else if (c < 0x20 || set.includes(ch)) out += '%' + c.toString(16).toUpperCase().padStart(2, '0');
-        else out += ch;
-      }
-      return out;
-    }
-    get searchParams() { return this._sp; }
-    get search() { return this._query ? '?' + this._query : ''; }
-    set search(v) {
-      v = String(v);
-      const input = v.startsWith('?') ? v.slice(1) : v;
-      this._query = v === '' ? null : URL._encode(input, URL._querySet(this.protocol));
-      this._sp._ = v === '' ? [] : new globalThis.URLSearchParams(input)._;
-    }
-    // a searchParams linked to its URL (the same object for the URL's lifetime)
-    static _params(query, url) {
-      const sp = new globalThis.URLSearchParams(query);
-      Object.defineProperty(sp, '_url', { value: url, writable: true, enumerable: false, configurable: true });
-      return sp;
-    }
-    // WHATWG's query percent-encode set; a special scheme's also encodes '
-    static _querySet(protocol) { return /^(https?|wss?|ftp|file):$/i.test(protocol) ? '\x7f "#<>\'' : '\x7f "#<>'; }
-    get href() {
-      const auth = this._hierarchical ? this.protocol + '//' + this._userinfo + this.host : this.protocol;
-      return auth + this._path + (this._query === null ? '' : '?' + this._query) + this._hash;
-    }
-    set href(v) { const u = new globalThis.URL(v); this._protocol = u._protocol; this._username = u._username; this._password = u._password; this._hostname = u._hostname; this._port = u._port; this._path = u._path; this._hash = u._hash; this._hierarchical = u._hierarchical; this._query = u._query; this._sp._ = u._sp._; }
-    toString() { return this.href; }
-    // JSON.stringify and pretty-format (vitest's diffs) show the href, as Node's URL
-    toJSON() { return this.href; }
-    // `[object URL]`, as Node's: chai's objDisplay keeps the rendering instead of summarising it
-    get [Symbol.toStringTag]() { return 'URL'; }
-    // Node's util.inspect rendering (vitest's loupe hands it the value, turbo-test#112):
-    // `URL { href: …, origin: …, …, searchParams: URLSearchParams {…}, hash: … }`.
-    [Symbol.for('nodejs.util.inspect.custom')](depth, opts) {
-      const name = (this.constructor && this.constructor.name) || 'URL';
-      if (typeof depth === 'number' && depth < 0) return `${name} {}`;
-      const obj = {
-        href: this.href, origin: this.origin, protocol: this.protocol, username: this.username, password: this.password,
-        host: this.host, hostname: this.hostname, port: this.port, pathname: this.pathname, search: this.search,
-        searchParams: this.searchParams, hash: this.hash,
-      };
-      const o = __inspectCustomOpts(opts);
-      delete o.depth;
-      return `${name} ${__nodeInspect(obj, o)}`;
-    }
-    // WHATWG relative-reference resolution against a parsed base (Node's `new URL(rel, base)`):
-    // scheme-relative `//h/p`, absolute path `/p`, query-only `?q`, fragment-only `#f`, empty,
-    // and a relative path merged with the base path's directory. Dot segments are removed by
-    // the caller's pathname normalization. An opaque base (`mailto:x`) only takes a fragment.
-    static _resolveOpaque(rel, noHash) {
-      if (rel.startsWith('#')) return noHash + rel;
-      throw new TypeError('Invalid URL: ' + rel);
-    }
-    static _resolve(rel, b) {
-      const auth = b.protocol + '//' + b._userinfo + b.host;
-      const noHash = b.href.replace(/#.*$/, '');
-      if (!b._hierarchical) return URL._resolveOpaque(rel, noHash);
-      if (rel.startsWith('//')) return b.protocol + rel;
-      if (rel.startsWith('/')) return auth + rel;
-      if (rel === '' || rel.startsWith('#')) return noHash + rel;
-      if (rel.startsWith('?')) return auth + b.pathname + rel;
-      return auth + b.pathname.replace(/[^/]*$/, '') + rel;
-    }
-    // RFC 3986 / WHATWG dot-segment removal on a path (`/a/./b/../c` -> `/a/c`).
-    static _dotKind(seg) {
-      const lower = seg.toLowerCase();
-      if (seg === '..' || lower === '%2e%2e') return 'up';
-      if (seg === '.' || lower === '%2e') return 'cur';
-      return 'keep';
-    }
-    static _removeDots(path) {
-      const out = [];
-      const segs = path.split('/');
-      for (let i = 1; i < segs.length; i++) {
-        const seg = segs[i];
-        const last = i === segs.length - 1;
-        const kind = URL._dotKind(seg);
-        if (kind === 'up') {
-          if (out.length) out.pop();
-          if (last) out.push('');
-        } else if (kind === 'cur') {
-          if (last) out.push('');
-        } else {
-          out.push(seg);
-        }
-      }
-      return '/' + out.join('/');
+    static parse(url, base = undefined) {
+      missing(arguments.length);
+      const input = `${url}`, against = text(base);
+      return URL.canParse(input, against) ? new URL(input, against) : null;
     }
     static createObjectURL() { return 'blob:mock'; }
-    static get _C0() { return '\x7f'; }
-    static get _PATH() { return '\x7f "#<>?^`{}'; }
-    static get _FRAGMENT() { return '\x7f "<>`'; }
-    static get _USERINFO() { return '\x7f "#<>?^`{}/:;=@[\\]|'; }
     static revokeObjectURL() {}
-    static parse(url, base) { try { return new globalThis.URL(url, base); } catch { return null; } }
-    static canParse(url, base) { try { new globalThis.URL(url, base); return true; } catch { return false; } }
-  };
+  }
+  // the members are enumerable, as Web IDL has them
+  for (const target of [URL, URL.prototype]) {
+    for (const name of Object.getOwnPropertyNames(target)) {
+      if (!/^(constructor|length|name|prototype)$/.test(name)) Object.defineProperty(target, name, { enumerable: true });
+    }
+  }
+  Object.defineProperties(URL.prototype, {
+    // `[object URL]`: chai's objDisplay keeps the rendering instead of summarising it
+    [Symbol.toStringTag]: { value: 'URL', configurable: true },
+    // Node's util.inspect rendering (vitest's loupe hands it the value, turbo-test#112):
+    // `URL { href: …, origin: …, …, searchParams: URLSearchParams {…}, hash: … }`.
+    [Symbol.for('nodejs.util.inspect.custom')]: {
+      value(depth, opts) {
+        const name = (this.constructor && this.constructor.name) || 'URL';
+        if (typeof depth === 'number' && depth < 0) return `${name} {}`;
+        const obj = {
+          href: this.href, origin: this.origin, protocol: this.protocol, username: this.username, password: this.password,
+          host: this.host, hostname: this.hostname, port: this.port, pathname: this.pathname, search: this.search,
+          searchParams: this.searchParams, hash: this.hash,
+        };
+        const o = __inspectCustomOpts(opts);
+        delete o.depth;
+        return `${name} ${__nodeInspect(obj, o)}`;
+      },
+      writable: true, configurable: true,
+    },
+  });
+  globalThis.URL = URL;
 }
 if (globalThis.URL && typeof globalThis.URL.parse !== 'function') {
   globalThis.URL.parse = (url, base) => { try { return new globalThis.URL(url, base); } catch { return null; } };
