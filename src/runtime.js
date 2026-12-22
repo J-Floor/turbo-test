@@ -3058,13 +3058,15 @@ const __subtleCrypto = {
   },
   async importKey(format, keyData, algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
-    if (__subtleOkpNames.includes(name)) return __subtleOkp().importKey(format, keyData, name, extractable, usages);
+    const backend = __subtleBackendOf(name);
+    if (backend) return backend.importKey(format, keyData, name, extractable, usages, algorithm);
     if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
     return __subtleSecretImport(name, __subtleBytes(keyData), algorithm, extractable, usages);
   },
   async generateKey(algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
-    if (__subtleOkpNames.includes(name)) return __subtleOkp().generate(name, extractable, usages);
+    const backend = __subtleBackendOf(name);
+    if (backend) return backend.generate(name, extractable, usages, algorithm);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
     if (name === 'AES-GCM') return __subtleGenerateAes(algorithm, extractable, usages);
     throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
@@ -3073,17 +3075,15 @@ const __subtleCrypto = {
   deriveKey: __subtleDeriveKey,
   exportKey: __subtleExportKey,
   async sign(algorithm, key, data) {
-    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().sign(key, data);
-    const material = __subtleKeyMaterial.get(key);
-    if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported sign algorithm', 'NotSupportedError');
-    __subtleUsage(material, 'sign');
+    const backend = __subtleSignerOf(__subtleAlgoName(algorithm));
+    if (backend) return backend.sign(algorithm, key, data);
+    const material = __subtleHmacMaterial(algorithm, key, 'sign');
     return __subtleCryptoBufferOf(__subtleHmacDigest(material, data));
   },
   async verify(algorithm, key, signature, data) {
-    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().verify(key, signature, data);
-    const material = __subtleKeyMaterial.get(key);
-    if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported verify algorithm', 'NotSupportedError');
-    __subtleUsage(material, 'verify');
+    const backend = __subtleSignerOf(__subtleAlgoName(algorithm));
+    if (backend) return backend.verify(algorithm, key, signature, data);
+    const material = __subtleHmacMaterial(algorithm, key, 'verify');
     const expected = __subtleHmacDigest(material, data);
     const got = __subtleBytes(signature);
     if (got.length !== expected.length) return false;
@@ -3092,10 +3092,12 @@ const __subtleCrypto = {
     return r === 0;
   },
   async encrypt(algorithm, key, data) {
+    if (__subtleAlgoName(algorithm) === 'RSA-OAEP') return __subtleRsaEc().encrypt(algorithm, key, data);
     if (__subtleAlgoName(algorithm) !== 'AES-GCM') throw new DOMException('Unsupported encrypt algorithm', 'NotSupportedError');
     return __subtleCryptoBufferOf(__subtleAesCrypt(false, __subtleKeyMaterial.get(key), algorithm, data));
   },
   async decrypt(algorithm, key, data) {
+    if (__subtleAlgoName(algorithm) === 'RSA-OAEP') return __subtleRsaEc().decrypt(algorithm, key, data);
     if (__subtleAlgoName(algorithm) !== 'AES-GCM') throw new DOMException('Unsupported decrypt algorithm', 'NotSupportedError');
     return __subtleCryptoBufferOf(__subtleAesCrypt(true, __subtleKeyMaterial.get(key), algorithm, data));
   },
