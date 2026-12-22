@@ -2,7 +2,13 @@
 const __httpConnections = new Map();
 const __httpServers = new Map();
 let __httpPollTimer = null;
-function __httpFailure(data) { return Object.assign(new Error(data.message), { code: data.code }); }
+// A reset the kernel reported reads as Node's socket errors do.
+function __httpFailure(data) {
+  const reset = data.code === 'ECONNRESET' && data.message.includes('os error');
+  const error = Object.assign(new Error(reset ? 'read ECONNRESET' : data.message), { code: data.code });
+  if (reset) Object.assign(error, { errno: process.platform === 'darwin' ? -54 : -104, syscall: 'read' });
+  return error;
+}
 function __httpNative(operation, args = {}) {
   const result = JSON.parse(globalThis.__ttHttp(operation, JSON.stringify(args)));
   if (result.error) throw __httpFailure(result.error);
@@ -121,8 +127,12 @@ function __httpForget(connection) {
   if (connection.closed) return false;
   connection.closed = true;
   __httpConnections.delete(connection.id);
-  if (connection.server) { connection.server._connections.delete(connection); connection.server._checkClosed(); }
+  if (connection.server) __httpServerForgets(connection);
   return true;
+}
+function __httpServerForgets(connection) {
+  const { server } = connection;
+  server._connections.delete(connection); server._upgraded.delete(connection); server._checkClosed();
 }
 function __httpClose(connection, reason, owner) {
   if (!connection || !__httpForget(connection)) return;
@@ -147,9 +157,91 @@ function __httpEvent(event) {
 }
 function __httpRequestActivity(connection) {
   __httpSocketActivity(connection);
-  if (!connection.server) connection.outgoing._refreshTimeout();
+  if (!connection.server) connection.outgoing?._refreshTimeout();
+}
+// The socket handed to an 'upgrade' or 'connect' listener: the connection's bytes both ways.
+class __HttpUpgradedSocket extends __Duplex {
+  constructor(connection) {
+    super();
+    const { localAddress, localPort, remoteAddress, remotePort, encrypted } = connection.socket;
+    Object.assign(this, { localAddress, localPort, remoteAddress, remotePort, encrypted, _connection: connection });
+  }
+  _read() {}
+  // the stream states code written against net.Socket reads (the `ws` package does)
+  get _readableState() { return { endEmitted: this.readableEnded, length: this.readableLength, objectMode: false }; }
+  get _writableState() { return { finished: this.writableFinished, errorEmitted: Boolean(this.errored), length: this.writableLength, needDrain: this.writableNeedDrain }; }
+  _write(chunk, encoding, callback) { __httpWrite(this._connection, __httpBytes(chunk, encoding), false, callback); }
+  _final(callback) {
+    if (this._connection.closed) callback();
+    else __httpWrite(this._connection, Buffer.alloc(0), true, callback);
+  }
+  _destroy(error, callback) { __httpClose(this._connection, error); callback(error); }
+  setNoDelay(noDelay = true) {
+    if (!this._connection.closed) __httpNative('setNoDelay', { id: this._connection.id, enabled: !!noDelay });
+    return this;
+  }
+  setKeepAlive() { return this; }
+  setTimeout(delay, callback) {
+    if (callback) this.once('timeout', callback);
+    this._connection.socket.setTimeout(delay);
+    return this;
+  }
+  ref() { return this; }
+  unref() { return this; }
+}
+// Hand the connection to the listener of its server or request; false when there is none.
+function __httpUpgrade(connection, incoming) {
+  const owner = connection.server || connection.outgoing;
+  const method = connection.server ? incoming.method : owner.method;
+  const name = method === 'CONNECT' ? 'connect' : 'upgrade';
+  if (!owner.listenerCount(name)) return false;
+  const stream = new __HttpUpgradedSocket(connection);
+  incoming.socket = incoming.connection = stream; incoming.complete = true; incoming.push(null);
+  connection.upgraded = stream; connection.incoming = connection.outgoing = null;
+  if (!connection.server) __httpRequestUpgraded(owner);
+  else __httpServerUpgraded(connection);
+  owner.emit(name, incoming, stream, Buffer.alloc(0));
+  return true;
+}
+// As in Node, the server no longer counts an upgraded connection among those closeIdle- and
+// closeAllConnections() end, but close() still waits for it.
+function __httpServerUpgraded({ server, socket }) {
+  socket.setTimeout(0);
+  const connection = __httpConnections.get(socket._connection.id);
+  server._connections.delete(connection); server._upgraded.add(connection);
+}
+function __httpRequestUpgraded(request) {
+  request._clearTimeout(); request._timeoutDelay = 0;
+  __httpLater(() => { request.closed = true; request.emit('close'); });
+}
+function __httpUpgradedEvent(connection, event) {
+  if (event.kind === 'data') { __httpSocketActivity(connection); connection.upgraded.push(Buffer.from(event.data, 'base64')); }
+  else if (event.kind === 'eof') __httpUpgradedEof(connection);
+  else if (event.kind === 'idle') connection.upgraded.emit('timeout');
+  else if (event.kind === 'drain') connection.callbacks.splice(0).forEach((callback) => callback());
+  else if (event.kind === 'close') __httpUpgradedClosed(connection, event.error);
+}
+// The peer sent its FIN: a server's socket stays writable, a client's ends too, as in Node.
+function __httpUpgradedEof(connection) {
+  const stream = connection.upgraded;
+  connection.readShut = true;
+  if (!connection.server) stream.once('end', () => stream.end());
+  stream.push(null);
+}
+function __httpUpgradedClosed(connection, data) {
+  if (!__httpForget(connection)) return;
+  const stream = connection.upgraded;
+  const error = data && __httpFailure(data);
+  connection.callbacks.splice(0).forEach((callback) => callback(error || __streamError('ECONNRESET', 'Socket closed')));
+  __httpSocketClosed(connection, error);
+  if (error) { stream.destroy(error); return; }
+  if (stream.readableEnded) { stream.destroy(); return; }
+  stream.once('end', () => stream.destroy());
+  if (!connection.readShut) stream.push(null);
 }
 function __httpConnectionEvent(connection, event) {
+  if (connection.upgraded) { __httpUpgradedEvent(connection, event); return; }
+  if (event.kind === 'continue') { connection.outgoing.emit('continue'); return; }
   if (event.kind === 'secureConnect') { Object.assign(connection.socket, event.socket, { encrypted: true, connecting: false }); connection.socket.emit('connect'); connection.socket.emit('secureConnect'); return; }
   if (event.kind === 'headers' || event.kind === 'data') __httpRequestActivity(connection);
   if (event.kind === 'headers') __httpHeaders(connection, event);
@@ -197,11 +289,28 @@ function __httpHeaders(connection, event) {
   const Incoming = connection.socket.encrypted ? __HttpsIncoming : __HttpIncoming;
   const incoming = new Incoming(connection, event);
   connection.incoming = incoming;
-  if (connection.server) {
-    const response = new __HttpResponse(connection, incoming);
-    connection.outgoing = response;
-    connection.server.emit('request', incoming, response);
-  } else connection.outgoing.emit('response', incoming);
+  if (event.upgrade) __httpUpgradeHeaders(connection, incoming, event.body);
+  else __httpMessage(connection, incoming);
+}
+// Without a listener, as Node: a server takes an upgrade request as a plain one and drops a
+// CONNECT, and a client drops the connection. A request's body follows as usual.
+function __httpUpgradeHeaders(connection, incoming, body) {
+  if (__httpUpgrade(connection, incoming)) return;
+  if (!connection.server || incoming.method === 'CONNECT') { __httpClose(connection); return; }
+  __httpMessage(connection, incoming);
+  if (!body) __httpEnd(connection);
+}
+function __httpMessage(connection, incoming) {
+  if (!connection.server) { connection.outgoing.emit('response', incoming); return; }
+  const response = new __HttpResponse(connection, incoming);
+  connection.outgoing = response;
+  __httpServe(connection.server, incoming, response);
+}
+function __httpServe(server, incoming, response) {
+  if (String(incoming.headers.expect).toLowerCase() !== '100-continue') { server.emit('request', incoming, response); return; }
+  if (server.emit('checkContinue', incoming, response)) return;
+  response.writeContinue();
+  server.emit('request', incoming, response);
 }
 function __httpEnd(connection) {
   if (!connection.incoming) return;
@@ -211,12 +320,24 @@ function __httpEnd(connection) {
 }
 function __httpClosed(connection, data) {
   if (!__httpForget(connection)) return;
-  const error = data && __httpFailure(data);
-  connection.callbacks.splice(0).forEach((callback) => callback(error || __streamError('ECONNRESET', 'Socket closed')));
+  const error = data && __httpNoAnswer(connection, __httpFailure(data));
+  __httpFailWrites(connection, error);
   __httpIncomingClosed(connection.incoming, error);
   __httpOutgoingClosed(connection, error);
   __httpSocketClosed(connection, error);
   if (connection.server && !connection.incoming && error) connection.server.emit('clientError', error, { destroy() {} });
+}
+// A peer that closed before any response: Node's "socket hang up", not the parser's report.
+function __httpNoAnswer(connection, error) {
+  const unanswered = !connection.server && !connection.incoming && error.message.startsWith('Socket closed before');
+  if (unanswered) error.message = 'socket hang up';
+  return error;
+}
+// A request body still being written when the whole response is in is not an error.
+function __httpFailWrites(connection, error) {
+  const answered = !connection.server && connection.incoming?.complete;
+  const failure = answered ? undefined : error || __streamError('ECONNRESET', 'Socket closed');
+  connection.callbacks.splice(0).forEach((callback) => callback(failure));
 }
 function __httpOutgoingClosed(connection, error) {
   const outgoing = connection.outgoing;
@@ -361,6 +482,7 @@ const __httpBodilessMethods = new Set(['GET', 'HEAD', 'DELETE', 'OPTIONS', 'TRAC
 // is accepted (Node serves it) and goes out as `Connection: close`; the peer reconnects.
 function __httpConnectionFraming(message) {
   const connection = String(message.getHeader('connection') || 'close').toLowerCase();
+  if (connection === 'upgrade' && message.hasHeader('upgrade')) return;
   if (connection !== 'close' && connection !== 'keep-alive') throw __streamError('ERR_HTTP_UNSUPPORTED_KEEP_ALIVE', 'Only close and keep-alive connections are supported');
   message._headers.set('connection', { name: 'Connection', value: 'close' });
 }
@@ -386,6 +508,7 @@ class __HttpResponse extends __HttpOutgoing {
     this.socket.setTimeout(delay);
     return this;
   }
+  writeContinue(callback) { __httpWrite(this._connection, Buffer.from('HTTP/1.1 100 Continue\r\n\r\n'), false, () => callback?.()); }
   _noBody() { return this.req.method === 'HEAD' || this.statusCode === 204 || this.statusCode === 304; }
   _firstLine() {
     if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 999) throw new RangeError('Invalid HTTP status');
@@ -460,14 +583,19 @@ class __HttpRequest extends __HttpOutgoing {
     for (const [name, value] of Object.entries(options.headers || {})) this.setHeader(name, value);
     __httpAuthorization(this, options);
     try {
-      const result = __httpNative('connect', { host: options.hostname, port: options.port, head: options.method === 'HEAD', path: options.socketPath, ...options._tls });
+      const result = __httpNative('connect', { host: options.hostname, port: options.port, head: options.method === 'HEAD', tunnel: options.method === 'CONNECT', path: options.socketPath, ...options._tls });
       connection.id = result.id; connection.socket = result.socket; __httpRegister(connection);
       if (options.timeout !== undefined) this.setTimeout(options.timeout);
       this.socket = connection.socket; this.connection = this.socket;
       __httpLater(() => this.emit('socket', this.socket)); __httpEnsurePoll();
+      // Node sends the headers at once when the request waits for 100 Continue
+      if (this.hasHeader('expect')) __httpLater(() => this._flushExpectation());
     } catch (error) { this._connectionError = error; __httpLater(() => this.destroy(error)); }
   }
   _firstLine() { return this.method + ' ' + this.path + ' HTTP/1.1'; }
+  _flushExpectation() {
+    if (!this.headersSent && !this.destroyed) __httpWrite(this._connection, this._head(), false, () => {});
+  }
   _write(chunk, encoding, callback) {
     if (this._connectionError) { callback(this._connectionError); return; }
     super._write(chunk, encoding, callback);
@@ -497,7 +625,15 @@ class __HttpRequest extends __HttpOutgoing {
       this._timeoutId = null; this.emit('timeout');
     }), this._timeoutDelay);
   }
-  _destroy(error, callback) { this._clearTimeout(); super._destroy(error, callback); }
+  // destroyed before any response, the request fails with Node's "socket hang up"
+  _destroy(error, callback) {
+    this._clearTimeout();
+    super._destroy(error || __httpHangUp(this._connection), callback);
+  }
+}
+function __httpHangUp(connection) {
+  if (connection.closed || connection.incoming || connection.upgraded) return null;
+  return __streamError('ECONNRESET', 'socket hang up');
 }
 function __httpRequest(input, options, callback) {
   if (typeof options === 'function') { callback = options; options = undefined; }
@@ -510,6 +646,11 @@ function __httpListenOptions(args) {
   const options = typeof args[0] === 'object' ? args[0] : { port: args[0], host: args[1] };
   const port = __httpPort(options.port ?? 0); const host = options.host || '127.0.0.1';
   return { callback, host, port };
+}
+// The server ends a connection as a peer reset would: the response only closes, it does not error.
+function __httpDropped(connection) {
+  __httpClosed(connection);
+  __httpNative('close', { id: connection.id });
 }
 // Node's validateInteger with a 0 floor, for a server option.
 function __httpServerOption(options, name, fallback) {
@@ -534,7 +675,7 @@ function __httpCheckHeadersTimeout({ headersTimeout, requestTimeout }) {
 }
 class __HttpServer extends __EventEmitter {
   constructor(options, listener) {
-    super(); this._id = 0; this._address = null; this._connections = new Set(); this._closing = false; this.listening = false;
+    super(); this._id = 0; this._address = null; this._connections = new Set(); this._upgraded = new Set(); this._closing = false; this.listening = false;
     if (typeof options === 'function') listener = options;
     __httpServerTimeouts(this, typeof options === 'object' && options ? options : {});
     if (listener) this.on('request', listener);
@@ -560,13 +701,16 @@ class __HttpServer extends __EventEmitter {
   close(callback) {
     if (!this.listening) { if (callback) __httpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'Server is not running'))); return this; }
     if (callback) this.once('close', __httpCapture(callback));
+    this.closeIdleConnections();
     this.listening = false; this._closing = true; this._address = null;
     __httpNative('close', { id: this._id }); __httpServers.delete(this._id); this._checkClosed(); return this;
   }
   _checkClosed() {
-    if (!this._closing || this._connections.size) return;
+    if (!this._closing || this._connections.size || this._upgraded.size) return;
     this._closing = false; __httpLater(() => this.emit('close'));
   }
+  closeAllConnections() { for (const connection of [...this._connections]) __httpDropped(connection); }
+  closeIdleConnections() { for (const connection of [...this._connections]) if (!connection.incoming) __httpDropped(connection); }
   ref() { return this; }
   unref() { return this; }
 }

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 struct Failure {
@@ -73,6 +73,8 @@ enum Phase {
     ChunkCrLf,
     Trailers,
     Eof,
+    /// A protocol upgrade: what follows the headers is the new protocol's bytes, both ways.
+    Upgraded,
     Done,
 }
 struct Decoder {
@@ -80,6 +82,10 @@ struct Decoder {
     phase: Phase,
     request: bool,
     head: bool,
+    /// The request sent was a CONNECT: whatever answers it hands the connection over.
+    tunnel: bool,
+    /// The request asks for an upgrade and has a body: the new protocol starts after it.
+    upgrade_after: bool,
 }
 impl Decoder {
     fn new(request: bool, head: bool) -> Self {
@@ -88,6 +94,8 @@ impl Decoder {
             phase: Phase::Headers,
             request,
             head,
+            tunnel: false,
+            upgrade_after: false,
         }
     }
     fn feed(&mut self, id: u64, data: &[u8], events: &mut Vec<Value>) -> Result<()> {
@@ -106,7 +114,7 @@ impl Decoder {
             Phase::ChunkBody(left) => self.chunk_body(id, left, events),
             Phase::ChunkCrLf => self.chunk_crlf(),
             Phase::Trailers => self.trailers(id, events),
-            Phase::Eof => self.until_eof(id, events),
+            Phase::Eof | Phase::Upgraded => self.until_eof(id, events),
             Phase::Done => Ok(false),
         }
     }
@@ -119,12 +127,39 @@ impl Decoder {
         };
         let header: String = self.input.drain(..end + 4).map(char::from).collect();
         let (line, headers) = parse_headers(&header)?;
-        self.phase = body_phase(&line, &headers, self.request, self.head)?;
-        events.push(json!({"kind":"headers","id":id,"line":line,"headers":headers}));
+        if interim_continue(&line, self.request) {
+            events.push(json!({"kind":"continue","id":id}));
+            return Ok(true);
+        }
+        let body = body_phase(&line, &headers, self.request, self.head)?;
+        let mut event = json!({"kind":"headers","id":id,"line":line,"headers":headers});
+        self.enter(body, self.upgrades(&line, &headers), &mut event);
+        events.push(event);
         if matches!(self.phase, Phase::Fixed(0)) {
             self.end(id, events);
         }
         Ok(true)
+    }
+    fn upgrades(&self, line: &str, headers: &[(String, String)]) -> bool {
+        if self.request {
+            line.starts_with("CONNECT ") || asks_upgrade(headers)
+        } else {
+            self.tunnel || line.split(' ').nth(1) == Some("101")
+        }
+    }
+    /// The phase after the headers. A request's body comes before its upgrade.
+    fn enter(&mut self, body: Phase, upgraded: bool, event: &mut Value) {
+        self.phase = body;
+        if !upgraded {
+            return;
+        }
+        event["upgrade"] = Value::Bool(true);
+        self.upgrade_after = self.request && !matches!(body, Phase::Fixed(0));
+        if self.upgrade_after {
+            event["body"] = Value::Bool(true);
+        } else {
+            self.phase = Phase::Upgraded;
+        }
     }
     fn data(&mut self, id: u64, count: usize, events: &mut Vec<Value>) -> Result<()> {
         let bytes: Vec<u8> = self.input.drain(..count).collect();
@@ -134,7 +169,11 @@ impl Decoder {
         Ok(())
     }
     fn end(&mut self, id: u64, events: &mut Vec<Value>) {
-        self.phase = Phase::Done;
+        self.phase = if self.upgrade_after {
+            Phase::Upgraded
+        } else {
+            Phase::Done
+        };
         events.push(json!({"kind":"end","id":id}));
     }
     fn fixed(&mut self, id: u64, left: usize, events: &mut Vec<Value>) -> Result<bool> {
@@ -209,11 +248,15 @@ impl Decoder {
         self.data(id, self.input.len(), events)?;
         Ok(false)
     }
+    /// A request whose body has not all arrived.
+    fn body_pending(&self) -> bool {
+        self.request && !matches!(self.phase, Phase::Headers | Phase::Done | Phase::Upgraded)
+    }
     fn eof(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
         if matches!(self.phase, Phase::Eof) {
             self.end(id, events);
         }
-        if !matches!(self.phase, Phase::Done) {
+        if !matches!(self.phase, Phase::Done | Phase::Upgraded) {
             return Err(fail(
                 "ECONNRESET",
                 "Socket closed before HTTP message completed",
@@ -237,18 +280,37 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
         let Some((key, value)) = line.split_once(':') else {
             return Err(fail("HPE_INVALID_HEADER_TOKEN", "Invalid HTTP header"));
         };
-        if !valid_header_name(key) {
-            return Err(fail("HPE_INVALID_HEADER_TOKEN", "Invalid HTTP header name"));
-        }
+        check_field(key, value)?;
         headers.push((key.to_owned(), value.trim().to_owned()));
     }
     Ok((first, headers))
+}
+/// The name is a token and the value holds no bare CR or LF.
+fn check_field(key: &str, value: &str) -> Result<()> {
+    if !valid_header_name(key) {
+        return Err(fail("HPE_INVALID_HEADER_TOKEN", "Invalid HTTP header name"));
+    }
+    if value.contains(['\r', '\n']) {
+        return Err(fail("HPE_LF_EXPECTED", "Missing expected CR before LF"));
+    }
+    Ok(())
 }
 fn valid_header_name(key: &str) -> bool {
     !key.is_empty()
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+/// `100 Continue` is not the response: the real headers still follow.
+fn interim_continue(line: &str, request: bool) -> bool {
+    !request && line.split(' ').nth(1) == Some("100")
+}
+fn asks_upgrade(headers: &[(String, String)]) -> bool {
+    let connection = header(headers, "connection").unwrap_or("");
+    header(headers, "upgrade").is_some()
+        && connection
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 fn body_phase(
     line: &str,
@@ -370,10 +432,10 @@ fn validate_response(line: &str, request: bool) -> Result<()> {
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(0);
-    if !(200..=999).contains(&status) {
+    if status != 101 && !(200..=999).contains(&status) {
         return Err(fail(
             "HPE_INVALID_STATUS",
-            "Informational responses and upgrades are not supported",
+            "Informational responses are not supported",
         ));
     }
     Ok(())
@@ -388,6 +450,7 @@ fn transfer_phase(value: &str) -> Result<Phase> {
         ))
     }
 }
+const LINGER: Duration = Duration::from_secs(2);
 struct Connection {
     socket: tls::Socket,
     decoder: Decoder,
@@ -395,6 +458,12 @@ struct Connection {
     sent: usize,
     finish: bool,
     pending_ack: bool,
+    /// Set once the response is out and the write side is shut: the rest of the request is
+    /// discarded until the peer closes, so that the close does not reset the connection.
+    linger: Option<Instant>,
+    /// An upgraded connection closes each direction by itself.
+    read_shut: bool,
+    write_shut: bool,
 }
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, request: bool, head: bool) -> Result<Self> {
@@ -408,6 +477,9 @@ impl Connection {
             sent: 0,
             finish: false,
             pending_ack: false,
+            linger: None,
+            read_shut: false,
+            write_shut: false,
         })
     }
     fn write(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -417,7 +489,50 @@ impl Connection {
             self.pending_ack = false;
             events.push(json!({"kind":"drain","id":id}));
         }
-        Ok(self.finish && self.output.is_empty())
+        let written = self.finish && self.output.is_empty();
+        if written {
+            return self.wind_down();
+        }
+        Ok(false)
+    }
+    /// Everything is out: true when the connection can close now.
+    fn wind_down(&mut self) -> Result<bool> {
+        if matches!(self.decoder.phase, Phase::Upgraded) {
+            return self.shut_write();
+        }
+        Ok(!self.starts_linger()?)
+    }
+    /// True once both directions are over.
+    fn shut_write(&mut self) -> Result<bool> {
+        if !self.write_shut {
+            self.write_shut = true;
+            // (the peer may be gone already)
+            let _ = self.socket.shutdown(std::net::Shutdown::Write);
+        }
+        Ok(self.read_shut)
+    }
+    fn starts_linger(&mut self) -> Result<bool> {
+        if !self.decoder.body_pending() {
+            return Ok(false);
+        }
+        self.socket
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(io_error)?;
+        self.linger = Some(Instant::now() + LINGER);
+        Ok(true)
+    }
+    /// True once the peer closed, failed or took too long.
+    fn drained(&mut self, deadline: Instant) -> bool {
+        let mut bytes = [0; 16384];
+        for _ in 0..64 {
+            match self.socket.read(&mut bytes) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return true,
+            }
+        }
+        Instant::now() >= deadline
     }
     fn defer_eof_for_ack(&self, was_pending: bool) -> bool {
         was_pending && !self.pending_ack && !self.finish
@@ -426,7 +541,16 @@ impl Connection {
         flush_output(&mut self.socket, &self.output, &mut self.sent)
     }
     fn read(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
-        read_message(&mut self.socket, &mut self.decoder, id, events)
+        if self.read_shut {
+            return Ok(self.write_shut);
+        }
+        let ended = read_message(&mut self.socket, &mut self.decoder, id, events)?;
+        if ended && matches!(self.decoder.phase, Phase::Upgraded) {
+            self.read_shut = true;
+            events.push(json!({"kind":"eof","id":id}));
+            return Ok(self.write_shut);
+        }
+        Ok(ended)
     }
 }
 fn flush_output(writer: &mut impl Write, output: &[u8], sent: &mut usize) -> Result<bool> {
@@ -510,7 +634,9 @@ impl Transport {
         }
         let socket = plain_socket(args)?;
         let info = socket_info(&socket)?;
-        let connection = Connection::new(socket, false, args["head"].as_bool().unwrap_or(false))?;
+        let mut connection =
+            Connection::new(socket, false, args["head"].as_bool().unwrap_or(false))?;
+        connection.decoder.tunnel = args["tunnel"] == true;
         let id = self.id()?;
         self.connections.insert(id, connection);
         Ok(json!({"id":id,"socket":info}))
@@ -678,6 +804,9 @@ fn accept_with(
     }
 }
 fn poll_connection(id: u64, connection: &mut Connection, events: &mut Vec<Value>) -> bool {
+    if let Some(deadline) = connection.linger {
+        return poll_linger(id, connection, deadline, events);
+    }
     let was_pending = connection.pending_ack;
     let result = connection.write(id, events).and_then(|closed| {
         if closed {
@@ -699,6 +828,18 @@ fn poll_connection(id: u64, connection: &mut Connection, events: &mut Vec<Value>
             false
         }
     }
+}
+fn poll_linger(
+    id: u64,
+    connection: &mut Connection,
+    deadline: Instant,
+    events: &mut Vec<Value>,
+) -> bool {
+    if !connection.drained(deadline) {
+        return true;
+    }
+    events.push(json!({"kind":"close","id":id}));
+    false
 }
 thread_local! { static TRANSPORT: RefCell<Transport> = RefCell::new(Transport::default()); }
 fn operation(name: &str, args: &Value) -> Result<Value> {
@@ -763,9 +904,14 @@ pub fn wait_for_io(timeout: Duration) {
 fn connection_descriptor(connection: &Connection) -> libc::pollfd {
     use std::os::fd::AsRawFd;
     let writable = connection.sent < connection.output.len();
+    let readable = if connection.read_shut {
+        0
+    } else {
+        libc::POLLIN
+    };
     libc::pollfd {
         fd: connection.socket.as_raw_fd(),
-        events: libc::POLLIN | if writable { libc::POLLOUT } else { 0 },
+        events: readable | if writable { libc::POLLOUT } else { 0 },
         revents: 0,
     }
 }
@@ -1013,6 +1159,84 @@ mod tests {
         );
         assert!(matches!(decoder.phase, Phase::Done));
     }
+    fn events_of(decoder: &mut Decoder, wire: &[u8]) -> Vec<String> {
+        let mut events = Vec::new();
+        decoder.feed(1, wire, &mut events).unwrap();
+        events
+            .iter()
+            .map(|event| {
+                let kind = event["kind"].as_str().unwrap();
+                let upgrade = if event["upgrade"] == true { "!" } else { "" };
+                format!("{kind}{upgrade}")
+            })
+            .collect()
+    }
+    #[test]
+    fn upgrades_and_connect_hand_over_the_following_bytes() {
+        for wire in [
+            &b"GET / HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: x\r\n\r\nabc"[..],
+            b"CONNECT a:1 HTTP/1.1\r\n\r\nabc",
+        ] {
+            let mut decoder = Decoder::new(true, false);
+            assert_eq!(events_of(&mut decoder, wire), ["headers!", "data"]);
+            assert!(!decoder.body_pending());
+            assert!(decoder.eof(1, &mut Vec::new()).is_ok());
+        }
+        let mut plain = Decoder::new(true, false);
+        let wire = b"GET / HTTP/1.1\r\nUpgrade: x\r\n\r\n";
+        assert_eq!(events_of(&mut plain, wire), ["headers", "end"]);
+    }
+    #[test]
+    fn an_upgrade_request_with_a_body_switches_after_it() {
+        let mut decoder = Decoder::new(true, false);
+        let head =
+            b"POST / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: x\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(events_of(&mut decoder, head), ["headers!"]);
+        assert_eq!(events_of(&mut decoder, b"ab"), ["data", "end"]);
+        assert_eq!(events_of(&mut decoder, b"more"), ["data"]);
+    }
+    #[test]
+    fn a_header_with_a_bare_line_feed_is_refused() {
+        let mut decoder = Decoder::new(true, false);
+        let wire = b"GET / HTTP/1.1\r\nX: a\nY: b\r\n\r\n";
+        let failure = decoder.feed(1, wire, &mut Vec::new()).unwrap_err();
+        assert_eq!(failure.code, "HPE_LF_EXPECTED");
+    }
+    #[test]
+    fn a_100_continue_precedes_the_response() {
+        let mut decoder = Decoder::new(false, false);
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            events_of(&mut decoder, wire),
+            ["continue", "headers", "end"]
+        );
+    }
+    #[test]
+    fn a_response_before_the_request_body_lingers_until_the_peer_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut connection = Connection::new(socket, true, false).unwrap();
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n";
+        connection.decoder.feed(1, head, &mut Vec::new()).unwrap();
+        connection.finish = true;
+        let mut events = Vec::new();
+        assert!(poll_connection(1, &mut connection, &mut events));
+        let deadline = connection.linger.unwrap();
+        peer.write_all(b"late body").unwrap();
+        assert!(poll_connection(1, &mut connection, &mut events));
+        assert!(!connection.drained(Instant::now() + LINGER));
+        assert!(events.is_empty());
+        // a peer that neither sends nor closes is let go at the deadline
+        assert!(connection.drained(Instant::now()));
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).unwrap();
+        drop(peer);
+        while poll_connection(1, &mut connection, &mut events) {
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(events, vec![json!({"kind":"close","id":1})]);
+    }
     #[test]
     fn invalid_framing_and_truncated_bodies_fail() {
         let invalid: &[&[u8]] = &[
@@ -1020,7 +1244,6 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nBad Header: value\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ng\r\n",
-            b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
             b"GARBAGE 200 OK\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\na",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
@@ -1128,7 +1351,7 @@ mod tests {
             "HPE_INVALID_TRANSFER_ENCODING"
         );
         assert_eq!(
-            validate_response("HTTP/1.1 101 Switching Protocols", false)
+            validate_response("HTTP/1.1 102 Processing", false)
                 .unwrap_err()
                 .code,
             "HPE_INVALID_STATUS"
