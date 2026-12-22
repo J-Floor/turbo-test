@@ -1094,15 +1094,16 @@ Object.setPrototypeOf(__Duplex, __Readable);
 __Duplex.prototype = __DuplexMethods.prototype;
 Object.defineProperty(__Duplex.prototype, 'constructor', { value: __Duplex });
 __Duplex.prototype._writev = null;
-// Whether the next write has to wait for the reader: not when this one gave nothing (`before` is
-// the length before it), and not when a _read() is still open, as no other comes until a push.
-function __transformWaits({ ended, reading, length, highWaterMark }, before) {
-  return !ended && !reading && length !== before && length >= highWaterMark;
+// Whether the next write has to wait for the reader: not after end(), as in Node, not when this one
+// gave nothing (`before` is the length before it), and not when a _read() is still open, as no
+// other comes until a push.
+function __transformWaits({ _ws, _rs }, before) {
+  return !_ws.ending && !_rs.reading && _rs.length !== before && _rs.length >= _rs.highWaterMark;
 }
 function __transformComplete(stream, before, callback, error, value) {
   if (error) return callback(error);
   if (value !== undefined && value !== null) stream.push(value);
-  if (__transformWaits(stream._rs, before)) stream._transformCallback = callback;
+  if (__transformWaits(stream, before)) stream._transformCallback = callback;
   else callback();
 }
 function __Transform(options = {}) {
