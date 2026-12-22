@@ -179,6 +179,7 @@ const __inspector = {
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
 /* __TT_NODE_SQLITE__ */
+/* __TT_NODE_SURFACE_BACKEND__ */
 Object.assign(globalThis.__nodeBuiltins, {
   http2: __http2,
   v8: __v8,
@@ -210,6 +211,12 @@ Object.assign(globalThis.__nodeBuiltins, {
   'node:async_hooks': __async_hooks,
   vm: __vm,
   inspector: __inspector,
+  'readline/promises': __readlinePromises,
+  'node:readline/promises': __readlinePromises,
+  'inspector/promises': __inspectorPromises,
+  cluster: __cluster,
+  trace_events: __traceEvents,
+  wasi: __wasi,
 });
 for (const name of ['sqlite', 'node:sqlite']) {
   Object.defineProperty(globalThis.__nodeBuiltins, name, { get: __sqliteLoad, enumerable: true, configurable: true });

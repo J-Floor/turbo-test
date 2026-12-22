@@ -332,6 +332,13 @@ Passing Jest hooks does not prove Vitest config or fixture behavior.
 Its `Worker` constructor remains unsupported. Node ports stay separate from the
 browser `MessageChannel`/`MessagePort` installed by turbo-dom.
 
+An ES import of a missing export fails the whole file, so the built-in modules' ES exports carry
+Node 22's public names even where turbo-test has no implementation: such a name throws
+`turbo-test: <module>.<name> is not available` when called, for example `stream.compose`,
+`util.MIMEType`, `cluster.fork` or `v8.Serializer`. The objects `require` and the default import
+give lack those names, so feature checks take their fallback. `module.register` accepts ESM
+hooks and runs none.
+
 
 `node:sqlite` follows the Node 22 LTS API: `DatabaseSync` and `StatementSync` (`run`, `get`,
 `all`, `iterate`, `columns`, the `set*` switches, `sourceSQL`, `expandedSQL`) over a bundled
