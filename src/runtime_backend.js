@@ -145,6 +145,8 @@ const __http2 = { connect: () => new __EventEmitter(), createServer: __mkServer,
 const __dgram = { createSocket: () => Object.assign(new __EventEmitter(), { bind() { return this; }, send() {}, close() {}, address: () => ({ port: 0 }) }) }; __dgram.default = __dgram;
 const __readline = { createInterface: () => Object.assign(new __EventEmitter(), { question: (_q, cb) => cb && cb(''), close() {}, prompt() {}, write() {} }), clearLine: () => {}, cursorTo: () => {}, moveCursor: () => {} }; __readline.default = __readline;
 const __v8 = { serialize: (value) => Buffer.from(globalThis.__ttV8Serialize(value)), deserialize: (bytes) => { if (!ArrayBuffer.isView(bytes)) throw new TypeError('buffer must be a TypedArray or DataView'); return globalThis.__ttV8Deserialize(bytes); }, getHeapStatistics: () => ({ total_heap_size: 0, used_heap_size: 0 }), setFlagsFromString: () => {} }; __v8.default = __v8;
+/* __TT_NODE_DNS__ */
+/* __TT_NODE_TLS_CA__ */
 /* __TT_NODE_ASYNC_CONTEXT__ */
 /* __TT_NODE_ASYNC_HOOKS__ */
 const __async_hooks = { AsyncLocalStorage: __AsyncLocalStorage, AsyncResource: __AsyncResource,
@@ -232,5 +234,5 @@ for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors
 __runtimeTaskCapture = __captureBackendAsyncContext;
 const __runtimePortResourceClass = __AsyncResource;
 __runtimeTaskResource = () => new __runtimePortResourceClass('MESSAGEPORT');
-__runtimeBackendResets.push(__resetAsyncHooks, __resetAsyncContext, __httpReset, __asyncProcessReset, __tcpReset, () => globalThis.__ttZlibClose());
+__runtimeBackendResets.push(__resetAsyncHooks, __resetAsyncContext, __httpReset, __asyncProcessReset, __tcpReset, __dnsReset, () => globalThis.__ttZlibClose());
 __runtimeBackendInstalled = true;

@@ -13176,6 +13176,7 @@ fn reset_backend_transports() {
     crate::async_process::reset();
     crate::tcp_compat::reset();
     crate::node_sqlite::reset();
+    crate::dns_compat::reset();
 }
 
 fn install_unhandled_frame_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
@@ -13223,6 +13224,13 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         crate::async_process::native_async_process,
     );
     bind_fn(scope, global, "__ttTcp", crate::tcp_compat::native_tcp);
+    bind_fn(scope, global, "__ttDns", crate::dns_compat::native_dns);
+    bind_fn(
+        scope,
+        global,
+        "__ttRootCertificates",
+        crate::ca_certs::native_root_certificates,
+    );
     bind_fn(
         scope,
         global,

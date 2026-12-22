@@ -11,6 +11,7 @@ pub mod async_process;
 pub mod blocklist;
 pub mod brotli_stream;
 pub mod bundler;
+mod ca_certs;
 pub mod canon;
 pub mod ci;
 pub mod cli;
@@ -19,6 +20,7 @@ pub(crate) mod convex_bridge;
 pub mod coverage;
 pub mod coverage_branch;
 pub mod crypto_compat;
+pub mod dns_compat;
 #[cfg(feature = "dom-raster")]
 mod dom_raster;
 pub mod encrypted_pkcs8;
