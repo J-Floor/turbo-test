@@ -17,10 +17,13 @@ const vitestNode = await import(pathToFileURL(require.resolve("vitest/node")).hr
 
 const serve = rest.includes("--serve");
 const workerOnly = rest.includes("--worker");
-// In serve mode every protocol line carries this prefix; anything else Vite or Vitest prints on
+// Resolve the configuration, then stay until stdin ends: Vitest's own process loads the config and
+// lives as long as the run, so what a config undoes in process.on('exit') is still there for tests.
+const hold = rest.includes("--hold");
+// In serve and hold mode every protocol line carries this prefix; anything else Vite or Vitest prints on
 // stdout is passed through by the runner to stderr.
 const PROTOCOL = "\u0001jos ";
-const args = rest.filter((arg) => arg !== "--serve" && arg !== "--worker");
+const args = rest.filter((arg) => !["--serve", "--worker", "--hold"].includes(arg));
 const configIndex = args.indexOf("--config");
 const configFile = configIndex >= 0 ? args[configIndex + 1] : undefined;
 const filters = args.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
@@ -134,16 +137,18 @@ try {
       if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
     }
     const config = { schema: "jos-vitest-config/2", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
-    if (!serve) {
-      process.stdout.write(JSON.stringify(config, null, 1));
-    } else {
-      process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
-      await serveTransforms(vitest);
-    }
+    if (!serve && !hold) process.stdout.write(JSON.stringify(config, null, 1));
+    else process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
+    if (serve) await serveTransforms(vitest);
+    if (hold) for await (const _ of process.stdin);
   }
 } finally {
-  await vitest.close();
+  // as Vitest: after the tests, and not for longer than teardownTimeout
+  const limit = vitest.config?.teardownTimeout ?? 10000;
+  await Promise.race([vitest.close(), new Promise((done) => setTimeout(done, limit).unref())]);
 }
+// A handle the config left open does not keep the process, and exit handlers run.
+if (serve || hold) process.exit();
 
 // Transform service for the native module runner: one JSON request per stdin line, one JSON reply
 // per stdout line, in order. `fetch` is exactly what a Vitest worker gets for a module
