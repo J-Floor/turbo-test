@@ -4,16 +4,31 @@
 //! outside `unsupported.js` also pass under Node 22 with Vitest.
 #![cfg(unix)]
 mod common;
-use common::{json_report, turbo_test, Project};
+use common::{json_report, repo_root, turbo_test, Project};
 
 fn run_cases(name: &str, source: &str, passed: u64) {
     let p = Project::new(name);
     p.file("package.json", r#"{"type":"module"}"#);
     p.file("surface.test.js", source);
-    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    passes(&p, passed, &[]);
+    // the Vite host loads vitest from the project
+    std::fs::create_dir_all(p.path("node_modules")).unwrap();
+    for entry in std::fs::read_dir(repo_root().join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        let link = p.path("node_modules").join(entry.file_name());
+        if !link.exists() {
+            std::os::unix::fs::symlink(entry.path(), link).unwrap();
+        }
+    }
+    passes(&p, passed, &[("TURBO_VITE_HOST", "1")]);
+    passes(&p, passed, &[("TURBO_VITE_MODULES", "1")]);
+}
+
+fn passes(p: &Project, passed: u64, env: &[(&str, &str)]) {
+    let run = turbo_test(&p.dir, &["--reporter", "json"], env);
     let report = json_report(&run);
-    assert_eq!(report["numPassedTests"], passed, "{}", run.all());
-    assert_eq!(report["numFailedTests"], 0, "{}", run.all());
+    assert_eq!(report["numPassedTests"], passed, "{env:?}\n{}", run.all());
+    assert_eq!(report["numFailedTests"], 0, "{env:?}\n{}", run.all());
 }
 
 #[test]

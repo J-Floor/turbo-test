@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest';
-import process_, { cwd, env, argv, kill, exitCode, getuid, platform } from 'node:process';
+import process_, { cwd, env, argv, argv0, execArgv, title, kill, exitCode, getuid, platform } from 'node:process';
 import * as ns from 'process';
 import { createRequire } from 'node:module';
 import Module from 'node:module';
@@ -16,6 +16,8 @@ const require = createRequire(import.meta.url);
 it('imports the names of node:process, and leaves the global process as it is', () => {
   expect([cwd(), env, argv, platform, exitCode]).toEqual([process.cwd(), process.env, process.argv, process.platform, undefined]);
   expect([typeof kill, typeof getuid, typeof ns.abort]).toEqual(['function', 'function', 'function']);
+  expect([argv0, execArgv, title]).toEqual([process.argv0, process.execArgv, process.title]);
+  expect([typeof argv0, Array.isArray(execArgv), title]).toEqual(['string', true, 'node']);
   expect(process_).toBe(process);
   expect(require('node:process')).toBe(process);
 });
