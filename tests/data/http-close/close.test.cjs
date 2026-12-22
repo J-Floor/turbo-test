@@ -67,8 +67,8 @@ test('CONNECT reaches its listener', () => withServer(() => {}, async (port) => 
   assert.equal(answer, 'HTTP/1.1 200 OK\r\n\r\nexample.test:1');
 }, (server) => server.on('connect', (request, socket) => socket.end('HTTP/1.1 200 OK\r\n\r\n' + request.url))));
 
-// Node 22 leaves such a connection open until its headers timeout; newer versions close it.
-const closesUnused = globalThis.__ttNodeFeatures !== undefined || Number(process.versions.node.split('.')[0]) >= 24;
+// Node 22 and 24 leave such a connection open until its headers timeout; Node 26 closes it.
+const closesUnused = globalThis.__ttNodeFeatures !== undefined || Number(process.versions.node.split('.')[0]) >= 26;
 test('close() ends a connection that never sent a request', async () => {
   if (!closesUnused) return;
   const server = http.createServer(() => {});
