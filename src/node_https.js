@@ -1,6 +1,8 @@
 // HTTPS clients are native and Node-only. The ordinary HTTP path stays unchanged.
 class __HttpsSocket extends __HttpSocket {
   setTimeout(delay, callback) {
+    // An upgraded connection has no request left: its socket times itself out, as over http.
+    if (this._connection.upgraded) return super.setTimeout(delay, callback);
     if (callback) this.once('timeout', callback);
     const request = this._connection.outgoing;
     if (typeof request?.setTimeout !== 'function') throw __streamError('ERR_HTTP_UNSUPPORTED_TIMEOUT', 'Socket timeouts require a client request');
