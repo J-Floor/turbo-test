@@ -599,6 +599,8 @@ function __installTimers(set) {
   for (const k of Object.keys(set)) globalThis[k] = set[k];
 }
 __installTimers(__globalTimers);
+// for the runner: the real clock, whatever a test does to the globals
+Object.defineProperty(globalThis, '__ttSetImmediate', { value: __realTimers.setImmediate });
 // Fake `process.hrtime` / `performance` (turbo-test#172): sinon's, counting the fake clock's
 // time since install (setSystemTime does not move them).
 function __fakeHrtime(prev) { return __hrtimeOf(__loop.fnow - __loop.fstart, prev); }
