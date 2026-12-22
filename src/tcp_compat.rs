@@ -299,6 +299,9 @@ impl Connection {
 fn shut_down(socket: &TcpStream) -> std::io::Result<()> {
     match socket.shutdown(Shutdown::Write) {
         Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+        // a pipe has one direction, which ends when it is closed
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSOCK) => Ok(()),
         done => done,
     }
 }
@@ -384,6 +387,15 @@ impl Transport {
             None => connect_socket(socket_address(args)?)?,
         };
         let connection = client_connection(args, socket)?;
+        let id = self.id()?;
+        self.connections.insert(id, connection);
+        Ok(json!({"id":id}))
+    }
+    /// `net.Socket({ fd })`: a descriptor of this process, which the socket owns from now on.
+    fn open(&mut self, args: &Value) -> Result<Value> {
+        let mut connection = Connection::new(descriptor(args)?, false)?;
+        connection.read_closed = !flag(args, "readable")?;
+        connection.write_closed = !flag(args, "writable")?;
         let id = self.id()?;
         self.connections.insert(id, connection);
         Ok(json!({"id":id}))
@@ -547,6 +559,36 @@ impl Transport {
         Ok(Value::Null)
     }
 }
+fn wrong_descriptor(kind: &str) -> Failure {
+    fail(
+        "ERR_INVALID_FD_TYPE",
+        format!("Unsupported fd type: {kind}"),
+    )
+}
+#[cfg(unix)]
+fn descriptor(args: &Value) -> Result<TcpStream> {
+    use std::os::fd::FromRawFd;
+    let fd = i32::try_from(number(args, "fd")?).map_err(|_| invalid())?;
+    // SAFETY: stat is plain numbers, filled by the call, which refuses a bad descriptor.
+    let mode = unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) != 0 {
+            return Err(wrong_descriptor("UNKNOWN"));
+        }
+        stat.st_mode & libc::S_IFMT
+    };
+    // SAFETY: isatty takes any descriptor.
+    let terminal = || unsafe { libc::isatty(fd) == 1 };
+    if mode != libc::S_IFIFO && mode != libc::S_IFSOCK && !terminal() {
+        return Err(wrong_descriptor("FILE"));
+    }
+    // SAFETY: the descriptor is open, and as in Node its owner gives it up to the socket.
+    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+}
+#[cfg(not(unix))]
+fn descriptor(_: &Value) -> Result<TcpStream> {
+    Err(wrong_descriptor("UNKNOWN"))
+}
 fn client_connection(args: &Value, tcp: TcpStream) -> Result<Connection> {
     match args.get("tls") {
         Some(options) => secure_connection(options, tcp),
@@ -585,6 +627,7 @@ type Operation = fn(&mut Transport, &Value) -> Result<Value>;
 const OPERATIONS: &[(&str, Operation)] = &[
     ("listen", Transport::listen),
     ("connect", Transport::connect),
+    ("open", Transport::open),
     ("send", Transport::send),
     ("proceed", Transport::proceed),
     ("secure", Transport::secure),

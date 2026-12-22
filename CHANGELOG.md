@@ -17,6 +17,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   it would replace the test run.
 - HKDF, AES-CBC and AES-CTR in `crypto.subtle`; the CBC, CTR and ECB modes and 128 and 192 bit GCM keys
   in `createCipheriv`.
+- `new net.Socket({ fd })` for sockets, pipes and terminals.
 
 ### Fixed
 

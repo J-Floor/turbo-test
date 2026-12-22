@@ -112,9 +112,20 @@ function __tcpKeepAliveDelay(value) {
 }
 function __tcpSocketOptions(given) {
   const options = __tcpGiven(given);
-  __tcpValidateOptions(options);
+  __tcpValidateOptions({ ...options, fd: undefined });
   if (options.objectMode || options.readableObjectMode || options.writableObjectMode) throw __streamError('ERR_INVALID_ARG_VALUE', 'TCP sockets carry bytes');
   return { ...options, autoDestroy: true };
+}
+// new net.Socket({ fd }): a socket, pipe or terminal of this process, which the socket now owns.
+function __tcpFromDescriptor(socket, { fd, readable = true, writable = true }) {
+  const request = { fd: __fdChecked(fd), readable: readable !== false, writable: writable !== false };
+  let opened;
+  try { opened = __tcpNative('open', request); }
+  catch (error) { throw Object.assign(new TypeError(error.message), { code: error.code }); }
+  socket.pending = false;
+  __tcpResource(socket, 'TCPWRAP');
+  socket._tcpAttach(opened.id);
+  if (request.readable) __tcpLater(() => { if (!socket.destroyed) socket.read(0); });
 }
 // An aborted signal destroys the socket.
 function __tcpFollow(socket, signal) {
@@ -181,6 +192,7 @@ class __TcpSocket extends __Duplex {
     this.on('end', () => __tcpLater(() => { if (!this.allowHalfOpen && !this.writableEnded) this.end(); }));
     this.on('close', () => { this._tcpClearTimeout(); __tcpOwnedSockets.delete(this); __tcpDestroyResource(this); });
     if (options.signal) __tcpFollow(this, options.signal);
+    if (options.fd !== undefined) __tcpFromDescriptor(this, options);
     if (options.keepAlive !== undefined) this.setKeepAlive(options.keepAlive, options.keepAliveInitialDelay);
   }
   emit(event, ...args) {

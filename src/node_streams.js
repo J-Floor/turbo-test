@@ -173,7 +173,8 @@ function __readableInit(stream, options) {
   const objectMode = Boolean(options.objectMode || options.readableObjectMode);
   stream._rs = __readableNewState(objectMode, __streamWatermark(options, objectMode, 'readable'));
   stream.readable = options.readable !== false;
-  stream.readableEnded = false;
+  // a Duplex without this side has nothing to wait for on it
+  stream.readableEnded = stream._rs.ended = stream._rs.endEmitted = !stream.readable;
   if (options.read) stream._read = options.read;
   if (options.encoding) stream.setEncoding(options.encoding);
 }

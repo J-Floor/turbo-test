@@ -218,10 +218,56 @@ impl Deref for Socket {
         }
     }
 }
+/// `net.Socket({ fd })` also takes a pipe or a terminal, which refuse a socket's calls.
+fn or_pipe(
+    done: std::io::Result<usize>,
+    pipe: impl FnOnce() -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    match done {
+        Err(error) if pipe::refused(&error) => pipe(),
+        done => done,
+    }
+}
+#[cfg(unix)]
+mod pipe {
+    use std::io::{Error, Result};
+    use std::net::TcpStream;
+    use std::os::fd::AsRawFd;
+
+    pub fn refused(error: &Error) -> bool {
+        error.raw_os_error() == Some(libc::ENOTSOCK)
+    }
+    fn moved(count: isize) -> Result<usize> {
+        usize::try_from(count).map_err(|_| Error::last_os_error())
+    }
+    pub fn read(file: &TcpStream, bytes: &mut [u8]) -> Result<usize> {
+        // SAFETY: the buffer is live and as long as told; `file` owns the descriptor.
+        moved(unsafe { libc::read(file.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) })
+    }
+    pub fn write(file: &TcpStream, bytes: &[u8]) -> Result<usize> {
+        // SAFETY: as in `read`.
+        moved(unsafe { libc::write(file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) })
+    }
+}
+#[cfg(not(unix))]
+mod pipe {
+    use std::io::{Error, Result};
+    use std::net::TcpStream;
+
+    pub fn refused(_: &Error) -> bool {
+        false
+    }
+    pub fn read(_: &TcpStream, _: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    pub fn write(_: &TcpStream, _: &[u8]) -> Result<usize> {
+        Ok(0)
+    }
+}
 impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(tcp) => tcp.read(bytes),
+            Self::Plain(tcp) => or_pipe(tcp.read(bytes), || pipe::read(tcp, bytes)),
             Self::Secure(tls) => receive(&mut tls.conn, &mut tls.sock, bytes),
             // a client that closes without close_notify has still closed
             Self::Accepted(tls, _) => match receive(&mut tls.conn, &mut tls.sock, bytes) {
@@ -234,7 +280,7 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(tcp) => tcp.write(bytes),
+            Self::Plain(tcp) => or_pipe(tcp.write(bytes), || pipe::write(tcp, bytes)),
             Self::Secure(tls) => send(&mut tls.conn, &mut tls.sock, bytes),
             Self::Accepted(tls, _) => send(&mut tls.conn, &mut tls.sock, bytes),
         }
