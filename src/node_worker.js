@@ -1,9 +1,12 @@
 // `worker_threads.Worker`. Under Vitest a worker is plain Node: no transforms and no mocks apply
 // in it. So each Worker runs in a Node process of its own, which creates the real Worker
 // (src/node_worker_child.js) and relays its events over the IPC channel. Values cross in V8's
-// serialization format. Memory cannot cross: see __workerUnsupported.
+// serialization format (src/node_worker_shared.js). Memory cannot cross: see __workerUnsupported.
 const __workerStates = new WeakMap();
-const __workerSlice = 393216;
+// How long a process that was told to stop has before it is killed. All that a worker
+// posted while the process handled earlier messages is handled in one turn of its loop. When the
+// worker posts faster than that, each turn is longer than the last, and the request is not read.
+const __workerStopLimit = 500;
 let __workerCount = 0;
 function __workerReset() { __workerCount = 0; }
 
@@ -11,14 +14,9 @@ function __workerUnsupported(part, reason) {
   return Object.assign(new Error('turbo-test: worker_threads.Worker does not support ' + part + ' (' + reason + ')'), { code: 'ERR_WORKER_UNSUPPORTED' });
 }
 const __workerOwnProcess = 'each worker runs in a Node process of its own';
-const __workerUnsendable = [
-  [/SharedArrayBuffer/, () => __workerUnsupported('SharedArrayBuffer', __workerOwnProcess + ', so memory cannot be shared and Atomics cannot reach the other side')],
-  [/MessagePort/, () => __workerUnsupported('sending a MessagePort', __workerOwnProcess)],
-  [/wasm_module/, () => __workerUnsupported('sending a WebAssembly.Module', __workerOwnProcess)],
-];
-function __workerSendError(message) {
-  const known = __workerUnsendable.find(([pattern]) => pattern.test(message));
-  return known ? known[1]() : null;
+function __workerUnsendable(name) {
+  const reason = name === 'SharedArrayBuffer' ? ', so memory cannot be shared and Atomics cannot reach the other side' : '';
+  return __workerUnsupported('sending a ' + name, __workerOwnProcess + reason);
 }
 
 // ---- arguments, checked as Node checks them ----
@@ -71,12 +69,34 @@ function __workerOptions(options) {
 }
 
 // ---- values ----
-// The clone throws Node's DataCloneError and detaches the transferred buffers.
+// Node marks these as uncloneable; V8 would write a plain object.
+const __workerUncloneable = ['URL', 'URLSearchParams', 'Headers', 'Request', 'Response', 'FormData'];
+// Node can send these within one process.
+const __workerInProcess = {
+  SharedArrayBuffer: () => globalThis.SharedArrayBuffer, MessagePort: () => __NodeMessagePort, 'WebAssembly.Module': () => globalThis.WebAssembly?.Module,
+  ReadableStream: () => globalThis.ReadableStream, WritableStream: () => globalThis.WritableStream, TransformStream: () => globalThis.TransformStream,
+  X509Certificate: () => __crypto.X509Certificate, BlockList: () => __net.BlockList, SocketAddress: () => __net.SocketAddress, FileHandle: () => FileHandle,
+};
+function __workerIsA(value, type) { return typeof type === 'function' && value instanceof type; }
+function __workerRefuse(value) {
+  if (__workerUncloneable.some((name) => __workerIsA(value, globalThis[name]))) throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
+  const name = Object.keys(__workerInProcess).find((key) => __workerIsA(value, __workerInProcess[key]()));
+  if (name) throw __workerUnsendable(name);
+}
+let __workerCodec = null;
+function __workerCodecOf() {
+  __workerCodec ||= __workerValues({
+    crypto: __crypto, keyOf: (key) => __crypto.KeyObject.from(key), blobBytes: __blobBytes, refuse: __workerRefuse,
+    // The clone throws Node's DataCloneError and detaches the transferred buffers.
+    copy: (value, transfer) => globalThis.__ttStructuredClone(value, transfer, []),
+    serialize: (value) => Buffer.from(globalThis.__ttV8Serialize(value)), deserialize: __workerDecode,
+  });
+  return __workerCodec;
+}
 function __workerEncode(value, transfer = []) {
   const list = Array.from(transfer);
-  if (list.some((item) => item instanceof __NodeMessagePort)) throw __workerUnsupported('sending a MessagePort', __workerOwnProcess);
-  try { return Buffer.from(globalThis.__ttV8Serialize(globalThis.__ttStructuredClone(value, list, []))); }
-  catch (error) { throw __workerSendError(String(error.message)) || error; }
+  list.forEach((item) => { if (!(item instanceof ArrayBuffer)) __workerRefuse(item); });
+  return __workerCodecOf().encode(value, list);
 }
 function __workerDecode(bytes) { return globalThis.__ttV8Deserialize(bytes); }
 function __workerHide(error, name, value, enumerable = false) { Object.defineProperty(error, name, { value, writable: true, enumerable, configurable: true }); }
@@ -90,33 +110,30 @@ function __workerError({ value, type, message, stack, own, cause }) {
 }
 function __workerDecodeError(bytes) { return __workerError(__workerDecode(bytes)); }
 
-// ---- the channel: one frame in flight, so that a large value never fills the native queue ----
+// ---- the channel ----
 function __workerSend(state, type, bytes = Buffer.alloc(0)) {
-  let at = 0;
-  for (; bytes.length - at > __workerSlice; at += __workerSlice) {
-    state.frames.push({ type, more: true, part: bytes.subarray(at, at + __workerSlice).toString('base64') });
+  if (!state.stopping && !state.exited) state.channel.send(type, bytes);
+}
+function __workerReceive(worker, state, part) {
+  for (const [type, bytes] of state.channel.receive(part)) {
+    if (state.exited) return;
+    // Each is an event of its own: jobs run between two, and what a listener throws stops none.
+    try { __workerEvents[type](worker, state, bytes); } catch (error) { __reportUncaught(error); }
+    __processTicksAndRejections();
   }
-  state.frames.push({ type, part: bytes.subarray(at).toString('base64') });
-  __workerFlush(state);
 }
-function __workerFlush(state) {
-  if (state.sending || !state.frames.length || state.exited) return;
-  state.sending = true;
-  __asyncChildWrite(state.child, 'send', { message: state.frames.shift() }, () => { state.sending = false; __workerFlush(state); });
-}
-function __workerReceive(worker, state, frame) {
-  state.pieces.push(Buffer.from(frame.part, 'base64'));
-  if (frame.more) return;
-  const bytes = state.pieces.length === 1 ? state.pieces[0] : Buffer.concat(state.pieces);
-  state.pieces = [];
-  if (!state.exited) __workerEvents[frame.type](worker, state, bytes);
+function __workerMessage(worker, bytes) {
+  let value;
+  try { value = __workerCodecOf().decode(bytes); }
+  catch (error) { worker.emit('error', __workerUnsupported(error.message, __workerOwnProcess)); return; }
+  worker.emit('message', value);
 }
 const __workerEvents = {
   online: (worker, state, bytes) => { state.resourceLimits = __workerDecode(bytes); worker.emit('online'); },
-  message: (worker, state, bytes) => worker.emit('message', __workerDecode(bytes)),
+  message: (worker, state, bytes) => __workerMessage(worker, bytes),
   messageerror: (worker, state, bytes) => worker.emit('messageerror', __workerDecodeError(bytes)),
   error: (worker, state, bytes) => worker.emit('error', __workerDecodeError(bytes)),
-  unsendable: (worker, state, bytes) => { const message = __workerDecode(bytes); worker.emit('error', __workerSendError(message) || new Error(message)); },
+  unsendable: (worker, state, bytes) => { const { name, message } = __workerDecode(bytes); worker.emit('error', name ? __workerUnsendable(name) : new Error(message)); },
   stdout: (worker, state, bytes) => state.stdout.push(bytes),
   stderr: (worker, state, bytes) => state.stderr.push(bytes),
   load: (worker, state, bytes) => { state.load = __workerDecode(bytes); },
@@ -125,7 +142,9 @@ const __workerEvents = {
 };
 function __workerExit(worker, state, code) {
   if (state.exited) return;
-  Object.assign(state, { exited: true, threadId: -1, threadName: null, resourceLimits: {}, frames: [] });
+  Object.assign(state, { exited: true, threadId: -1, threadName: null, resourceLimits: {} });
+  state.channel.clear();
+  __realTimers.clearTimeout(state.deadline);
   // the process ends by itself; it holds nothing open meanwhile
   state.child.unref();
   for (const id of state.asked.keys()) __workerAnswer(state, { id, error: __workerNotRunning() });
@@ -136,6 +155,7 @@ function __workerExit(worker, state, code) {
 // a Node executable that cannot start.
 function __workerLost(worker, state, code, signal) {
   if (state.exited) return;
+  if (state.stopping) { __workerExit(worker, state, 1); return; }
   const cause = state.failure ? state.failure.message : signal ? 'signal ' + signal : 'code ' + code;
   try { worker.emit('error', __workerCoded(Error, 'ERR_WORKER_INIT_FAILED', 'turbo-test: the Node process of a worker_threads.Worker ended: ' + cause)); }
   finally { __workerExit(worker, state, code || 1); }
@@ -147,12 +167,15 @@ function __workerSpawn(worker, state) {
   // The program goes through stdin: with `-e` it would show in the worker's process.execArgv.
   const child = __spawnAsync(process.execPath, [...process.execArgv, '-'], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
   state.child = child;
+  state.channel = __workerChannel((message, done) => __asyncChildWrite(child, 'send', { message }, done));
   child.stdin.on('error', () => {});
-  child.stdin.end('(' + __workerChildMain + ')();');
+  child.stdin.end('(' + __workerChildMain + ')(' + __workerChannel + ', ' + __workerValues + ');');
   child.stdout.on('data', (chunk) => process.stdout.write(chunk));
   child.stderr.on('data', (chunk) => process.stderr.write(chunk));
   child.on('error', (error) => { state.failure = error; });
-  child.on('message', (frame) => __workerReceive(worker, state, frame));
+  child.on('message', ({ part }) => __workerReceive(worker, state, part));
+  // what the worker started may hold these pipes open after it
+  child.on('exit', () => { if (state.stopping) { child.stdout.destroy(); child.stderr.destroy(); } });
   child.on('close', (code, signal) => __workerLost(worker, state, code, signal));
 }
 function __workerOutput(piped, target) {
@@ -167,9 +190,17 @@ function __workerInput(state) {
   });
 }
 function __workerState(options) {
-  return { child: null, frames: [], pieces: [], sending: false, exited: false, failure: null, asked: new Map(), askedCount: 0, load: null,
+  return { child: null, channel: null, stopping: false, deadline: null, exited: false, failure: null, asked: new Map(), askedCount: 0, load: null,
     threadId: ++__workerCount, threadName: __workerName(options.name), resourceLimits: __workerLimits(options.resourceLimits),
     stdin: null, stdout: __workerOutput(!options.stdout, process.stdout), stderr: __workerOutput(!options.stderr, process.stderr) };
+}
+
+// Ahead of everything that waits, as a running worker stops at once.
+function __workerStop(state) {
+  state.stopping = true;
+  state.channel.clear();
+  __asyncChildWrite(state.child, 'send', { message: { stop: true } }, () => {});
+  state.deadline = __realTimers.setTimeout(() => state.child.kill('SIGKILL'), __workerStopLimit);
 }
 
 // ---- readings ----
@@ -221,16 +252,13 @@ class __NodeWorker extends __EventEmitter {
   postMessage(value, options) {
     const state = __workerStates.get(this);
     const bytes = __workerEncode(value, __portTransferOptions(options));
-    if (!state.exited) __workerSend(state, 'message', bytes);
+    __workerSend(state, 'message', bytes);
   }
   terminate() {
     const state = __workerStates.get(this);
     if (state.exited) return Promise.resolve();
     this.ref();
-    // before everything that waits, as a running worker stops at once; `start` stays first
-    const waiting = state.frames.findIndex((frame) => frame.type !== 'start');
-    state.frames.splice(waiting < 0 ? state.frames.length : waiting, Infinity, { type: 'terminate', part: '' });
-    __workerFlush(state);
+    if (!state.stopping) __workerStop(state);
     return new Promise((resolve) => this.once('exit', resolve));
   }
   ref() { const state = __workerStates.get(this); if (!state.exited) state.child.ref(); }

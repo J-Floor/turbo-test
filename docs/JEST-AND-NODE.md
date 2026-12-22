@@ -214,8 +214,9 @@ On Unix, shell `exec` and `execFile` support callbacks and `util.promisify` (the
 child pipes, and `fork` exchanges JSON messages
 with an actual Node child over `NODE_CHANNEL_FD`. Standard pipe/ignore/inherit modes,
 stdin writes, output backpressure, exit/close/error events, SIGINT/SIGTERM/SIGKILL and timeouts are
-supported. Each context owns at most 32 children; input/IPC queues and JSON messages
-are bounded to 1 MiB. Context reset terminates and reaps its owned process groups.
+supported. The stdin queue and each JSON message
+are bounded to 1 MiB; a child waits when the test does not take its messages. The number of
+children has no limit of its own. Context reset terminates and reaps its owned process groups.
 Unix `ref()` / `unref()` and detached `spawn` / `fork` are supported, including
 cleanup rules for children that intentionally outlive the parent. Windows asynchronous
 pipes/IPC, advanced serialization, handle transfer and AbortSignal remain unsupported. This remains a
@@ -336,8 +337,13 @@ Node ports stay separate from the browser `MessageChannel`/`MessagePort` install
 turbo-dom. Each `Worker` runs in a Node process of its own (`TURBO_NODE_EXECUTABLE`, else
 `node` on `PATH`), which creates the real Worker and relays its events; as under Vitest, no
 transforms or mocks apply in it. Memory cannot cross a process, so sending a
-`SharedArrayBuffer`, a `MessagePort` or a `WebAssembly.Module` throws an error that names it,
-and so does `env: SHARE_ENV`. Inside the worker, `process.pid` is that process's. Invalid
+`SharedArrayBuffer`, a `MessagePort`, a `WebAssembly.Module`, a web stream, a `FileHandle`, a
+`BlockList`, a `SocketAddress` or an `X509Certificate` throws an error that names it, and so does
+`env: SHARE_ENV`; what a worker sends of these is reported by the `error` event. `KeyObject`,
+`CryptoKey`, `Blob`, `File` and `DOMException` arrive as what they are. A `BroadcastChannel` does
+not reach a worker, and one in a worker does not reach the test. `terminate()` ends a process that
+has not stopped after 500 ms, as when the worker posts faster than the process can relay; the
+messages still inside it are lost. Inside the worker, `process.pid` is that process's. Invalid
 `execArgv` flags are reported by the `error` event, not by the constructor.
 `performance.eventLoopUtilization()` starts at zero and is refreshed every 100 ms.
 

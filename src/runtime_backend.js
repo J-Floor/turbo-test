@@ -192,6 +192,7 @@ const __inspector = {
 };
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
+/* __TT_NODE_WORKER_SHARED__ */
 /* __TT_NODE_WORKER_CHILD__ */
 /* __TT_NODE_WORKER__ */
 /* __TT_NODE_SQLITE__ */

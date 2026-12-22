@@ -10,9 +10,10 @@ use std::process::{Child, ChildStdin, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const MAX_CHILDREN: usize = 32;
 const MAX_BYTES: usize = 1_048_576;
 const CHUNK: usize = 8192;
+/// The IPC messages one poll moves in each direction, so that a burst leaves room for timers.
+const BURST: usize = 64;
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -116,6 +117,22 @@ fn drain_queue(
         let serial = item.serial;
         queue.pop_front();
         events.push(event(id, kind, json!({"serial":serial})));
+    }
+    Ok(())
+}
+/// Write the queued messages until the channel takes no more, as many as a burst.
+fn drain_burst(
+    id: u64,
+    queue: &mut VecDeque<Pending>,
+    channel: &mut UnixStream,
+    events: &mut Vec<Value>,
+) -> std::io::Result<()> {
+    for _ in 0..BURST {
+        let waiting = queue.len();
+        drain_queue(id, queue, channel, "sent", events)?;
+        if queue.len() == waiting {
+            break;
+        }
     }
     Ok(())
 }
@@ -408,7 +425,7 @@ impl Process {
         let Some(channel) = self.channel.as_mut() else {
             return;
         };
-        if let Err(error) = drain_queue(self.id, &mut self.messages, channel, "sent", events) {
+        if let Err(error) = drain_burst(self.id, &mut self.messages, channel, events) {
             self.channel_error(io_failure(error), events);
             return;
         }
@@ -416,12 +433,22 @@ impl Process {
             self.disconnect(events);
         }
     }
+    /// A complete message waits for the next poll.
+    fn has_message(&self) -> bool {
+        self.ipc_bytes.contains(&b'\n')
+    }
+    /// Messages that wait stop the reading: the socket fills, and the child waits in its turn.
     fn read_ipc(&mut self, events: &mut Vec<Value>) {
+        let waiting = self.has_message();
         let Some(channel) = self.channel.as_mut() else {
             return;
         };
         let mut bytes = [0; CHUNK];
-        let result = channel.read(&mut bytes);
+        let result = if waiting {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            channel.read(&mut bytes)
+        };
         self.receive_ipc(result, &bytes, events);
     }
     fn receive_ipc(
@@ -440,7 +467,8 @@ impl Process {
             }
         }
         self.parse_messages(events);
-        if self.ipc_bytes.len() > self.maximum {
+        // `maximum` bounds one message, not what a burst leaves for the next poll
+        if self.ipc_bytes.len() > self.maximum && !self.has_message() {
             self.channel_error(failure("ENOBUFS", "IPC message limit exceeded"), events);
         }
         self.finish_ipc(events);
@@ -453,7 +481,7 @@ impl Process {
             self.disconnect(events);
             return;
         }
-        if !self.ipc_bytes.contains(&b'\n') {
+        if !self.has_message() {
             self.channel_error(
                 failure("ERR_IPC_PROTOCOL", "Truncated IPC JSON message"),
                 events,
@@ -461,7 +489,7 @@ impl Process {
         }
     }
     fn parse_messages(&mut self, events: &mut Vec<Value>) {
-        for _ in 0..64 {
+        for _ in 0..BURST {
             let Some(end) = self.ipc_bytes.iter().position(|byte| *byte == b'\n') else {
                 return;
             };
@@ -609,15 +637,16 @@ impl Process {
         let mut bytes = serde_json::to_vec(&args["message"])
             .map_err(|error| failure("ERR_INVALID_ARG_VALUE", error.to_string()))?;
         bytes.push(b'\n');
-        enqueue(
-            &mut self.messages,
-            Pending {
-                serial: args["serial"].as_u64().unwrap_or(0),
-                bytes,
-                written: 0,
-            },
-            self.maximum,
-        )
+        // send() cannot wait, so what the child has not read stays here, as in Node
+        if bytes.len() > self.maximum {
+            return Err(failure("ENOBUFS", "IPC message limit exceeded"));
+        }
+        self.messages.push_back(Pending {
+            serial: args["serial"].as_u64().unwrap_or(0),
+            bytes,
+            written: 0,
+        });
+        Ok(json!(true))
     }
     fn cleanup_with(&mut self, mut signal_group: impl FnMut(u32)) {
         // WNOWAIT retains this PID until cleanup; any ownership-query error fails closed.
@@ -641,7 +670,9 @@ impl Process {
             }
         }
         if let Some(channel) = &self.channel {
-            result.push(descriptor(channel.as_raw_fd(), !self.messages.is_empty()));
+            // a message that waits is ready now: a writable socket ends the wait at once
+            let ready = !self.messages.is_empty() || self.has_message();
+            result.push(descriptor(channel.as_raw_fd(), ready));
         }
         result
     }
@@ -687,12 +718,6 @@ struct Table {
 }
 impl Table {
     fn spawn(&mut self, args: &Value) -> Result<Value> {
-        if self.children.len() >= MAX_CHILDREN || self.pending.len() >= MAX_CHILDREN * 2 {
-            return Err(failure(
-                "ERR_CHILD_PROCESS_LIMIT",
-                "Too many active child processes",
-            ));
-        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut command = crate::process_compat::command(args);

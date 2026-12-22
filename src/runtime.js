@@ -1743,6 +1743,7 @@ if (typeof globalThis.AbortController === 'undefined') {
 // (strings as UTF-8, `endings: 'native'` turning CR / CRLF into LF), one chunk per non-empty
 // part, nested Blobs contributing their chunks; size / type / name / lastModified are prototype
 // accessors; slice() takes [Clamp]ed, negative-relative bounds and its own type.
+let __blobBytes = null; // the bytes of a Blob at once, for a worker's message
 if (typeof globalThis.Blob === 'undefined') {
   const thisErr = (what) => __codecError(TypeError, 'ERR_INVALID_THIS', 'Value of "this" must be of type ' + what);
   // a type with any character outside U+0020..U+007E is '', otherwise it is lower-cased
@@ -1789,6 +1790,7 @@ if (typeof globalThis.Blob === 'undefined') {
     #chunks = [];
     #size = 0;
     #type = '';
+    static { __blobBytes = (blob) => concat(blob.#chunks, blob.#size); }
     constructor(blobParts = undefined, options = undefined) {
       const [o, endings] = blobOptions(blobParts, options);
       this.#type = o.type === undefined ? '' : normType(o.type);

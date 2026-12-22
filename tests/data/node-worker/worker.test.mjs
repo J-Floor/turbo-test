@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
+import { BlockList } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MessageChannel, SHARE_ENV, Worker, setEnvironmentData } from 'node:worker_threads';
@@ -128,7 +131,8 @@ test('env, argv, execArgv, name, threadId and environment data', async () => {
 });
 
 test('resourceLimits end a worker that uses too much memory', async () => {
-  const worker = evaluate('const all = []; for (;;) all.push(new Array(1000).fill(all.length))', { resourceLimits: { maxOldGenerationSizeMb: 16 }, stdout: true, stderr: true });
+  // small objects: with large arrays Node itself aborts or hangs now and then
+  const worker = evaluate('const all = []; for (;;) all.push({ n: all.length })', { resourceLimits: { maxOldGenerationSizeMb: 16 }, stdout: true, stderr: true });
   assert.equal(worker.resourceLimits.maxOldGenerationSizeMb, 16);
   assert.equal((await next(worker, 'error')).code, 'ERR_WORKER_OUT_OF_MEMORY');
 });
@@ -140,6 +144,115 @@ test('terminate ends a worker that never returns, and one that has not started',
   const early = new Worker(local('echo.mjs'));
   early.postMessage('unread');
   assert.equal(typeof await early.terminate(), 'number');
+});
+
+test('terminate ends a worker that posts without a pause, and one that posted a lot', async () => {
+  const endless = evaluate('for (;;) parentPort.postMessage(1)');
+  assert.equal(await next(endless), 1);
+  const asked = performance.now();
+  assert.equal(await endless.terminate(), 1);
+  assert.ok(performance.now() - asked < 3000);
+  const many = evaluate("for (let i = 0; i < 100_000; i++) parentPort.postMessage(i); setInterval(() => {}, 1000)");
+  assert.equal(await next(many), 0);
+  assert.equal(await many.terminate(), 1);
+});
+
+test('a burst of small messages arrives complete and in order, both ways', async () => {
+  const text = (index) => String(index).padStart(20, '.');
+  const sender = evaluate("for (let i = 0; i < 60_000; i++) parentPort.postMessage(String(i).padStart(20, '.'))");
+  const seen = [];
+  sender.on('message', (value) => seen.push(value));
+  assert.equal(await next(sender, 'exit'), 0);
+  assert.equal(seen.length, 60_000);
+  assert.ok(seen.every((value, index) => value === text(index)));
+  const receiver = evaluate("let n = 0; parentPort.on('message', (value) => { if (value === 'end') { parentPort.postMessage(n); parentPort.close(); } else if (value === String(n).padStart(20, '.')) n++; })");
+  for (let index = 0; index < 60_000; index++) receiver.postMessage(text(index));
+  receiver.postMessage('end');
+  assert.equal(await next(receiver), 60_000);
+});
+
+test('a burst over the IPC channel of a child process arrives complete, both ways', async () => {
+  const source = "let n = 0; process.on('message', (value) => { if (value !== 'end') { n++; return; } for (let i = 0; i < 60_000; i++) process.send('x'.repeat(20)); process.send(n, () => process.disconnect()); })";
+  const child = spawn(process.execPath, ['-e', source], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  for (let index = 0; index < 60_000; index++) child.send('x'.repeat(20));
+  child.send('end');
+  let count = 0, last;
+  child.on('message', (value) => { count++; last = value; });
+  assert.deepEqual(await once(child, 'exit'), [0, null]);
+  assert.deepEqual([count, last], [60_001, 60_000]);
+});
+
+test('jobs run between two messages', async () => {
+  const worker = evaluate("for (let i = 0; i < 50; i++) parentPort.postMessage(i); setInterval(() => {}, 1000)");
+  for (let index = 0; index < 50; index++) assert.equal(await next(worker), index);
+  await worker.terminate();
+});
+
+test('40 workers at once', async () => {
+  const workers = Array.from({ length: 40 }, (_, index) => evaluate("parentPort.on('message', () => parentPort.postMessage(workerData))", { workerData: index }));
+  await Promise.all(workers.map((worker) => once(worker, 'online')));
+  const answers = workers.map((worker) => next(worker));
+  for (const worker of workers) worker.postMessage('?');
+  assert.deepEqual(await Promise.all(answers), workers.map((_, index) => index));
+  await Promise.all(workers.map((worker) => worker.terminate()));
+}, 60_000);
+
+const trip = async (worker, value) => { worker.postMessage(value); return next(worker); };
+
+test('KeyObject and CryptoKey arrive as keys, both ways', async () => {
+  const worker = new Worker(local('echo.mjs'));
+  const secret = crypto.createSecretKey(Buffer.from('a secret of some length'));
+  const pairs = [crypto.generateKeyPairSync('ed25519'), crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })];
+  const back = await trip(worker, { secret, map: new Map([['pairs', pairs]]), again: [secret] });
+  assert.ok(back.secret instanceof crypto.KeyObject);
+  assert.ok(back.secret.equals(secret));
+  assert.equal(back.again[0], back.secret);
+  for (const [index, { privateKey, publicKey }] of back.map.get('pairs').entries()) {
+    assert.deepEqual([privateKey.type, publicKey.type, privateKey.asymmetricKeyType], ['private', 'public', pairs[index].privateKey.asymmetricKeyType]);
+    assert.ok(privateKey.equals(pairs[index].privateKey) && publicKey.equals(pairs[index].publicKey));
+  }
+  const { subtle } = globalThis.crypto;
+  const data = Buffer.from('signed');
+  const hmac = await subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  const ed = await subtle.generateKey('Ed25519', false, ['sign', 'verify']);
+  const [hmacBack, privateBack] = await trip(worker, [hmac, ed.privateKey]);
+  assert.ok(hmacBack instanceof CryptoKey);
+  assert.deepEqual([hmacBack.type, hmacBack.extractable, hmacBack.usages, hmacBack.algorithm], [hmac.type, false, hmac.usages, hmac.algorithm]);
+  assert.ok(await subtle.verify('HMAC', hmac, await subtle.sign('HMAC', hmacBack, data), data));
+  assert.ok(await subtle.verify('Ed25519', ed.publicKey, await subtle.sign('Ed25519', privateBack, data), data));
+  await worker.terminate();
+  const given = evaluate("parentPort.postMessage([workerData.export().toString(), require('node:crypto').createSecretKey('made there', 'utf8')])", { workerData: secret });
+  const [exported, made] = await next(given);
+  assert.deepEqual([exported, made.export().toString()], ['a secret of some length', 'made there']);
+});
+
+test('Blob, File and DOMException arrive as what they are, both ways and in order', async () => {
+  const worker = new Worker(local('echo.mjs'));
+  const seen = [];
+  const done = new Promise((resolve) => worker.on('message', (value) => { if (seen.push(value) === 4) resolve(); }));
+  const file = new File(['line'], 'a.txt', { type: 'text/plain', lastModified: 5 });
+  for (const value of ['before', new Set([new Blob(['é', new Uint8Array([33])], { type: 'text/x' })]), { file }, 'after']) worker.postMessage(value);
+  await done;
+  const [blob] = seen[1];
+  assert.deepEqual([seen[0], seen[3]], ['before', 'after']);
+  assert.ok(blob instanceof Blob && seen[2].file instanceof File);
+  assert.deepEqual([blob.type, blob.size, await blob.text()], ['text/x', 3, 'é!']);
+  assert.deepEqual([seen[2].file.name, seen[2].file.type, seen[2].file.lastModified, await seen[2].file.text()], ['a.txt', 'text/plain', 5, 'line']);
+  worker.removeAllListeners('message');
+  const failure = new Error('outer', { cause: new DOMException('stopped', 'AbortError') });
+  const { cause } = await trip(worker, failure);
+  assert.ok(cause instanceof DOMException);
+  assert.deepEqual([cause.name, cause.message], ['AbortError', 'stopped']);
+  await worker.terminate();
+});
+
+test('what Node cannot clone throws a DataCloneError and does not arrive empty', async () => {
+  const worker = new Worker(local('echo.mjs'));
+  const refused = [new URL('http://example.com/'), new URLSearchParams('a=1'), new Headers(), new Request('http://example.com/'), new Response(''), new FormData()];
+  for (const value of refused) assert.throws(() => worker.postMessage({ value }), { name: 'DataCloneError' });
+  assert.throws(() => evaluate('', { workerData: refused[0] }), { name: 'DataCloneError' });
+  assert.equal(await trip(worker, 'still there'), 'still there');
+  await worker.terminate();
 });
 
 test('waiting for a worker takes real time, ahead of a later timer', async () => {
@@ -192,6 +305,7 @@ const onlyInProcess = async (create, part) => {
   assert.throws(create, (error) => error.code === 'ERR_WORKER_UNSUPPORTED' && error.message.includes(part));
 };
 
+const emptyModule = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 test('shared memory, ports and the shared environment need one process', async () => {
   const shared = new Int32Array(new SharedArrayBuffer(4));
   await onlyInProcess(() => evaluate('', { workerData: { shared } }), 'SharedArrayBuffer');
@@ -200,11 +314,25 @@ test('shared memory, ports and the shared environment need one process', async (
   await onlyInProcess(() => evaluate('', { env: SHARE_ENV }), 'SHARE_ENV');
   const worker = new Worker(local('echo.mjs'));
   await onlyInProcess(() => { worker.postMessage(shared); }, 'SharedArrayBuffer');
+  await onlyInProcess(() => { worker.postMessage([new WebAssembly.Module(emptyModule)]); }, 'WebAssembly.Module');
+  await onlyInProcess(() => { worker.postMessage([new BlockList()]); }, 'BlockList');
+  const stream = new ReadableStream();
+  await onlyInProcess(() => { worker.postMessage(stream, [stream]); }, 'ReadableStream');
   await worker.terminate();
-  if (!process.env.WORKER_TEST_UNSUPPORTED) return;
-  const sender = evaluate('parentPort.postMessage(new SharedArrayBuffer(4)); setInterval(() => {}, 1000)');
-  assert.match((await next(sender, 'error')).message, /SharedArrayBuffer/);
-  await sender.terminate();
+  for (const [code, part] of [
+    ['new SharedArrayBuffer(4)', 'SharedArrayBuffer'],
+    [`{ module: new WebAssembly.Module(new Uint8Array([${emptyModule}])) }`, 'WebAssembly.Module'],
+    ["new (require('node:net').BlockList)()", 'BlockList'],
+  ]) {
+    const sender = evaluate(`parentPort.postMessage(${code}); parentPort.postMessage('after'); setInterval(() => {}, 1000)`);
+    if (process.env.WORKER_TEST_UNSUPPORTED) {
+      const error = await next(sender, 'error');
+      assert.equal(error.code, 'ERR_WORKER_UNSUPPORTED');
+      assert.ok(error.message.includes(part));
+    } else assert.equal(typeof await next(sender), 'object');
+    assert.equal(await next(sender), 'after');
+    await sender.terminate();
+  }
 });
 
 test('a worker that still runs at the end of the file does not hold the run', async () => {

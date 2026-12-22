@@ -4,7 +4,7 @@
 mod common;
 use common::{json_report, repo_root, turbo_test, Project};
 
-const CASES: u64 = 18;
+const CASES: u64 = 26;
 
 fn project(name: &str) -> Project {
     let p = Project::new(name);
