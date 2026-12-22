@@ -84,7 +84,7 @@ function __addAbortSignal(signal, stream) {
   if (fail === undefined) throw __webTypeError('stream', 'an instance of ReadableStream, WritableStream, or Stream', stream);
   const abort = () => fail(__abortError(signal));
   if (signal.aborted) { abort(); return stream; }
-  signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, __abortListenOptions);
   __finished(stream, () => signal.removeEventListener('abort', abort));
   return stream;
 }
@@ -153,7 +153,7 @@ function __utilAborted(signal, resource) {
   if (!signal || !('aborted' in signal)) return Promise.reject(__argTypeError('signal', 'an instance of AbortSignal', signal));
   if (resource === null || typeof resource !== 'object') return Promise.reject(__argTypeError('resource', 'of type object', resource));
   if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+  return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), __abortListenOptions));
 }
 const __logMonths = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
 const __logTime = (date) => [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, '0')).join(':');
@@ -190,7 +190,7 @@ __addUnsupported(__util, 'util', 'MIMEParams MIMEType diff getCallSite getCallSi
 __addMissing(__events, {
   captureRejections: false,
   usingDomains: false,
-  getMaxListeners: (target) => target._maxListeners ?? __events.defaultMaxListeners ?? 10,
+  getMaxListeners: (target) => target[__kMaxListeners] ?? target._maxListeners ?? __events.defaultMaxListeners ?? 10,
 });
 __addUnsupported(__events, 'events', 'EventEmitterAsyncResource');
 

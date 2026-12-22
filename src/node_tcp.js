@@ -163,7 +163,7 @@ function __tcpFollow(socket, signal) {
   __validateAbortSignal(signal, 'signal');
   const abort = () => socket.destroy(__eventsAbortError(signal));
   if (signal.aborted) { __tcpLater(abort); return; }
-  signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, __abortListenOptions);
   socket.once('close', () => signal.removeEventListener('abort', abort));
 }
 // `listen({ signal })`: an abort closes the server (also node:http's).
@@ -172,7 +172,7 @@ function __serverFollow(server, signal) {
   __validateAbortSignal(signal, 'options.signal');
   const close = () => server.close();
   if (signal.aborted) { __tcpLater(close); return; }
-  signal.addEventListener('abort', close, { once: true });
+  signal.addEventListener('abort', close, __abortListenOptions);
   server.once('close', () => signal.removeEventListener('abort', close));
 }
 const __tcpNeedsLookup = ({ path, host, lookup }) => typeof lookup === 'function' && path === undefined && !globalThis.__ttIsIP(host);

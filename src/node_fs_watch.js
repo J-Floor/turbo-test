@@ -22,7 +22,7 @@ class __FSWatcher extends __EventEmitter {
       if (signal.aborted) this.close();
       else {
         const abort = () => this.close();
-        signal.addEventListener('abort', abort, { once: true });
+        signal.addEventListener('abort', abort, __abortListenOptions);
         this.once('close', () => signal.removeEventListener('abort', abort));
       }
     }

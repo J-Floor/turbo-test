@@ -1,5 +1,5 @@
 // ---- the Performance class, performance.eventLoopUtilization and performance.timerify ----
-const __Performance = class Performance extends globalThis.EventTarget {
+const __Performance = class Performance extends __NodeEventTarget {
   constructor() { throw __perfFail(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor'); }
 };
 // The time the loop spent waiting: the sleeps the host took, and the ones the clock jumped over.
@@ -51,7 +51,6 @@ for (const [name, value] of Object.entries({ eventLoopUtilization: __eventLoopUt
 }
 Object.defineProperty(__Performance.prototype, Symbol.toStringTag, { value: 'Performance', configurable: true });
 Object.setPrototypeOf(globalThis.performance, __Performance.prototype);
-// what the EventTarget constructor sets
-Object.defineProperty(globalThis.performance, '__listeners', { value: Object.create(null), writable: true, enumerable: false });
+__initEventTarget(globalThis.performance);
 __perfHooks.Performance = __Performance;
 if (!('Performance' in globalThis)) Object.defineProperty(globalThis, 'Performance', { value: __Performance, writable: true, configurable: true });

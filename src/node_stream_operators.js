@@ -138,7 +138,7 @@ async function __reduceStart(source, signal) {
 }
 async function __reduceValues(source, reducer, options, state) {
   const signal = options.signal, controller = new globalThis.AbortController();
-  if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
+  if (signal) signal.addEventListener('abort', () => controller.abort(), __abortListenOptions);
   try {
     for await (const value of source) {
       __operatorAbort(signal);

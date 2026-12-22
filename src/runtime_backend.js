@@ -97,7 +97,7 @@ Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writabl
   });
   request.on('error', reject);
   const signal = init.signal;
-  if (signal) signal.addEventListener('abort', () => { if (fail) fail(signal.reason); request.destroy(signal.reason); }, { once: true });
+  if (signal) signal.addEventListener('abort', () => { if (fail) fail(signal.reason); request.destroy(signal.reason); }, __abortListenOptions);
   request.end(init.body == null ? undefined : Buffer.from(init.body));
 }) });
 /* __TT_NODE_WEBSOCKET__ */

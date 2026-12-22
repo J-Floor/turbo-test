@@ -22,7 +22,7 @@ function __wsProtocols(protocols) {
   if (!valid || new Set(protocols).size !== protocols.length) throw __wsSyntax('Invalid Sec-WebSocket-Protocol value');
   return protocols;
 }
-class __CloseEvent extends globalThis.Event {
+class __CloseEvent extends __NodeEvent {
   constructor(type, init = {}) {
     super(type, init);
     this.code = init.code ?? 0; this.reason = init.reason ?? ''; this.wasClean = !!init.wasClean;
@@ -135,7 +135,7 @@ function __wsRefused(response, key, protocols) {
 function __wsError(message, error = new TypeError(message)) {
   return Object.assign(new Event('error'), { message, error });
 }
-class __WebSocket extends globalThis.EventTarget {
+class __WebSocket extends __NodeEventTarget {
   #url; #state = 0; #protocol = ''; #binaryType = 'blob'; #buffered = 0; #queue = Promise.resolve();
   #request = null; #socket = null; #input = new __WsInput(); #fragments = []; #opcode = 0; #status = null;
   #handlers = {};

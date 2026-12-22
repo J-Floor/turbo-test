@@ -30,7 +30,10 @@ function __portHandle(port) {
   return handle;
 }
 function __portNewHandle(port) {
-  __portWeakSet(__portHandles, port, { listeners: new Map(), onmessage: null, onmessageerror: null, refed: false });
+  __portWeakSet(__portHandles, port, { refed: false, ports: undefined });
+  __initEventTarget(port);
+  // As Node's ports, which list both names in eventNames().
+  port.on('newListener', __noop).on('removeListener', __noop);
 }
 function __portEndpoint(port) { return __portMapGet(__portEndpoints, globalThis.__ttPortId(port)); }
 function __portOwner(record) { return record.owner.deref(); }
@@ -38,7 +41,7 @@ function __portResource() { return __runtimeTaskResource(); }
 function __portDestroyResource(resource) { if (typeof resource.emitDestroy === 'function') resource.emitDestroy(); }
 function __portCloseEvent(port, resource, cleanup = false) {
   __realTimers.setImmediate(() => {
-    try { resource.runInAsyncScope(__portDispatch, port, port, 'close'); }
+    try { resource.runInAsyncScope(__portClosed, port, port); }
     finally { if (cleanup) __portDestroyResource(resource); }
   });
 }
@@ -100,29 +103,18 @@ function __portDeliver(id) {
   const owner = record.pendingOwner || __portOwner(record);
   if (!owner) { __portForget(id, record.generation); return; }
   const message = record.queue.shift();
-  try { record.resource.runInAsyncScope(__portDispatch, owner, owner, 'message', message.data, message.ports); }
+  try { record.resource.runInAsyncScope(__portReceive, owner, owner, message); }
   finally { record.pendingOwner = null; __portSchedule(record); }
 }
-function __portEvent(port, type, data, ports) {
-  return { type, target: port, currentTarget: port, data, ports: ports || [], defaultPrevented: false,
-    preventDefault() { this.defaultPrevented = true; } };
+// A port whose prototype was replaced hears nothing.
+function __portClosed(port) {
+  const event = new __NodeEvent('close');
+  port[__kHybridDispatch]?.(event, 'close', event);
 }
-function __portCall(port, entry, type, data, event) {
-  if (entry.once) __portRemove(port, type, entry.callback, entry.event);
-  const value = entry.event ? event : data;
-  if (typeof entry.callback === 'function') entry.callback.call(port, value);
-  else entry.callback.handleEvent(event);
-}
-function __portDispatch(port, type, data, ports) {
+function __portReceive(port, message) {
   const handle = __portHandle(port);
-  const event = __portEvent(port, type, data, ports);
-  const listeners = __portMapGet(handle.listeners, type) || [];
-  for (const entry of listeners.slice()) {
-    try { __portCall(port, entry, type, data, event); } catch (error) { __throwLater(error); }
-  }
-  const handler = handle['on' + type];
-  if (typeof handler === 'function') __runListener(handler, port, event);
-  return listeners.length > 0;
+  handle.ports = message.ports;
+  try { port[__kHybridDispatch]?.(message.data, 'message'); } finally { handle.ports = undefined; }
 }
 function __portStart(port) {
   __portHandle(port);
@@ -131,33 +123,11 @@ function __portStart(port) {
   record.started = true;
   __portSchedule(record);
 }
-function __portValidListener(callback, event) {
-  if (callback == null && event) return false;
-  if (typeof callback === 'function') return true;
-  if (event && typeof callback.handleEvent === 'function') return true;
-  throw new TypeError('Listener must be a function');
-}
-function __portActivate(port, type, event) {
-  if (type !== 'message') return;
-  __portHandle(port).refed = true;
-  if (!event) __portStart(port);
-}
-function __portListen(port, type, callback, event, once) {
-  const handle = __portHandle(port);
-  if (!__portValidListener(callback, event)) return port;
-  let listeners = __portMapGet(handle.listeners, type);
-  if (!listeners) { listeners = []; __portMapSet(handle.listeners, type, listeners); }
-  if (event && listeners.some((entry) => entry.callback === callback && entry.event)) return port;
-  listeners.push({ callback, event, once });
-  __portActivate(port, type, event);
-  return port;
-}
-function __portRemove(port, type, callback, event) {
-  const handle = __portHandle(port);
-  const listeners = __portMapGet(handle.listeners, type) || [];
-  const index = listeners.findIndex((entry) => entry.callback === callback && entry.event === event);
-  if (index >= 0) listeners.splice(index, 1);
-  return port;
+// without a 'message' listener the messages wait again
+function __portStop(port) {
+  __portHandle(port).refed = false;
+  const record = __portEndpoint(port);
+  if (record) record.started = false;
 }
 function __portTransferOptions(options) {
   if (options === undefined) return [];
@@ -187,38 +157,35 @@ function __portClose(port) {
   __portForget(record.id, record.generation, true);
   __portCloseEvent(port, record.resource, true);
 }
-function __portOnmessage(port, type, callback) {
-  __portHandle(port)['on' + type] = callback;
-  if (typeof callback === 'function' && type === 'message') { __portHandle(port).refed = true; __portStart(port); }
-}
-class __NodeMessagePort {
+class __NodeMessagePort extends __NodeEventTargetWithEmitter {
   constructor() { throw new TypeError('Illegal constructor'); }
   postMessage(value, options) { __portPost(this, value, options); }
   start() { __portStart(this); }
-  close(callback) { if (callback) this.once('close', callback); __portClose(this); }
+  close(callback) { if (typeof callback === 'function') this.once('close', callback); __portClose(this); }
   ref() { __portHandle(this).refed = true; return this; }
   unref() { __portHandle(this).refed = false; return this; }
   hasRef() { return !globalThis.__ttPortDetached(this) && __portHandle(this).refed; }
-  on(type, callback) { return __portListen(this, type, callback, false, false); }
-  addListener(type, callback) { return this.on(type, callback); }
-  once(type, callback) { return __portListen(this, type, callback, false, true); }
-  off(type, callback) { return __portRemove(this, type, callback, false); }
-  removeListener(type, callback) { return this.off(type, callback); }
-  removeAllListeners(type) {
-    const handle = __portHandle(this);
-    if (type === undefined) handle.listeners = new Map();
-    else __portMapDelete(handle.listeners, type);
-    return this;
+  // the first 'message' listener of any kind starts the port, and the last one to go stops it
+  [__kNewListener](size, type, ...rest) {
+    if (type === 'message' && size === 1) { __portHandle(this).refed = true; __portStart(this); }
+    super[__kNewListener](size, type, ...rest);
   }
-  listeners(type) { return (__portMapGet(__portHandle(this).listeners, type) || []).filter((entry) => !entry.event).map((entry) => entry.callback); }
-  listenerCount(type) { return this.listeners(type).length; }
-  addEventListener(type, callback, options) { __portListen(this, type, callback, true, Boolean(options && options.once)); }
-  removeEventListener(type, callback) { __portRemove(this, type, callback, true); }
-  get onmessage() { return __portHandle(this).onmessage; }
-  set onmessage(callback) { __portOnmessage(this, 'message', callback); }
-  get onmessageerror() { return __portHandle(this).onmessageerror; }
-  set onmessageerror(callback) { __portOnmessage(this, 'messageerror', callback); }
+  [__kRemoveListener](size, type) { if (type === 'message' && size === 0) __portStop(this); }
+  [__kCreateEvent](data, type) {
+    if (type !== 'message' && type !== 'messageerror') return super[__kCreateEvent](data, type);
+    return new __NodeMessageEvent(type, { data, ports: __portHandle(this).ports });
+  }
+  [__kInspect]() {
+    const handle = __portWeakGet(__portHandles, this);
+    if (!handle) return this;
+    const state = globalThis.__ttPortDetached(this) ? { active: false } : { active: true, refed: handle.refed };
+    return Object.assign(Object.create(__NodeMessagePort.prototype), state, this);
+  }
 }
+Object.defineProperty(__NodeMessagePort, 'name', { value: 'MessagePort' });
+__targetEnumerable(__NodeMessagePort.prototype, 'MessagePort', ['postMessage', 'start', 'ref', 'unref', 'hasRef', 'close']);
+__defineEventHandler(__NodeMessagePort.prototype, 'message');
+__defineEventHandler(__NodeMessagePort.prototype, 'messageerror');
 class __NodeMessageChannel {
   constructor() {
     const one = __portSequence++, two = __portSequence++;

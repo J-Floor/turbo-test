@@ -1,11 +1,6 @@
 // Use Vitest's benchmark engine, with a host clock independent of fake timers.
 const __v5BenchRegistration = Symbol('benchmark registration');
-const __v5BenchNodeTarget=globalThis.EventTarget, __v5BenchNodeEvent=globalThis.Event;
-const __v5BenchHostTarget=__hostEventTarget(), __v5BenchHostEvent=__hostEvent();
-function __v5LoadBenchEngine() {
-  const node=globalThis.__ttEnvName==='node';
-  return globalThis.__ttLoadBenchmarkEngine(node?__v5BenchNodeTarget:__v5BenchHostTarget,node?__v5BenchNodeEvent:__v5BenchHostEvent);
-}
+function __v5LoadBenchEngine() { return globalThis.__ttLoadBenchmarkEngine(__NodeEventTarget, __NodeEvent); }
 function __v5CheckBenchmark() {
   if (process.env.TURBO_BENCH !== '1') throw new Error('Cannot use the bench test-context fixture within a regular test run. Move this code to a benchmark file.');
 }

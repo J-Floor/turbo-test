@@ -1,19 +1,4 @@
-// ---- names few files use: CustomEvent, os priorities, process.execve and its neighbours ----
-if (typeof globalThis.CustomEvent === 'undefined') {
-  const CustomEvent = class CustomEvent extends globalThis.Event {
-    #detail;
-    constructor(type, options) {
-      if (!arguments.length) throw __codecError(TypeError, 'ERR_MISSING_ARGS', 'The "type" argument must be specified');
-      super(type, options);
-      this.#detail = options?.detail ?? null;
-    }
-    get detail() { return this.#detail; }
-  };
-  Object.defineProperty(CustomEvent.prototype, 'detail', { enumerable: true });
-  Object.defineProperty(CustomEvent.prototype, Symbol.toStringTag, { value: 'CustomEvent', configurable: true });
-  Object.defineProperty(globalThis, 'CustomEvent', { value: CustomEvent, writable: true, configurable: true });
-}
-
+// ---- names few files use: os priorities, process.execve and its neighbours ----
 const __priorityFailures = { ESRCH: 'no such process', EPERM: 'operation not permitted', EACCES: 'permission denied', EINVAL: 'invalid argument' };
 function __systemError(syscall, [code, errno]) {
   const info = { errno: -errno, code, message: __priorityFailures[code] || 'unknown error', syscall };

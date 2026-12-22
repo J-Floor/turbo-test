@@ -1183,7 +1183,7 @@ function __finishedSignal(signal, report) {
   if (signal === undefined) return __streamNoop;
   const abort = () => report(__abortError(signal));
   if (signal.aborted) { __streamTick(abort); return __streamNoop; }
-  signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, __abortListenOptions);
   return () => signal.removeEventListener('abort', abort);
 }
 function __finishedAbortable(stream, options, callback) {

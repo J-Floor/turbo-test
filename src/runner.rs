@@ -4310,12 +4310,13 @@ fn set_mock_prepass(scope: &mut v8::PinScope, on: bool) {
     }
 }
 
-/// Remove the node environment's `navigator` and `Navigator`, so the DOM installs its own
-/// (the DOM keeps a `navigator` it finds).
-fn drop_node_navigator(scope: &mut v8::PinScope) {
+/// Before the DOM is built: remove the node environment's `navigator` and `Navigator` (the DOM
+/// keeps a `navigator` it finds), and give the DOM an EventTarget, an Event and an AbortSignal of
+/// its own. It rewrites the ones it finds, and Node's own objects still use Node's.
+fn detach_node_globals(scope: &mut v8::PinScope) {
     run_js(
         scope,
-        "delete globalThis.navigator; delete globalThis.Navigator;",
+        "delete globalThis.navigator; delete globalThis.Navigator; __detachNodeEvents();",
     );
 }
 
@@ -4324,12 +4325,13 @@ fn drop_node_navigator(scope: &mut v8::PinScope) {
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
 fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     let t_dom = crate::perf_profile::start();
-    crate::runtime_profile::install_dom(scope);
-    // the DOM environment brings its own navigator, not the node environment's; a window
-    // snapshot's DOM has it already (the snapshot dropped the node one before the DOM was built)
+    // the DOM environment brings its own navigator and events, not the node environment's; a
+    // window snapshot's DOM has them already (the snapshot detached the node ones before the DOM
+    // was built)
     if !window_snapshot_enabled() {
-        drop_node_navigator(scope);
+        detach_node_globals(scope);
     }
+    crate::runtime_profile::install_dom(scope);
     run_js(
         scope,
         "globalThis.__ttSavedTextDecoder = globalThis.TextDecoder;",
@@ -12633,7 +12635,7 @@ fn window_framework_prelude(scope: &mut v8::PinScope) {
     });
     if phase == 1 {
         // the DOM is built from here and keeps a navigator it finds
-        drop_node_navigator(scope);
+        detach_node_globals(scope);
         crate::runtime_profile::install_dom_for_snapshot(scope);
     }
 }

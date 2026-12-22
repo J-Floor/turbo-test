@@ -27,7 +27,7 @@ function __addAbortListener(signal, listener) {
     __realJobs.queueMicrotask(() => listener());
     return __abortDisposable(() => {});
   }
-  signal.addEventListener('abort', listener, { once: true });
+  signal.addEventListener('abort', listener, __abortListenOptions);
   return __abortDisposable(() => signal.removeEventListener('abort', listener));
 }
 // the WebIDL sequence<any> conversion of AbortSignal.any's argument
@@ -47,23 +47,27 @@ function __abortSignalArray(signals) {
   });
   return list;
 }
-// the result follows the first source to abort and lets go of the others when it does
+// `result` aborts with `source`. A source that itself follows others passes those on. One of
+// another implementation is listened to; `result` is then a source too, for signals built on it.
+function __followAbortSource(result, source) {
+  if (source[__kAborted] === undefined) {
+    result[__kSources].add(result);
+    source.addEventListener?.('abort', () => __abortNodeSignal(result, source.reason), __abortListenOptions);
+    return;
+  }
+  for (const one of source[__kComposite] ? source[__kSources] : [source]) {
+    result[__kSources].add(one);
+    (one[__kDependants] ??= new Set()).add(result);
+  }
+}
 function __abortSignalAny(signals) {
   const list = __abortSignalArray(signals);
-  const controller = new globalThis.AbortController();
   const done = list.find((signal) => signal.aborted);
-  if (done) {
-    controller.abort(done.reason);
-    return controller.signal;
-  }
-  const removers = [];
-  for (const source of list) {
-    const onAbort = () => { removers.forEach((remove) => remove()); controller.abort(source.reason); };
-    if (typeof source.addEventListener !== 'function') continue;
-    source.addEventListener('abort', onAbort, { once: true });
-    removers.push(() => source.removeEventListener('abort', onAbort));
-  }
-  return controller.signal;
+  const result = new __NodeAbortSignal(__kMakeSignal, { composite: true });
+  result[__kSources] = new Set();
+  if (done) __abortNodeSignal(result, done.reason);
+  else for (const source of list) __followAbortSource(result, source);
+  return result;
 }
 if (typeof globalThis.AbortSignal === 'function' && typeof globalThis.AbortSignal.any !== 'function') {
   Object.defineProperty(__abortSignalAny, 'name', { value: 'any', configurable: true });

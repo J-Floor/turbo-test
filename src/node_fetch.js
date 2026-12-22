@@ -37,7 +37,7 @@ function __followersOf(upstream) {
   if (followers) return followers;
   followers = new Set();
   __signalFollowers.set(upstream, followers);
-  upstream.addEventListener('abort', () => { for (const ref of followers) ref.deref()?.abort(upstream.reason); }, { once: true });
+  upstream.addEventListener('abort', () => { for (const ref of followers) ref.deref()?.abort(upstream.reason); }, __abortListenOptions);
   return followers;
 }
 function __follow(upstream, controller) {
@@ -285,7 +285,7 @@ async function __fetchBodyBytes(signal, body) {
   if (!__isBodyStream(body)) return __consumeBodyBytes(body);
   const reader = body.getReader();
   const stop = () => { reader.cancel(signal.reason).catch(() => {}); };
-  signal.addEventListener('abort', stop, { once: true });
+  signal.addEventListener('abort', stop, __abortListenOptions);
   try { return await __consumeBodyBytes({ getReader: () => reader }); }
   finally { signal.removeEventListener('abort', stop); }
 }

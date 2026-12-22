@@ -201,7 +201,7 @@ function __asyncChildFollow(child, signal, killSignal) {
   if (!signal) return child;
   const abort = () => { if (child.kill(killSignal)) child.emit('error', __eventsAbortError(signal)); };
   if (signal.aborted) { __asyncChildLater(abort); return child; }
-  signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, __abortListenOptions);
   child._unfollow = () => signal.removeEventListener('abort', abort);
   return child;
 }

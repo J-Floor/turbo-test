@@ -18,12 +18,7 @@ globalThis.sessionStorage = new __Storage();
 // FileReader as jsdom's (turbo-test#132, #139): a read reads the Blob's bytes, sets readyState
 // LOADING at once, then (asynchronously) fires loadstart, progress (a non-empty Blob), load and
 // loadend; abort() while LOADING fires abort and loadend instead. Listeners are kept in order
-// (addEventListener deduplicated, on<type> handlers holding the slot of their first set).
-// reported like any DOM listener's error, so that it fails the run; Jest only logs it
-function __reportReaderError(error) {
-  if (!globalThis.__ttJestProject && typeof globalThis.reportError === 'function') globalThis.reportError(error);
-  else console.error(error);
-}
+// (the DOM's own EventTarget, on<type> handlers holding the slot of their first set).
 if (typeof globalThis.FileReader === 'undefined') {
   const EVENTS = ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend'];
   // Keep the full host codec before DOM or page globals replace it.
@@ -64,40 +59,24 @@ if (typeof globalThis.FileReader === 'undefined') {
     if (kind === 'readAsBinaryString') return binaryString(bytes);
     return textOf(bytes, label);
   };
-  globalThis.FileReader = class FileReader {
-    #listeners = Object.create(null); // type -> [{ fn }] (an on<type> handler's entry has `on: true`)
+  globalThis.FileReader = class FileReader extends __DomEventTarget {
+    #handlers = Object.create(null);   // the on<type> attributes: type -> { value }
     #gen = 0;                          // bumped by every read and abort; a stale read stops
-    constructor() { this.result = null; this.error = null; this.readyState = 0; }
-    addEventListener(type, fn) {
-      if (fn == null) return;
-      const list = this.#listeners[type] || (this.#listeners[type] = []);
-      if (!list.some((l) => !l.on && l.fn === fn)) list.push({ fn });
+    constructor() { super(); this.result = null; this.error = null; this.readyState = 0; }
+    // an attribute keeps the place among the listeners it was set at, until it is set to null
+    #setHandler(type, value) {
+      const handler = this.#handlers[type];
+      const usable = typeof value === 'function' || (typeof value === 'object' && value !== null);
+      if (handler && usable) handler.value = value;
+      else if (handler) { this.removeEventListener(type, handler.listener); delete this.#handlers[type]; }
+      else if (usable) this.#addHandler(type, value);
     }
-    removeEventListener(type, fn) {
-      const list = this.#listeners[type];
-      if (list) this.#listeners[type] = list.filter((l) => l.on || l.fn !== fn);
-    }
-    dispatchEvent(ev) {
-      for (const l of (this.#listeners[ev.type] || []).slice()) {
-        try {
-          if (typeof l.fn === 'function') l.fn.call(this, ev);
-          else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
-        } catch (e) { __reportReaderError(e); }
-      }
-      return !ev.defaultPrevented;
-    }
-    #handler(type) { const l = (this.#listeners[type] || []).find((x) => x.on); return l ? l.fn : null; }
-    #setHandler(type, fn) {
-      const list = this.#listeners[type] || (this.#listeners[type] = []);
-      const at = list.findIndex((x) => x.on);
-      if (typeof fn !== 'function' && (fn === null || typeof fn !== 'object')) { if (at >= 0) list.splice(at, 1); return; }
-      if (at >= 0) list[at].fn = fn; else list.push({ fn, on: true });
+    #addHandler(type, value) {
+      const handler = this.#handlers[type] = { value, listener: (event) => (typeof handler.value === 'function' ? handler.value.call(this, event) : handler.value.handleEvent?.(event)) };
+      this.addEventListener(type, handler.listener);
     }
     #fire(type, loaded = 0, total = 0, lengthComputable = false) {
-      const ev = new globalThis.Event(type);
-      for (const [k, v] of [['target', this], ['currentTarget', this], ['loaded', loaded], ['total', total], ['lengthComputable', lengthComputable]])
-        Object.defineProperty(ev, k, { value: v, configurable: true, enumerable: true });
-      this.dispatchEvent(ev);
+      this.dispatchEvent(new globalThis.ProgressEvent(type, { loaded, total, lengthComputable }));
     }
     async #readBytes(blob) {
       // the Blob's bytes, not char codes of its decoded text (turbo-test#132)
@@ -147,7 +126,7 @@ if (typeof globalThis.FileReader === 'undefined') {
     }
     static #accessors = (() => {
       for (const type of EVENTS) Object.defineProperty(FileReader.prototype, 'on' + type, {
-        get() { return this.#handler(type); },
+        get() { return this.#handlers[type]?.value ?? null; },
         set(fn) { this.#setHandler(type, fn); },
         configurable: true, enumerable: true,
       });
@@ -208,11 +187,6 @@ if (typeof globalThis.DOMPoint === 'undefined') {
   }
   globalThis.DOMPoint = DOMPoint;
   globalThis.DOMPointReadOnly = DOMPoint;
-}
-// FileReader is defined above EventTarget; make it one (turbo-test#139)
-if (globalThis.FileReader && !(globalThis.FileReader.prototype instanceof globalThis.EventTarget)) {
-  Object.setPrototypeOf(globalThis.FileReader.prototype, globalThis.EventTarget.prototype);
-  Object.setPrototypeOf(globalThis.FileReader, globalThis.EventTarget);
 }
 if (typeof globalThis.MutationObserver === 'undefined') {
   globalThis.MutationObserver = class MutationObserver { constructor(cb) { this._cb = cb; } observe() {} disconnect() {} takeRecords() { return []; } };

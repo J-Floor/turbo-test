@@ -118,9 +118,6 @@ function __reportUncaught(e, callback) {
 // Node reports what an event listener throws as an uncaught exception on the next tick; the
 // other listeners still run.
 const __throwLater = (error) => __realJobs.nextTick(() => { throw error; });
-function __runListener(listener, target, event) {
-  try { (listener.handleEvent || listener).call(target, event); } catch (error) { __throwLater(error); }
-}
 // one native event of a transport's batch: what its listeners throw is reported, and the
 // events after it are still delivered
 function __deliverHostEvent(fn, ...args) {
@@ -1497,32 +1494,7 @@ globalThis.__STATUS_TEXT = globalThis.__STATUS_TEXT || {
   429: 'Too Many Requests', 500: 'Internal Server Error', 501: 'Not Implemented',
   502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout',
 };
-if (typeof globalThis.AbortController === 'undefined') {
-  globalThis.AbortSignal = class AbortSignal {
-    constructor() { this.aborted = false; this.reason = undefined; this.onabort = null; this._listeners = []; }
-    addEventListener(type, fn) { if (type === 'abort' && fn) this._listeners.push(fn); }
-    removeEventListener(type, fn) { this._listeners = this._listeners.filter((f) => f !== fn); }
-    dispatchEvent(ev) { if (ev && ev.type === 'abort') this._fire(); return true; }
-    _fire() { const ev = { type: 'abort', target: this }; if (typeof this.onabort === 'function') __runListener(this.onabort, this, ev); this._listeners.slice().forEach((f) => __runListener(f, this, ev)); }
-    throwIfAborted() { if (this.aborted) throw this.reason; }
-    static abort(reason) { const s = new globalThis.AbortSignal(); s.aborted = true; s.reason = reason === undefined ? new DOMException('Aborted', 'AbortError') : reason; return s; }
-    static timeout(delay) {
-      if (typeof delay !== 'number') throw Object.assign(new TypeError('The delay argument must be a number'), { code: 'ERR_INVALID_ARG_TYPE' });
-      if (!Number.isInteger(delay) || delay < 0 || delay > 4294967295) throw Object.assign(new RangeError('The delay argument must be an integer between 0 and 4294967295'), { code: 'ERR_OUT_OF_RANGE' });
-      const signal = new globalThis.AbortSignal();
-      __realTimers.setTimeout(() => {
-        signal.aborted = true;
-        signal.reason = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-        signal._fire();
-      }, delay);
-      return signal;
-    }
-  };
-  globalThis.AbortController = class AbortController {
-    constructor() { this.signal = new globalThis.AbortSignal(); }
-    abort(reason) { if (!this.signal || this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? new DOMException('Aborted', 'AbortError') : reason; this.signal._fire(); }
-  };
-}
+/* __TT_NODE_EVENT_TARGET__ */
 /* __TT_NODE_ABORT__ */
 // Blob / File as Node 26's (turbo-test#120, #128): the parts' bytes are copied at construction
 // (strings as UTF-8, `endings: 'native'` turning CR / CRLF into LF), one chunk per non-empty
@@ -1784,36 +1756,6 @@ if (typeof globalThis.btoa === 'undefined') {
   globalThis.atob = (s) => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; s = String(s).replace(/=+$/, ''); let o = ''; for (let bc = 0, bs = 0, bu, i = 0; (bu = s.charAt(i++)); ) { const ci = c.indexOf(bu); if (ci < 0) continue; bs = bc % 4 ? bs * 64 + ci : ci; if (bc++ % 4) o += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6))); } return o; };
 }
 
-// ---- EventTarget/Event (turbo-dom's Node extends EventTarget) ----
-// A factory, so chai gets its own host classes (turbo-test#203): the DOM environment takes over
-// the global EventTarget / Event prototypes, as jsdom replaces them in vitest while chai keeps
-// Node's.
-const __hostEventTarget = () => class EventTarget {
-  constructor() { this.__listeners = Object.create(null); }
-  addEventListener(type, fn) { if (!fn) return; (this.__listeners[type] || (this.__listeners[type] = [])).push(fn); }
-  removeEventListener(type, fn) { const a = this.__listeners[type]; if (a) this.__listeners[type] = a.filter((x) => x !== fn); }
-  dispatchEvent(ev) {
-    ev.target = ev.target || this; ev.currentTarget = this;
-    (this.__listeners[ev.type] || []).slice().forEach((fn) => __runListener(fn, this, ev));
-    return !ev.defaultPrevented;
-  }
-};
-if (typeof globalThis.EventTarget === 'undefined') globalThis.EventTarget = __hostEventTarget();
-const __hostEvent = () => class Event {
-  constructor(type, init) { init = init || {}; this.type = type; this.bubbles = !!init.bubbles; this.cancelable = !!init.cancelable; this.composed = !!init.composed; this.defaultPrevented = false; this.target = null; this.currentTarget = null; this.timeStamp = 0; }
-  preventDefault() { this.defaultPrevented = true; }
-  stopPropagation() {}
-  stopImmediatePropagation() {}
-};
-if (typeof globalThis.Event === 'undefined') globalThis.Event = __hostEvent();
-// MessageEvent — postMessage-style events (Calendly/Stripe embeds, BroadcastChannel, web workers).
-// jsdom provides it; turbo-test didn't, so `new MessageEvent('message', { data })` / a component's
-// window 'message' listener threw "MessageEvent is not defined".
-if (typeof globalThis.MessageEvent === 'undefined') {
-  globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
-    constructor(type, init) { super(type, init); init = init || {}; this.data = init.data == null ? null : init.data; this.origin = init.origin || ''; this.lastEventId = init.lastEventId || ''; this.source = init.source || null; this.ports = init.ports || []; }
-  };
-}
 // ---- node builtin shims (so turbo-dom's loader reaches its native .node) ----
 // node:url's fileURLToPath / pathToFileURL (Node 26, posix; turbo-test#84)
 const __urlError = (code, message) => { const e = new TypeError(message); e.code = code; return e; };
@@ -2781,7 +2723,8 @@ function __eventsAbortError(signal) {
   return error;
 }
 function __eventsListen(emitter, name, listener) {
-  if (typeof emitter.on === 'function') { emitter.on(name, listener); return () => emitter.removeListener(name, listener); }
+  if (typeof emitter?.on === 'function') { emitter.on(name, listener); return () => emitter.removeListener(name, listener); }
+  if (typeof emitter?.addEventListener !== 'function') throw __targetTypeError('emitter', 'an instance of EventEmitter', emitter);
   emitter.addEventListener(name, listener);
   return () => emitter.removeEventListener(name, listener);
 }
@@ -2795,7 +2738,7 @@ function __eventsOnce(emitter, name, options = {}) {
     if (name !== 'error' && typeof emitter.on === 'function') cleanups.push(__eventsListen(emitter, 'error', (error) => { done(); reject(error); }));
     if (signal) {
       const abort = () => { done(); reject(__eventsAbortError(signal)); };
-      signal.addEventListener('abort', abort, { once: true });
+      signal.addEventListener('abort', abort, __abortListenOptions);
       cleanups.push(() => signal.removeEventListener('abort', abort));
     }
   });
@@ -2818,7 +2761,7 @@ function __eventsOn(emitter, name, options = {}) {
   const stop = () => { cleanups.forEach((f) => f()); cleanups.length = 0; };
   if (signal) {
     const abort = () => { error = __eventsAbortError(signal); stop(); settle(); };
-    signal.addEventListener('abort', abort, { once: true });
+    signal.addEventListener('abort', abort, __abortListenOptions);
     cleanups.push(() => signal.removeEventListener('abort', abort));
   }
   return {
@@ -2833,10 +2776,34 @@ function __eventsOn(emitter, name, options = {}) {
     [Symbol.asyncIterator]() { return this; },
   };
 }
+// A target of the DOM environment keeps its listeners to itself: it has no limit and none are listed.
+const __isForeignTarget = (value) => typeof value?.addEventListener === 'function';
+const __eventsSourceError = (name, value) => __targetTypeError(name, 'an instance of EventEmitter or EventTarget', value);
+function __setTargetLimit(target, n) {
+  if (__isTarget(target)) { target[__kMaxListeners] = n; target[__kMaxListenersWarned] = false; }
+  else if (typeof target?.setMaxListeners === 'function') target.setMaxListeners(n);
+  else if (!__isForeignTarget(target)) throw __eventsSourceError('eventTargets', target);
+}
+function __eventsSetMaxListeners(n = __EventEmitter.defaultMaxListeners, ...targets) {
+  if (typeof n !== 'number') throw __targetTypeError('setMaxListeners', 'of type number', n);
+  if (!(n >= 0)) throw __codecError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "setMaxListeners" is out of range. It must be >= 0. Received ${n}`);
+  if (!targets.length) __EventEmitter.defaultMaxListeners = n;
+  targets.forEach((target) => __setTargetLimit(target, n));
+}
+function __eventsGetListeners(emitter, name) {
+  if (typeof emitter?.listeners === 'function') return emitter.listeners(name);
+  if (!__isForeignTarget(emitter)) throw __eventsSourceError('emitter', emitter);
+  const list = [];
+  for (let entry = emitter[__kEvents]?.get(name)?.next; entry !== undefined; entry = entry.next) list.push(entry.original);
+  return list;
+}
+function __eventsListenerCount(emitter, name) {
+  if (typeof emitter?.listenerCount === 'function') return emitter.listenerCount(name);
+  return __eventsGetListeners(emitter, name).length;
+}
 const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, default: __EventEmitter, once: __eventsOnce, on: __eventsOn,
   errorMonitor: Symbol('events.errorMonitor'), captureRejectionSymbol: Symbol.for('nodejs.rejection'), defaultMaxListeners: 10, addAbortListener: __addAbortListener,
-  setMaxListeners() {}, getEventListeners: (emitter, name) => typeof emitter.listeners === 'function' ? emitter.listeners(name) : [],
-  listenerCount: (emitter, name) => emitter.listenerCount(name) });
+  setMaxListeners: __eventsSetMaxListeners, getEventListeners: __eventsGetListeners, listenerCount: __eventsListenerCount });
 /* __TT_NODE_STREAMS__ */
 /* __TT_NODE_FS_STREAMS__ */
 /* __TT_NODE_DIAGNOSTICS_CHANNEL__ */
@@ -3096,7 +3063,9 @@ function __inspectPrimitive(v, ctx, plain) {
 function __formatCustomInspect(ctx, value, recurseTimes) {
   const custom = value[Symbol.for('nodejs.util.inspect.custom')];
   if (typeof custom !== 'function' || custom === __util.inspect) return null;
-  const r = custom.call(value, ctx.depth - recurseTimes, { depth: ctx.depth - recurseTimes, breakLength: ctx.breakLength, compact: ctx.compact, colors: ctx.colors }, __util.inspect);
+  // the first argument is the depth left here, the option the depth the whole call was given
+  const all = ctx.depth === Infinity;
+  const r = custom.call(value, all ? null : ctx.depth - recurseTimes, { depth: all ? null : ctx.depth, breakLength: ctx.breakLength, compact: ctx.compact, colors: ctx.colors }, __util.inspect);
   if (r === value) return null;
   // a multi-line result is indented to where it is printed, as Node does
   return typeof r === 'string' ? r.replace(/\n/g, `\n${' '.repeat(ctx.indentationLvl)}`) : __formatValue(ctx, r, recurseTimes);
@@ -5848,7 +5817,7 @@ function __matcherState(isNot, promise, localExpect) {
 // (runner.rs chai_script), loaded here. As vitest's JestChaiExpect does, every jest-style matcher is a method of
 // chai's Assertion, run on the assertion's flags; chai brings its BDD chain (`to`, `be`, `deep`,
 // `equal`, `include`, ...), its proxy (`Invalid Chai property`), `assert` and `should`.
-const __chai = globalThis.__ttLoadChai && globalThis.__ttLoadChai(__hostEventTarget(), __hostEvent());
+const __chai = globalThis.__ttLoadChai && globalThis.__ttLoadChai(__NodeEventTarget, __NodeEvent);
 delete globalThis.__ttLoadChai;
 if (!__chai || typeof __chai.Assertion !== 'function') throw new Error('turbo-test: chai is not loaded');
 const __cu = __chai.util;

@@ -31,6 +31,13 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `EventTarget`, `Event`, `AbortSignal`, `MessagePort` and `performance` follow Node's listener
+  rules. `once`, `capture`, `passive`, `signal` and `stopImmediatePropagation` were ignored in the
+  Node environment, and a listener added twice ran twice. Arguments are checked with Node's
+  errors, and `events.getEventListeners` and `events.setMaxListeners` work with an
+  `EventTarget`. In a DOM environment this changes `performance`, `FileReader` and the ports of
+  `node:worker_threads`.
+- `Readable.from` reads one item ahead, as in Node, instead of 16.
 - A burst of `child_process` IPC messages, in either direction, no longer fails with `IPC message
   limit exceeded` or `Child process queue limit exceeded`: reading stops until the test has taken
   what arrived, so the child waits instead of losing messages. The limit applies to one message.
