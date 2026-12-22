@@ -16603,9 +16603,7 @@ fn step_macrotask(
 
 fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (bool, bool) {
     pace_fs_watch_io(scope, global);
-    if !crate::runtime_profile::is_node() {
-        return (false, false);
-    }
+    // every environment: a DOM test can hold handles too, and each pace returns at once without
     pace_http_io(scope, global);
     (
         pace_async_process_io(scope, global),
@@ -16657,6 +16655,7 @@ fn pace_http_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     } else {
         0.0
     };
+    call_global_bool(scope, global, "__ttPaced");
     crate::http_compat::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
 }
 
@@ -16676,6 +16675,7 @@ fn pace_async_process_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>
     } else {
         0.0
     };
+    call_global_bool(scope, global, "__ttPaced");
     crate::async_process::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
     call_global_bool(scope, global, "__ttAsyncProcessPump")
 }
@@ -16694,6 +16694,7 @@ fn pace_tcp_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool 
     } else {
         1.0
     };
+    call_global_bool(scope, global, "__ttPaced");
     crate::tcp_compat::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
     call_global_bool(scope, global, "__ttTcpPump")
 }
