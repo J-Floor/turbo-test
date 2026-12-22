@@ -1911,6 +1911,7 @@ if (typeof globalThis.structuredClone === 'undefined') {
       if (!__isIterableValue(t)) throw new TypeError("Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.");
       transfer = [...t];
     }
+    if (__cryptoKeys.has(value)) return __cryptoKeyCopy(value);
     return globalThis.__ttStructuredClone(value, transfer);
   };
 }
@@ -2990,13 +2991,8 @@ function __subtleHmacHash(algorithm) {
   if (mapped) return mapped;
   throw new DOMException(`Unsupported HMAC hash: ${name || hash}`, 'NotSupportedError');
 }
-class __CryptoKey {}
-Object.defineProperty(__CryptoKey.prototype, Symbol.toStringTag, { value: 'CryptoKey', configurable: true });
-if (typeof globalThis.CryptoKey !== 'function') globalThis.CryptoKey = __CryptoKey;
 function __subtleSecret(algorithm, extractable, usages, material) {
-  const key = Object.assign(Object.create(globalThis.CryptoKey.prototype), { type: 'secret', extractable: !!extractable, algorithm, usages: Array.from(usages || []) });
-  __subtleKeyMaterial.set(key, { ...material, extractable: !!extractable, usages: new Set(key.usages) });
-  return key;
+  return __subtleMakeKey('secret', algorithm, extractable, usages, material);
 }
 function __subtleHmacKey(bytes, hash, extractable, usages, length = bytes.length * 8) {
   const algorithm = { name: 'HMAC', hash: { name: hash.replace('sha', 'SHA-') }, length };
@@ -3079,14 +3075,8 @@ function __subtleRsaExponent(exp) {
   return val || 65537;
 }
 function __subtleRsaKey(type, der, hash, modulusLength, publicExponent, extractable, usages) {
-  const key = Object.assign(Object.create(globalThis.CryptoKey.prototype), {
-    type,
-    extractable: !!extractable,
-    algorithm: { name: 'RSASSA-PKCS1-v1_5', modulusLength, publicExponent, hash: { name: hash } },
-    usages: [...usages],
-  });
-  __subtleKeyMaterial.set(key, { rsa: true, type, der: new Uint8Array(der), hash, modulusLength, publicExponent, extractable: !!extractable, usages: new Set(usages) });
-  return key;
+  const algorithm = { name: 'RSASSA-PKCS1-v1_5', modulusLength, publicExponent, hash: { name: hash } };
+  return __subtleMakeKey(type, algorithm, extractable, usages, { rsa: true, type, der: new Uint8Array(der), hash, modulusLength, publicExponent });
 }
 function __subtleGenerateRsa(algorithm, extractable, usages) {
   __subtleEnsureRsaBackend();
@@ -3125,29 +3115,22 @@ function __subtleImportRsa(format, keyData, algorithm, extractable, usages) {
   const [bits] = globalThis.__ttRsa(type === 'private' ? 'details-private' : 'details-public', der);
   return __subtleRsaKey(type, der, hash, bits, new Uint8Array([1, 0, 1]), extractable, usages);
 }
-function __subtleExportKey(format, key) {
-  const material = __subtleKeyMaterial.get(key);
-  if (!material) throw new TypeError('Invalid CryptoKey');
-  if (!material.extractable) throw new DOMException('Key is not extractable', 'InvalidAccessError');
-  if (material.rsa) {
-    __subtleEnsureRsaBackend();
-    if (format === 'jwk') {
-      const op = material.type === 'private' ? 'export-jwk-private' : 'export-jwk-public';
-      const bytes = globalThis.__ttRsa(op, material.der);
-      const jwk = JSON.parse(new TextDecoder().decode(bytes));
-      jwk.alg = __subtleRsaJwkAlg(material.hash);
-      jwk.ext = material.extractable;
-      jwk.key_ops = [...material.usages];
-      return jwk;
-    }
-    if ((format === 'spki' && material.type === 'public') || (format === 'pkcs8' && material.type === 'private')) {
-      return __subtleCryptoBufferOf(material.der);
-    }
-    throw new DOMException(`Unsupported export format: ${format}`, 'NotSupportedError');
-  }
-  if (format === 'raw' && material.bytes) return __subtleCryptoBufferOf(material.bytes);
-  throw new DOMException(`exportKey is not supported for format ${format}`, 'NotSupportedError');
+function __subtleExportRsaJwk(material, key) {
+  const op = material.type === 'private' ? 'export-jwk-private' : 'export-jwk-public';
+  const jwk = JSON.parse(new TextDecoder().decode(globalThis.__ttRsa(op, material.der)));
+  jwk.alg = __subtleRsaJwkAlg(material.hash);
+  jwk.ext = key.extractable;
+  jwk.key_ops = [...material.usages];
+  return jwk;
 }
+// exportKey of an RSA key: jwk, or the DER form its type has (spki for public, pkcs8 for private)
+function __subtleExportRsa(format, material, key) {
+  __subtleEnsureRsaBackend();
+  if (format === 'jwk') return __subtleExportRsaJwk(material, key);
+  if (format !== (material.type === 'public' ? 'spki' : 'pkcs8')) throw new DOMException(`Unsupported export format: ${format}`, 'NotSupportedError');
+  return __subtleCryptoBufferOf(material.der);
+}
+/* __TT_NODE_WEBCRYPTO_KEYS__ */
 /* __TT_NODE_WEBCRYPTO_PBKDF2__ */
 const __subtleCrypto = {
   async digest(algorithm, data) {
@@ -3159,26 +3142,24 @@ const __subtleCrypto = {
   },
   async importKey(format, keyData, algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
+    if (__subtleOkpNames.includes(name)) return __subtleOkp().importKey(format, keyData, name, extractable, usages);
     if (name === 'RSASSA-PKCS1-V1_5') return __subtleImportRsa(format, keyData, algorithm, extractable, usages);
     if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
-    const bytes = __subtleBytes(keyData);
-    if (name === 'HMAC') return __subtleHmacKey(bytes, __subtleHmacHash(algorithm), extractable, usages);
-    if (name === 'AES-GCM') return __subtleAesKey(bytes, extractable, usages);
-    if (name === 'PBKDF2') return __subtlePbkdf2Key(bytes, extractable, usages);
-    throw new DOMException(`Unsupported import algorithm: ${name}`, 'NotSupportedError');
+    return __subtleSecretImport(name, __subtleBytes(keyData), algorithm, extractable, usages);
   },
   async generateKey(algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
+    if (__subtleOkpNames.includes(name)) return __subtleOkp().generate(name, extractable, usages);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
     if (name === 'AES-GCM') return __subtleGenerateAes(algorithm, extractable, usages);
     if (name === 'RSASSA-PKCS1-V1_5') return __subtleGenerateRsa(algorithm, extractable, usages);
     throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
   },
-  async exportKey(format, key) {
-    return __subtleExportKey(format, key);
-  },
-  deriveBits: __subtlePbkdf2Bits,
+  async deriveBits(algorithm, key, length) { return __subtleKeyBits(algorithm, key, length, 'deriveBits'); },
+  deriveKey: __subtleDeriveKey,
+  exportKey: __subtleExportKey,
   async sign(algorithm, key, data) {
+    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().sign(key, data);
     const material = __subtleKeyMaterial.get(key);
     const name = __subtleAlgoName(algorithm);
     if (name === 'RSASSA-PKCS1-V1_5' && material?.rsa) {
@@ -3192,6 +3173,7 @@ const __subtleCrypto = {
     return __subtleCryptoBufferOf(__subtleHmacDigest(material, data));
   },
   async verify(algorithm, key, signature, data) {
+    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().verify(key, signature, data);
     const material = __subtleKeyMaterial.get(key);
     const name = __subtleAlgoName(algorithm);
     if (name === 'RSASSA-PKCS1-V1_5' && material?.rsa) {
@@ -3218,7 +3200,7 @@ const __subtleCrypto = {
     return __subtleCryptoBufferOf(__subtleAesCrypt(true, __subtleKeyMaterial.get(key), algorithm, data));
   },
 };
-for (const name of ['deriveKey', 'wrapKey', 'unwrapKey']) {
+for (const name of ['wrapKey', 'unwrapKey']) {
   __subtleCrypto[name] = async () => { throw new DOMException(`${name} is not supported`, 'NotSupportedError'); };
 }
 
@@ -3258,7 +3240,7 @@ const __crypto = {
   timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
 };
 Object.assign(__crypto, __nodeCryptoHashes);
-for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'scrypt', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
+for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'scrypt', 'createSecretKey', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
   __crypto[name] = __runtimeBackendUnavailable('crypto.' + name);
 }
 // Empty metadata is safe to enumerate for shared HMAC imports; RSA constants are backend-only.
@@ -4155,7 +4137,7 @@ const __util = {
   debuglog: () => (() => {}),
   // assert.deepStrictEqual's comparison (turbo-test#422): key order never matters
   isDeepStrictEqual: (a, b) => __deepEq(a, b, true),
-  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x) },
+  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x), isKeyObject: (x) => __keyRecords.has(x), isCryptoKey: (x) => __cryptoKeys.has(x) },
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
 };

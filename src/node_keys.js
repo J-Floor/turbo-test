@@ -1,5 +1,4 @@
 // Owned EC/RSA KeyObjects with real native signing and standard PKCS#8/SPKI encodings.
-const __keyRecords = new WeakMap();
 const __keyToken = {};
 function __keyUnsupported(message) { throw new Error('turbo-test: ' + message + ' is not supported'); }
 function __keyOptions(options) {
@@ -54,15 +53,18 @@ function __keyPem(bytes, label) {
   const body = Buffer.from(bytes).toString('base64').match(/.{1,64}/g).join('\n');
   return '-----BEGIN ' + label + '-----\n' + body + '\n-----END ' + label + '-----\n';
 }
-class __KeyObject {
-  constructor(token, type, der, algorithm = 'ec') {
+const __KeyObject = class KeyObject {
+  constructor(token, type, der, algorithm) {
     if (token !== __keyToken) throw new TypeError('KeyObject cannot be constructed directly');
     __keyRecords.set(this, { type, der: Buffer.from(der), algorithm });
     Object.defineProperties(this, {
       type: { value: type, enumerable: true },
-      asymmetricKeyType: { value: algorithm, enumerable: true },
+      asymmetricKeyType: { value: algorithm, enumerable: type !== 'secret' },
     });
   }
+  get [Symbol.toStringTag]() { return 'KeyObject'; }
+  static from(key) { return __keyFromCryptoKey(key); }
+  toCryptoKey(algorithm, extractable, usages) { return __keyToCryptoKey(__keyRecords.get(this), algorithm, extractable, usages); }
   get asymmetricKeyDetails() {
     const record = __keyRecords.get(this);
     if (__okpIs(record.algorithm)) return {};
@@ -79,6 +81,47 @@ class __KeyObject {
     if (options.format === 'der') return Buffer.from(der);
     return __keyPem(der, encryption ? 'ENCRYPTED PRIVATE KEY' : record.type === 'private' ? 'PRIVATE KEY' : 'PUBLIC KEY');
   }
+};
+class SecretKeyObject extends __KeyObject {
+  get asymmetricKeyDetails() { return undefined; }
+  get symmetricKeySize() { return __keyRecords.get(this).der.length; }
+  export(options) { return __keyExportSecret(__keyRecords.get(this).der, options); }
+}
+class PublicKeyObject extends __KeyObject {}
+class PrivateKeyObject extends __KeyObject {}
+const __keyClasses = { secret: SecretKeyObject, public: PublicKeyObject, private: PrivateKeyObject };
+function __keyObject(type, der, algorithm) { return new __keyClasses[type](__keyToken, type, der, algorithm); }
+function __keyExportSecret(bytes, options) {
+  const format = options?.format;
+  if (format === 'jwk') return { kty: 'oct', k: bytes.toString('base64url') };
+  if (format === undefined || format === 'buffer') return Buffer.from(bytes);
+  throw __keyInvalidOption('format', format, "must be one of: undefined, 'buffer', 'jwk'");
+}
+function __keySecretBytes(key, encoding) {
+  if (typeof key === 'string') return Buffer.from(key, encoding);
+  if (ArrayBuffer.isView(key)) return Buffer.from(__hashBytes(key));
+  if (key instanceof ArrayBuffer) return Buffer.from(new Uint8Array(key));
+  throw __keyArgType('key', 'an instance of ArrayBuffer, Buffer, TypedArray, or DataView', key);
+}
+function __createSecretKey(key, encoding) { return __keyObject('secret', __keySecretBytes(key, encoding)); }
+function __keyFromCryptoKey(key) {
+  if (!__cryptoKeys.has(key)) throw __keyArgType('key', 'an instance of CryptoKey', key);
+  const material = __subtleKeyMaterial.get(key);
+  if (material.okp) return __keyObject(key.type, material.der, material.okp.toLowerCase());
+  if (material.rsa) return __keyObject(key.type, material.der, 'rsa');
+  return __createSecretKey(material.bytes);
+}
+function __keyToCryptoKey(record, algorithm, extractable, usages) {
+  const name = __subtleAlgoName(algorithm);
+  if (record.type === 'secret') return __subtleSecretImport(name, new Uint8Array(record.der), algorithm, extractable, usages);
+  if (record.algorithm === 'rsa') return __keyRsaToCryptoKey(name, record, algorithm, extractable, usages);
+  if (!__okpIs(record.algorithm)) throw new DOMException('Unsupported key conversion: ' + record.algorithm, 'NotSupportedError');
+  if (name !== record.algorithm.toUpperCase()) throw new DOMException('Invalid key type', 'DataError');
+  return __webOkpImported(__WEB_OKP[name], record.type, record.der, extractable, usages);
+}
+function __keyRsaToCryptoKey(name, record, algorithm, extractable, usages) {
+  if (name !== 'RSASSA-PKCS1-V1_5') throw new DOMException('Invalid key type', 'DataError');
+  return __subtleImportRsa(record.type === 'private' ? 'pkcs8' : 'spki', record.der, algorithm, extractable, usages);
 }
 function __keyDecodePem(input) {
   const text = typeof input === 'string' ? input : new TextDecoder().decode(input);
@@ -116,8 +159,8 @@ function __keyBackend(algorithm) {
 function __keyImport(type, der, operation) {
   const okp = __okpImport(type, der, operation);
   if (okp) return okp;
-  try { return new __KeyObject(__keyToken, type, globalThis.__ttEc(operation, der), 'ec'); }
-  catch { return new __KeyObject(__keyToken, type, globalThis.__ttRsa(operation, der), 'rsa'); }
+  try { return __keyObject(type, globalThis.__ttEc(operation, der), 'ec'); }
+  catch { return __keyObject(type, globalThis.__ttRsa(operation, der), 'rsa'); }
 }
 function __createPrivateKey(input) {
   if (__keyRecords.has(input)) throw new TypeError('createPrivateKey requires encoded key material');
@@ -129,8 +172,8 @@ function __keyObjectRecord(input) {
   return __keyRecords.get(input) || (input && __keyRecords.get(input.key));
 }
 function __publicFromRecord(record) {
-  if (record.type === 'public') throw Object.assign(new TypeError('Invalid key object type public, expected private'), { code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE' });
-  return new __KeyObject(__keyToken, 'public', __keyBackend(record.algorithm)('derive', record.der), record.algorithm);
+  if (record.type !== 'private') throw Object.assign(new TypeError('Invalid key object type ' + record.type + ', expected private'), { code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE' });
+  return __keyObject('public', __keyBackend(record.algorithm)('derive', record.der), record.algorithm);
 }
 function __createPublicKey(input) {
   const own = __keyObjectRecord(input);
@@ -146,8 +189,8 @@ function __keyGenerationEncodings(options) {
 function __keyGenerated(pair, algorithm, options) {
   const [privateDer, publicDer] = pair;
   return {
-    privateKey: __keyEncoded(new __KeyObject(__keyToken, 'private', privateDer, algorithm), options.privateKeyEncoding),
-    publicKey: __keyEncoded(new __KeyObject(__keyToken, 'public', publicDer, algorithm), options.publicKeyEncoding),
+    privateKey: __keyEncoded(__keyObject('private', privateDer, algorithm), options.privateKeyEncoding),
+    publicKey: __keyEncoded(__keyObject('public', publicDer, algorithm), options.publicKeyEncoding),
   };
 }
 function __rsaInteger(value, name, minimum, maximum) {
@@ -257,7 +300,7 @@ function __keyAccumulator(algorithm, verifying) {
   return accumulator;
 }
 const __nodeKeys = {
-  KeyObject: __KeyObject, generateKeyPairSync: __generateKeyPairSync, generateKeyPair: __generateKeyPair,
+  KeyObject: __KeyObject, createSecretKey: __createSecretKey, generateKeyPairSync: __generateKeyPairSync, generateKeyPair: __generateKeyPair,
   createPrivateKey: __createPrivateKey, createPublicKey: __createPublicKey,
   sign: __sign, verify: __verify, diffieHellman: __diffieHellman,
   createSign: (algorithm) => __keyAccumulator(algorithm, false),
