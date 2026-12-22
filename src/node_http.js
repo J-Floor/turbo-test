@@ -21,11 +21,40 @@ class __HttpSocket extends __EventEmitter {
   get writable() { return !this._connection.closed; }
   get destroyed() { return Boolean(this._connection.closed); }
   destroy(error) { __httpClose(this._connection, error); return this; }
+  // Node's inactivity timeout. The transport poll checks it, so it adds no timer of its own.
+  setTimeout(delay, callback) {
+    this.timeout = __httpTimeoutDelay(delay);
+    if (callback) this._timeoutListener(callback);
+    __httpSocketActivity(this._connection);
+    return this;
+  }
+  _timeoutListener(callback) {
+    if (this.timeout) this.once('timeout', callback);
+    else this.removeListener('timeout', callback);
+  }
+  // Keep-alive probes have no observable effect on a loopback connection.
+  setKeepAlive() { return this; }
   setNoDelay(noDelay = true) {
     if (!this.destroyed) __httpNative('setNoDelay', { id: this._connection.id, enabled: !!noDelay });
     return this;
   }
   address() { return { address: this.localAddress, port: this.localPort, family: String(this.localAddress).includes(':') ? 'IPv6' : 'IPv4' }; }
+}
+function __httpTimeoutDelay(delay) {
+  if (typeof delay !== 'number') throw Object.assign(new TypeError('The "msecs" argument must be of type number'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (!(delay >= 0 && delay < Infinity)) throw Object.assign(new RangeError('The value of "msecs" is out of range. It must be a non-negative finite number'), { code: 'ERR_OUT_OF_RANGE' });
+  return delay;
+}
+function __httpSocketActivity(connection) {
+  const delay = connection.socket.timeout;
+  connection.idleDue = delay > 0 ? __loop.now + delay : Infinity;
+}
+function __httpCheckIdle(connection) {
+  if (connection.idleDue <= __loop.now) __hostCallback(__httpIdle, connection);
+}
+function __httpIdle(connection) {
+  connection.idleDue = Infinity;
+  connection.dispatch({ kind: 'idle' });
 }
 function __httpSocketClosed(connection, error) {
   const socket = connection.socket;
@@ -49,6 +78,7 @@ function __httpPoll() {
   __httpPollTimer = null;
   const events = __httpNative('poll');
   for (const group of __httpEventGroups(events)) __hostCallback(__httpDispatchGroup, group);
+  for (const connection of __httpConnections.values()) __httpCheckIdle(connection);
   if (__httpConnections.size || __httpServers.size) __httpEnsurePoll();
 }
 // One socket read is one Node callback: its parser emits a message's headers, body and end
@@ -116,6 +146,7 @@ function __httpEvent(event) {
   connection.dispatch(event);
 }
 function __httpRequestActivity(connection) {
+  __httpSocketActivity(connection);
   if (!connection.server) connection.outgoing._refreshTimeout();
 }
 function __httpConnectionEvent(connection, event) {
@@ -129,6 +160,7 @@ function __httpBodyEvent(connection, event) {
   else if (event.kind === 'end') __httpEnd(connection);
   else if (event.kind === 'drain') connection.callbacks.splice(0).forEach((callback) => callback());
   else if (event.kind === 'close') __httpClosed(connection, event.error);
+  else if (event.kind === 'idle') connection.socket.emit('timeout');
 }
 function __httpAccept(event) {
   const server = __httpServers.get(event.server);
@@ -138,7 +170,19 @@ function __httpAccept(event) {
 function __httpAccepted(server, event) {
   const connection = { id: event.id, server, callbacks: [], incoming: null, outgoing: null, socket: event.socket };
   __httpRegister(connection); server._connections.add(connection);
+  connection.socket.on('timeout', () => __httpServerIdle(connection));
+  if (server.timeout) connection.socket.setTimeout(server.timeout);
   server.emit('connection', connection.socket);
+}
+// Node's socketOnTimeout: the unfinished request, the response and the server each hear it,
+// and a connection nobody listens on is destroyed.
+function __httpServerIdle({ server, socket, incoming, outgoing }) {
+  const heard = [
+    incoming && !incoming.complete && incoming.emit('timeout', socket),
+    outgoing && outgoing.emit('timeout', socket),
+    server.emit('timeout', socket),
+  ];
+  if (!heard.includes(true)) socket.destroy();
 }
 function __httpHeaderObject(pairs) {
   const headers = Object.create(null);
@@ -214,6 +258,18 @@ class __HttpIncoming extends __Readable {
     this.socket = connection.socket; this.connection = this.socket;
   }
   _read() {}
+  setTimeout(delay, callback) {
+    if (callback) this.on('timeout', callback);
+    if (!this._connection.server) this._forwardTimeout();
+    this.socket.setTimeout(delay);
+    return this;
+  }
+  // A server connection emits 'timeout' on its request itself; a response hears its socket's.
+  _forwardTimeout() {
+    if (this._timeoutForwarder) return;
+    this._timeoutForwarder = () => this.emit('timeout');
+    this.socket.on('timeout', this._timeoutForwarder);
+  }
   _destroy(error, callback) { __httpClose(this._connection, error, this); callback(error); }
 }
 function __httpHeaderName(name) {
@@ -301,9 +357,11 @@ function __httpBodyLength(chunk, encoding) {
   return Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined);
 }
 const __httpBodilessMethods = new Set(['GET', 'HEAD', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT']);
+// Every connection carries one message pair and then closes. A message that asks for keep-alive
+// is accepted (Node serves it) and goes out as `Connection: close`; the peer reconnects.
 function __httpConnectionFraming(message) {
   const connection = String(message.getHeader('connection') || 'close').toLowerCase();
-  if (connection !== 'close') throw __streamError('ERR_HTTP_UNSUPPORTED_KEEP_ALIVE', 'Persistent HTTP connections are not supported');
+  if (connection !== 'close' && connection !== 'keep-alive') throw __streamError('ERR_HTTP_UNSUPPORTED_KEEP_ALIVE', 'Only close and keep-alive connections are supported');
   message._headers.set('connection', { name: 'Connection', value: 'close' });
 }
 function __httpTransferFraming(message) {
@@ -323,6 +381,11 @@ class __HttpResponse extends __HttpOutgoing {
     // A client that went away closes the response; as in Node it is not an 'error' to handle.
     this.on('error', () => {});
     this.socket = connection.socket; this.connection = this.socket; this.req = incoming; this.statusCode = 200; this.statusMessage = undefined; }
+  setTimeout(delay, callback) {
+    if (callback) this.on('timeout', callback);
+    this.socket.setTimeout(delay);
+    return this;
+  }
   _noBody() { return this.req.method === 'HEAD' || this.statusCode === 204 || this.statusCode === 304; }
   _firstLine() {
     if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 999) throw new RangeError('Invalid HTTP status');
@@ -448,10 +511,32 @@ function __httpListenOptions(args) {
   const port = __httpPort(options.port ?? 0); const host = options.host || '127.0.0.1';
   return { callback, host, port };
 }
+// Node's validateInteger with a 0 floor, for a server option.
+function __httpServerOption(options, name, fallback) {
+  const value = options[name];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number') throw Object.assign(new TypeError(`The "${name}" argument must be of type number`), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (!Number.isSafeInteger(value) || value < 0) throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be an integer >= 0`), { code: 'ERR_OUT_OF_RANGE' });
+  return value;
+}
+// Node 22 defaults and checks. Connections close after one message pair, so the header, request
+// and keep-alive timeouts are exposed for code that reads or sets them but do not delay a close.
+function __httpServerTimeouts(server, options) {
+  server.requestTimeout = __httpServerOption(options, 'requestTimeout', 300000);
+  server.headersTimeout = __httpServerOption(options, 'headersTimeout', Math.min(60000, server.requestTimeout));
+  __httpCheckHeadersTimeout(server);
+  server.keepAliveTimeout = __httpServerOption(options, 'keepAliveTimeout', 5000);
+  server.maxRequestsPerSocket = 0;
+  server.timeout = 0;
+}
+function __httpCheckHeadersTimeout({ headersTimeout, requestTimeout }) {
+  if (requestTimeout > 0 && headersTimeout > requestTimeout) throw Object.assign(new RangeError('The value of "headersTimeout" is out of range. It must be <= requestTimeout'), { code: 'ERR_OUT_OF_RANGE' });
+}
 class __HttpServer extends __EventEmitter {
   constructor(options, listener) {
     super(); this._id = 0; this._address = null; this._connections = new Set(); this._closing = false; this.listening = false;
     if (typeof options === 'function') listener = options;
+    __httpServerTimeouts(this, typeof options === 'object' && options ? options : {});
     if (listener) this.on('request', listener);
   }
   listen(...args) {
@@ -467,6 +552,11 @@ class __HttpServer extends __EventEmitter {
     return this;
   }
   address() { return this._address; }
+  setTimeout(delay, callback) {
+    this.timeout = delay;
+    if (callback) this.on('timeout', callback);
+    return this;
+  }
   close(callback) {
     if (!this.listening) { if (callback) __httpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'Server is not running'))); return this; }
     if (callback) this.once('close', __httpCapture(callback));
