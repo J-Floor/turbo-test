@@ -13,12 +13,17 @@ const __WEB_RSA_EC = {
   },
 };
 const __webHashes = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' };
+function __webRequired(value, name) {
+  if (value === undefined) throw Object.assign(new TypeError(`Failed to normalize algorithm: '${name}' is required`), { code: 'ERR_MISSING_OPTION' });
+}
 function __webHash(hash) {
+  __webRequired(hash, 'hash');
   const name = String(typeof hash === 'string' ? hash : hash?.name).toUpperCase();
   if (!Object.hasOwn(__webHashes, name)) __webOkpFail('Unrecognized hash: ' + name, 'NotSupportedError');
   return name;
 }
 function __webCurve(name) {
+  __webRequired(name, 'namedCurve');
   if (!Object.hasOwn(__EC_CURVES, name)) __webOkpFail(`Unsupported named curve: ${name}`, 'NotSupportedError');
   return __EC_CURVES[name];
 }
@@ -47,6 +52,8 @@ function __webRsaEcKey(spec, kind, type, der, extractable, usages) {
   return __subtleMakeKey(type, algorithm, extractable, new Set(usages), { family: spec.family, name: spec.name, der, ...kind });
 }
 function __webRsaGenerate(algorithm) {
+  __webRequired(algorithm.modulusLength, 'modulusLength');
+  __webRequired(algorithm.publicExponent, 'publicExponent');
   const exponent = BigInt('0x0' + Buffer.from(algorithm.publicExponent).toString('hex'));
   // the native call would keep only the low 32 bits
   if (exponent > 0xffffffffn) __webOkpFail('The publicExponent must be equivalent to an unsigned 32-bit value', 'OperationError');
@@ -156,9 +163,9 @@ function __webRsaEcExportJwk(material, key) {
 }
 function __webRsaEcExport(format, material, key) {
   if (format === 'jwk') return __webRsaEcExportJwk(material, key);
-  const type = { raw: 'public', spki: 'public', pkcs8: 'private' }[format];
-  const offered = key.type === type && (format !== 'raw' || material.family === 'ec');
-  if (!offered) __webOkpFail(`Unable to export ${material.name} ${key.type} key using ${format} format`, 'NotSupportedError');
+  __webExportType(format, key);
+  const offered = format !== 'raw' || (material.family === 'ec' && key.type === 'public');
+  if (!offered || !Object.hasOwn(__WEB_RSA_EC_FORMATS, format)) __webOkpFail(`Unable to export ${material.name} ${key.type} key using ${format} format`, 'NotSupportedError');
   return __subtleCryptoBufferOf(format === 'raw' ? __ecPoint(__webCurve(material.curve), material.der) : material.der);
 }
 // the material of a key that may do `usage` under the algorithm the call names
@@ -168,13 +175,16 @@ function __webRsaEcMaterial(algorithm, key, usage) {
   if (!fits) __webOkpFail(`Unable to use this key to ${usage}`, 'InvalidAccessError');
   return material;
 }
-// WebIDL's unsigned long, at most what the key leaves room for (RFC 8017 9.1.1)
-function __webSaltLength(algorithm, material, modulusLength) {
+// WebIDL's unsigned long
+function __webSaltLength(algorithm) {
   const length = Math.trunc(+algorithm.saltLength);
   if (!(length >= 0 && length <= 0xffffffff)) throw new TypeError('saltLength is outside the unsigned 32-bit range');
-  const room = Math.ceil((modulusLength - 1) / 8) - Number(material.hash.slice(4) === '1' ? 20 : material.hash.slice(4) / 8) - 2;
-  if (length > room) __webOkpFail('The operation failed for an operation-specific reason', 'OperationError');
   return length;
+}
+const __webHashSizes = { 'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64 };
+// whether the key leaves room for the salt beside the digest (RFC 8017 9.1.1)
+function __webSaltFits(salt, material, modulusLength) {
+  return salt <= Math.ceil((modulusLength - 1) / 8) - __webHashSizes[material.hash] - 2;
 }
 // one signer and verifier per algorithm; `signature` is absent when signing
 const __WEB_SIGNERS = {
@@ -184,7 +194,12 @@ const __WEB_SIGNERS = {
   },
   'RSA-PSS': (material, algorithm, data, signature, key) => {
     const operation = signature ? 'pss-verify' : 'pss-sign';
-    const salt = __webSaltLength(algorithm, material, key.algorithm.modulusLength);
+    const salt = __webSaltLength(algorithm);
+    if (!__webSaltFits(salt, material, key.algorithm.modulusLength)) {
+      // no signature has such a salt, so none verifies
+      if (signature) return false;
+      __webOkpFail('The operation failed for an operation-specific reason', 'OperationError');
+    }
     return globalThis.__ttWebCrypto(operation, __webHashes[material.hash], material.der, data, signature, salt);
   },
   'RSASSA-PKCS1-v1_5': (material, _, data, signature) => {

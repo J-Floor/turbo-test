@@ -1,3 +1,6 @@
+const test = globalThis.it ?? require('node:test').test;
+// for what turbo-test refuses and Node offers
+const limit = globalThis.it ?? test.skip;
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { Buffer } = require('node:buffer');
@@ -140,7 +143,9 @@ test('digests, salt lengths, labels and HMAC misuse', async () => {
   assert.equal((await subtle.sign({ name: 'RSA-PSS', saltLength: 222 }, pss.privateKey, data)).byteLength, 256);
   for (const [saltLength, name] of [[223, 'OperationError'], [4294967295, 'OperationError'], [4294967328, 'TypeError'], [-1, 'TypeError']]) {
     await assert.rejects(subtle.sign({ name: 'RSA-PSS', saltLength }, pss.privateKey, data), { name }, String(saltLength));
-    await assert.rejects(subtle.verify({ name: 'RSA-PSS', saltLength }, pss.publicKey, new Uint8Array(256), data), { name }, String(saltLength));
+    const verified = subtle.verify({ name: 'RSA-PSS', saltLength }, pss.publicKey, new Uint8Array(256), data);
+    if (name === 'TypeError') await assert.rejects(verified, { name }, String(saltLength));
+    else assert.equal(await verified, false, String(saltLength));
   }
   await assert.rejects(subtle.sign('HMAC', pss.privateKey, data), { name: /^InvalidAccess(Error|Exception)$/ });
 });
@@ -231,7 +236,7 @@ test('EC points and JWK alg are taken as Node takes them', async () => {
 });
 
 // Node has no such limit: the key is one it wrote. It applies to public keys and new ones.
-test('RSA keys over 4096 bits are refused by name', async () => {
+limit('RSA keys over 4096 bits are refused by name', async () => {
   const big = require('./rsa-4104.json');
   const key = { name: 'RSA-PSS', hash: 'SHA-256' };
   const named = { name: 'NotSupportedError', message: /over 4096 bits/ };
@@ -239,4 +244,21 @@ test('RSA keys over 4096 bits are refused by name', async () => {
   await assert.rejects(subtle.importKey('jwk', big.jwk, key, true, ['verify']), named);
   await assert.rejects(subtle.generateKey({ ...rsa('RSA-PSS', 'SHA-256'), modulusLength: 8192 }, true, ['sign', 'verify']), named);
   assert.throws(() => crypto.createPublicKey({ key: bytes(big.spki), format: 'der', type: 'spki' }), /over 4096 bits/);
+});
+
+test('a key exports only in the formats of its type, and a missing parameter is a TypeError', async () => {
+  const missing = { name: 'TypeError', code: 'ERR_MISSING_OPTION' };
+  const make = (key) => subtle.generateKey(key, true, ['sign', 'verify']);
+  for (const key of [CASES.ES256.key, rsa('RSA-PSS', 'SHA-256')]) {
+    const { privateKey, publicKey } = await make(key);
+    await assert.rejects(subtle.exportKey('spki', privateKey), { name: 'InvalidAccessError' });
+    await assert.rejects(subtle.exportKey('pkcs8', publicKey), { name: 'InvalidAccessError' });
+    // the second is Node 26's
+    await assert.rejects(subtle.exportKey('raw', privateKey), { name: /^(NotSupported|InvalidAccess)Error$/ });
+  }
+  await assert.rejects(make({ name: 'ECDSA' }), missing);
+  for (const name of ['hash', 'modulusLength', 'publicExponent']) await assert.rejects(make({ ...rsa('RSA-PSS', 'SHA-256'), [name]: undefined }), missing, name);
+  await assert.rejects(subtle.sign('ECDSA', (await make(CASES.ES256.key)).privateKey, data), missing);
+  const aes = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+  await assert.rejects(subtle.sign('HMAC', aes, data), { name: 'InvalidAccessError' });
 });

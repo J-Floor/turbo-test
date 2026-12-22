@@ -61,9 +61,9 @@ function __subtleSignerOf(name) {
 }
 function __subtleHmacMaterial(algorithm, key, usage) {
   const material = __subtleKeyMaterial.get(key) || {};
-  // an RSA, EC or OKP key cannot key an HMAC
-  if (material.family || material.okp) throw new DOMException(`Unable to use this key to ${usage}`, 'InvalidAccessError');
-  if (__subtleAlgoName(algorithm) !== 'HMAC' || !material.hash) throw new DOMException(`Unsupported ${usage} algorithm`, 'NotSupportedError');
+  if (__subtleAlgoName(algorithm) !== 'HMAC') throw new DOMException(`Unsupported ${usage} algorithm`, 'NotSupportedError');
+  // an RSA, EC, OKP or AES key cannot key an HMAC
+  if (material.family || !material.hash) throw new DOMException(`Unable to use this key to ${usage}`, 'InvalidAccessError');
   __subtleUsage(material, usage);
   return material;
 }
