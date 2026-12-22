@@ -763,8 +763,12 @@ impl Drop for Process {
             self.owned = false;
             return;
         }
-        self.cleanup_with(|pid| unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+        // A child that ended by itself may have left a process running, which Node lets live.
+        let ended = self.status.is_some();
+        self.cleanup_with(|pid| {
+            if !ended {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
         });
     }
 }
