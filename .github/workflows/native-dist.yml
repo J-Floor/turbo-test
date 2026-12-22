@@ -96,7 +96,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: J-Floor/turbo-dom
-          ref: 52efed4a0d14f1bdad4fca9994930221e95fc2a4
+          ref: 3aa5766c121ac00619f2667d2fb27c8b55b1e783
           path: .jfloor-turbo-dom
           persist-credentials: false
 
