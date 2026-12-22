@@ -110,22 +110,19 @@ function __zlibDictionary(value) {
   if (__zlibIsArrayBuffer(value)) return new Uint8Array(value);
   throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${__bufferReceived(value)}`);
 }
-// [each write's flush, the last one's]: zlib modes take any, the others Z_NO_FLUSH and Z_FINISH's
-// equivalents.
+// The operations of Brotli (process, flush, finish, emit metadata) and Zstd (continue, flush, end)
+// as the native side's zlib flushes. Metadata is not written: it is a flush.
+const __zlibOperations = [0, 2, 4, 2];
+// [each write's flush, the last one's]
 function __zlibFlushOptions(options, mode) {
-  if (mode > 7) return [0, 4];
-  return [__zlibRange(options.flush, 'options.flush', 0, 5, 0), __zlibRange(options.finishFlush, 'options.finishFlush', 0, 5, 4)];
+  const [max, last] = mode < 8 ? [5, 4] : [mode < 10 ? 3 : 2, 2];
+  const flushes = [__zlibRange(options.flush, 'options.flush', 0, max, 0), __zlibRange(options.finishFlush, 'options.finishFlush', 0, max, last)];
+  return mode < 8 ? flushes : flushes.map((operation) => __zlibOperations[operation]);
 }
 // Node's order of the flushes, weakest first.
 const __zlibFlushOrder = [0, 5, 1, 2, 3, 4];
 const __zlibMaxFlush = (a, b) => (__zlibFlushOrder.indexOf(a) > __zlibFlushOrder.indexOf(b) ? a : b);
-function __zlibRejectFlushOptions(options) {
-  for (const name of ['flush', 'finishFlush']) {
-    if (options[name] !== undefined) throw __zlibError(Error, 'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION', `turbo-test: zlib option ${name} is unsupported`);
-  }
-}
 function __zstdConfig(options, mode) {
-  __zlibRejectFlushOptions(options);
   const params = options.params || {};
   const dictionary = __zstdDictionary(options.dictionary);
   const pledged = __zstdPledgedSize(options.pledgedSrcSize);
@@ -139,7 +136,6 @@ function __zlibConfig(options, mode) {
     return [__zlibLevel(options), __zlibParams(options, windowBits), undefined, __zlibDictionary(options.dictionary)];
   }
   if (mode > 9) return __zstdConfig(options, mode);
-  __zlibRejectFlushOptions(options);
   const params = options.params || {};
   return [6, new Uint32Array(Object.keys(params).flatMap((key) => __brotliParam(params, key, mode === 9)))];
 }
@@ -240,6 +236,8 @@ Object.assign(__ZlibBase.prototype, {
     else __zlibProcess(this, chunk, __zlibFlushKindOf(chunk) ?? this._writeFlush, callback);
   },
   _flush(callback) { __zlibProcess(this, __zlibEmpty, this._finishFlush, callback); },
+  // 'finish' does not wait for the flush, as in Node: see __transformPrefinish
+  _final(callback) { callback(); },
   // the reader has room again: first for the rest of the write at hand
   _read() {
     const resume = this._zlibResume;
@@ -302,24 +300,29 @@ function __zlibClass(name) {
   Object.setPrototypeOf(ctor.prototype, mode < 8 ? __ZlibParams : __BrotliBase);
   return ctor;
 }
+function __zlibBytes(input) {
+  if (typeof input === 'string') return Buffer.from(input);
+  if (__zlibIsArrayBuffer(input)) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${__bufferReceived(input)}`);
+}
 // One-shot helpers run the buffer through a stream, as Node's zlibBuffer / zlibBufferSync.
 function __zlibAsync(ctor) {
   return function(input, options, callback) {
     if (typeof options === 'function') { callback = options; options = {}; }
-    if (typeof callback !== 'function') throw new TypeError('The "callback" argument must be of type function');
-    const bytes = __gzipBytes(input);
+    if (typeof callback !== 'function') throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${__bufferReceived(callback)}`);
     const stream = new ctor(options);
     __zlibLimit(stream);
     const chunks = [];
     stream.on('data', (chunk) => chunks.push(chunk));
     stream.on('error', (error) => callback(error));
     stream.on('end', () => callback(null, Buffer.concat(chunks)));
-    stream.end(bytes);
+    stream.end(__zlibIsArrayBuffer(input) ? new Uint8Array(input) : input);
   };
 }
 function __zlibSync(ctor) {
   return function(input, options) {
-    const bytes = __gzipBytes(input);
+    const bytes = __zlibBytes(input);
     const stream = new ctor(options);
     __zlibLimit(stream);
     const { output, error } = __zlibStep(stream, (handle) => globalThis.__ttZlibWrite(handle, bytes, stream._finishFlush));

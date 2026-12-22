@@ -44,19 +44,21 @@ const __https = Object.assign({}, __http, { Agent: __Agent, globalAgent: new __A
 // Each open stream holds its signal, which an abort must still reach once the request is dropped.
 const __fetchOpen = new Map();
 function __fetchFailOpen() { for (const fail of [...__fetchOpen.keys()]) fail(new TypeError('terminated')); }
-function __fetchBodyStream(incoming, signal) {
+function __fetchBodyStream(incoming, signal, decoders) {
+  const source = __fetchDecoded(incoming, decoders);
+  const stop = () => { __fetchOpen.delete(fail); incoming.destroy(); source.destroy(); };
   let fail;
   const stream = new __WebReadableStream({
     type: 'bytes',
     start(controller) {
-      fail = (error) => { __fetchOpen.delete(fail); controller.error(error); incoming.destroy(); };
+      fail = (error) => { controller.error(error); stop(); };
       __fetchOpen.set(fail, signal);
-      incoming.on('data', (chunk) => { controller.enqueue(new Uint8Array(chunk)); if (controller.desiredSize <= 0) incoming.pause(); });
-      incoming.on('end', () => { __fetchOpen.delete(fail); __webEndStream(controller); });
-      incoming.on('error', (error) => fail(new TypeError('terminated', { cause: error })));
+      source.on('data', (chunk) => { controller.enqueue(new Uint8Array(chunk)); if (controller.desiredSize <= 0) source.pause(); });
+      source.on('end', () => { __fetchOpen.delete(fail); __webEndStream(controller); });
+      source.on('error', (error) => fail(new TypeError('terminated', { cause: error })));
     },
-    pull() { incoming.resume(); },
-    cancel() { __fetchOpen.delete(fail); incoming.destroy(); },
+    pull() { source.resume(); },
+    cancel: stop,
   });
   return { stream, fail };
 }
@@ -76,7 +78,7 @@ function __fetchResponse(init, incoming) {
   const method = String(init.method || 'GET').toUpperCase();
   const bodyless = method === 'HEAD' || incoming.statusCode === 204 || incoming.statusCode === 205 || incoming.statusCode === 304;
   const headers = __fetchHead(incoming);
-  const opened = bodyless ? { stream: null, fail: null } : __fetchBodyStream(incoming, init.signal);
+  const opened = bodyless ? { stream: null, fail: null } : __fetchBodyStream(incoming, init.signal, __fetchDecodersOf(headers));
   if (bodyless) incoming.resume();
   const response = new Response(opened.stream, { status: incoming.statusCode, headers });
   globalThis.__ttSetStatusText(response, incoming.statusMessage);
@@ -85,6 +87,7 @@ function __fetchResponse(init, incoming) {
 // The transport behind fetch: a hidden global, as the other hooks the shared runtime reads.
 Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writable: true, value: (url, init) => new Promise((resolve, reject) => {
   const headers = Object.fromEntries(init.headers);
+  headers['accept-encoding'] = __fetchAcceptEncoding(headers);
   let fail = null;
   const request = __http.request(url, { method: init.method || 'GET', headers, agent: __httpFetchAgent() }, (incoming) => {
     try {
@@ -108,13 +111,8 @@ Object.assign(__net, __nodeTcp);
 /* __TT_NODE_HTTP__ */
 Object.assign(__http, __nodeHttp);
 /* __TT_NODE_HTTPS__ */
-function __gzipBytes(input) {
-  if (typeof input === 'string') return Buffer.from(input);
-  if (input instanceof ArrayBuffer) return new Uint8Array(input);
-  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  throw new TypeError('Expected a string, Buffer, TypedArray, DataView or ArrayBuffer');
-}
 /* __TT_NODE_ZLIB__ */
+/* __TT_NODE_FETCH_ENCODING__ */
 const __zlib = Object.assign({}, __nodeZlib); __zlib.default = __zlib;
 /* __TT_NODE_ZLIB_CONSTANTS__ */
 /* __TT_NODE_COMPRESSION_STREAMS__ */

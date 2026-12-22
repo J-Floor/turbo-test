@@ -313,6 +313,10 @@ pub(crate) fn backend_runtime_source() -> String {
             ("/* __TT_NODE_TLS__ */", include_str!("node_tls.js")),
             ("/* __TT_NODE_ZLIB__ */", include_str!("node_zlib.js")),
             (
+                "/* __TT_NODE_FETCH_ENCODING__ */",
+                include_str!("node_fetch_encoding.js"),
+            ),
+            (
                 "/* __TT_NODE_READLINE__ */",
                 include_str!("node_readline.js"),
             ),

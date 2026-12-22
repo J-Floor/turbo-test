@@ -1115,6 +1115,13 @@ function __Transform(options = {}) {
   // functions only, as in Node: zlib's `flush` option is a number
   if (typeof options.transform === 'function') this._transform = options.transform;
   if (typeof options.flush === 'function') this._flush = options.flush;
+  this.on('prefinish', __transformPrefinish);
+}
+// As in Node, a _final of its own does not replace the flush, which then follows it and does not
+// hold back 'finish'.
+function __transformPrefinish() {
+  const final = __Transform.prototype._final;
+  if (this._final !== final) Reflect.apply(final, this, [(error) => { if (error) this.destroy(error); }]);
 }
 Object.setPrototypeOf(__Transform, __Duplex);
 Object.setPrototypeOf(__Transform.prototype, __Duplex.prototype);

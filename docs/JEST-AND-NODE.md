@@ -170,7 +170,8 @@ because `ReadableStream` has no `type: 'bytes'` source or BYOB reader.
 Zlib buffer helpers and streams exchange real compressed bytes with Node. The zlib formats take
 `windowBits`, `memLevel`, `strategy`, `level`, `dictionary`, `flush` and `finishFlush` with Node's
 checks. The compressed bytes are not those of Node: most sizes are within a few percent, but level
-1 output is larger than Node's, up to twice as large for repetitive text. Brotli and Zstd report an explicit error for `flush` and `finishFlush`. See
+1 output is larger than Node's, up to twice as large for repetitive text. Brotli and
+Zstd take `flush` and `finishFlush` too. See
 `src/node_zlib.js` for accepted options and `tests/data/buffer-085/brotli-streams.cjs` for stream
 controls.
 
@@ -425,7 +426,8 @@ The public filesystem surface remains a subset. `fs.readlink`, `statfs`, `utimes
   [the bridge guide](LEGACY-ADDON-BRIDGE.md).
 
 - `fetch` supports `data:` URLs and the native loopback HTTP transport; HTTPS and non-loopback
-  network requests remain unsupported. `fs.watch` drains OS notifications without waiting on the test thread; `persistent: false`
+  network requests remain unsupported. It decodes `gzip`, `deflate`, `br` and `zstd` bodies as they
+  are read, sends `accept-encoding` and fails on corrupt data as Node 24 does. `fs.watch` drains OS notifications without waiting on the test thread; `persistent: false`
   and `unref()` currently report an unsupported-capability error. `fs.cpSync` supports recursive
   copies and symlinks, creates missing destination parents, and rejects directory copies into
   a source alias before writing. It supports `preserveTimestamps`. The filter of `fs.cpSync` is synchronous;
