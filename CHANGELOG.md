@@ -28,6 +28,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `Buffer.alloc` and `fill` repeat the whole fill value in its encoding: `Buffer.alloc(5, 'ab')` was
   `aaaaa`. `Buffer.allocUnsafeSlow` and `copyBytesFrom` exist, `slice` shares its memory, and wrong
   arguments throw Node's errors.
+- A module inside a bundled package has its own `__filename`, `__dirname` and `require`, not those of
+  the package's entry.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

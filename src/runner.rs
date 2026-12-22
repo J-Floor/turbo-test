@@ -4927,7 +4927,8 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v9: sub-module registration for singleton identity (turbo-test#316)
     // v10: sub-modules registered through __ttRegBundled at definition (turbo-test#316)
     // v11: modules take `require` as a parameter; a declared `require` is told apart by value
-    "native-dep-v11-bundle".hash(&mut h);
+    // v12: each module has its own `require`, `__filename` and `__dirname`
+    "native-dep-v12-bundle".hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)
@@ -6642,7 +6643,8 @@ fn esbuild_bundle_dep_cjs(abs: &Path) -> Option<String> {
     // (turbo-test#122)
     // v4: package interop `__ttToESMDep`, `export *` of Node's names (turbo-test#133)
     // v5: package ES modules marked "pkg" (turbo-test#159)
-    "mr-dep-v5".hash(&mut h);
+    // v6: each module's own `__filename` and `__dirname`
+    "mr-dep-v6".hash(&mut h);
     let cache = cache_dir().join(format!("mrdep-{:016x}.cjs", h.finish()));
     if let Ok(c) = std::fs::read_to_string(&cache) {
         CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -6686,6 +6688,7 @@ fn esbuild_bundle_dep_cjs(abs: &Path) -> Option<String> {
         postprocess_mr_dep_cjs(String::from_utf8(out.stdout).ok()?, is_esm_module(abs)),
         Some(&root),
     );
+    let code = crate::transform::fill_module_paths(code, &root);
     write_atomic(&cache, &code);
     Some(code)
 }

@@ -257,12 +257,17 @@ fn assemble_bundle(
 ) -> Option<String> {
     let mut out = String::from(esm_cjs::PREAMBLE);
     let own = esm_cjs::BUNDLE_REQUIRE;
-    out.push_str(&format!("var {own} = require;\n"));
     for (idx, module) in modules.iter().enumerate() {
         let (module_text, lexical) = module_text(module, &order[idx], id_of)?;
         let params = helper_params(&lexical);
-        let init =
-            format!("__commonJS((exports, module, {params}, require) => {{\n{module_text}\n}})");
+        // Node gives each file its own path, folder and `require`
+        let path = order[idx].to_string_lossy();
+        let folder = order[idx].parent().unwrap_or(&order[idx]).to_string_lossy();
+        let init = format!(
+            "__commonJS((exports, module, {params}, require, {own}, __filename, __dirname) => {{\n{module_text}\n}}, {}, {})",
+            js_string(&path),
+            js_string(&folder)
+        );
         out.push_str(&format!(
             "var require_m{idx} = {};\n",
             registered(idx, &order[idx], init)
@@ -281,11 +286,15 @@ fn registered(idx: usize, path: &Path, init: String) -> String {
     if idx == 0 {
         return init;
     }
-    let escaped = path
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!("__ttRegBundled(\"{escaped}\", {init})")
+    format!(
+        "__ttRegBundled({}, {init})",
+        js_string(&path.to_string_lossy())
+    )
+}
+
+/// `text` as a JavaScript string literal.
+fn js_string(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
 }
 
 /// Record one module (stub or JS) into the walk; push each unseen edge onto the queue.

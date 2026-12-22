@@ -4429,6 +4429,7 @@ function __ttAutomockResetForNextFile() {
   __ttGeneratedMockKeys.clear();
   __ttAutomockResolveCache.clear();
 }
+const __ttRequireModes = new WeakMap();
 globalThis.__mkRequire = (dir, isEsm, importer) => {
   const req = (spec) => {
     __ttJestLazyRun && __ttJestLazyRun(dir, spec);
@@ -4448,8 +4449,11 @@ globalThis.__mkRequire = (dir, isEsm, importer) => {
   req.cache = __requireCache;
   req.extensions = {};
   req.main = undefined;
+  __ttRequireModes.set(req, isEsm);
   return req;
 };
+// The `require` of a file inside a package bundle: as the bundle's, from the file's own folder.
+globalThis.__ttRequireFrom = (req, dir, file) => globalThis.__mkRequire(dir, __ttRequireModes.get(req), file);
 
 // ---- asymmetric matchers: @vitest/expect's classes (turbo-test#140, #153, #154, #155) ----
 // The members are vitest 4.1.12's: `$$typeof` (Symbol.for('jest.asymmetricMatcher')), `sample`,

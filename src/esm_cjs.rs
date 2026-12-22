@@ -168,8 +168,8 @@ pub(crate) struct ModuleParts {
     pub lexical_helpers: Vec<&'static str>,
 }
 
-/// The bundle's `require` under a name no module declares: every module closure also takes it as
-/// its `require` parameter (the module wrapper's own, as Node's).
+/// A bundled module's own `require` under a name no module declares: every module closure takes it
+/// twice, as this and as `require`. It resolves from the module's folder, not the entry's.
 pub(crate) const BUNDLE_REQUIRE: &str = "__tt_require";
 
 /// The preamble helpers a bundled module's own text calls (its export registration, its
@@ -467,7 +467,7 @@ impl<'a> EmitState<'a, '_> {
         true
     }
 
-    /// In a bundle, `module.require(x)` is the bundle's `require(x)`: the bundled modules' `module`
+    /// In a bundle, `module.require(x)` is the module's `require(x)`: the bundled modules' `module`
     /// is the bundle's own (a plain `{ exports }`), so Node's `Module.prototype.require` is not on
     /// it. By [`BUNDLE_REQUIRE`], so that a `require` in scope cannot capture it.
     fn module_require_to_require(&mut self, expr: &mut Expression<'a>) {
@@ -1511,7 +1511,7 @@ var __reExport = (target, mod, secondTarget) => (mod = __toESMStar(mod), __copyP
     to_esm_helper!(),
     star_helper!(),
     r#"var __toCommonJS = (mod) => __copyProps(__defProp(__defProp({}, "__esModule", { value: true, configurable: true }), Symbol.for("turbo-test.esm"), { value: true }), mod);
-var __commonJS = (cb) => { var mod; return () => { if (!mod) { mod = { exports: {} }; try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, require); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
+var __commonJS = (cb, file, dir) => { var mod; return () => { if (!mod) { mod = { exports: {} }; var own = dir === __dirname ? require : globalThis.__ttRequireFrom(require, dir, file); try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, own, own, file, dir); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
 var __esm = (fn) => { var done, res; return () => (done || (done = 1, res = fn()), res); };
 "#
 );

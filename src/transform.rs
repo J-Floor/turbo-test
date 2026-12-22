@@ -211,6 +211,112 @@ pub fn replace_import_meta(code: &str, import_meta_expr: &str) -> String {
     out
 }
 
+/// The free `__filename` / `__dirname` of an esbuild package bundle, by position; `true` marks a
+/// shorthand property, which keeps its name as the key.
+struct FreePaths {
+    references: std::collections::HashSet<oxc_semantic::ReferenceId>,
+    found: Vec<(u32, u32, bool)>,
+}
+
+impl FreePaths {
+    fn push(&mut self, id: &oxc_ast::ast::IdentifierReference, shorthand: bool) {
+        let free = id
+            .reference_id
+            .get()
+            .is_some_and(|reference| self.references.remove(&reference));
+        if free {
+            self.found.push((id.span.start, id.span.end, shorthand));
+        }
+    }
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for FreePaths {
+    fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
+        if let (true, oxc_ast::ast::Expression::Identifier(id)) = (it.shorthand, &it.value) {
+            self.push(id, true);
+        }
+        oxc_ast_visit::walk::walk_object_property(self, it);
+    }
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        self.push(it, false);
+    }
+}
+
+/// Where each file of an esbuild bundle starts: esbuild names it in a `// <path from the root>`
+/// comment.
+fn bundled_files(code: &str, root: &Path) -> Vec<(usize, std::path::PathBuf)> {
+    let mut at = 0;
+    let mut files = Vec::new();
+    for line in code.split_inclusive('\n') {
+        if let Some(rel) = line.trim_end().strip_prefix("// ") {
+            let file = root.join(rel);
+            if file.is_file() {
+                files.push((at, file));
+            }
+        }
+        at += line.len();
+    }
+    files
+}
+
+/// The free `__filename` / `__dirname` of `code`, in order; none when it does not parse.
+fn free_paths(code: &str) -> Vec<(u32, u32, bool)> {
+    use oxc_ast_visit::Visit;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::cjs()).parse();
+    if !parsed.errors.is_empty() {
+        return Vec::new();
+    }
+    let scoping = SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let references = scoping
+        .root_unresolved_references()
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "__dirname" | "__filename"))
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+    let mut paths = FreePaths {
+        references,
+        found: Vec::new(),
+    };
+    paths.visit_program(&parsed.program);
+    paths.found
+}
+
+/// The text for one of them, in `file`.
+fn module_path_text(name: &str, file: &Path, shorthand: bool) -> String {
+    let path = match name {
+        "__dirname" => file.parent().unwrap_or(file),
+        _ => file,
+    };
+    let literal = serde_json::Value::from(path.to_string_lossy()).to_string();
+    if shorthand {
+        format!("{name}: {literal}")
+    } else {
+        literal
+    }
+}
+
+/// An esbuild package bundle runs in its entry's CommonJS wrapper: give each bundled file its own
+/// `__filename` and `__dirname`, as Node does.
+pub fn fill_module_paths(code: String, root: &Path) -> String {
+    if !code.contains("__dirname") && !code.contains("__filename") {
+        return code;
+    }
+    let files = bundled_files(&code, root);
+    let mut out = code.clone();
+    for (start, end, shorthand) in free_paths(&code).into_iter().rev() {
+        let (start, end) = (start as usize, end as usize);
+        if let Some((_, file)) = files.iter().rev().find(|(at, _)| *at <= start) {
+            let text = module_path_text(&code[start..end], file, shorthand);
+            out.replace_range(start..end, &text);
+        }
+    }
+    out
+}
+
 /// Whether Node loads `src` (a `.js` file with no package.json `"type"`) as an ES module — its
 /// syntax detection: an `import` / `export` declaration or `import.meta`, or code that only
 /// parses as a module (top-level `await`). Anything else is CommonJS; words in comments and
