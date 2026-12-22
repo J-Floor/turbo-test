@@ -356,10 +356,15 @@ impl Transport {
         self.datagrams.close(id);
         Ok(Value::Null)
     }
-    /// node:dgram's operations, with an id for the socket that `bind` makes.
-    fn datagram(&mut self, args: &Value) -> Result<Value> {
-        let id = self.id()?;
-        Ok(self.datagrams.call(id, args))
+    /// node:dgram's operations. Only `bind` makes a handle, so only it needs a free id.
+    fn datagram(&mut self, args: &Value, bytes: &[u8]) -> Value {
+        if args["op"] != "bind" {
+            return self.datagrams.call(0, args, bytes);
+        }
+        match self.id() {
+            Ok(id) => self.datagrams.call(id, args, bytes),
+            Err(_) => crate::udp_compat::too_many(),
+        }
     }
     fn accept(&mut self, server: u64, events: &mut Vec<Value>) -> Result<()> {
         for _ in 0..64 {
@@ -440,7 +445,6 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("setKeepAlive", Transport::keepalive),
     ("ref", Transport::reference),
     ("close", Transport::close),
-    ("datagram", Transport::datagram),
     ("poll", Transport::poll),
     ("reset", |table, _| table.clear()),
 ];
@@ -452,10 +456,13 @@ fn operation(name: &str, args: &Value) -> Result<Value> {
     TRANSPORT.with(|table| {
         let mut table = table.borrow_mut();
         let result = handler(&mut table, args);
-        ACTIVE.set(!table.is_empty());
-        REFERENCED.set(table.referenced());
+        note_activity(&table);
         result
     })
+}
+fn note_activity(table: &Transport) {
+    ACTIVE.set(!table.is_empty());
+    REFERENCED.set(table.referenced());
 }
 pub fn has_pending_io() -> bool {
     ACTIVE.get()
@@ -477,6 +484,33 @@ pub fn native_tcp(
     let encoded = args.get(1).to_rust_string_lossy(scope);
     let value = response(&name, &encoded);
     rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
+}
+/// `__ttDatagram(args, bytes)`: an operation of `udp_compat`, with the bytes that `send` sends.
+pub fn native_datagram(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let encoded = args.get(0).to_rust_string_lossy(scope);
+    let bytes = crate::node_compat::bytes(args.get(1)).unwrap_or_default();
+    let parsed = serde_json::from_str(&encoded).unwrap_or(Value::Null);
+    let value = TRANSPORT.with(|table| {
+        let mut table = table.borrow_mut();
+        let value = table.datagram(&parsed, &bytes);
+        note_activity(&table);
+        value
+    });
+    rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
+}
+/// `__ttDatagramPayload(number)`: the bytes of a message of the last poll.
+pub fn native_datagram_payload(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let number = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let bytes = TRANSPORT.with(|table| table.borrow_mut().datagrams.payload(number));
+    crate::node_compat::return_bytes(scope, &mut rv, bytes);
 }
 fn response(name: &str, encoded: &str) -> Value {
     let result = serde_json::from_str(encoded)

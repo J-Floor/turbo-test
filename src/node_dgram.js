@@ -58,30 +58,55 @@ function __udpFamily(type) {
   throw __udpError('ERR_SOCKET_BAD_TYPE');
 }
 
-// -- names: the system's resolver, unless a test put its own function on dns.lookup --
+function __udpNative(args, bytes) {
+  __tcpUsed = true;
+  return JSON.parse(globalThis.__ttDatagram(JSON.stringify(args), bytes)) ?? {};
+}
+
+// -- names: dns.lookup, as in Node, so that a test's own function there is used. The lookup of the
+// module itself knows one address only; when it is asked from here, also through a spy, the
+// system's resolver answers. --
 const __udpDnsLookup = __dns.lookup;
+let __udpAsking = 0;
+__dns.lookup = function lookup(host, options, callback) {
+  if (__udpAsking) __udpAsk(host, __udpAsking, callback);
+  else __udpDnsLookup(host, options, callback);
+};
 function __udpResolve(host, family, callback) {
   const kind = globalThis.__ttIsIP(host);
   if (kind) { __streamTick(() => callback(null, host, kind)); return; }
-  if (__dns.lookup !== __udpDnsLookup) { __dns.lookup(host, family, callback); return; }
-  new __UdpLookup(host, family, callback);
+  const before = __udpAsking;
+  __udpAsking = family;
+  try { __dns.lookup(host, family, callback); } finally { __udpAsking = before; }
 }
-// A lookup is an entry of node_tcp.js's table until the poll brings its answer.
+const __udpLookupError = (host, { errno, code }) => Object.assign(__dnsError(code, 'getaddrinfo', host), { errno });
+// A lookup is an entry of node_tcp.js's table until the poll brings its answer. All who ask for a
+// name in the meantime wait for that answer, and get it in the order in which they asked: datagrams
+// to one name leave in the order of their send().
 class __UdpLookup {
-  constructor(host, family, callback) {
-    Object.assign(this, { _tcpRef: true, host, family, callback });
-    __tcpResource(this, 'GETADDRINFOREQWRAP');
-    this._tcpId = __tcpNative('datagram', { op: 'lookup', host, family }).id;
-    __tcpSockets.set(this._tcpId, this);
+  constructor(id, host, family) {
+    Object.assign(this, { _tcpRef: true, _id: id, _host: host, _family: family, _waiting: [] });
+    const { failed } = __udpNative({ op: 'lookup', id, host, family });
+    if (failed) { __streamTick(() => this._settle(__udpLookupError(host, failed))); return; }
+    __tcpSockets.set(id, this);
     __tcpPreparePoll();
   }
   _tcpCheckTimeout() {}
-  _tcpEvent({ address }) {
-    __tcpSockets.delete(this._tcpId);
-    const error = address ? null : Object.assign(__dnsError('ENOTFOUND', 'getaddrinfo', this.host), { errno: -3008 });
-    __tcpLater(() => __tcpDestroyResource(this));
-    this.callback(error, address ?? undefined, this.family);
+  _tcpDispatch({ address }) {
+    __tcpSockets.delete(this._id);
+    this._settle(address ? null : __udpLookupError(this._host, { errno: -3008, code: 'ENOTFOUND' }), address ?? undefined);
   }
+  _settle(error, address) {
+    for (const answer of this._waiting) __deliverHostEvent(answer, error, address, this._family);
+  }
+}
+function __udpAsk(host, family, callback) {
+  const id = family + ' ' + host;
+  const lookup = __tcpSockets.get(id) ?? new __UdpLookup(id, host, family);
+  const resource = new __AsyncResource('GETADDRINFOREQWRAP');
+  lookup._waiting.push((...answer) => {
+    try { resource.runInAsyncScope(callback, undefined, ...answer); } finally { resource.emitDestroy(); }
+  });
 }
 function __udpLookupOption(lookup) {
   if (lookup === undefined) return __udpResolve;
@@ -100,7 +125,10 @@ class __UdpHandle {
   _tcpClearTimeout() {}
   _tcpEvent(event) { __udpEvents[event.kind](this._socket, event); }
   // the value, or { failed } with the system's error
-  call(op, args) { return __tcpNative('datagram', { op, id: this._tcpId ?? 0, ...args }) ?? {}; }
+  call(op, args, bytes) { return __udpNative({ op, id: this._tcpId ?? 0, ...args }, bytes); }
+  // a datagram is with the system once send() has run
+  getSendQueueSize() { return 0; }
+  getSendQueueCount() { return 0; }
   bind(args) {
     // The descriptor is made here, as in libuv: a handle binds once.
     if (this._tcpId !== null) return { failed: __udpInvalid() };
@@ -121,8 +149,9 @@ class __UdpHandle {
 const __udpInvalid = () => ({ errno: process.platform === 'win32' ? -4071 : -22, code: 'EINVAL' });
 const __udpEvents = {
   message(socket, { data, from }) {
-    const bytes = Buffer.from(data, 'base64');
     if (__udpBlocks(socket[__udpState].receiveBlockList, from.address.split('%')[0])) return;
+    const { buffer, byteLength } = globalThis.__ttDatagramPayload(data);
+    const bytes = Buffer.from(buffer, 0, byteLength);
     socket.emit('message', bytes, { ...from, size: bytes.length });
   },
   failed(socket, { failed }) { socket.emit('error', __udpSystemError(failed, 'recvmsg')); },
@@ -139,12 +168,13 @@ function __udpCall(socket, syscall, op, args) {
   if (result.failed) throw __udpSystemError(result.failed, syscall);
   return result;
 }
+const __udpReasons = { EBADF: 'bad file descriptor', EINVAL: 'invalid argument', ENOBUFS: 'no buffer space available', ENOTSUP: 'operation not supported on socket' };
 function __udpBufferSize(socket, size, receive) {
   if (size >>> 0 !== size) throw __udpError('ERR_SOCKET_BAD_BUFFER_SIZE');
   const { failed, size: result } = socket[__udpState].handle.call('bufferSize', { size, receive });
   if (!failed) return result;
   const syscall = receive ? 'uv_recv_buffer_size' : 'uv_send_buffer_size';
-  const message = failed.code === 'EBADF' ? 'bad file descriptor' : failed.code;
+  const message = __udpReasons[failed.code] ?? failed.code;
   const error = __udpFail(Error, 'ERR_SOCKET_BUFFER_SIZE', `Could not get or set buffer size: ${syscall} returned ${failed.code} (${message})`);
   throw Object.assign(error, { name: 'SystemError', info: { errno: failed.errno, code: failed.code, message, syscall }, errno: failed.errno, syscall });
 }
@@ -250,7 +280,7 @@ function __udpTransmit(socket, request, error, ip) {
   if (!handle) return;
   const outcome = ip && __udpBlocks(sendBlockList, ip)
     ? { error: __udpBlocked(ip) }
-    : handle.call('send', { data: request.message.toString('base64'), address: ip, port, family });
+    : handle.call('send', { address: ip, port, family }, request.message);
   if (outcome.failed) outcome.error = __udpSystemError(outcome.failed, 'send', address, port);
   if (callback) __streamTick(() => (outcome.error ? callback(outcome.error) : callback(null, outcome.sent)));
 }
@@ -304,7 +334,7 @@ function __udpJoin(socket, handle, syscall, args) {
   __udpCall(socket, syscall, 'membership', args);
 }
 
-class __UdpSocket extends __EventEmitter {
+const __UdpSocket = class Socket extends __EventEmitter {
   constructor(type, listener) {
     super();
     const options = type !== null && typeof type === 'object' ? type : { type };
@@ -408,11 +438,10 @@ class __UdpSocket extends __EventEmitter {
   setSendBufferSize(size) { __udpBufferSize(this, size, false); }
   getRecvBufferSize() { return __udpBufferSize(this, 0, true); }
   getSendBufferSize() { return __udpBufferSize(this, 0, false); }
-  // a datagram is with the system once send() has run
-  getSendQueueSize() { return 0; }
-  getSendQueueCount() { return 0; }
+  getSendQueueSize() { return this[__udpState].handle.getSendQueueSize(); }
+  getSendQueueCount() { return this[__udpState].handle.getSendQueueCount(); }
   ref() { const { handle } = this[__udpState]; if (handle) __tcpReference(handle, true); return this; }
   unref() { const { handle } = this[__udpState]; if (handle) __tcpReference(handle, false); return this; }
-}
+};
 const __dgram = { createSocket: (type, listener) => new __UdpSocket(type, listener), Socket: __UdpSocket };
 __dgram.default = __dgram;

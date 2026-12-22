@@ -1,17 +1,16 @@
 //! The datagram sockets of node:dgram. They live in the handle table of `tcp_compat`, whose event
 //! loop polls, waits for and references them with the TCP handles. An operation that the system
 //! refuses gives `{"failed": {errno, code}}`, from which `src/node_dgram.js` makes Node's error.
-use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc::{channel, Receiver};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::time::Duration;
 
-/// The largest datagram, and what one poll reads from a socket before the others get a turn.
+/// The largest datagram, and how many one poll reads from a socket before the TCP handles and the
+/// timers get their turn again.
 const DATAGRAM: usize = 65536;
-const DATAGRAMS_PER_POLL: usize = 32;
+const DATAGRAMS_PER_POLL: usize = 8;
 
 pub(crate) struct Datagram {
     socket: UdpSocket,
@@ -21,8 +20,9 @@ pub(crate) struct Datagram {
 #[derive(Default)]
 pub(crate) struct Datagrams {
     sockets: HashMap<u64, Datagram>,
-    /// Host names that a thread of their own is asking the system's resolver for.
-    lookups: HashMap<u64, Receiver<Option<IpAddr>>>,
+    lookups: crate::host_lookup::Lookups,
+    /// The bytes of the messages of the last poll, by their number in its events.
+    payloads: Vec<Vec<u8>>,
     buffer: Vec<u8>,
 }
 
@@ -70,6 +70,10 @@ fn failure(error: &Error) -> Value {
     let (errno, code) = crate::udp_options::errno(error);
     json!({"errno":errno,"code":code})
 }
+/// The result of a `bind` past the limit of open handles.
+pub(crate) fn too_many() -> Value {
+    json!({ "failed": failure(&crate::udp_options::too_many()) })
+}
 fn retryable(error: &Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
@@ -83,15 +87,13 @@ impl Datagram {
     }
     /// A datagram goes out at once unless the send buffer is full, which the network empties in
     /// a moment: the socket then blocks for that moment.
-    fn send(&self, args: &Value) -> Result<Value> {
-        let data = base64::engine::general_purpose::STANDARD.decode(text(args, "data")?);
-        let bytes = data.map_err(|_| invalid())?;
+    fn send(&self, args: &Value, bytes: &[u8]) -> Result<Value> {
         let to = match args["address"].is_null() {
             true => None,
             false => Some(address(args)?),
         };
-        let sent = match self.send_now(&bytes, to) {
-            Err(error) if retryable(&error) => self.send_blocking(&bytes, to),
+        let sent = match self.send_now(bytes, to) {
+            Err(error) if retryable(&error) => self.send_blocking(bytes, to),
             sent => sent,
         }?;
         Ok(json!({ "sent": sent }))
@@ -150,7 +152,10 @@ impl Datagram {
     fn membership_v6(&self, group: Ipv6Addr, interface: &str, join: bool) -> Result<()> {
         let index = match interface {
             "" => 0,
-            address => zoned(address)?.1,
+            address => match zoned(address)? {
+                (IpAddr::V6(_), index) => index,
+                _ => return Err(invalid()),
+            },
         };
         match join {
             true => self.socket.join_multicast_v6(&group, index),
@@ -178,10 +183,11 @@ impl Datagram {
     }
     /// One datagram, or the error of an earlier one (a connected socket learns that nobody
     /// listens); `None` when there is nothing to read.
-    fn read(&self, id: u64, buffer: &mut [u8]) -> Option<Value> {
+    fn read(&self, id: u64, buffer: &mut [u8], payloads: &mut Vec<Vec<u8>>) -> Option<Value> {
         match self.socket.recv_from(buffer) {
             Ok((size, from)) => {
-                let data = base64::engine::general_purpose::STANDARD.encode(&buffer[..size]);
+                payloads.push(buffer[..size].to_vec());
+                let data = payloads.len() - 1;
                 Some(json!({"id":id,"kind":"message","data":data,"from":address_value(from)}))
             }
             Err(error) if retryable(&error) => None,
@@ -192,7 +198,6 @@ impl Datagram {
 
 type Operation = fn(&Datagram, &Value) -> Result<Value>;
 const OPERATIONS: &[(&str, Operation)] = &[
-    ("send", Datagram::send),
     ("connect", Datagram::connect),
     ("disconnect", Datagram::disconnect),
     ("name", Datagram::name),
@@ -203,22 +208,17 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("membership", Datagram::membership),
 ];
 
-/// The first address of `family` that the system's resolver has for a host name.
-fn resolve(host: &str, ipv4: bool) -> Option<IpAddr> {
-    let mut found = (host, 0).to_socket_addrs().ok()?;
-    found.find(|a| a.is_ipv4() == ipv4).map(|a| a.ip())
-}
-
 impl Datagrams {
     pub(crate) fn len(&self) -> usize {
-        self.sockets.len() + self.lookups.len()
+        self.sockets.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.sockets.is_empty() && self.lookups.is_empty()
     }
     pub(crate) fn clear(&mut self) {
         self.sockets.clear();
-        self.lookups.clear();
+        self.lookups = Default::default();
+        self.payloads.clear();
     }
     pub(crate) fn close(&mut self, id: u64) {
         self.sockets.remove(&id);
@@ -231,44 +231,49 @@ impl Datagrams {
         let socket = self.sockets.get_mut(&id);
         socket.map(|socket| socket.referenced = enabled).is_some()
     }
-    /// The result of an operation: its value, or what the system said.
-    pub(crate) fn call(&mut self, id: u64, args: &Value) -> Value {
-        self.run(id, args)
+    /// The bytes of a message of the last poll, once.
+    pub(crate) fn payload(&mut self, number: usize) -> Vec<u8> {
+        self.payloads
+            .get_mut(number)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+    /// The result of an operation: its value, or what the system said. `id` is for the socket
+    /// that `bind` makes, and `bytes` are those that `send` sends.
+    pub(crate) fn call(&mut self, id: u64, args: &Value, bytes: &[u8]) -> Value {
+        self.run(id, args, bytes)
             .unwrap_or_else(|error| json!({ "failed": failure(&error) }))
     }
-    fn run(&mut self, id: u64, args: &Value) -> Result<Value> {
+    fn run(&mut self, id: u64, args: &Value, bytes: &[u8]) -> Result<Value> {
         let name = text(args, "op")?;
         match name {
             "bind" => self.bind(id, args),
-            "lookup" => self.lookup(id, args),
+            "lookup" => self.lookup(args),
+            "send" => self.socket(args)?.send(args, bytes),
             _ => self.operate(name, args),
         }
     }
     fn operate(&self, name: &str, args: &Value) -> Result<Value> {
         let operation = OPERATIONS.iter().find(|(key, _)| *key == name);
         let (_, operation) = operation.ok_or_else(invalid)?;
-        let id = args["id"].as_u64().unwrap_or(0);
-        let socket = self.sockets.get(&id);
-        operation(socket.ok_or_else(crate::udp_options::closed)?, args)
+        operation(self.socket(args)?, args)
     }
-    /// The resolver can take seconds, so the event loop goes on and `poll` has the answer.
-    fn lookup(&mut self, id: u64, args: &Value) -> Result<Value> {
-        let host = text(args, "host")?.to_owned();
+    fn socket(&self, args: &Value) -> Result<&Datagram> {
+        let id = args["id"].as_u64().unwrap_or(0);
+        self.sockets.get(&id).ok_or_else(crate::udp_options::closed)
+    }
+    /// The caller names the lookup, and `poll` has the answer under that id.
+    fn lookup(&mut self, args: &Value) -> Result<Value> {
         let ipv4 = args["family"] == json!(4);
-        let (answer, receiver) = channel();
-        std::thread::Builder::new().spawn(move || answer.send(resolve(&host, ipv4)))?;
-        self.lookups.insert(id, receiver);
-        Ok(json!({ "id": id }))
+        self.lookups
+            .ask(text(args, "id")?, text(args, "host")?, ipv4)?;
+        Ok(Value::Null)
     }
     fn poll_lookups(&mut self, events: &mut Vec<Value>) {
-        self.lookups.retain(|id, answer| {
-            let Ok(address) = answer.try_recv() else {
-                return true;
-            };
+        for (id, address) in self.lookups.answered() {
             let address = address.map(|ip| ip.to_string());
             events.push(json!({"id":id,"kind":"lookup","address":address}));
-            false
-        });
+        }
     }
     fn bind(&mut self, id: u64, args: &Value) -> Result<Value> {
         let sharing = crate::udp_options::Sharing {
@@ -289,13 +294,14 @@ impl Datagrams {
     }
     pub(crate) fn poll(&mut self, events: &mut Vec<Value>) {
         self.poll_lookups(events);
+        self.payloads.clear();
         if self.sockets.is_empty() {
             return;
         }
         self.buffer.resize(DATAGRAM, 0);
         for (id, socket) in &self.sockets {
             let mut left = DATAGRAMS_PER_POLL;
-            while let Some(event) = socket.read(*id, &mut self.buffer) {
+            while let Some(event) = socket.read(*id, &mut self.buffer, &mut self.payloads) {
                 events.push(event);
                 left -= 1;
                 if left == 0 {
@@ -321,8 +327,8 @@ mod tests {
 
     fn bound(table: &mut Datagrams, id: u64, host: &str, family: u32) -> Value {
         let args = json!({"op":"bind","address":host,"family":family,"port":0});
-        assert_eq!(table.call(id, &args), json!({ "id": id }));
-        table.call(0, &json!({"op":"name","id":id}))
+        assert_eq!(table.call(id, &args, b""), json!({ "id": id }));
+        table.call(0, &json!({"op":"name","id":id}), b"")
     }
     fn polled(table: &mut Datagrams) -> Vec<Value> {
         let mut events = Vec::new();
@@ -345,11 +351,13 @@ mod tests {
             let mut table = Datagrams::default();
             let from = bound(&mut table, 1, host, family);
             let to = bound(&mut table, 2, host, family);
-            let args = json!({"op":"send","id":1,"data":"aGk=","address":host,"family":family,"port":to["port"]});
-            assert_eq!(table.call(0, &args), json!({"sent":2}));
+            let args = json!({"op":"send","id":1,"address":host,"family":family,"port":to["port"]});
+            assert_eq!(table.call(0, &args, b"hi"), json!({"sent":2}));
             let events = polled(&mut table);
-            let event = json!({"id":2,"kind":"message","data":"aGk=","from":from});
+            let event = json!({"id":2,"kind":"message","data":0,"from":from});
             assert_eq!(events, [event]);
+            assert_eq!(table.payload(0), b"hi");
+            assert!(table.payload(0).is_empty() && table.payload(1).is_empty());
         }
     }
 
@@ -358,15 +366,21 @@ mod tests {
         let mut table = Datagrams::default();
         let port = bound(&mut table, 1, "127.0.0.1", 4)["port"].clone();
         let mut bind = json!({"op":"bind","address":"127.0.0.1","family":4,"port":port});
-        assert_eq!(code(table.call(2, &bind)), "EADDRINUSE");
+        assert_eq!(code(table.call(2, &bind, b"")), "EADDRINUSE");
         bind["family"] = json!(6);
-        assert_eq!(code(table.call(2, &bind)), "EINVAL");
-        assert_eq!(code(table.call(0, &json!({"op":"name","id":9}))), "EBADF");
+        assert_eq!(code(table.call(2, &bind, b"")), "EINVAL");
         assert_eq!(
-            code(table.call(0, &json!({"op":"peer","id":1}))),
+            code(table.call(0, &json!({"op":"name","id":9}), b"")),
+            "EBADF"
+        );
+        assert_eq!(
+            code(table.call(0, &json!({"op":"peer","id":1}), b"")),
             "ENOTCONN"
         );
-        assert_eq!(code(table.call(0, &json!({"op":"other","id":1}))), "EINVAL");
+        assert_eq!(
+            code(table.call(0, &json!({"op":"other","id":1}), b"")),
+            "EINVAL"
+        );
         assert!(table.reference(1, false) && !table.referenced());
         assert!(!table.reference(9, true));
         table.close(1);
@@ -376,13 +390,12 @@ mod tests {
     #[test]
     fn a_lookup_answers_through_the_poll() {
         let mut table = Datagrams::default();
-        let args = json!({"op":"lookup","host":"127.0.0.1","family":4});
-        assert_eq!(table.call(7, &args), json!({"id":7}));
-        assert!(table.referenced() && !table.is_empty());
-        let answer = json!({"id":7,"kind":"lookup","address":"127.0.0.1"});
+        let args = json!({"op":"lookup","id":"name","host":"127.0.0.1","family":4});
+        assert_eq!(table.call(0, &args, b""), Value::Null);
+        assert!(table.referenced() && !table.is_empty() && table.sockets.is_empty());
+        let answer = json!({"id":"name","kind":"lookup","address":"127.0.0.1"});
         assert_eq!(polled(&mut table), [answer]);
         assert!(table.is_empty());
-        assert_eq!(resolve("127.0.0.1", false), None);
     }
 
     #[test]

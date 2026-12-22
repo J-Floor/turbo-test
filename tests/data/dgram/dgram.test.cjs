@@ -32,6 +32,7 @@ test('a message arrives with the address of its sender', async () => {
   server.send(Buffer.from('back'), client.address().port, LOCAL);
   assert.equal((await answer).text, 'back');
   assert.ok(server instanceof dgram.Socket && server.type === 'udp4');
+  assert.equal(dgram.Socket.name, 'Socket');
   await closed(server, client);
 });
 
@@ -146,7 +147,7 @@ test('a refused bind is an error event, after which the socket can bind again', 
   const [error] = await once(socket, 'error');
   assert.equal(error.message, `bind EADDRINUSE ${LOCAL}:${port}`);
   assert.deepEqual([error.code, error.syscall, error.address, error.port], ['EADDRINUSE', 'bind', LOCAL, port]);
-  assert.equal(error.errno, -os.constants.errno.EADDRINUSE || error.errno);
+  assert.equal(error.errno, { linux: -98, darwin: -48 }[process.platform]);
   socket.bind(0, '::1');
   assert.equal((await once(socket, 'error'))[0].message, 'bind EINVAL ::1');
   socket.bind(0, LOCAL);
@@ -172,6 +173,7 @@ test('close ends a socket', async () => {
   for (const call of [() => socket.close(), () => socket.address(), () => socket.bind(0), () => socket.send('x', 9), () => socket.addMembership('224.0.0.114')]) {
     assert.throws(call, { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING', message: 'Not running' });
   }
+  assert.throws(() => socket.getSendQueueSize(), { name: 'TypeError', message: "Cannot read properties of null (reading 'getSendQueueSize')" });
   assert.equal(socket.ref(), socket);
   assert.equal(socket.unref(), socket);
   const disposed = await bound();
@@ -219,6 +221,44 @@ test('names are looked up, by the lookup option or dns.lookup', async () => {
   await closed(server, client, lost);
 });
 
+test('datagrams to one host name leave in the order of their send, with one callback each', async () => {
+  const server = await bound();
+  const client = await bound();
+  const { port } = server.address();
+  // Node asks the resolver once for each, on several threads, and so keeps the order mostly
+  const got = globalThis.it ? (texts) => texts : (texts) => texts.sort();
+  for (let round = 0; round < 40; round++) {
+    const texts = [];
+    const all = new Promise((resolve) => {
+      server.removeAllListeners('message').on('message', (bytes) => { if (texts.push(String(bytes)) === 4) resolve(); });
+    });
+    for (const text of ['0', '1', '2', '3']) client.send(text, port, 'localhost');
+    await all;
+    assert.deepEqual(got(texts), ['0', '1', '2', '3']);
+  }
+  server.removeAllListeners('message');
+  // more than there can be open handles
+  let called = 0;
+  await new Promise((resolve, reject) => {
+    for (let index = 0; index < 4200; index++) client.send('x', port, 'localhost', (error) => { if (error) reject(error); else if (++called === 4200) resolve(); });
+  });
+  await closed(server, client);
+});
+
+test('a function that passes on to dns.lookup gets the answer of the system', async () => {
+  const original = dns.lookup;
+  const asked = [];
+  dns.lookup = function(...args) { asked.push(args.slice(0, 2)); return original.apply(this, args); };
+  try {
+    // a short form of an address: a name for Node, and known to the resolver without a server
+    const name = process.platform === 'linux' ? '127.2' : '127.1';
+    const socket = await bound('udp4', name);
+    assert.equal(socket.address().address, process.platform === 'linux' ? '127.0.0.2' : LOCAL);
+    assert.deepEqual(asked, [[name, 4]]);
+    await closed(socket);
+  } finally { dns.lookup = original; }
+});
+
 test('options of the socket', async () => {
   const socket = await bound({ type: 'udp4', recvBufferSize: 20000, sendBufferSize: 30000 }, undefined);
   assert.ok(socket.getRecvBufferSize() >= 20000);
@@ -231,8 +271,10 @@ test('options of the socket', async () => {
   assert.equal(socket.setBroadcast(true), undefined);
   assert.deepEqual([socket.getSendQueueSize(), socket.getSendQueueCount()], [0, 0]);
   assert.throws(() => socket.setTTL(300), { code: 'EINVAL', syscall: 'setTTL', message: 'setTTL EINVAL' });
+  for (const ttl of [-1, 256]) assert.throws(() => socket.setMulticastTTL(ttl), { code: 'EINVAL', message: 'setMulticastTTL EINVAL' });
   assert.throws(() => socket.setTTL('1'), { code: 'ERR_INVALID_ARG_TYPE', message: `The "ttl" argument must be of type number. Received type string ('1')` });
   assert.throws(() => socket.setRecvBufferSize(-1), { name: 'TypeError', code: 'ERR_SOCKET_BAD_BUFFER_SIZE' });
+  assert.throws(() => socket.setRecvBufferSize(2 ** 31), { code: 'ERR_SOCKET_BUFFER_SIZE', message: 'Could not get or set buffer size: uv_recv_buffer_size returned EINVAL (invalid argument)' });
   await closed(socket);
   const unbound = dgram.createSocket('udp4');
   assert.throws(() => unbound.setBroadcast(true), { code: 'EBADF', message: 'setBroadcast EBADF' });
@@ -259,7 +301,9 @@ test('multicast membership', async () => {
   assert.throws(() => socket.addMembership(), { name: 'TypeError', code: 'ERR_MISSING_ARGS', message: 'The "multicastAddress" argument must be specified' });
   assert.throws(() => socket.addMembership('example'), { code: 'EINVAL' });
   assert.throws(() => socket.addMembership(LOCAL), { code: 'EINVAL' });
-  await closed(socket);
+  const six = await bound('udp6', '::1');
+  assert.throws(() => six.addMembership('ff02::1:7', LOCAL), { code: 'EINVAL' });
+  await closed(socket, six);
 });
 
 test('arguments are checked as Node checks them', async () => {

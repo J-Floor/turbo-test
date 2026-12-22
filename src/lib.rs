@@ -91,6 +91,7 @@ pub mod http_compat;
 pub mod vue;
 pub mod x509_compat;
 
+pub(crate) mod host_lookup;
 pub(crate) mod network_interfaces;
 pub mod tcp_compat;
 pub(crate) mod udp_compat;

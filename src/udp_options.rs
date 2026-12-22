@@ -64,12 +64,20 @@ mod unix {
     pub(crate) fn closed() -> Error {
         Error::from_raw_os_error(libc::EBADF)
     }
+    pub(crate) fn too_many() -> Error {
+        Error::from_raw_os_error(libc::EMFILE)
+    }
     /// libuv's (negative) number and name of an error; ENOTSUP for what is not supported here.
     pub(crate) fn errno(error: &Error) -> (i32, &'static str) {
         let number = error.raw_os_error().unwrap_or(libc::EOPNOTSUPP);
         let known = CODES.iter().find(|(code, _)| *code == number);
         (-number, known.map_or("ENOTSUP", |(_, name)| *name))
     }
+
+    #[cfg(target_os = "linux")]
+    const KIND: i32 = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    const KIND: i32 = libc::SOCK_DGRAM;
 
     fn checked(result: libc::c_int) -> Result<()> {
         match result {
@@ -100,10 +108,11 @@ mod unix {
             libc::AF_INET6
         };
         // SAFETY: a new descriptor, which the UdpSocket owns from here on.
-        let fd = unsafe { libc::socket(family, libc::SOCK_DGRAM, 0) };
+        let fd = unsafe { libc::socket(family, KIND, 0) };
         checked(fd)?;
         let socket = unsafe { UdpSocket::from_raw_fd(fd) };
-        // SAFETY: the descriptor is open. A child process must not inherit it.
+        // SAFETY: the descriptor is open. A child process must not inherit it, also where the
+        // system cannot make it so at once.
         checked(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
         share(&socket, sharing)?;
         checked(crate::tcp_compat::with_raw_address(
@@ -155,8 +164,9 @@ mod unix {
         ),
     ];
     pub(crate) fn set(socket: &UdpSocket, name: &str, ipv4: bool, value: i32) -> Result<()> {
-        // libuv's own range, narrower than the system's
-        if name == "setTTL" && !(1..=255).contains(&value) {
+        // Node's ranges: Linux also takes -1, its default
+        let lowest = i32::from(name == "setTTL");
+        if name.ends_with("TTL") && !(lowest..=255).contains(&value) {
             return Err(invalid());
         }
         let found = OPTIONS.iter().find(|(key, ..)| *key == name);
@@ -278,6 +288,7 @@ mod other {
         (ErrorKind::NotFound, (-4083, "EBADF")),
         (ErrorKind::ConnectionRefused, (-4078, "ECONNREFUSED")),
         (ErrorKind::ConnectionReset, (-4077, "ECONNRESET")),
+        (ErrorKind::QuotaExceeded, (-4066, "EMFILE")),
         (ErrorKind::InvalidInput, (-4071, "EINVAL")),
         (ErrorKind::NotConnected, (-4053, "ENOTCONN")),
         (ErrorKind::Unsupported, UNSUPPORTED),
@@ -287,6 +298,9 @@ mod other {
     }
     pub(crate) fn closed() -> Error {
         ErrorKind::NotFound.into()
+    }
+    pub(crate) fn too_many() -> Error {
+        ErrorKind::QuotaExceeded.into()
     }
     fn unsupported<T>() -> Result<T> {
         Err(ErrorKind::Unsupported.into())

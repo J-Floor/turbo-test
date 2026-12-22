@@ -38,7 +38,7 @@ fn datagram_sockets_and_interfaces_match_node() {
         &[("INTERFACES_OUT", by_turbo.to_str().unwrap())],
     );
     let report = json_report(&run);
-    assert_eq!(report["numPassedTests"], 18, "{}", run.all());
+    assert_eq!(report["numPassedTests"], 20, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());
     assert_eq!(interfaces(&by_turbo), interfaces(&by_node));
 }
