@@ -212,3 +212,25 @@ fn a_module_left_unmocked_is_not_waited_for() {
         ],
     );
 }
+
+#[test]
+fn an_import_of_a_mock_that_never_comes_fails_naming_both_modules() {
+    // b's factory never finishes; a.ts, which m's factory loads, is not part of a cycle with it.
+    // Factories settle in the order of their calls, so m's comes first.
+    let files = [
+        ("a.ts", "export const value = await import('./b');\n"),
+        ("b.ts", "export const y = 2;\n"),
+        ("m.ts", "export const z = 0;\n"),
+        (
+            "t.test.ts",
+            "import { it, vi } from 'vitest';\n\
+             vi.mock('./m', async () => { await import('./a'); return { z: 1 }; });\n\
+             vi.mock('./b', async () => { await new Promise(() => {}); return { y: 3 }; });\n\
+             it('never', async () => { await import('./m'); });\n",
+        ),
+    ];
+    let (code, _, all) = run("mock-cycle-never", "node", &files);
+    assert_eq!(code, Some(1), "{all}");
+    assert!(all.contains("which never finished"), "{all}");
+    assert!(all.contains("b.ts") && all.contains("a.ts"), "{all}");
+}
