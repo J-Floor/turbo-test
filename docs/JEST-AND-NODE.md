@@ -375,3 +375,9 @@ for every corresponding public Node API.
   by default, never scans arbitrary version directories, and does not override a
   normal installed package or bypass its exports. Install real `tslib` and
   `hey-listen` dependencies when needed; turbo-test provides no shadow substitutes.
+
+`node:dns`'s `Resolver` and `resolve*` functions send real DNS queries to their servers (the
+system's, or those of `setServers`); `dns.lookup` still answers `127.0.0.1`. The system's servers
+are read from `/etc/resolv.conf`; where there is none (Windows) the default is `127.0.0.1`, so
+set the servers with `setServers`.
+`tls.getCACertificates('bundled')` and `tls.rootCertificates` are Mozilla's roots.
