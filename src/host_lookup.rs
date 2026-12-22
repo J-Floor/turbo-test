@@ -159,6 +159,6 @@ mod tests {
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         assert_eq!(resolve("127.0.0.1", 4), [address]);
         assert_eq!(resolve("127.0.0.1", 0), [address]);
-        assert_eq!(resolve("127.0.0.1", 6), []);
+        assert!(resolve("127.0.0.1", 6).is_empty());
     }
 }
