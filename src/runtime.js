@@ -3142,7 +3142,7 @@ const __crypto = {
   timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
 };
 Object.assign(__crypto, __nodeCryptoHashes);
-for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'createSecretKey', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
+for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'createSecretKey', 'createECDH', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
   __crypto[name] = __runtimeBackendUnavailable('crypto.' + name);
 }
 // Empty metadata is safe to enumerate for shared HMAC imports; RSA constants are backend-only.

@@ -1,4 +1,5 @@
 use super::*;
+use p256::pkcs8::DecodePrivateKey;
 
 fn generated() -> (Vec<u8>, Vec<u8>) {
     let output = generate_with_entropy(|bytes| {
@@ -19,19 +20,19 @@ fn generated_keys_export_import_sign_and_reject_changes() {
     assert!(matches!(import_private(&private), Ok(Output::Bytes(data)) if data == private));
     assert!(matches!(import_public(&public), Ok(Output::Bytes(data)) if data == public));
     assert!(matches!(derive_public(&private), Ok(Output::Bytes(data)) if data == public));
-    let Output::Bytes(signature) = sign(b"message", &private).unwrap() else {
+    let Output::Bytes(signature) = sign_hashed("sha256", b"message", &private).unwrap() else {
         panic!("signing must return DER bytes");
     };
     assert!(matches!(
-        verify(b"message", &public, &signature),
+        verify_hashed("sha256", b"message", &public, &signature),
         Ok(Output::Verified(true))
     ));
     assert!(matches!(
-        verify(b"changed", &public, &signature),
+        verify_hashed("sha256", b"changed", &public, &signature),
         Ok(Output::Verified(false))
     ));
     assert!(matches!(
-        verify(b"message", &public, &[1, 2, 3]),
+        verify_hashed("sha256", b"message", &public, &[1, 2, 3]),
         Ok(Output::Verified(false))
     ));
 }
@@ -41,8 +42,8 @@ fn malformed_keys_and_unknown_operations_are_errors() {
     assert!(import_private(&[1, 2, 3]).is_err());
     assert!(import_public(&[1, 2, 3]).is_err());
     assert!(derive_public(&[1, 2, 3]).is_err());
-    assert!(sign(b"message", &[1, 2, 3]).is_err());
-    assert!(verify(b"message", &[1, 2, 3], &[1, 2, 3]).is_err());
+    assert!(sign_hashed("sha256", b"message", &[1, 2, 3]).is_err());
+    assert!(verify_hashed("sha256", b"message", &[1, 2, 3], &[1, 2, 3]).is_err());
     assert!(operation("unsupported", &[vec![], vec![], vec![]]).is_err());
 }
 
@@ -172,22 +173,22 @@ fn ed25519_matches_the_rfc_8032_vectors() {
 #[test]
 fn p1363_signatures_are_raw_and_verify_only_unchanged_data() {
     let (private, public) = scalar_pair(7);
-    let signature = bytes_of(sign_p1363(b"message", &private));
+    let signature = bytes_of(sign_p1363_hashed("sha256", b"message", &private));
     assert_eq!(signature.len(), 64);
     assert!(matches!(
-        verify_p1363(b"message", &public, &signature),
+        verify_p1363_hashed("sha256", b"message", &public, &signature),
         Ok(Output::Verified(true))
     ));
     assert!(matches!(
-        verify_p1363(b"other", &public, &signature),
+        verify_p1363_hashed("sha256", b"other", &public, &signature),
         Ok(Output::Verified(false))
     ));
     assert!(matches!(
-        verify_p1363(b"message", &public, &[1, 2]),
+        verify_p1363_hashed("sha256", b"message", &public, &[1, 2]),
         Ok(Output::Verified(false))
     ));
-    assert!(sign_p1363(b"message", &[1]).is_err());
-    assert!(verify_p1363(b"message", &[1], &signature).is_err());
+    assert!(sign_p1363_hashed("sha256", b"message", &[1]).is_err());
+    assert!(verify_p1363_hashed("sha256", b"message", &[1], &signature).is_err());
 }
 
 #[test]
@@ -259,4 +260,41 @@ fn x25519_matches_the_rfc_7748_vectors() {
         operation("x-agree", &[alice, bob_public, vec![]]),
         Ok(Output::Bytes(_))
     ));
+}
+
+#[test]
+fn key_parts_build_keys_on_each_named_curve() {
+    let run = |name: &str, first: &[u8], second: &[u8]| {
+        operation(name, &[first.to_vec(), second.to_vec(), vec![]])
+    };
+    for (curve, width) in [("P-256", 32), ("P-384", 48), ("P-521", 66)] {
+        let Ok(Output::Pair(private, public)) = run("generate", curve.as_bytes(), &[]) else {
+            panic!("generation must return a pair");
+        };
+        let one = bytes_of(run("scalar", curve.as_bytes(), &[1]));
+        assert_eq!(bytes_of(run("private", &one, &[])), one, "{curve}");
+        let base = bytes_of(run("derive", &one, &[]));
+        // one times a public point is that point, so ECDH with 1 gives its x coordinate
+        let x = bytes_of(run("ecdh", &one, &public));
+        assert_eq!(x, public[public.len() - 2 * width..public.len() - width]);
+        assert_eq!(x, bytes_of(run("ecdh", &private, &base)));
+        let point = &public[public.len() - 2 * width - 1..];
+        assert_eq!(bytes_of(run("point", curve.as_bytes(), point)), public);
+        let signature = bytes_of(run("sha384:sign", b"message", &private));
+        let inputs = [b"message".to_vec(), public.clone(), signature];
+        assert!(matches!(
+            operation("sha384:verify", &inputs),
+            Ok(Output::Verified(true))
+        ));
+        assert!(run("point", curve.as_bytes(), &[4; 3]).is_err());
+        assert!(run("scalar", curve.as_bytes(), &[0]).is_err());
+    }
+    let (private, _) = scalar_pair(1);
+    let Ok(Output::Pair(_, other)) = run("generate", b"P-384", &[]) else {
+        panic!("generation must return a pair");
+    };
+    assert!(run("ecdh", &private, &other).is_err());
+    assert!(run("sec1", &[1, 2, 3], &[]).is_err());
+    assert!(run("point", b"P-192", &[4]).is_err());
+    assert!(run("scalar", b"P-192", &[1]).is_err());
 }
