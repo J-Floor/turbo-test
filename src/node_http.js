@@ -50,7 +50,7 @@ function __httpSocketActivity(connection) {
   connection.idleDue = delay > 0 ? __loop.now + delay : Infinity;
 }
 function __httpCheckIdle(connection) {
-  if (connection.idleDue <= __loop.now) __hostCallback(__httpIdle, connection);
+  if (connection.idleDue <= __loop.now) __deliverHostEvent(__httpIdle, connection);
 }
 function __httpIdle(connection) {
   connection.idleDue = Infinity;
@@ -79,7 +79,7 @@ function __httpPoll() {
   const events = __httpNative('poll');
   // A listener that throws is uncaught; the other events and the next poll still run.
   for (const group of __httpEventGroups(events)) {
-    try { __hostCallback(__httpDispatchGroup, group); } catch (error) { __reportUncaught(error, __httpPoll); }
+    try { __deliverHostEvent(__httpDispatchGroup, group); } catch (error) { __reportUncaught(error, __httpPoll); }
   }
   for (const connection of __httpConnections.values()) {
     try { __httpCheckIdle(connection); } catch (error) { __reportUncaught(error, __httpPoll); }
