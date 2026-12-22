@@ -11,17 +11,6 @@ fn run_cases(name: &str, source: &str, passed: u64) {
     p.file("package.json", r#"{"type":"module"}"#);
     p.file("surface.test.js", source);
     passes(&p, passed, &[]);
-    // the Vite host loads vitest from the project
-    std::fs::create_dir_all(p.path("node_modules")).unwrap();
-    for entry in std::fs::read_dir(repo_root().join("node_modules")).unwrap() {
-        let entry = entry.unwrap();
-        let link = p.path("node_modules").join(entry.file_name());
-        if !link.exists() {
-            std::os::unix::fs::symlink(entry.path(), link).unwrap();
-        }
-    }
-    passes(&p, passed, &[("TURBO_VITE_HOST", "1")]);
-    passes(&p, passed, &[("TURBO_VITE_MODULES", "1")]);
 }
 
 fn passes(p: &Project, passed: u64, env: &[(&str, &str)]) {
@@ -29,6 +18,28 @@ fn passes(p: &Project, passed: u64, env: &[(&str, &str)]) {
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], passed, "{env:?}\n{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{env:?}\n{}", run.all());
+}
+
+#[test]
+fn builtin_imports_under_the_vite_host_and_module_runner() {
+    for variable in ["TURBO_VITE_HOST", "TURBO_VITE_MODULES"] {
+        let p = Project::new(&format!("surface-runner-{}", variable.to_lowercase()));
+        p.file("package.json", r#"{"type":"module"}"#);
+        p.file(
+            "surface.test.js",
+            include_str!("data/node-surface/module-runner.js"),
+        );
+        // the Vite host loads vitest from the project
+        std::fs::create_dir_all(p.path("node_modules")).unwrap();
+        for entry in std::fs::read_dir(repo_root().join("node_modules")).unwrap() {
+            let entry = entry.unwrap();
+            let link = p.path("node_modules").join(entry.file_name());
+            if !link.exists() {
+                std::os::unix::fs::symlink(entry.path(), link).unwrap();
+            }
+        }
+        passes(&p, 2, &[(variable, "1")]);
+    }
 }
 
 #[test]
