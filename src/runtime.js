@@ -3347,8 +3347,8 @@ function __eventRemoveEach(emitter, name) {
 }
 class __EventEmitterMethods {
   on(e, f) {
-    const state = __eventState(this);
-    __eventTold(this, state, 'newListener', e, f);
+    __eventTold(this, __eventState(this), 'newListener', e, f);
+    const state = __eventState(this); // read again: the 'newListener' listener may have replaced it
     (state[e] || (state[e] = [])).push(f);
     return this;
   }
@@ -3381,8 +3381,8 @@ class __EventEmitterMethods {
   setMaxListeners(n) { this._maxListeners = n; return this; }
   getMaxListeners() { return this._maxListeners ?? __EventEmitter.defaultMaxListeners; }
   prependListener(e, f) {
+    __eventTold(this, __eventState(this), 'newListener', e, f);
     const state = __eventState(this);
-    __eventTold(this, state, 'newListener', e, f);
     (state[e] || (state[e] = [])).unshift(f);
     return this;
   }

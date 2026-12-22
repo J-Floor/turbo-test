@@ -23,7 +23,12 @@ function __killSelf(pid, number) {
   throw Object.assign(new Error(`turbo-test: process.kill(${pid}, ${name ? `'${name}'` : number}) would end the test run itself`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
 }
 // Node takes any number here, and a string that names a signal
-const __killSignal = (signal) => (typeof signal === 'number' ? signal | 0 : __processSignal(signal || 'SIGTERM'));
+const __killSignal = (signal) => (typeof signal === 'number' ? signal | 0 : __killNamed(signal || 'SIGTERM'));
+// unlike a child's kill(), it takes no lower-case name
+function __killNamed(signal) {
+  if (!Object.hasOwn(__os.constants.signals, signal)) throw Object.assign(new TypeError('Unknown signal: ' + signal), { code: 'ERR_UNKNOWN_SIGNAL' });
+  return __os.constants.signals[signal];
+}
 function __processKill(pid, signal) {
   // eslint-disable-next-line eqeqeq -- Node's own test: '12' is a pid too
   if (pid != (pid | 0)) throw __usageTypeError('pid', 'argument', 'number', pid);

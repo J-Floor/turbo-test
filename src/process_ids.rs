@@ -31,12 +31,17 @@ pub fn native_ids(
     rv.set(v8::Array::new_with_elements(scope, &ids).into());
 }
 
+/// Linux takes a thread's id for its process.
+fn is_own_thread(pid: libc::pid_t) -> bool {
+    cfg!(target_os = "linux") && std::path::Path::new(&format!("/proc/self/task/{pid}")).exists()
+}
+
 /// The targets that take the runner itself with them: this process, and its group by any name.
 fn reaches_runner(pid: libc::pid_t) -> bool {
     let own = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
     // SAFETY: getpgrp cannot fail.
     let group = unsafe { libc::getpgrp() };
-    BTreeSet::from([0, -1, own, -own, -group]).contains(&pid)
+    BTreeSet::from([0, -1, own, -own, -group]).contains(&pid) || is_own_thread(pid)
 }
 
 /// native __ttKill(pid, signal): 0, an errno, or -1 when the signal would end the test run.
@@ -59,4 +64,25 @@ pub fn native_kill(
     } else {
         error.raw_os_error().unwrap_or(libc::EINVAL)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_name_of_the_runner_is_known_and_no_other_process_is() {
+        let own = libc::pid_t::try_from(std::process::id()).unwrap();
+        for pid in [0, -1, own, -own] {
+            assert!(reaches_runner(pid), "{pid}");
+        }
+        #[cfg(target_os = "linux")]
+        std::thread::spawn(|| {
+            // SAFETY: gettid cannot fail.
+            assert!(reaches_runner(unsafe { libc::gettid() }));
+        })
+        .join()
+        .unwrap();
+        assert!(!reaches_runner(1));
+    }
 }
