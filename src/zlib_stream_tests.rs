@@ -249,7 +249,10 @@ fn handles_close_on_error_close_and_reset() {
     write(id, b"x", FINISH).unwrap();
     assert_eq!(write(id, b"", FINISH), Ok(vec![]));
     assert_eq!(write(id, b"x", NO_FLUSH), Ok(vec![]));
-    assert_eq!(write(id, b"x", FINISH), Err(ZlibError::Truncated));
+    assert_eq!(
+        write(id, b"x", FINISH).unwrap_err().node().0,
+        "buffer error"
+    );
     let brotli = open(BROTLI_ENCODE, 6, &[]).unwrap();
     write(brotli, b"x", FINISH).unwrap();
     assert_eq!(write(brotli, b"", FINISH), Ok(vec![]));

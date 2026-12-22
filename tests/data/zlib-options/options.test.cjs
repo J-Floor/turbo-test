@@ -363,7 +363,7 @@ test('a stream may be finished before its end', async () => {
     const more = zlib['create' + upper(pack)](finish);
     more.write('f');
     more.end('g');
-    await assert.rejects(READERS.iterate(more), { code: 'Z_BUF_ERROR', errno: -5, message: 'unexpected end of file' });
+    await assert.rejects(READERS.iterate(more), { code: 'Z_BUF_ERROR', errno: -5, message: 'buffer error' });
   }
   const members = zlib.createGunzip(finish);
   members.write(zlib.gzipSync('one '));

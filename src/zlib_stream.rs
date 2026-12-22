@@ -479,7 +479,11 @@ impl Inflater {
 fn finished(input: &mut &[u8], flush: u32) -> Result<bool> {
     *input = &[];
     match flush {
-        FINISH => Err(ZlibError::Truncated),
+        FINISH => Err(ZlibError::Library {
+            message: "buffer error",
+            code: "Z_BUF_ERROR".into(),
+            errno: Some(-5),
+        }),
         _ => Ok(true),
     }
 }
