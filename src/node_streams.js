@@ -641,6 +641,14 @@ function __readableIterator(stream, options) {
   iterator.stream = stream;
   return iterator;
 }
+function __readableStateOf(stream) {
+  const { endEmitted, ended, length, flowing, objectMode } = stream._rs;
+  return { endEmitted, ended, length, flowing, objectMode };
+}
+function __writableStateOf(stream) {
+  const { length, needDrain, corked, objectMode } = stream._ws;
+  return { length, needDrain, corked, objectMode, ended: stream.writableEnded, finished: stream.writableFinished, errorEmitted: Boolean(stream._errorEmitted) };
+}
 class __ReadableMethods extends __Stream {
   [Symbol.asyncIterator]() { return __readableIterator(this); }
   iterator(options) { return __readableIterator(this, options); }
@@ -671,6 +679,8 @@ class __ReadableMethods extends __Stream {
   get readableFlowing() { return this._rs.flowing; }
   get readableObjectMode() { return this._rs.objectMode; }
   get readableEncoding() { return this._rs.encoding; }
+  // Node's state object, as far as code outside the stream reads it (the `ws` package does).
+  get _readableState() { return __readableStateOf(this); }
 }
 // Keep class method home objects for super, with Node's callable public constructor.
 function __Readable(options = {}) {
@@ -996,6 +1006,7 @@ class __WritableMethods extends __Stream {
   get writableHighWaterMark() { return this._ws.highWaterMark; }
   get writableNeedDrain() { return this._ws.needDrain; }
   get writableCorked() { return this._ws.corked; }
+  get _writableState() { return __writableStateOf(this); }
 }
 function __Writable(options = {}) {
   if (!(this instanceof __Writable)) return new __Writable(options);
@@ -1018,6 +1029,7 @@ class __DuplexMethods extends __Readable {
   get writableHighWaterMark() { return this._ws.highWaterMark; }
   get writableNeedDrain() { return this._ws.needDrain; }
   get writableCorked() { return this._ws.corked; }
+  get _writableState() { return __writableStateOf(this); }
 }
 function __Duplex(options = {}) {
   if (!(this instanceof __Duplex)) return new __Duplex(options);
