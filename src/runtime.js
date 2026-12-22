@@ -3180,7 +3180,7 @@ class __EventEmitterMethods {
   }
   listeners(e) { return __eventListeners(this, e).map((f) => f.listener || f); }
   listenerCount(e) { return __eventListeners(this, e).length; }
-  setMaxListeners() { return this; }
+  setMaxListeners(n) { this._maxListeners = n; return this; }
   prependListener(e, f) { const state = __eventState(this); (state[e] || (state[e] = [])).unshift(f); return this; }
 }
 // Node exposes enumerable prototype methods; libraries such as Mongoose copy them with for-in.
@@ -3939,17 +3939,20 @@ const __util = {
 __util.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
 __util.promisify.custom = Symbol.for('nodejs.util.promisify.custom');
 // ---- querystring (Node's legacy API, per its docs; verified against Node's results) ----
+function __qsUnescapeBytes(s) {
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 37 && /^[0-9a-fA-F]{2}$/.test(s.substr(i + 1, 2))) { bytes.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; }
+    else if (c < 0x80) bytes.push(c);
+    else for (const b of new globalThis.TextEncoder().encode(s[i])) bytes.push(b);
+  }
+  return bytes;
+}
 const __qsUnescape = (s) => {
   try { return decodeURIComponent(s); } catch (e) {
     // malformed %-sequences: decode the valid %XX bytes, keep the rest, then UTF-8 decode
-    const bytes = [];
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if (c === 37 && /^[0-9a-fA-F]{2}$/.test(s.substr(i + 1, 2))) { bytes.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; }
-      else if (c < 0x80) bytes.push(c);
-      else for (const b of new globalThis.TextEncoder().encode(s[i])) bytes.push(b);
-    }
-    return __utf8Decode(bytes);
+    return __utf8Decode(__qsUnescapeBytes(s));
   }
 };
 const __qsPrim = (v) => {
@@ -4072,8 +4075,8 @@ function __legacyUrlSlashes(match, protocol, slashesDenoteHost) {
 }
 function __legacyUrlFields(match, slashesDenoteHost) {
   const protocol = match[1]?.toLowerCase() || null;
-  return { protocol, slashes: __legacyUrlSlashes(match, protocol, slashesDenoteHost), auth: null, host: null, port: null,
-    hostname: null, hash: match[5] || null, search: match[4] || null, query: null, pathname: null, path: null, href: '' };
+  return Object.assign(new Url(), { protocol, slashes: __legacyUrlSlashes(match, protocol, slashesDenoteHost),
+    hash: match[5] || null, search: match[4] || null, href: '' });
 }
 function __legacyUrlParse(input, parseQueryString = false, slashesDenoteHost = false) {
   if (typeof input !== 'string') throw Object.assign(new TypeError('The url argument must be of type string'), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -4534,6 +4537,8 @@ globalThis.__nodeBuiltins = {
   url: { fileURLToPath: globalThis.__fileURLToPath, pathToFileURL: globalThis.__pathToFileURL, URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, parse: __legacyUrlParse, format: __legacyUrlFormat },
   util: __util,
   'node:util': __util,
+  sys: __util,
+  'node:sys': __util,
   'util/types': __util.types,
   'node:util/types': __util.types,
   crypto: __crypto,
@@ -4565,12 +4570,14 @@ globalThis.__nodeBuiltins = {
 };
 
 // Module imports fail explicitly instead of initializing backend code in a DOM context.
-for (const name of ['child_process', 'http', 'https', 'net', 'tls', 'zlib', 'tty', 'dns', 'http2', 'dgram', 'readline', 'v8', 'async_hooks', 'vm', 'inspector']) {
+for (const name of ['child_process', 'http', 'https', 'net', 'tls', 'zlib', 'tty', 'dns', 'http2', 'dgram', 'readline', 'readline/promises', 'v8', 'async_hooks', 'vm', 'inspector', 'inspector/promises', 'cluster', 'trace_events', 'wasi']) {
   __runtimeBackendSlot(globalThis.__nodeBuiltins, name);
   __runtimeBackendSlot(globalThis.__nodeBuiltins, 'node:' + name);
 }
 __runtimeBackendSlot(globalThis.__nodeBuiltins, 'dns/promises');
 __runtimeBackendSlot(globalThis.__nodeBuiltins, 'node:dns/promises');
+/* __TT_NODE_URL_RESOLVE__ */
+/* __TT_NODE_SURFACE__ */
 
 // ---- loader helpers (used by the CJS wrapper) ----
 globalThis.__keys = (o) =>
