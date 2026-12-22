@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 const HOST: &str = include_str!("../scripts/vite-config-host.mjs");
 
@@ -22,6 +23,9 @@ pub const CODE_DEFINITION: &str = "'use strict';async (__vite_ssr_exports__,__vi
 pub const CODE_SUFFIX: &str = "\n}}";
 
 const MAX_POOL_WORKERS: usize = 16;
+
+/// Above Vitest's default teardownTimeout, which the host itself keeps to.
+const HOST_EXIT_LIMIT: Duration = Duration::from_secs(12);
 
 fn node() -> String {
     std::env::var("TURBO_NODE").unwrap_or_else(|_| "node".into())
@@ -35,26 +39,89 @@ pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<Pat
     *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
     let script = out_dir.join("vite-config-host.mjs");
     std::fs::write(&script, HOST).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    let (held, config) = hold_host(root, config, &script)?;
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+    let resolved = out_dir.join("resolved-config.json");
+    crate::resolved_config::parse(&config)?;
+    std::fs::write(&resolved, config.trim_end())
+        .map_err(|e| format!("cannot write {}: {e}", resolved.display()))?;
+    Ok(resolved)
+}
+
+/// The host that resolved the configuration. It lives until [`shutdown`], as Vitest's own process
+/// does: a config may clean up in `process.on('exit')` what its tests use.
+static HELD: Mutex<Option<Service>> = Mutex::new(None);
+
+/// Start the host with `--hold`; its stderr is reported when it fails.
+fn hold_host(
+    root: &Path,
+    config: Option<&Path>,
+    script: &Path,
+) -> Result<(Service, String), String> {
+    let mut command = host_command(root, config, script, "--hold");
+    let mut service = start_host(command.stderr(Stdio::piped()))?;
+    let mut stderr = service._child.stderr.take().ok_or("no host stderr")?;
+    let errors = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
+        text
+    });
+    if let Ok(config) = read_protocol_line(&mut service.stdout) {
+        return Ok((service, config));
+    }
+    let status = service
+        ._child
+        .wait()
+        .map_err(|e| format!("cannot wait for the Vite config host: {e}"))?;
+    Err(format!(
+        "the Vite config host failed ({status}):\n{}",
+        String::from_utf8_lossy(&errors.join().unwrap_or_default())
+    ))
+}
+
+fn host_command(root: &Path, config: Option<&Path>, script: &Path, mode: &str) -> Command {
     let mut command = Command::new(node());
-    command.arg(&script).arg(root).current_dir(root);
+    command.arg(script).arg(root).arg(mode).current_dir(root);
     if let Some(config) = config {
         command.arg("--config").arg(config);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("cannot start the Vite config host ({}): {e}", node()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the Vite config host failed ({}):\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    command
+}
+
+fn start_host(command: &mut Command) -> Result<Service, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start the Vite host ({}): {e}", node()))?;
+    let stdin = child.stdin.take().ok_or("no host stdin")?;
+    let stdout = BufReader::new(child.stdout.take().ok_or("no host stdout")?);
+    Ok(Service {
+        _child: child,
+        stdin,
+        stdout,
+    })
+}
+
+/// End hosts by the end of their stdin, so that their close hooks and exit handlers run; one that
+/// does not end in time is killed. What those print goes to stderr, as during the run.
+fn end_hosts(services: Vec<Service>) {
+    let end = |service: Service| {
+        let Service {
+            _child, mut stdout, ..
+        } = service;
+        std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::stderr()));
+        _child
+    };
+    let children: Vec<Child> = services.into_iter().map(end).collect();
+    let deadline = Instant::now() + HOST_EXIT_LIMIT;
+    for mut child in children {
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let resolved = out_dir.join("resolved-config.json");
-    crate::resolved_config::parse(&String::from_utf8_lossy(&output.stdout))?;
-    std::fs::write(&resolved, &output.stdout)
-        .map_err(|e| format!("cannot write {}: {e}", resolved.display()))?;
-    Ok(resolved)
 }
 
 /// The `processEnv` changes the host recorded: `(name, Some(value))` set, `(name, None)` removed.
@@ -184,36 +251,14 @@ fn spawn_host_child(
     script: &Path,
     worker_only: bool,
 ) -> Result<(Service, String), String> {
-    let mut command = Command::new(node());
-    command
-        .arg(script)
-        .arg(root)
-        .arg("--serve")
-        .current_dir(root);
+    let mut command = host_command(root, config, script, "--serve");
     if worker_only {
         command.arg("--worker");
     }
-    if let Some(config) = config {
-        command.arg("--config").arg(config);
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("cannot start the Vite host ({}): {e}", node()))?;
-    let stdin = child.stdin.take().ok_or("no host stdin")?;
-    let mut stdout = BufReader::new(child.stdout.take().ok_or("no host stdout")?);
-    let first = read_protocol_line(&mut stdout)
+    let mut service = start_host(command.stderr(Stdio::inherit()))?;
+    let first = read_protocol_line(&mut service.stdout)
         .map_err(|e| format!("the Vite host did not resolve the configuration: {e}"))?;
-    Ok((
-        Service {
-            _child: child,
-            stdin,
-            stdout,
-        },
-        first,
-    ))
+    Ok((service, first))
 }
 
 /// Start the host as the run's transform service (`--serve`): it resolves the configuration
@@ -279,12 +324,11 @@ fn spawn_pool_range(start: usize, target: usize) {
             if SHUTTING_DOWN.load(Ordering::Acquire) {
                 return;
             }
-            if let Ok((mut svc, _ready)) =
+            if let Ok((svc, _ready)) =
                 spawn_host_child(&spec.root, spec.config.as_deref(), &spec.script, true)
             {
                 if SHUTTING_DOWN.load(Ordering::Acquire) {
-                    let _ = svc._child.kill();
-                    let _ = svc._child.wait();
+                    end_hosts(vec![svc]);
                     return;
                 }
                 *pool()[idx].lock().unwrap() = Some(svc);
@@ -1008,15 +1052,11 @@ pub fn shutdown() {
     for t in threads {
         let _ = t.join();
     }
-    for slot in pool() {
-        let service = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(mut service) = service {
-            drop(service.stdin);
-            drop(service.stdout);
-            let _ = service._child.kill();
-            let _ = service._child.wait();
-        }
-    }
+    let held = HELD.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let serving = pool()
+        .iter()
+        .filter_map(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).take());
+    end_hosts(held.into_iter().chain(serving).collect());
     for flag in slot_ready() {
         flag.store(false, Ordering::Release);
     }
