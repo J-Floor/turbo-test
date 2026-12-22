@@ -26,6 +26,23 @@ pub fn ip_version(input: &str) -> i32 {
     }
 }
 
+/// `util.types.isProxy` and `isExternal`: kinds JavaScript cannot tell apart itself.
+pub(crate) fn native_is_proxy(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set_bool(args.get(0).is_proxy());
+}
+
+pub(crate) fn native_is_external(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set_bool(args.get(0).is_external());
+}
+
 pub fn native_is_ip(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,

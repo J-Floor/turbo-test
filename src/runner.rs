@@ -8053,10 +8053,36 @@ fn synth_eval<'s>(
         None => exports,
     };
     module.set_synthetic_module_export(scope, dkey, default)?;
-    if let Ok(obj) = v8::Local::<v8::Object>::try_from(exports) {
+    let source = esm_names_source(scope, exports, is_mock);
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(source) {
         set_synthetic_named_exports(scope, module, obj, &names)?;
     }
     resolved_synthetic_eval(scope)
+}
+
+/// The object an ES module's named exports are read from: runtime.js's `__ttEsmExports` adds to
+/// a built-in the names only its ES module has, so that `import { name }` links while the object
+/// `require` returns (and the default import) stays without them. A mock keeps its own names.
+fn esm_names_source<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    exports: v8::Local<'s, v8::Value>,
+    is_mock: bool,
+) -> v8::Local<'s, v8::Value> {
+    if is_mock {
+        return exports;
+    }
+    esm_exports_of(scope, exports).unwrap_or(exports)
+}
+
+fn esm_exports_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    exports: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__ttEsmExports")?;
+    let function = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
+    let undefined = v8::undefined(scope).into();
+    function.call(scope, undefined, &[exports])
 }
 
 /// Bind every non-default name the CJS object actually carries as a synthetic export. A name
@@ -12087,6 +12113,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         crate::aes_compat::native_random_bytes,
     );
     bind_fn(scope, global, "__ttIsIP", crate::node_compat::native_is_ip);
+    bind_fn(
+        scope,
+        global,
+        "__ttIsProxy",
+        crate::node_compat::native_is_proxy,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttIsExternal",
+        crate::node_compat::native_is_external,
+    );
     bind_fn(scope, global, "__ttGzip", crate::node_compat::native_gzip);
     bind_fn(
         scope,
@@ -13106,7 +13144,8 @@ const NODE_BUILTINS: &[&str] = &[
     "console", "stream/consumers", "stream", "stream/promises", "assert", "assert/strict", "perf_hooks", "crypto", "buffer", "querystring",
     "string_decoder", "timers", "timers/promises", "http", "http2", "https", "net", "tls", "zlib",
     "dns", "dns/promises", "tty", "constants", "dgram", "readline", "v8", "diagnostics_channel",
-    "process", "async_hooks", "worker_threads", "vm", "inspector",
+    "process", "async_hooks", "worker_threads", "vm", "inspector", "inspector/promises",
+    "readline/promises", "cluster", "trace_events", "wasi", "sys",
 ];
 
 fn is_node_builtin(spec: &str) -> bool {
@@ -13121,7 +13160,8 @@ fn ensure_node_builtin<'s>(scope: &mut v8::PinScope<'s, '_>, spec: &str) -> Opti
     }
     let global = scope.get_current_context().global(scope);
     let exports_val = read_node_builtin_exports(scope, global, spec)?;
-    let names = object_keys(scope, global, exports_val);
+    let source = esm_names_source(scope, exports_val, false);
+    let names = object_keys(scope, global, source);
     let exports_global = v8::Global::new(scope, exports_val);
     let synth = make_synthetic(scope, &names)?;
     let hash = synth.get_identity_hash().get();
