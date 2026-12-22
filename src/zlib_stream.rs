@@ -1,16 +1,17 @@
 //! Stateful zlib handles behind the runtime's streaming zlib classes (turbo-test#404).
 //!
-//! `src/node_zlib.js` opens one handle per stream with `__ttZlibOpen(mode, level)` (Node's
+//! `src/node_zlib.js` opens one handle per stream with `__ttZlibOpen(mode, level, params)` (Node's
 //! `zlib.constants` modes DEFLATE..UNZIP), feeds every chunk through
-//! `__ttZlibWrite(id, bytes, flush)` (Z_NO_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH or Z_FINISH) and
+//! `__ttZlibWrite(id, bytes, flush)` (Node's Z_NO_FLUSH, Z_SYNC_FLUSH, Z_FINISH ...) and
 //! gets back the bytes that chunk produced, so compression state carries across chunks as
 //! in Node. A Z_FINISH write, an error and `__ttZlibClose(id)` drop the handle.
 //!
-//! Deflate and raw deflate run on flate2's `Compress` / `Decompress` (miniz_oxide here, so
-//! compressed bytes differ from Node's zlib while decoding either way round works). Gzip frames
+//! Deflate and raw deflate run on zlib-rs, a port of zlib with its window sizes, memory levels,
+//! strategies and preset dictionaries. Its match finder is zlib-ng's, so compressed bytes differ
+//! from Node's zlib while decoding either way round works. Gzip frames
 //! a raw deflate body itself with Node's header (XFL by level, the platform OS byte) and its
 //! CRC-32 / ISIZE trailer; Gunzip parses members incrementally, as zlib does, and stops at
-//! bytes after a member that do not start another one. Unzip picks gzip or zlib from the
+//! a zero byte after a member. Unzip picks gzip or zlib from the
 //! first two bytes. Errors carry Node's codes: malformed input is Z_DATA_ERROR (-3), input
 //! that ends early is Z_BUF_ERROR (-5) "unexpected end of file".
 //!
@@ -23,9 +24,13 @@
 //! do): a write that would produce more fails while decoding, before the output is allocated.
 
 use crate::brotli_stream::{BROTLI_DECODE, BROTLI_ENCODE};
-use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::Crc;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use zlib_rs::{
+    Deflate, DeflateConfig, DeflateFlush, Inflate, InflateError, InflateFlush, Method, Status,
+    Strategy,
+};
 
 pub const DEFLATE: u32 = 1;
 pub const INFLATE: u32 = 2;
@@ -35,9 +40,11 @@ pub const DEFLATERAW: u32 = 5;
 pub const INFLATERAW: u32 = 6;
 pub const UNZIP: u32 = 7;
 pub const NO_FLUSH: u32 = 0;
+pub const PARTIAL_FLUSH: u32 = 1;
 pub const SYNC_FLUSH: u32 = 2;
 pub const FULL_FLUSH: u32 = 3;
 pub const FINISH: u32 = 4;
+pub const BLOCK: u32 = 5;
 
 #[derive(Debug, PartialEq)]
 pub enum ZlibError {
@@ -45,6 +52,8 @@ pub enum ZlibError {
     Data(&'static str),
     /// The input ended inside a stream (Node's Z_BUF_ERROR).
     Truncated,
+    /// The stream was made with a preset dictionary, and none or another one was given.
+    Dictionary(&'static str),
     /// A write to a handle that was finished, failed or closed.
     Closed,
     /// An error with its own message: a Brotli decoder's (with libbrotli's errno), or an
@@ -68,6 +77,7 @@ impl ZlibError {
         let (message, code, errno) = match self {
             ZlibError::Data(message) => (*message, "Z_DATA_ERROR", Some(-3)),
             ZlibError::Truncated => ("unexpected end of file", "Z_BUF_ERROR", Some(-5)),
+            ZlibError::Dictionary(message) => (*message, "Z_NEED_DICT", Some(2)),
             ZlibError::Closed => ("zlib binding closed", "ERR_ZLIB_BINDING_CLOSED", None),
             ZlibError::Library {
                 message,
@@ -97,14 +107,103 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// The init param key (with value 1) that turns on Node's `rejectGarbageAfterEnd` for an
 /// Inflate or Gunzip handle.
 pub const REJECT_GARBAGE_AFTER_END: u32 = 1 << 16;
+/// The init param keys of zlib's own settings. A window of 0 bits is the default one: 15, or for
+/// Inflate the size the stream's header names.
+pub const WINDOW_BITS: u32 = REJECT_GARBAGE_AFTER_END + 1;
+pub const MEM_LEVEL: u32 = REJECT_GARBAGE_AFTER_END + 2;
+pub const STRATEGY: u32 = REJECT_GARBAGE_AFTER_END + 3;
+const MAX_WINDOW_BITS: u8 = 15;
 #[cfg(target_os = "macos")]
 const GZIP_OS: u8 = 19;
 #[cfg(not(target_os = "macos"))]
 const GZIP_OS: u8 = 3;
 
+/// What a zlib handle is opened with.
+#[derive(Default)]
+struct Settings {
+    level: i32,
+    window_bits: u8,
+    mem_level: i32,
+    strategy: Strategy,
+    dictionary: Vec<u8>,
+    reject_garbage: bool,
+}
+
+/// The value of init param `key`, or `default`.
+fn param(params: &[(u32, u32)], key: u32, default: u32) -> u32 {
+    let found = params.iter().find(|(name, _)| *name == key);
+    found.map_or(default, |(_, value)| *value)
+}
+
+/// Init param `key` as a number of `range`.
+fn param_in(
+    params: &[(u32, u32)],
+    key: u32,
+    default: u32,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<i32> {
+    let value = param(params, key, default);
+    if value != default && !range.contains(&value) {
+        return Err(ZlibError::Init);
+    }
+    Ok(value as i32)
+}
+
+impl Settings {
+    fn new(level: u32, params: &[(u32, u32)], dictionary: Vec<u8>) -> Result<Self> {
+        let strategy = param_in(params, STRATEGY, 0, 0..=4)?;
+        Ok(Settings {
+            level: level.min(9) as i32,
+            window_bits: param_in(params, WINDOW_BITS, 0, 8..=u32::from(MAX_WINDOW_BITS))? as u8,
+            mem_level: param_in(params, MEM_LEVEL, 8, 1..=9)?,
+            strategy: Strategy::try_from(strategy).map_err(|_| ZlibError::Init)?,
+            dictionary,
+            reject_garbage: param(params, REJECT_GARBAGE_AFTER_END, 0) == 1,
+        })
+    }
+
+    fn window(&self) -> u8 {
+        match self.window_bits {
+            0 => MAX_WINDOW_BITS,
+            bits => bits,
+        }
+    }
+
+    /// A compressor of zlib-wrapped data.
+    fn deflate(&self) -> Result<Deflate> {
+        self.primed(i32::from(self.window()))
+    }
+
+    /// A compressor of raw data. As in Node, it has no window of 8 bits and takes 9.
+    fn deflate_raw(&self) -> Result<Deflate> {
+        self.primed(-i32::from(self.window().max(9)))
+    }
+
+    fn primed(&self, window_bits: i32) -> Result<Deflate> {
+        let mut body = self.compressor(window_bits);
+        if !self.dictionary.is_empty() {
+            let set = body.set_dictionary(&self.dictionary);
+            set.map_err(|_| ZlibError::Data("Failed to set dictionary"))?;
+        }
+        Ok(body)
+    }
+
+    /// `window_bits` are negative for raw data, as zlib takes them.
+    fn compressor(&self, window_bits: i32) -> Deflate {
+        Deflate::new_with_config(DeflateConfig {
+            level: self.level,
+            method: Method::Deflated,
+            window_bits,
+            mem_level: self.mem_level,
+            strategy: self.strategy,
+        })
+    }
+}
+
 /// A decompressor over zlib-wrapped or raw deflate data.
 struct Inflater {
-    body: Decompress,
+    body: Inflate,
+    dictionary: Vec<u8>,
     ended: bool,
     reject_garbage: bool,
 }
@@ -112,7 +211,7 @@ struct Inflater {
 /// A gzip compressor: header (until written), raw deflate body, CRC of the input.
 struct GzipOut {
     header: Option<[u8; 10]>,
-    body: Compress,
+    body: Deflate,
     crc: Crc,
 }
 
@@ -121,13 +220,16 @@ enum Member {
     Body,
     Trailer(Vec<u8>),
     Done,
+    /// Past a zero byte after a member, where Node reads no more.
+    Padding,
 }
 
 /// A gzip decompressor walking member header, body and trailer as bytes arrive.
 struct GzipIn {
     member: Member,
-    body: Decompress,
+    body: Inflate,
     crc: Crc,
+    window: u8,
     reject_garbage: bool,
 }
 
@@ -137,16 +239,12 @@ pub(crate) trait LibraryCodec {
 }
 
 enum Codec {
-    Deflate(Compress),
+    Deflate(Deflate),
     Inflate(Inflater),
     Gzip(GzipOut),
     Gunzip(GzipIn),
-    Unzip(Vec<u8>),
+    Unzip(Vec<u8>, Settings),
     Library(Box<dyn LibraryCodec>),
-}
-
-fn data_error(_: impl std::error::Error) -> ZlibError {
-    ZlibError::Data("invalid compressed data")
 }
 
 thread_local! {
@@ -183,12 +281,14 @@ pub(crate) fn grow(out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn compress_flush(flush: u32) -> FlushCompress {
+fn compress_flush(flush: u32) -> DeflateFlush {
     match flush {
-        SYNC_FLUSH => FlushCompress::Sync,
-        FULL_FLUSH => FlushCompress::Full,
-        FINISH => FlushCompress::Finish,
-        _ => FlushCompress::None,
+        PARTIAL_FLUSH => DeflateFlush::PartialFlush,
+        SYNC_FLUSH => DeflateFlush::SyncFlush,
+        FULL_FLUSH => DeflateFlush::FullFlush,
+        FINISH => DeflateFlush::Finish,
+        BLOCK => DeflateFlush::Block,
+        _ => DeflateFlush::NoFlush,
     }
 }
 
@@ -200,41 +300,72 @@ fn settled(input: &[u8], out: &[u8], room: usize, progressed: bool) -> bool {
 
 /// Compresses all of `input`, then the flush, appending to `out`.
 fn compress(
-    c: &mut Compress,
+    c: &mut Deflate,
     mut input: &[u8],
-    flush: FlushCompress,
+    flush: DeflateFlush,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     loop {
         grow(out)?;
-        let (before, written) = (c.total_in(), out.len());
-        let status = c.compress_vec(input, out, flush).map_err(data_error)?;
-        input = &input[(c.total_in() - before) as usize..];
-        let progressed = c.total_in() > before || out.len() > written;
+        let (taken, made) = (c.total_in(), c.total_out());
+        let status = c.compress_uninit(input, out.spare_capacity_mut(), flush);
+        let written = (c.total_out() - made) as usize;
+        // SAFETY: the compressor initialised the `written` bytes after the old length.
+        unsafe { out.set_len(out.len() + written) };
+        let status = status.map_err(|error| ZlibError::Data(error.as_str()))?;
+        input = &input[(c.total_in() - taken) as usize..];
+        let progressed = c.total_in() > taken || written > 0;
         if status == Status::StreamEnd || settled(input, out, out.capacity(), progressed) {
             return Ok(());
         }
     }
 }
 
+/// Gives a stream that asks for its preset dictionary `dictionary`.
+fn supply_dictionary(d: &mut Inflate, dictionary: &[u8]) -> Result<Status> {
+    if dictionary.is_empty() {
+        return Err(ZlibError::Dictionary("Missing dictionary"));
+    }
+    match d.set_dictionary(dictionary) {
+        Ok(_) => Ok(Status::Ok),
+        Err(_) => Err(ZlibError::Dictionary("Bad dictionary")),
+    }
+}
+
+fn inflate_status(
+    d: &mut Inflate,
+    status: std::result::Result<Status, InflateError>,
+    dictionary: &[u8],
+) -> Result<Status> {
+    match status {
+        Ok(status) => Ok(status),
+        Err(InflateError::NeedDict { .. }) => supply_dictionary(d, dictionary),
+        Err(error) => Err(ZlibError::Data(
+            d.error_message().unwrap_or_else(|| error.as_str()),
+        )),
+    }
+}
+
 /// Decompresses `input` until it is used up or the deflate stream ends; returns the bytes
 /// after the end of the stream.
 fn inflate<'a>(
-    d: &mut Decompress,
+    d: &mut Inflate,
+    dictionary: &[u8],
     mut input: &'a [u8],
     out: &mut Vec<u8>,
 ) -> Result<Option<&'a [u8]>> {
     loop {
         grow(out)?;
-        let (before, written) = (d.total_in(), out.len());
-        let status = d
-            .decompress_vec(input, out, FlushDecompress::None)
-            .map_err(data_error)?;
-        input = &input[(d.total_in() - before) as usize..];
-        if status == Status::StreamEnd {
+        let (taken, made) = (d.total_in(), d.total_out());
+        let status = d.decompress_uninit(input, out.spare_capacity_mut(), InflateFlush::NoFlush);
+        let written = (d.total_out() - made) as usize;
+        // SAFETY: the decompressor initialised the `written` bytes after the old length.
+        unsafe { out.set_len(out.len() + written) };
+        input = &input[(d.total_in() - taken) as usize..];
+        if inflate_status(d, status, dictionary)? == Status::StreamEnd {
             return Ok(Some(input));
         }
-        let progressed = d.total_in() > before || out.len() > written;
+        let progressed = d.total_in() > taken || written > 0;
         if settled(input, out, out.capacity(), progressed) {
             return Ok(None);
         }
@@ -242,19 +373,37 @@ fn inflate<'a>(
 }
 
 impl Inflater {
-    fn new(zlib: bool, reject_garbage: bool) -> Self {
+    /// A decompressor of zlib-wrapped data, which learns of its dictionary from the header.
+    fn new(settings: Settings) -> Self {
         Inflater {
-            body: Decompress::new(zlib),
+            body: Inflate::new(true, settings.window_bits),
+            dictionary: settings.dictionary,
             ended: false,
-            reject_garbage,
+            reject_garbage: settings.reject_garbage,
         }
+    }
+
+    /// A decompressor of raw data, which starts with its dictionary. zlib-rs always keeps 32 KiB of
+    /// history, so it also reads data of a larger window than asked, where Node reports an error.
+    fn raw(settings: &Settings) -> Result<Self> {
+        let mut body = Inflate::new(false, settings.window());
+        if !settings.dictionary.is_empty() {
+            let set = body.set_dictionary(&settings.dictionary);
+            set.map_err(|_| ZlibError::Data("Failed to set dictionary"))?;
+        }
+        Ok(Inflater {
+            body,
+            dictionary: Vec::new(),
+            ended: false,
+            reject_garbage: false,
+        })
     }
 
     fn write(&mut self, input: &[u8], finish: bool, out: &mut Vec<u8>) -> Result<()> {
         let after = if self.ended {
             input
         } else {
-            let after = inflate(&mut self.body, input, out)?;
+            let after = inflate(&mut self.body, &self.dictionary, input, out)?;
             self.ended = after.is_some();
             after.unwrap_or(&[])
         };
@@ -269,15 +418,16 @@ impl Inflater {
 }
 
 impl GzipOut {
-    fn new(level: u32) -> Self {
-        let xfl = match level {
+    /// Node takes a dictionary here and does not use it: the gzip format has none.
+    fn new(settings: &Settings) -> Self {
+        let xfl = match settings.level {
             9 => 2,
             0 | 1 => 4,
             _ => 0,
         };
         GzipOut {
             header: Some([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, GZIP_OS]),
-            body: Compress::new(Compression::new(level), false),
+            body: settings.compressor(-i32::from(settings.window().max(9))),
             crc: Crc::new(),
         }
     }
@@ -342,11 +492,12 @@ fn rest(input: &[u8], buffered: usize, used: usize) -> &[u8] {
 }
 
 impl GzipIn {
-    fn new(reject_garbage: bool) -> Self {
+    fn new(window: u8, reject_garbage: bool) -> Self {
         GzipIn {
             member: Member::Header(Vec::new()),
-            body: Decompress::new(false),
+            body: Inflate::new(false, window),
             crc: Crc::new(),
+            window,
             reject_garbage,
         }
     }
@@ -363,7 +514,7 @@ impl GzipIn {
 
     fn body<'a>(&mut self, input: &'a [u8], out: &mut Vec<u8>) -> Result<&'a [u8]> {
         let start = out.len();
-        let ended = inflate(&mut self.body, input, out)?;
+        let ended = inflate(&mut self.body, &[], input, out)?;
         self.crc.update(&out[start..]);
         let Some(after) = ended else { return Ok(&[]) };
         self.member = Member::Trailer(Vec::new());
@@ -387,17 +538,17 @@ impl GzipIn {
         Ok(&input[take..])
     }
 
-    /// After a member: another member starts with the magic byte, anything else is ignored. With
-    /// `rejectGarbageAfterEnd`, as in Node, a zero byte is junk and any other byte starts a
-    /// member (so a bad header is a data error).
+    /// After a member, as in Node: a zero byte is padding, or junk with `rejectGarbageAfterEnd`,
+    /// and any other byte starts a member (so a bad header is a data error).
     fn next<'a>(&mut self, input: &'a [u8]) -> Result<&'a [u8]> {
         if self.reject_garbage && input[0] == 0 {
             return Err(ZlibError::TrailingJunk);
         }
-        if !self.reject_garbage && input[0] != GZIP_MAGIC[0] {
+        if input[0] == 0 {
+            self.member = Member::Padding;
             return Ok(&[]);
         }
-        *self = GzipIn::new(self.reject_garbage);
+        *self = GzipIn::new(self.window, self.reject_garbage);
         Ok(input)
     }
 
@@ -410,6 +561,10 @@ impl GzipIn {
             }
             Member::Trailer(buf) => self.trailer(buf, input),
             Member::Done => self.next(input),
+            Member::Padding => {
+                self.member = Member::Padding;
+                Ok(&[])
+            }
         }
     }
 
@@ -417,56 +572,63 @@ impl GzipIn {
         while !input.is_empty() {
             input = self.step(input, out)?;
         }
-        if finish && !matches!(self.member, Member::Done) {
+        if finish && !matches!(self.member, Member::Done | Member::Padding) {
             return Err(ZlibError::Truncated);
         }
         Ok(())
     }
 }
 
-/// The codec Unzip settles on once the first bytes tell gzip from zlib.
-fn unzip_choice(pending: &[u8]) -> Option<Codec> {
-    match pending {
-        [] | [0x1f] => None,
-        [0x1f, 0x8b, ..] => Some(Codec::Gunzip(GzipIn::new(false))),
-        _ => Some(Codec::Inflate(Inflater::new(true, false))),
+/// The codec Unzip settles on, by the first bytes, which tell gzip from zlib.
+fn unzip_choice(first: &[u8], settings: Settings) -> Codec {
+    if first.starts_with(&GZIP_MAGIC) {
+        return Codec::Gunzip(GzipIn::new(settings.window(), false));
     }
-}
-
-/// Whether `params` turn on `rejectGarbageAfterEnd`, which only Inflate and Gunzip take.
-fn rejects_garbage(mode: u32, params: &[(u32, u32)]) -> bool {
-    matches!(mode, INFLATE | GUNZIP) && params.contains(&(REJECT_GARBAGE_AFTER_END, 1))
+    Codec::Inflate(Inflater::new(settings))
 }
 
 impl Codec {
-    fn new(mode: u32, level: u32, params: &[(u32, u32)]) -> Result<Codec> {
-        let compression = Compression::new(level);
-        let reject = rejects_garbage(mode, params);
+    fn zlib(mode: u32, settings: Settings) -> Result<Codec> {
         Ok(match mode {
-            DEFLATE | DEFLATERAW => Codec::Deflate(Compress::new(compression, mode == DEFLATE)),
-            INFLATE | INFLATERAW => Codec::Inflate(Inflater::new(mode == INFLATE, reject)),
-            GZIP => Codec::Gzip(GzipOut::new(level)),
-            GUNZIP => Codec::Gunzip(GzipIn::new(reject)),
-            UNZIP => Codec::Unzip(Vec::new()),
-            BROTLI_DECODE | BROTLI_ENCODE => {
-                Codec::Library(Box::new(crate::brotli_stream::open(mode, params)?))
-            }
+            DEFLATE => Codec::Deflate(settings.deflate()?),
+            DEFLATERAW => Codec::Deflate(settings.deflate_raw()?),
+            INFLATE => Codec::Inflate(Inflater::new(settings)),
+            INFLATERAW => Codec::Inflate(Inflater::raw(&settings)?),
+            GZIP => Codec::Gzip(GzipOut::new(&settings)),
+            GUNZIP => Codec::Gunzip(GzipIn::new(settings.window(), settings.reject_garbage)),
             _ => return Err(ZlibError::Mode),
         })
     }
 
-    fn unzip(&mut self, mut pending: Vec<u8>, input: &[u8], flush: u32) -> Result<Vec<u8>> {
+    fn open(mode: u32, level: u32, params: &[(u32, u32)], dictionary: Vec<u8>) -> Result<Codec> {
+        match mode {
+            BROTLI_DECODE | BROTLI_ENCODE => Ok(Codec::Library(Box::new(
+                crate::brotli_stream::open(mode, params)?,
+            ))),
+            UNZIP => Ok(Codec::Unzip(
+                Vec::new(),
+                Settings::new(level, params, dictionary)?,
+            )),
+            _ => Codec::zlib(mode, Settings::new(level, params, dictionary)?),
+        }
+    }
+
+    fn unzip(
+        &mut self,
+        (mut pending, settings): (Vec<u8>, Settings),
+        input: &[u8],
+        flush: u32,
+    ) -> Result<Vec<u8>> {
         pending.extend_from_slice(input);
-        let Some(codec) = unzip_choice(&pending) else {
-            *self = Codec::Unzip(pending);
-            return if flush == FINISH {
-                Err(ZlibError::Truncated)
-            } else {
-                Ok(Vec::new())
-            };
-        };
-        *self = codec;
-        self.write(&pending, flush)
+        if !matches!(pending[..], [] | [0x1f]) {
+            *self = unzip_choice(&pending, settings);
+            return self.write(&pending, flush);
+        }
+        *self = Codec::Unzip(pending, settings);
+        if flush == FINISH {
+            return Err(ZlibError::Truncated);
+        }
+        Ok(Vec::new())
     }
 
     fn write(&mut self, input: &[u8], flush: u32) -> Result<Vec<u8>> {
@@ -478,9 +640,9 @@ impl Codec {
             Codec::Gzip(g) => g.write(input, flush, &mut out)?,
             Codec::Gunzip(g) => g.write(input, finish, &mut out)?,
             Codec::Library(c) => c.write(input, flush, &mut out)?,
-            Codec::Unzip(pending) => {
-                let pending = std::mem::take(pending);
-                return self.unzip(pending, input, flush);
+            Codec::Unzip(pending, settings) => {
+                let opened = (std::mem::take(pending), std::mem::take(settings));
+                return self.unzip(opened, input, flush);
             }
         }
         Ok(out)
@@ -502,7 +664,17 @@ thread_local! {
 /// Opens a handle for Node zlib `mode` at compression `level` (0-9); Brotli modes take
 /// Node's (key, value) init `params` instead.
 pub fn open(mode: u32, level: u32, params: &[(u32, u32)]) -> Result<u64> {
-    Ok(insert(Codec::new(mode, level.min(9), params)?))
+    open_with_dictionary(mode, level, params, Vec::new())
+}
+
+/// `open` with a preset dictionary, which the zlib modes take (empty for none).
+pub fn open_with_dictionary(
+    mode: u32,
+    level: u32,
+    params: &[(u32, u32)],
+    dictionary: Vec<u8>,
+) -> Result<u64> {
+    Ok(insert(Codec::open(mode, level, params, dictionary)?))
 }
 
 /// Opens a handle over a library codec.
@@ -601,8 +773,8 @@ pub(crate) fn param_pairs(value: v8::Local<v8::Value>) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// `__ttZlibOpen(mode, level, params)`: a handle id, or a thrown Error with Node's code for
-/// an unknown mode or rejected Brotli params.
+/// `__ttZlibOpen(mode, level, params, dictionary)`: a handle id, or a thrown Error with Node's
+/// code for an unknown mode or rejected params.
 pub fn native_zlib_open(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -610,7 +782,8 @@ pub fn native_zlib_open(
 ) {
     let mode = args.get(0).uint32_value(scope).unwrap_or(0);
     let level = args.get(1).uint32_value(scope).unwrap_or(6);
-    match open(mode, level, &param_pairs(args.get(2))) {
+    let dictionary = crate::node_compat::bytes(args.get(3)).unwrap_or_default();
+    match open_with_dictionary(mode, level, &param_pairs(args.get(2)), dictionary) {
         Ok(id) => rv.set_double(id as f64),
         Err(error) => throw_zlib_error(scope, error),
     }

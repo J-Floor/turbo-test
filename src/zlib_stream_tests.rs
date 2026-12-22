@@ -131,7 +131,7 @@ fn gunzip_parses_optional_header_fields_split_anywhere() {
 }
 
 #[test]
-fn gunzip_joins_members_and_ignores_trailing_bytes() {
+fn gunzip_joins_members_and_ignores_padding() {
     let mut two = gzip_member(b"one ");
     two.extend(gzip_member(b"two"));
     assert_eq!(run(GUNZIP, &two, 4).unwrap(), b"one two");
@@ -139,6 +139,10 @@ fn gunzip_joins_members_and_ignores_trailing_bytes() {
     padded.extend([0, 0, 0, b'x']);
     assert_eq!(run(GUNZIP, &padded, 1).unwrap(), b"padded");
     assert_eq!(run(UNZIP, &padded, 2).unwrap(), b"padded");
+    let mut junk = gzip_member(b"padded");
+    junk.push(1);
+    let header = Err(ZlibError::Data("incorrect header check"));
+    assert_eq!(run(GUNZIP, &junk, 64), header);
 }
 
 #[test]
@@ -167,9 +171,12 @@ fn malformed_input_is_a_data_error_with_zlibs_message() {
         Err(ZlibError::Data("incorrect length check"))
     );
     let garbage = [0xff; 12];
-    let invalid = Err(ZlibError::Data("invalid compressed data"));
-    for mode in [INFLATE, INFLATERAW, UNZIP] {
-        assert_eq!(run(mode, &garbage, 4), invalid, "{mode}");
+    assert_eq!(
+        run(INFLATERAW, &garbage, 4),
+        Err(ZlibError::Data("invalid block type"))
+    );
+    for mode in [INFLATE, UNZIP] {
+        assert_eq!(run(mode, &garbage, 4), header, "{mode}");
     }
 }
 
@@ -332,6 +339,71 @@ fn a_limited_handle_stops_before_its_output_passes_the_limit() {
         let error = write(short, &packed, FINISH).unwrap_err();
         assert_eq!(error.node().1, "ERR_BUFFER_TOO_LARGE", "{unpack}");
     }
+}
+
+#[test]
+fn settings_outside_zlibs_ranges_fail_to_open() {
+    for (key, value) in [
+        (WINDOW_BITS, 7),
+        (WINDOW_BITS, 16),
+        (MEM_LEVEL, 0),
+        (MEM_LEVEL, 10),
+        (STRATEGY, 5),
+    ] {
+        for mode in [DEFLATE, INFLATERAW, GZIP, UNZIP] {
+            assert_eq!(open(mode, 6, &[(key, value)]), Err(ZlibError::Init));
+        }
+    }
+}
+
+#[test]
+fn every_window_level_and_strategy_round_trips_in_its_own_window() {
+    let text: Vec<u8> = (0..40_000u32).map(|i| (i % 700 * 7 / 3) as u8).collect();
+    for bits in 8..=15 {
+        for level in 0..=9 {
+            for strategy in 0..=4 {
+                let params = [
+                    (WINDOW_BITS, bits),
+                    (STRATEGY, strategy),
+                    (MEM_LEVEL, 1 + level % 9),
+                ];
+                let packed = write(open(DEFLATERAW, level, &params).unwrap(), &text, FINISH);
+                // A window of 8 bits is one of 9 to the raw compressor.
+                let reader = open(INFLATERAW, 6, &[(WINDOW_BITS, bits.max(9))]).unwrap();
+                let mut out = Vec::new();
+                for chunk in packed.unwrap().chunks(16) {
+                    out.extend(write(reader, chunk, NO_FLUSH).unwrap());
+                }
+                assert!(out == text, "{bits} {level} {strategy}");
+                close(reader);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dictionary_is_asked_for_by_name() {
+    let open_with =
+        |mode, dictionary: &[u8]| open_with_dictionary(mode, 6, &[], dictionary.to_vec()).unwrap();
+    for (pack, unpack) in [
+        (DEFLATE, INFLATE),
+        (DEFLATE, UNZIP),
+        (DEFLATERAW, INFLATERAW),
+    ] {
+        let packed = write(open_with(pack, TEXT), TEXT, FINISH).unwrap();
+        assert!(packed.len() < 20);
+        let read = write(open_with(unpack, TEXT), &packed, FINISH);
+        assert_eq!(read.unwrap(), TEXT);
+    }
+    let packed = write(open_with(DEFLATE, TEXT), TEXT, FINISH).unwrap();
+    let missing = write(open_with(INFLATE, b""), &packed, FINISH).unwrap_err();
+    let (message, code, errno) = missing.node();
+    assert_eq!(
+        (message, &code[..], errno),
+        ("Missing dictionary", "Z_NEED_DICT", Some(2))
+    );
+    let bad = write(open_with(INFLATE, b"other"), &packed, FINISH);
+    assert_eq!(bad, Err(ZlibError::Dictionary("Bad dictionary")));
 }
 
 #[test]

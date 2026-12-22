@@ -87,6 +87,10 @@ rand_chacha = "0.3.1"
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
 zeroize = { version = "1", features = ["alloc"] }
 flate2 = "1"
+# zlib's Deflate, Gzip and Inflate streams: a pure-Rust zlib (Zlib license) with its window sizes,
+# memory levels, strategies and preset dictionaries, which flate2's default backend has not. A
+# dependency of its own, so that the PNG encoders keep that backend and their bytes.
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # zlib's Brotli streams: Dropbox's pure-Rust port of Google's brotli (BSD-3-Clause AND MIT)
 brotli = "9"
 # its decoder (named for the decoder parameter type)

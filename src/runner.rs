@@ -13230,7 +13230,6 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         "__ttIsExternal",
         crate::node_compat::native_is_external,
     );
-    bind_fn(scope, global, "__ttGzip", crate::node_compat::native_gzip);
     bind_fn(
         scope,
         global,

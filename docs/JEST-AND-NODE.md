@@ -167,9 +167,11 @@ after the end of a `gzip` or `deflate` stream through the zlib `rejectGarbageAft
 `ReadableStreamBYOBReader`, `ReadableStreamBYOBRequest` and `ReadableByteStreamController`,
 because `ReadableStream` has no `type: 'bytes'` source or BYOB reader.
 
-Zlib buffer helpers and streams exchange real compressed bytes with Node. Unsupported
-dictionary/tuning options report explicit errors; see `src/node_zlib.js` for accepted
-options and `tests/data/buffer-085/brotli-streams.cjs` for stream controls.
+Zlib buffer helpers and streams exchange real compressed bytes with Node. The zlib formats take
+`windowBits`, `memLevel`, `strategy`, `level`, `dictionary`, `flush` and `finishFlush` with Node's
+checks; Brotli and Zstd report an explicit error for `flush` and `finishFlush`. See
+`src/node_zlib.js` for accepted options and `tests/data/buffer-085/brotli-streams.cjs` for stream
+controls.
 
 `crypto.X509Certificate` parses DER/PEM certificates and exposes raw bytes, serial,
 validity, subject/issuer and real RSA/P-256 public keys. It does not verify certificate

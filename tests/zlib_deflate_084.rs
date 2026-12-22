@@ -59,7 +59,7 @@ fn deflate_and_inflate_exchange_real_bytes_with_node() {
 }
 
 #[test]
-fn unsupported_deflate_options_report_capability_errors() {
+fn unsupported_flush_options_report_capability_errors() {
     let project = Project::new("zlib-deflate-bounds-084");
     project.with_esbuild();
     project.file("package.json", r#"{"name":"zlib-deflate-bounds-084"}"#);
@@ -71,10 +71,9 @@ fn unsupported_deflate_options_report_capability_errors() {
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 test('unsupported options throw instead of silently ignoring them', () => {
-  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush']) {
-    assert.throws(() => zlib.deflateSync('input', {[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
-    assert.throws(() => zlib.createDeflateRaw({[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
-    assert.throws(() => zlib.gzip('input', {[name]: 1}, () => {}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
+  for (const name of ['flush', 'finishFlush']) {
+    assert.throws(() => zlib.brotliCompressSync('input', {[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
+    assert.throws(() => zlib.createZstdCompress({[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
   }
   assert.throws(() => new zlib.Gzip({level: 10}), RangeError);
 });

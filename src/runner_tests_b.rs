@@ -1069,7 +1069,7 @@ fn native_binary_boundaries_reject_non_views_and_malformed_clone_frames() {
         assert_eq!(
             eval(
                 scope,
-                r#"JSON.stringify([__ttGzip, __ttV8Deserialize].map(fn => { try { fn({}); return false; } catch(e) { return e.message === 'Expected a byte view'; } }))"#
+                r#"JSON.stringify([(bytes) => __ttZlibWrite(1, bytes), __ttV8Deserialize].map(fn => { try { fn({}); return false; } catch(e) { return e.message === 'Expected a byte view'; } }))"#
             ),
             "[true,true]"
         );
