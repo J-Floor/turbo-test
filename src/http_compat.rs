@@ -29,7 +29,8 @@ fn io_error(error: std::io::Error) -> Failure {
         ConnectionReset => "ECONNRESET",
         BrokenPipe => "EPIPE",
         TimedOut => "ETIMEDOUT",
-        _ => "ERR_HTTP_IO",
+        InvalidInput => "EINVAL",
+        _ => crate::runner::errno_name(&error).map_or("ERR_HTTP_IO", |(code, _)| code),
     };
     fail(code, &error.to_string())
 }
@@ -127,8 +128,8 @@ impl Decoder {
         };
         let header: String = self.input.drain(..end + 4).map(char::from).collect();
         let (line, headers) = parse_headers(&header)?;
-        if interim_continue(&line, self.request) {
-            events.push(json!({"kind":"continue","id":id}));
+        if interim(&line, self.request) {
+            events.push(json!({"kind":"information","id":id,"line":line,"headers":headers}));
             return Ok(true);
         }
         let body = body_phase(&line, &headers, self.request, self.head)?;
@@ -136,7 +137,7 @@ impl Decoder {
         self.enter(body, self.upgrades(&line, &headers), &mut event);
         events.push(event);
         if matches!(self.phase, Phase::Fixed(0)) {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         Ok(true)
     }
@@ -168,13 +169,13 @@ impl Decoder {
         }
         Ok(())
     }
-    fn end(&mut self, id: u64, events: &mut Vec<Value>) {
+    fn end(&mut self, id: u64, events: &mut Vec<Value>, trailers: &[(String, String)]) {
         self.phase = if self.upgrade_after {
             Phase::Upgraded
         } else {
             Phase::Done
         };
-        events.push(json!({"kind":"end","id":id}));
+        events.push(json!({"kind":"end","id":id,"trailers":trailers}));
     }
     fn fixed(&mut self, id: u64, left: usize, events: &mut Vec<Value>) -> Result<bool> {
         if self.input.is_empty() {
@@ -184,7 +185,7 @@ impl Decoder {
         self.data(id, count, events)?;
         self.phase = Phase::Fixed(left - count);
         if left == count {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         Ok(true)
     }
@@ -237,8 +238,9 @@ impl Decoder {
             };
             end + 4
         };
-        self.input.drain(..count);
-        self.end(id, events);
+        let text: String = self.input.drain(..count).map(char::from).collect();
+        let trailers = parse_fields(text.split("\r\n"))?;
+        self.end(id, events, &trailers);
         Ok(true)
     }
     fn until_eof(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -254,7 +256,7 @@ impl Decoder {
     }
     fn eof(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
         if matches!(self.phase, Phase::Eof) {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         if !matches!(self.phase, Phase::Done | Phase::Upgraded) {
             return Err(fail(
@@ -275,6 +277,9 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
     if first.split(' ').count() < minimum {
         return Err(fail("HPE_INVALID_CONSTANT", "Invalid HTTP start line"));
     }
+    Ok((first, parse_fields(lines)?))
+}
+fn parse_fields<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<(String, String)>> {
     let mut headers = Vec::new();
     for line in lines.filter(|line| !line.is_empty()) {
         let Some((key, value)) = line.split_once(':') else {
@@ -285,7 +290,7 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
         let value = value.trim_matches([' ', '\t']);
         headers.push((key.to_owned(), value.to_owned()));
     }
-    Ok((first, headers))
+    Ok(headers)
 }
 /// The name is a token and the value holds no bare CR or LF.
 fn check_field(key: &str, value: &str) -> Result<()> {
@@ -303,9 +308,11 @@ fn valid_header_name(key: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
-/// `100 Continue` is not the response: the real headers still follow.
-fn interim_continue(line: &str, request: bool) -> bool {
-    !request && line.split(' ').nth(1) == Some("100")
+/// A 1xx answer is not the response: the real headers still follow. A 101 hands the connection
+/// over instead.
+fn interim(line: &str, request: bool) -> bool {
+    let status = line.split(' ').nth(1).unwrap_or("");
+    !request && status.len() == 3 && status.starts_with('1') && status != "101"
 }
 fn asks_upgrade(headers: &[(String, String)]) -> bool {
     let connection = header(headers, "connection").unwrap_or("");
@@ -612,6 +619,8 @@ fn read_packet(
 struct Transport {
     next: u64,
     listeners: HashMap<u64, TcpListener>,
+    /// The socket files of the listeners on a path.
+    paths: HashMap<u64, crate::unix_socket::BoundPath>,
     /// The TLS settings of the listeners that are HTTPS servers.
     contexts: HashMap<u64, std::sync::Arc<tls::Listening>>,
     connections: HashMap<u64, Connection>,
@@ -626,16 +635,21 @@ impl Transport {
         Ok(self.next)
     }
     fn listen(&mut self, args: &Value) -> Result<Value> {
-        let listener = TcpListener::bind(arg_address(args)?).map_err(io_error)?;
+        let path = args["path"].as_str();
+        let listener = match path {
+            Some(path) => crate::unix_socket::bind(path),
+            None => TcpListener::bind(arg_address(args)?),
+        }
+        .map_err(io_error)?;
+        let file = crate::unix_socket::BoundPath::of(path);
         listener.set_nonblocking(true).map_err(io_error)?;
         raise_backlog(&listener);
-        let address = listener.local_addr().map_err(io_error)?;
+        let address = listening_address(&listener, path)?;
         let id = self.id()?;
         self.secure_listener(id, args)?;
         self.listeners.insert(id, listener);
-        Ok(
-            json!({"id":id,"port":address.port(),"address":address.ip().to_string(),"family":if address.is_ipv4(){"IPv4"}else{"IPv6"}}),
-        )
+        self.paths.extend(file.map(|file| (id, file)));
+        Ok(json!({"id":id,"address":address}))
     }
     fn secure_listener(&mut self, id: u64, args: &Value) -> Result<()> {
         if args["tls"] == true {
@@ -771,6 +785,7 @@ impl Transport {
     fn close(&mut self, args: &Value) -> Value {
         let id = args["id"].as_u64().unwrap_or(0);
         self.listeners.remove(&id);
+        self.paths.remove(&id);
         self.contexts.remove(&id);
         self.connections.remove(&id);
         self.secure.remove(&id);
@@ -778,11 +793,21 @@ impl Transport {
     }
     fn reset(&mut self) -> Value {
         self.listeners.clear();
+        self.paths.clear();
         self.contexts.clear();
         self.connections.clear();
         self.secure.clear();
         Value::Null
     }
+}
+/// What server.address() returns: the path, or the address, family and port.
+fn listening_address(listener: &TcpListener, path: Option<&str>) -> Result<Value> {
+    if let Some(path) = path {
+        return Ok(json!(path));
+    }
+    let address = listener.local_addr().map_err(io_error)?;
+    let family = if address.is_ipv4() { "IPv4" } else { "IPv6" };
+    Ok(json!({"port":address.port(),"address":address.ip().to_string(),"family":family}))
 }
 fn append_pending(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     if output.len() + bytes.len() > 8 * 1024 * 1024 {
@@ -824,16 +849,16 @@ fn accept_all(
     listener: &TcpListener,
     accepted: &mut Vec<(u64, TcpStream)>,
 ) -> Result<()> {
-    accept_with(server, || listener.accept(), accepted)
+    accept_with(server, || crate::unix_socket::accept(listener), accepted)
 }
 fn accept_with(
     server: u64,
-    mut accept: impl FnMut() -> std::io::Result<(TcpStream, SocketAddr)>,
+    mut accept: impl FnMut() -> std::io::Result<TcpStream>,
     accepted: &mut Vec<(u64, TcpStream)>,
 ) -> Result<()> {
     loop {
         match accept() {
-            Ok((socket, _)) => accepted.push((server, socket)),
+            Ok(socket) => accepted.push((server, socket)),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(io_error(error)),
         }
@@ -1076,8 +1101,10 @@ mod tests {
         let listening = transport
             .listen(&json!({"host":"127.0.0.1","port":0}))
             .unwrap();
-        let address =
-            SocketAddr::from(([127, 0, 0, 1], listening["port"].as_u64().unwrap() as u16));
+        let address = SocketAddr::from((
+            [127, 0, 0, 1],
+            listening["address"]["port"].as_u64().unwrap() as u16,
+        ));
         let clients: Vec<TcpStream> = (0..400)
             .map(|_| TcpStream::connect_timeout(&address, Duration::from_millis(250)).unwrap())
             .collect();
@@ -1296,7 +1323,7 @@ mod tests {
         let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(
             events_of(&mut decoder, wire),
-            ["continue", "headers", "end"]
+            ["information", "headers", "end"]
         );
     }
     #[test]
