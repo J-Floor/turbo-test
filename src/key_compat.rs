@@ -57,6 +57,9 @@ fn import_private(bytes: &[u8]) -> Result<Output, String> {
 }
 
 fn import_public(bytes: &[u8]) -> Result<Output, String> {
+    if crate::ec_curves::compact_point(bytes) {
+        return Err("Compact EC points are not supported".into());
+    }
     let key = PublicKey::from_public_key_der(bytes).map_err(|error| error.to_string())?;
     Ok(Output::Bytes(public_der(&key)?))
 }

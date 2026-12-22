@@ -1,14 +1,18 @@
-//! Real RSA PKCS#1 v1.5 / SHA-256 for the Flux Assistant RS256 path (#349).
+//! Real RSA PKCS#1 v1.5 / SHA-2 signatures, keys and JWKs.
 //! Key generation and private-operation blinding use a fresh OS-seeded CSPRNG.
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use p256::elliptic_curve::zeroize::Zeroizing;
 use rand_chacha::ChaCha20Rng;
+use rsa::pkcs1;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
+use rsa::pkcs8::spki::SubjectPublicKeyInfoRef;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use rsa::rand_core::SeedableRng;
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
-use rsa::traits::PublicKeyParts;
+use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
-use sha2::Sha256;
+use sha2::{Sha256, Sha384, Sha512};
 
 enum Output {
     Bytes(Vec<u8>),
@@ -17,7 +21,7 @@ enum Output {
     Details(usize, String),
 }
 
-fn rng() -> Result<ChaCha20Rng, String> {
+pub(crate) fn rng() -> Result<ChaCha20Rng, String> {
     rng_with_entropy(|seed| {
         getrandom::getrandom(seed).map_err(|error| format!("OS entropy failed: {error}"))
     })
@@ -39,13 +43,28 @@ fn public_der(key: &RsaPublicKey) -> Result<Vec<u8>, String> {
         .map(|value| value.as_bytes().to_vec())
         .map_err(|error| error.to_string())
 }
-fn private(bytes: &[u8]) -> Result<RsaPrivateKey, String> {
+/// The `rsa` crate's largest public modulus.
+const TOO_LARGE: &str = "turbo-test: RSA keys over 4096 bits are not supported";
+/// The modulus bytes of an RSA SPKI.
+fn modulus_length(spki: &[u8]) -> Option<usize> {
+    let info = SubjectPublicKeyInfoRef::try_from(spki).ok()?;
+    let key = pkcs1::RsaPublicKey::try_from(info.subject_public_key.raw_bytes()).ok()?;
+    Some(key.modulus.as_bytes().len())
+}
+/// Why a public key was refused: its size, if that is past the limit.
+fn refusal(spki: &[u8], error: impl std::fmt::Display) -> String {
+    if modulus_length(spki).is_some_and(|length| length > 512) {
+        return TOO_LARGE.into();
+    }
+    error.to_string()
+}
+pub(crate) fn private(bytes: &[u8]) -> Result<RsaPrivateKey, String> {
     let key = RsaPrivateKey::from_pkcs8_der(bytes).map_err(|error| error.to_string())?;
     key.validate().map_err(|error| error.to_string())?;
     Ok(key)
 }
-fn public(bytes: &[u8]) -> Result<RsaPublicKey, String> {
-    RsaPublicKey::from_public_key_der(bytes).map_err(|error| error.to_string())
+pub(crate) fn public(bytes: &[u8]) -> Result<RsaPublicKey, String> {
+    RsaPublicKey::from_public_key_der(bytes).map_err(|error| refusal(bytes, error))
 }
 fn valid_parameters(bits: usize, exponent: u32) -> bool {
     (512..=4096).contains(&bits) && exponent >= 3 && !exponent.is_multiple_of(2)
@@ -71,12 +90,105 @@ fn sign(data: &[u8], key: &[u8]) -> Result<Output, String> {
         .map_err(|error| error.to_string())?;
     Ok(Output::Bytes(signature.to_vec()))
 }
+fn sign_sha384(data: &[u8], key: &[u8]) -> Result<Output, String> {
+    let signer = SigningKey::<Sha384>::new(private(key)?);
+    let signature: Signature = signer
+        .try_sign_with_rng(&mut rng()?, data)
+        .map_err(|error| error.to_string())?;
+    Ok(Output::Bytes(signature.to_vec()))
+}
+fn sign_sha512(data: &[u8], key: &[u8]) -> Result<Output, String> {
+    let signer = SigningKey::<Sha512>::new(private(key)?);
+    let signature: Signature = signer
+        .try_sign_with_rng(&mut rng()?, data)
+        .map_err(|error| error.to_string())?;
+    Ok(Output::Bytes(signature.to_vec()))
+}
 fn verify(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
     let verifier = VerifyingKey::<Sha256>::new(public(key)?);
     // rsa 0.9's byte conversion is infallible; verification still rejects bad lengths/data.
     Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
         |signature| verifier.verify(data, &signature).is_ok(),
     )))
+}
+fn verify_sha384(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
+    let verifier = VerifyingKey::<Sha384>::new(public(key)?);
+    Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
+        |signature| verifier.verify(data, &signature).is_ok(),
+    )))
+}
+fn verify_sha512(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
+    let verifier = VerifyingKey::<Sha512>::new(public(key)?);
+    Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
+        |signature| verifier.verify(data, &signature).is_ok(),
+    )))
+}
+fn b64u(n: &BigUint) -> String {
+    URL_SAFE_NO_PAD.encode(n.to_bytes_be())
+}
+fn from_b64u(jwk: &serde_json::Value, field: &str) -> Result<BigUint, String> {
+    let s = jwk[field]
+        .as_str()
+        .ok_or_else(|| format!("Missing JWK RSA field: {field}"))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|e| format!("Invalid base64url in JWK field {field}: {e}"))?;
+    if field == "n" && bytes.len() > 512 {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(BigUint::from_bytes_be(&bytes))
+}
+fn export_jwk_public(bytes: &[u8]) -> Result<Output, String> {
+    let key = public(bytes)?;
+    let jwk = serde_json::json!({
+        "kty": "RSA",
+        "n": b64u(key.n()),
+        "e": b64u(key.e()),
+    });
+    Ok(Output::Bytes(jwk.to_string().into_bytes()))
+}
+fn export_jwk_private(bytes: &[u8]) -> Result<Output, String> {
+    let mut key = private(bytes)?;
+    key.precompute().map_err(|e| e.to_string())?;
+    let primes = key.primes();
+    if primes.len() < 2 {
+        return Err("RSA private key missing primes".into());
+    }
+    let dp = key.dp().ok_or("RSA private key missing dp")?;
+    let dq = key.dq().ok_or("RSA private key missing dq")?;
+    let qi = key.crt_coefficient().ok_or("RSA private key missing qi")?;
+    let jwk = serde_json::json!({
+        "kty": "RSA",
+        "n": b64u(key.n()),
+        "e": b64u(key.e()),
+        "d": b64u(key.d()),
+        "p": b64u(&primes[0]),
+        "q": b64u(&primes[1]),
+        "dp": b64u(dp),
+        "dq": b64u(dq),
+        "qi": b64u(&qi),
+    });
+    Ok(Output::Bytes(jwk.to_string().into_bytes()))
+}
+fn import_jwk_public(bytes: &[u8]) -> Result<Output, String> {
+    let jwk: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid JWK JSON: {e}"))?;
+    let key = RsaPublicKey::new(from_b64u(&jwk, "n")?, from_b64u(&jwk, "e")?)
+        .map_err(|e| e.to_string())?;
+    Ok(Output::Bytes(public_der(&key)?))
+}
+fn private_from_jwk(jwk: &serde_json::Value) -> Result<RsaPrivateKey, String> {
+    let primes = vec![from_b64u(jwk, "p")?, from_b64u(jwk, "q")?];
+    let (n, e) = (from_b64u(jwk, "n")?, from_b64u(jwk, "e")?);
+    let key = RsaPrivateKey::from_components(n, e, from_b64u(jwk, "d")?, primes);
+    key.map_err(|e| e.to_string())
+}
+fn import_jwk_private(bytes: &[u8]) -> Result<Output, String> {
+    let jwk: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid JWK JSON: {e}"))?;
+    let key = private_from_jwk(&jwk)?;
+    key.validate().map_err(|e| e.to_string())?;
+    Ok(Output::Bytes(private_der(&key)?))
 }
 fn details(key: &RsaPublicKey) -> Output {
     Output::Details(key.n().bits(), key.e().to_string())
@@ -120,7 +232,15 @@ fn operation(
     match name {
         "generate" => generate(bits, exponent),
         "sign" => sign(&inputs[0], &inputs[1]),
+        "sign-sha384" => sign_sha384(&inputs[0], &inputs[1]),
+        "sign-sha512" => sign_sha512(&inputs[0], &inputs[1]),
         "verify" => verify(&inputs[0], &inputs[1], &inputs[2]),
+        "verify-sha384" => verify_sha384(&inputs[0], &inputs[1], &inputs[2]),
+        "verify-sha512" => verify_sha512(&inputs[0], &inputs[1], &inputs[2]),
+        "export-jwk-public" => export_jwk_public(&inputs[0]),
+        "export-jwk-private" => export_jwk_private(&inputs[0]),
+        "import-jwk-public" => import_jwk_public(&inputs[0]),
+        "import-jwk-private" => import_jwk_private(&inputs[0]),
         _ => key_operation(name, &inputs[0]),
     }
 }
