@@ -164,11 +164,6 @@ mod unix {
         ),
     ];
     pub(crate) fn set(socket: &UdpSocket, name: &str, ipv4: bool, value: i32) -> Result<()> {
-        // Node's ranges: Linux also takes -1, its default
-        let lowest = i32::from(name == "setTTL");
-        if name.ends_with("TTL") && !(lowest..=255).contains(&value) {
-            return Err(invalid());
-        }
         let found = OPTIONS.iter().find(|(key, ..)| *key == name);
         let (_, v4, v6) = found.ok_or_else(invalid)?;
         set_option(socket, if ipv4 { *v4 } else { *v6 }, &value)

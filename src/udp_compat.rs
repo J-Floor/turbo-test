@@ -208,6 +208,17 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("membership", Datagram::membership),
 ];
 
+/// libuv's ranges, which it checks before it looks at the socket; Linux also takes -1, its default.
+fn check_ttl(args: &Value) -> Result<()> {
+    let name = text(args, "name")?;
+    let lowest = i64::from(name == "setTTL");
+    let value = args["value"].as_i64().ok_or_else(invalid)?;
+    if name.ends_with("TTL") && !(lowest..=255).contains(&value) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Datagrams {
     pub(crate) fn len(&self) -> usize {
         self.sockets.len()
@@ -254,6 +265,9 @@ impl Datagrams {
         }
     }
     fn operate(&self, name: &str, args: &Value) -> Result<Value> {
+        if name == "option" {
+            check_ttl(args)?;
+        }
         let operation = OPERATIONS.iter().find(|(key, _)| *key == name);
         let (_, operation) = operation.ok_or_else(invalid)?;
         operation(self.socket(args)?, args)
@@ -264,15 +278,15 @@ impl Datagrams {
     }
     /// The caller names the lookup, and `poll` has the answer under that id.
     fn lookup(&mut self, args: &Value) -> Result<Value> {
-        let ipv4 = args["family"] == json!(4);
+        let family = args["family"].as_u64().unwrap_or(0);
         self.lookups
-            .ask(text(args, "id")?, text(args, "host")?, ipv4)?;
+            .ask(text(args, "id")?, text(args, "host")?, family)?;
         Ok(Value::Null)
     }
     fn poll_lookups(&mut self, events: &mut Vec<Value>) {
-        for (id, address) in self.lookups.answered() {
-            let address = address.map(|ip| ip.to_string());
-            events.push(json!({"id":id,"kind":"lookup","address":address}));
+        for (id, addresses) in self.lookups.answered() {
+            let addresses: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+            events.push(json!({"id":id,"kind":"lookup","addresses":addresses}));
         }
     }
     fn bind(&mut self, id: u64, args: &Value) -> Result<Value> {
@@ -393,7 +407,7 @@ mod tests {
         let args = json!({"op":"lookup","id":"name","host":"127.0.0.1","family":4});
         assert_eq!(table.call(0, &args, b""), Value::Null);
         assert!(table.referenced() && !table.is_empty() && table.sockets.is_empty());
-        let answer = json!({"id":"name","kind":"lookup","address":"127.0.0.1"});
+        let answer = json!({"id":"name","kind":"lookup","addresses":["127.0.0.1"]});
         assert_eq!(polled(&mut table), [answer]);
         assert!(table.is_empty());
     }

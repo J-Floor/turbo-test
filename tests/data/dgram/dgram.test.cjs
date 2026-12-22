@@ -259,6 +259,36 @@ test('a function that passes on to dns.lookup gets the answer of the system', as
   } finally { dns.lookup = original; }
 });
 
+test('a function in the place of dns.lookup may ask it in every form', async () => {
+  const original = dns.lookup;
+  const answers = [];
+  const forms = {
+    'two arguments': (host, family, callback) => original('127.0.0.1', (...answer) => { answers.push(answer); callback(...answer); }),
+    'a name in two arguments': (host, family, callback) => original(host, (error, address, kind) => { answers.push([error, kind === 4 || kind === 6]); callback(error, LOCAL, 4); }),
+    all: (host, family, callback) => original(host, { family: 4, all: true }, (error, found) => { answers.push([error, found[0]]); callback(error, found[0].address, found[0].family); }),
+    'family in options': (host, family, callback) => original(host, { family }, (...answer) => { answers.push(answer); callback(...answer); }),
+    later: (host, family, callback) => setTimeout(() => original('127.0.0.1', { all: true }, (error, found) => { answers.push([error, found]); callback(error, found[0].address, 4); }), 2),
+  };
+  const server = await bound();
+  const client = await bound();
+  const { port } = server.address();
+  try {
+    for (const form of Object.values(forms)) {
+      dns.lookup = form;
+      const message = new Promise((resolve) => server.once('message', resolve));
+      await new Promise((resolve, reject) => client.send('x', port, 'localhost', (error) => (error ? reject(error) : resolve())));
+      assert.equal(String(await message), 'x');
+    }
+    dns.lookup = (host) => original(host);
+    assert.throws(() => client.send('x', port, 'localhost'), { code: 'ERR_INVALID_ARG_TYPE' });
+  } finally { dns.lookup = original; }
+  const local = { address: LOCAL, family: 4 };
+  assert.deepEqual(answers, [[null, LOCAL, 4], [null, true], [null, local], [null, LOCAL, 4], [null, [local]]]);
+  // the names after it are answered too
+  await new Promise((resolve, reject) => client.send('x', port, 'localhost', (error) => (error ? reject(error) : resolve())));
+  await closed(server, client);
+});
+
 test('options of the socket', async () => {
   const socket = await bound({ type: 'udp4', recvBufferSize: 20000, sendBufferSize: 30000 }, undefined);
   assert.ok(socket.getRecvBufferSize() >= 20000);
@@ -271,7 +301,14 @@ test('options of the socket', async () => {
   assert.equal(socket.setBroadcast(true), undefined);
   assert.deepEqual([socket.getSendQueueSize(), socket.getSendQueueCount()], [0, 0]);
   assert.throws(() => socket.setTTL(300), { code: 'EINVAL', syscall: 'setTTL', message: 'setTTL EINVAL' });
-  for (const ttl of [-1, 256]) assert.throws(() => socket.setMulticastTTL(ttl), { code: 'EINVAL', message: 'setMulticastTTL EINVAL' });
+  // the range is checked before there is a descriptor
+  const fresh = dgram.createSocket('udp4');
+  for (const each of [socket, fresh]) {
+    for (const ttl of [-1, 256]) assert.throws(() => each.setMulticastTTL(ttl), { code: 'EINVAL', message: 'setMulticastTTL EINVAL' });
+    assert.throws(() => each.setTTL(0), { code: 'EINVAL' });
+  }
+  assert.throws(() => fresh.setMulticastTTL(1), { code: 'EBADF' });
+  await closed(fresh);
   assert.throws(() => socket.setTTL('1'), { code: 'ERR_INVALID_ARG_TYPE', message: `The "ttl" argument must be of type number. Received type string ('1')` });
   assert.throws(() => socket.setRecvBufferSize(-1), { name: 'TypeError', code: 'ERR_SOCKET_BAD_BUFFER_SIZE' });
   assert.throws(() => socket.setRecvBufferSize(2 ** 31), { code: 'ERR_SOCKET_BUFFER_SIZE', message: 'Could not get or set buffer size: uv_recv_buffer_size returned EINVAL (invalid argument)' });

@@ -67,16 +67,34 @@ function __udpNative(args, bytes) {
 // module itself knows one address only; when it is asked from here, also through a spy, the
 // system's resolver answers. --
 const __udpDnsLookup = __dns.lookup;
-let __udpAsking = 0;
+let __udpAsking = false;
 __dns.lookup = function lookup(host, options, callback) {
-  if (__udpAsking) __udpAsk(host, __udpAsking, callback);
-  else __udpDnsLookup(host, options, callback);
+  if (typeof options === 'function') { callback = options; options = undefined; }
+  if (typeof callback !== 'function') throw __argTypeError('callback', 'of type function', callback);
+  const { family, all } = __udpLookupOptions(options);
+  const answer = (error, found) => (error ? callback(error) : __udpAnswer(found, all, callback));
+  if (__udpAsking) __udpFind(host, family, answer);
+  else __udpDnsLookup(host, options, (error, address, kind) => answer(error, [{ address, family: kind }]));
 };
+const __udpFamilyNames = { 4: 4, IPv4: 4, 6: 6, IPv6: 6 };
+function __udpLookupOptions(options) {
+  const { family, all } = options !== null && typeof options === 'object' ? options : { family: options };
+  return { family: __udpFamilyNames[family] ?? 0, all: Boolean(all) };
+}
+function __udpAnswer(found, all, callback) {
+  if (all) callback(null, found);
+  else callback(null, found[0].address, found[0].family);
+}
+function __udpFind(host, family, answer) {
+  const kind = globalThis.__ttIsIP(host);
+  if (kind) __streamTick(() => answer(null, [{ address: host, family: kind }]));
+  else __udpAsk(host, family, answer);
+}
 function __udpResolve(host, family, callback) {
   const kind = globalThis.__ttIsIP(host);
   if (kind) { __streamTick(() => callback(null, host, kind)); return; }
   const before = __udpAsking;
-  __udpAsking = family;
+  __udpAsking = true;
   try { __dns.lookup(host, family, callback); } finally { __udpAsking = before; }
 }
 const __udpLookupError = (host, { errno, code }) => Object.assign(__dnsError(code, 'getaddrinfo', host), { errno });
@@ -92,12 +110,15 @@ class __UdpLookup {
     __tcpPreparePoll();
   }
   _tcpCheckTimeout() {}
-  _tcpDispatch({ address }) {
+  _tcpDispatch({ addresses }) {
     __tcpSockets.delete(this._id);
-    this._settle(address ? null : __udpLookupError(this._host, { errno: -3008, code: 'ENOTFOUND' }), address ?? undefined);
+    const error = addresses.length ? null : __udpLookupError(this._host, { errno: -3008, code: 'ENOTFOUND' });
+    this._settle(error, addresses);
   }
-  _settle(error, address) {
-    for (const answer of this._waiting) __deliverHostEvent(answer, error, address, this._family);
+  _settle(error, addresses) {
+    for (const answer of this._waiting) {
+      __deliverHostEvent(answer, error, addresses?.map((address) => ({ address, family: globalThis.__ttIsIP(address) })));
+    }
   }
 }
 function __udpAsk(host, family, callback) {

@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// holds one thread and the others go on; libuv gives name lookups half of its pool.
 const WORKERS: usize = 4;
 
-type Resolve = fn(&str, bool) -> Option<IpAddr>;
-/// The caller's id of a lookup, and the first address of the family it asked for.
-pub(crate) type Answer = (String, Option<IpAddr>);
+type Resolve = fn(&str, u64) -> Vec<IpAddr>;
+/// The caller's id of a lookup, and the addresses of the family it asked for (0 for any).
+pub(crate) type Answer = (String, Vec<IpAddr>);
 
 struct Job {
     id: String,
     host: String,
-    ipv4: bool,
+    family: u64,
 }
 #[derive(Default)]
 struct Jobs {
@@ -44,9 +44,10 @@ impl Drop for Lookups {
     }
 }
 
-fn resolve(host: &str, ipv4: bool) -> Option<IpAddr> {
-    let mut found = (host, 0).to_socket_addrs().ok()?;
-    found.find(|a| a.is_ipv4() == ipv4).map(|a| a.ip())
+fn resolve(host: &str, family: u64) -> Vec<IpAddr> {
+    let found = (host, 0).to_socket_addrs().into_iter().flatten();
+    let wanted = |ip: &IpAddr| family == 0 || ip.is_ipv4() == (family == 4);
+    found.map(|address| address.ip()).filter(wanted).collect()
 }
 fn lock(jobs: &Mutex<Jobs>) -> MutexGuard<'_, Jobs> {
     jobs.lock().unwrap_or_else(PoisonError::into_inner)
@@ -76,7 +77,7 @@ impl Lookups {
         self.pending == 0
     }
     /// Puts a name in the line. Fails when the system refuses the only thread there would be.
-    pub(crate) fn ask(&mut self, id: &str, host: &str, ipv4: bool) -> Result<()> {
+    pub(crate) fn ask(&mut self, id: &str, host: &str, family: u64) -> Result<()> {
         let mut jobs = lock(&self.jobs);
         if jobs.workers < WORKERS {
             match self.spawn() {
@@ -88,7 +89,7 @@ impl Lookups {
         jobs.line.push_back(Job {
             id: id.into(),
             host: host.into(),
-            ipv4,
+            family,
         });
         self.pending += 1;
         Ok(())
@@ -98,7 +99,7 @@ impl Lookups {
         std::thread::Builder::new().spawn(move || {
             while let Some(job) = next(&jobs) {
                 // Nobody listens once the table is reset.
-                let _ = sender.send((job.id, resolve(&job.host, job.ipv4)));
+                let _ = sender.send((job.id, resolve(&job.host, job.family)));
             }
         })?;
         Ok(())
@@ -119,13 +120,13 @@ mod tests {
 
     static OPEN: AtomicUsize = AtomicUsize::new(0);
     static MOST: AtomicUsize = AtomicUsize::new(0);
-    fn slow_or_not(host: &str, _: bool) -> Option<IpAddr> {
+    fn slow_or_not(host: &str, _: u64) -> Vec<IpAddr> {
         let open = OPEN.fetch_add(1, Ordering::SeqCst) + 1;
         MOST.fetch_max(open, Ordering::SeqCst);
         let millis = if host == "slow" { 400 } else { 1 };
         std::thread::sleep(Duration::from_millis(millis));
         OPEN.fetch_sub(1, Ordering::SeqCst);
-        host.parse().ok()
+        host.parse().into_iter().collect()
     }
     fn all(lookups: &mut Lookups) -> Vec<Answer> {
         let mut answers = Vec::new();
@@ -139,23 +140,25 @@ mod tests {
     #[test]
     fn a_slow_name_holds_one_of_a_few_threads() {
         let mut lookups = Lookups::with(slow_or_not);
-        lookups.ask("first", "slow", true).unwrap();
+        lookups.ask("first", "slow", 4).unwrap();
         for index in 0..200 {
-            lookups.ask(&index.to_string(), "10.0.0.1", true).unwrap();
+            lookups.ask(&index.to_string(), "10.0.0.1", 4).unwrap();
         }
         let answers = all(&mut lookups);
         assert_eq!(answers.len(), 201);
-        assert_eq!(answers[200], ("first".into(), None));
-        assert_eq!(answers[0].1, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(answers[200], ("first".into(), vec![]));
+        assert_eq!(answers[0].1, ["10.0.0.1".parse::<IpAddr>().unwrap()]);
         assert!(MOST.load(Ordering::SeqCst) <= WORKERS);
         // The threads have ended; a later name gets one again.
-        lookups.ask("later", "10.0.0.2", true).unwrap();
+        lookups.ask("later", "10.0.0.2", 4).unwrap();
         assert_eq!(all(&mut lookups).len(), 1);
     }
 
     #[test]
     fn an_address_answers_for_its_own_family_only() {
-        assert_eq!(resolve("127.0.0.1", true), "127.0.0.1".parse().ok());
-        assert_eq!(resolve("127.0.0.1", false), None);
+        let address: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve("127.0.0.1", 4), [address]);
+        assert_eq!(resolve("127.0.0.1", 0), [address]);
+        assert_eq!(resolve("127.0.0.1", 6), []);
     }
 }
