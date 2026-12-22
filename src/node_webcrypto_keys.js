@@ -69,7 +69,8 @@ function __subtleHmacMaterial(algorithm, key, usage) {
 }
 function __subtleSecretImport(name, bytes, algorithm, extractable, usages) {
   if (name === 'HMAC') return __subtleHmacKey(bytes, __subtleHmacHash(algorithm), extractable, usages);
-  if (name === 'AES-GCM') return __subtleAesKey(bytes, extractable, usages);
+  if (__subtleAesNames.includes(name)) return __subtleAesKey(name, bytes, extractable, usages);
+  if (name === 'HKDF') return __subtleHkdfKey(bytes, extractable, usages);
   if (name === 'PBKDF2') return __subtlePbkdf2Key(bytes, extractable, usages);
   throw new DOMException(`Unsupported import algorithm: ${name}`, 'NotSupportedError');
 }
@@ -77,15 +78,18 @@ function __subtleKeyBits(algorithm, key, length, usage) {
   const name = __subtleAlgoName(algorithm);
   if (name === 'X25519') return __subtleOkp().bits(algorithm, key, length, usage);
   if (name === 'ECDH') return __subtleRsaEc().bits(algorithm, key, length, usage);
+  if (name === 'HKDF') return __subtleHkdfBits(algorithm, key, length, usage);
   return __subtlePbkdf2Bits(algorithm, key, length, usage);
 }
 // the length deriveKey asks of the derivation, by the key it is to make (Node's getKeyLength)
 function __subtleDerivedLength(algorithm) {
   const name = __subtleAlgoName(algorithm);
-  if (name === 'PBKDF2') return null;
+  if (name === 'PBKDF2' || name === 'HKDF') return null;
   if (name === 'HMAC') return algorithm.length ?? __subtleHmacBlockBits[__subtleHmacHash(algorithm)];
-  if (name === 'AES-GCM' && [128, 192, 256].includes(algorithm.length)) return algorithm.length;
-  throw new DOMException('Invalid key length', 'OperationError');
+  if (!__subtleAesNames.includes(name)) throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+  const length = Number(__subtleMember(algorithm, 'length', 'AesDerivedKeyParams'));
+  if ([128, 192, 256].includes(length)) return length;
+  throw new DOMException('AES key length must be 128, 192, or 256 bits', 'OperationError');
 }
 async function __subtleDeriveKey(algorithm, baseKey, derived, extractable, usages) {
   const bits = __subtleKeyBits(algorithm, baseKey, __subtleDerivedLength(derived), 'deriveKey');

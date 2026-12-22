@@ -219,6 +219,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_webcrypto_pbkdf2.js"),
             ),
             (
+                "/* __TT_NODE_WEBCRYPTO_HKDF__ */",
+                include_str!("node_webcrypto_hkdf.js"),
+            ),
+            (
                 "/* __TT_NODE_DIAGNOSTICS_CHANNEL__ */",
                 include_str!("node_diagnostics_channel.js"),
             ),

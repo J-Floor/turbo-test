@@ -105,7 +105,8 @@ test('generated AES-GCM keys round-trip at all standard lengths', async () => {
 
 test('key generation rejects invalid algorithms, sizes and usages', async () => {
   const make = (alg, usages) => crypto.subtle.generateKey(alg, false, usages);
-  await expect(make('AES-CBC', ['encrypt'])).rejects.toMatchObject({name:'NotSupportedError'});
+  await expect(make('AES-XYZ', ['encrypt'])).rejects.toMatchObject({name:'NotSupportedError'});
+  await expect(make('AES-CBC', ['encrypt'])).rejects.toMatchObject({name:'TypeError'});
   await expect(make({name:'AES-GCM',length:123}, ['encrypt'])).rejects.toMatchObject({name:'OperationError'});
   await expect(make({name:'AES-GCM'}, ['encrypt'])).rejects.toMatchObject({name:'TypeError'});
   await expect(make({name:'AES-GCM',length:128}, ['sign'])).rejects.toMatchObject({name:'SyntaxError'});

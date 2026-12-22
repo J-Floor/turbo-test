@@ -19,7 +19,6 @@ const __cryptoPbkdf2Async = function pbkdf2(password, salt, iterations, keyLengt
   __cryptoComplete(callback, [null, derived]);
 };
 
-const __cryptoHkdfHashLengths = { md5: 16, sha1: 20, sha256: 32, sha384: 48, sha512: 64 };
 function __cryptoHkdfError(Base, code, message) {
   return Object.assign(new Base(message), { code });
 }
@@ -41,16 +40,6 @@ function __cryptoHkdfKeylen(keylen, maximum) {
   // OpenSSL refuses to derive zero bytes; Node surfaces that as a plain Error.
   if (keylen === 0) throw new Error('HKDF derivation failed');
 }
-function __cryptoHkdfExpand(algorithm, prk, info, keylen) {
-  const out = new Uint8Array(keylen);
-  let block = Buffer.alloc(0);
-  for (let offset = 0, counter = 1; offset < keylen; counter++) {
-    block = __crypto.createHmac(algorithm, prk).update(block).update(info).update(Buffer.from([counter])).digest();
-    out.set(block.subarray(0, keylen - offset), offset);
-    offset += block.length;
-  }
-  return out.buffer;
-}
 // Digests Node knows that the runtime's native HMAC does not implement.
 const __cryptoHkdfNodeOnlyDigests = /^(sha224|sha512-224|sha512-256|sha3-(224|256|384|512)|ripemd160|rmd160|blake2b512|blake2s256|sm3)$/;
 function __cryptoHkdfDigest(digest) {
@@ -62,13 +51,11 @@ function __cryptoHkdfDigest(digest) {
 }
 function __cryptoHkdfSync(digest, ikm, salt, info, keylen) {
   const algorithm = __cryptoHkdfDigest(digest);
-  const hashLength = __cryptoHkdfHashLengths[algorithm];
   const keyBytes = __cryptoHkdfBytes('ikm', ikm);
   const saltBytes = __cryptoHkdfBytes('salt', salt);
   const infoBytes = __cryptoHkdfBytes('info', info);
-  __cryptoHkdfKeylen(keylen, 255 * hashLength);
-  const prk = __crypto.createHmac(algorithm, saltBytes.length ? saltBytes : Buffer.alloc(hashLength)).update(keyBytes).digest();
-  return __cryptoHkdfExpand(algorithm, prk, infoBytes, keylen);
+  __cryptoHkdfKeylen(keylen, 255 * __cryptoHkdfHashLengths[algorithm]);
+  return __cryptoHkdfDerive(algorithm, keyBytes, saltBytes, infoBytes, keylen);
 }
 
 const __cryptoHkdfAsync = function hkdf(digest, ikm, salt, info, keylen, callback) {

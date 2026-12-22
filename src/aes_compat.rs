@@ -1,5 +1,6 @@
 //! Authenticated AES-GCM for the owned Node cipher API and OS-backed entropy.
 use aes_gcm::aead::{consts, Aead, KeyInit, Payload};
+use aes_gcm::aes::cipher::{Block, BlockCipher, BlockDecrypt, BlockEncrypt};
 use aes_gcm::aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AesGcm, Nonce, TagSize};
 use zeroize::Zeroizing;
@@ -109,6 +110,101 @@ pub fn native_aes_gcm(
 ) {
     let result = request(&args)
         .and_then(|input| operation(&input, args.get(5).uint32_value(scope).unwrap_or(0)));
+    finish_bytes(scope, result, &mut rv);
+}
+
+/// One of the block modes over whole input: CBC and ECB take whole blocks and leave the padding
+/// to the caller, CTR takes any length and counts in all 128 bits of the vector.
+fn block_mode<C>(mode: &str, key: &[u8], iv: &[u8; 16], data: &mut [u8]) -> Result<(), String>
+where
+    C: BlockEncrypt + BlockDecrypt + BlockCipher<BlockSize = consts::U16> + KeyInit,
+{
+    let cipher = C::new_from_slice(key).map_err(|_| "Invalid AES key length".to_owned())?;
+    if mode != "ctr" && data.len() % 16 != 0 {
+        return Err("AES needs whole blocks".into());
+    }
+    match mode {
+        "ctr" => counter(&cipher, iv, data),
+        "cbc-encrypt" => chain_encrypt(&cipher, iv, data),
+        "cbc-decrypt" => chain_decrypt(&cipher, iv, data),
+        "ecb-encrypt" => blocks_of::<C>(data).for_each(|block| cipher.encrypt_block(block)),
+        "ecb-decrypt" => blocks_of::<C>(data).for_each(|block| cipher.decrypt_block(block)),
+        _ => return Err(format!("Unknown AES mode {mode}")),
+    }
+    Ok(())
+}
+
+fn blocks_of<C: BlockCipher<BlockSize = consts::U16>>(
+    data: &mut [u8],
+) -> impl Iterator<Item = &mut Block<C>> {
+    data.chunks_exact_mut(16).map(Block::<C>::from_mut_slice)
+}
+
+fn xor(data: &mut [u8], mask: &[u8]) {
+    data.iter_mut().zip(mask).for_each(|(byte, m)| *byte ^= m);
+}
+
+fn counter<C>(cipher: &C, iv: &[u8; 16], data: &mut [u8])
+where
+    C: BlockEncrypt + BlockCipher<BlockSize = consts::U16>,
+{
+    let mut count = u128::from_be_bytes(*iv);
+    for chunk in data.chunks_mut(16) {
+        let mut stream = Block::<C>::from(count.to_be_bytes());
+        cipher.encrypt_block(&mut stream);
+        xor(chunk, &stream);
+        count = count.wrapping_add(1);
+    }
+}
+
+fn chain_encrypt<C>(cipher: &C, iv: &[u8; 16], data: &mut [u8])
+where
+    C: BlockEncrypt + BlockCipher<BlockSize = consts::U16>,
+{
+    let mut previous = Block::<C>::from(*iv);
+    for block in blocks_of::<C>(data) {
+        xor(block, &previous);
+        cipher.encrypt_block(block);
+        previous = *block;
+    }
+}
+
+fn chain_decrypt<C>(cipher: &C, iv: &[u8; 16], data: &mut [u8])
+where
+    C: BlockDecrypt + BlockCipher<BlockSize = consts::U16>,
+{
+    let mut previous = Block::<C>::from(*iv);
+    for block in blocks_of::<C>(data) {
+        let encrypted = *block;
+        cipher.decrypt_block(block);
+        xor(block, &previous);
+        previous = encrypted;
+    }
+}
+
+fn blocks(mode: &str, key: &[u8], iv: &[u8], mut data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let iv: &[u8; 16] = iv
+        .try_into()
+        .map_err(|_| "AES needs a 16-byte vector".to_owned())?;
+    match key.len() {
+        16 => block_mode::<Aes128>(mode, key, iv, &mut data)?,
+        24 => block_mode::<Aes192>(mode, key, iv, &mut data)?,
+        _ => block_mode::<Aes256>(mode, key, iv, &mut data)?,
+    }
+    Ok(data)
+}
+
+/// `__ttAesBlocks(mode, key, iv, data)`: AES-CBC, AES-CTR and AES-ECB, see [`block_mode`].
+pub fn native_aes_blocks(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let mode = args.get(0).to_rust_string_lossy(scope);
+    let result = bytes(args.get(1)).and_then(|key| {
+        let key = Zeroizing::new(key);
+        blocks(&mode, &key, &bytes(args.get(2))?, bytes(args.get(3))?)
+    });
     finish_bytes(scope, result, &mut rv);
 }
 

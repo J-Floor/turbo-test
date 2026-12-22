@@ -2470,9 +2470,10 @@ function __subtleHmacKey(bytes, hash, extractable, usages, length = bytes.length
   const algorithm = { name: 'HMAC', hash: { name: hash.replace('sha', 'SHA-') }, length };
   return __subtleSecret(algorithm, extractable, usages, { bytes, hash });
 }
-function __subtleAesKey(bytes, extractable, usages) {
-  if (![16, 24, 32].includes(bytes.length)) throw new DOMException('Invalid AES-GCM key length', 'DataError');
-  return __subtleSecret({ name: 'AES-GCM', length: bytes.length * 8 }, extractable, usages, { bytes, aes: true });
+function __subtleAesKey(name, bytes, extractable, usages) {
+  const keys = __subtleAesUsages(name, usages);
+  if (![16, 24, 32].includes(bytes.length)) throw new DOMException('Invalid key length', 'DataError');
+  return __subtleSecret({ name, length: bytes.length * 8 }, extractable, keys, { bytes, aes: name });
 }
 function __subtleGenerationUsages(usages, supported) {
   const keys = Array.from(new Set(usages));
@@ -2492,11 +2493,10 @@ function __subtleGenerateHmac(algorithm, extractable, usages) {
   return __subtleHmacKey(bytes, hash, extractable, keys, length);
 }
 function __subtleGenerateAes(algorithm, extractable, usages) {
-  if (algorithm.length === undefined) throw new TypeError('AES-GCM requires a key length');
-  const length = Number(algorithm.length);
-  if (![128, 192, 256].includes(length)) throw new DOMException('Invalid AES-GCM key length', 'OperationError');
+  const length = Number(__subtleMember(algorithm, 'length', 'AesKeyGenParams'));
+  if (![128, 192, 256].includes(length)) throw new DOMException('AES key length must be 128, 192, or 256 bits', 'OperationError');
   const keys = __subtleGenerationUsages(usages, ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']);
-  return __subtleAesKey(globalThis.__ttRandomBytes(length / 8), extractable, keys);
+  return __subtleAesKey(__subtleAlgoName(algorithm), globalThis.__ttRandomBytes(length / 8), extractable, keys);
 }
 function __subtleCryptoBufferOf(bytes) {
   const copy = new Uint8Array(bytes);
@@ -2521,14 +2521,14 @@ function __subtleEnsureAesBackend() {
   if (typeof globalThis.__ttAesGcm !== 'function') throw new DOMException('AES-GCM backend unavailable', 'NotSupportedError');
 }
 function __subtleAesCrypt(decrypt, key, params, data) {
-  __subtleUsage(key?.aes ? key : undefined, decrypt ? 'decrypt' : 'encrypt');
   const { iv, aad, tagLength } = __subtleAesParams(params);
   __subtleEnsureAesBackend();
-  try { return globalThis.__ttAesGcm(decrypt, key.bytes, iv, __subtleBytes(data), aad, tagLength); }
+  try { return globalThis.__ttAesGcm(decrypt, key.bytes, iv, data, aad, tagLength); }
   catch (e) { throw new DOMException(e && e.message || String(e), 'OperationError'); }
 }
 /* __TT_NODE_WEBCRYPTO_KEYS__ */
 /* __TT_NODE_WEBCRYPTO_PBKDF2__ */
+/* __TT_NODE_WEBCRYPTO_HKDF__ */
 const __subtleCrypto = {
   async digest(algorithm, data) {
     const name = __subtleAlgoName(algorithm);
@@ -2549,7 +2549,7 @@ const __subtleCrypto = {
     const backend = __subtleBackendOf(name);
     if (backend) return backend.generate(name, extractable, usages, algorithm);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
-    if (name === 'AES-GCM') return __subtleGenerateAes(algorithm, extractable, usages);
+    if (__subtleAesNames.includes(name)) return __subtleGenerateAes(algorithm, extractable, usages);
     throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
   },
   async deriveBits(algorithm, key, length) { return __subtleKeyBits(algorithm, key, length, 'deriveBits'); },
@@ -2574,13 +2574,11 @@ const __subtleCrypto = {
   },
   async encrypt(algorithm, key, data) {
     if (__subtleAlgoName(algorithm) === 'RSA-OAEP') return __subtleRsaEc().encrypt(algorithm, key, data);
-    if (__subtleAlgoName(algorithm) !== 'AES-GCM') throw new DOMException('Unsupported encrypt algorithm', 'NotSupportedError');
-    return __subtleCryptoBufferOf(__subtleAesCrypt(false, __subtleKeyMaterial.get(key), algorithm, data));
+    return __subtleAesOperation(false, algorithm, key, data);
   },
   async decrypt(algorithm, key, data) {
     if (__subtleAlgoName(algorithm) === 'RSA-OAEP') return __subtleRsaEc().decrypt(algorithm, key, data);
-    if (__subtleAlgoName(algorithm) !== 'AES-GCM') throw new DOMException('Unsupported decrypt algorithm', 'NotSupportedError');
-    return __subtleCryptoBufferOf(__subtleAesCrypt(true, __subtleKeyMaterial.get(key), algorithm, data));
+    return __subtleAesOperation(true, algorithm, key, data);
   },
 };
 for (const name of ['wrapKey', 'unwrapKey']) {

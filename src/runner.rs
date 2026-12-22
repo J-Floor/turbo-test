@@ -13776,6 +13776,12 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         "__ttAesGcm",
         crate::aes_compat::native_aes_gcm,
     );
+    bind_fn(
+        scope,
+        global,
+        "__ttAesBlocks",
+        crate::aes_compat::native_aes_blocks,
+    );
 }
 
 /// Stack / CI / snapshot-update / name-pattern globals for the runtime, from the CLI's env.

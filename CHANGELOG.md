@@ -15,6 +15,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   the `lookup` option of a request, `os.setPriority`, `performance.eventLoopUtilization`
   and the `Performance*` globals. `process.execve` checks its arguments and is refused:
   it would replace the test run.
+- HKDF, AES-CBC and AES-CTR in `crypto.subtle`; the CBC, CTR and ECB modes and 128 and 192 bit GCM keys
+  in `createCipheriv`.
 
 ### Fixed
 
