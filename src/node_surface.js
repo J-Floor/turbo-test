@@ -11,10 +11,9 @@ const __addMissing = (target, entries) => {
 const __unsupportedExport = (what) => function () { __unavailable(what, 'turbo-test does not support it')(); };
 // module object -> the names only its ES module has
 const __esmOnly = new Map();
+const __addEsmOnly = (target, entries) => __esmOnly.set(target, Object.assign(__esmOnly.get(target) || {}, entries));
 const __addUnsupported = (target, module, names) => {
-  const extras = __esmOnly.get(target) || {};
-  __esmOnly.set(target, extras);
-  for (const name of names.split(' ')) extras[name] = __unsupportedExport(module + '.' + name);
+  __addEsmOnly(target, Object.fromEntries(names.split(' ').map((name) => [name, __unsupportedExport(module + '.' + name)])));
 };
 // what the ES module of a built-in takes its named exports from (runner.rs); an export the
 // module has wins over the stand-in

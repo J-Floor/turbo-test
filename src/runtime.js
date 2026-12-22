@@ -4578,6 +4578,7 @@ __runtimeBackendSlot(globalThis.__nodeBuiltins, 'dns/promises');
 __runtimeBackendSlot(globalThis.__nodeBuiltins, 'node:dns/promises');
 /* __TT_NODE_URL_RESOLVE__ */
 /* __TT_NODE_SURFACE__ */
+/* __TT_NODE_SURFACE_MORE__ */
 
 // ---- loader helpers (used by the CJS wrapper) ----
 globalThis.__keys = (o) =>
