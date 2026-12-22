@@ -80,6 +80,7 @@ globalThis.__ttFetchHttp = (url, init) => new Promise((resolve, reject) => {
   __fetchSend(request, init.body);
 });
 /* __TT_NODE_HTTPS__ */
+/* __TT_NODE_WEBSOCKET__ */
 /* __TT_NODE_BLOCKLIST__ */
 const __net = { isIP: (input) => globalThis.__ttIsIP(input), isIPv4: (input) => globalThis.__ttIsIP(input) === 4, isIPv6: (input) => globalThis.__ttIsIP(input) === 6 }; __net.BlockList = __NodeBlockList; __net.default = __net;
 /* __TT_NODE_TCP__ */
