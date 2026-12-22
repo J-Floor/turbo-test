@@ -186,10 +186,11 @@ function __readableNewHWM(n) {
 function __readableReadEOF(n, state) { return n <= 0 || (state.length === 0 && state.ended); }
 function __readableNanToRead(state) {
   if (state.length === 0) return 0;
-  if (!state.decoder || state.flowing) return state.buffer[0].length;
-  return state.length;
+  // Before Node 26 only a flowing stream gives one chunk; a paused one gives all it has.
+  const single = state.flowing || (!state.decoder && globalThis.__ttNodeFeatures >= 26);
+  return single ? state.buffer[0].length : state.length;
 }
-// Node's howMuchToRead: n bytes when buffered, 0 past EOF, NaN = whatever is first.
+// Node's howMuchToRead: n bytes when buffered, 0 past EOF, NaN = the first chunk or all of them.
 function __readableHowMuchToRead(n, state) {
   if (__readableReadEOF(n, state)) return 0;
   if (state.objectMode) return 1;
