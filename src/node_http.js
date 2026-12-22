@@ -762,12 +762,22 @@ function __httpRequest(input, options, callback) {
 function __httpGet(...args) { const request = __httpRequest(...args); request.end(); return request; }
 // A string that is no number names a Unix socket (Node's isPipeName).
 const __httpIsPath = (value) => typeof value === 'string' && value !== '' && !(Number(value) >= 0);
+function __httpListenGiven([first, host]) {
+  if (typeof first === 'object' && first) return first;
+  return __httpIsPath(first) ? { path: first } : { port: first, host };
+}
+function __httpListenPath(options) {
+  if (!__httpIsPath(options.path)) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${__util.inspect(options)}`);
+  return { path: options.path };
+}
 function __httpListenOptions(args) {
   const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
-  const options = typeof args[0] === 'object' && args[0] ? args[0] : __httpIsPath(args[0]) ? { path: args[0] } : { port: args[0], host: args[1] };
-  if (options.path !== undefined && options.port === undefined) return { callback, path: String(options.path), signal: options.signal };
-  const port = __httpPort(options.port ?? 0); const host = options.host || '127.0.0.1';
-  return { callback, host, port, signal: options.signal };
+  const options = __httpListenGiven(args), { signal } = options;
+  if ('path' in options && options.port === undefined) return { callback, signal, ...__httpListenPath(options) };
+  return { callback, signal, host: options.host || '127.0.0.1', port: __httpPort(options.port ?? 0) };
+}
+function __httpListenError(error, { path, host, port }) {
+  return Object.assign(error, { syscall: 'listen', address: path ?? host }, path === undefined && { port });
 }
 // The server ends a connection as a peer reset would: the response only closes, it does not error.
 function __httpDropped(connection) {
@@ -812,7 +822,7 @@ class __HttpServer extends __EventEmitter {
       this._accept = __httpCapture((event) => __httpAccepted(this, event));
       __httpServers.set(this._id, this); __httpEnsurePoll();
       __httpLater(() => { if (this.listening) { this.emit('listening'); options.callback?.(); } });
-    } catch (error) { __httpLater(() => this.emit('error', error)); }
+    } catch (error) { __httpLater(() => this.emit('error', __httpListenError(error, options))); }
     return this;
   }
   _listenExtra() { return {}; }

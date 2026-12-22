@@ -88,6 +88,8 @@ test('a server on a socket path', async () => {
     const second = http.createServer(); second.listen(file); const [error] = await new Promise((r) => second.once('error', (...a) => r(a))); assert.equal(error.code, 'EADDRINUSE');
     await new Promise((r) => server.close(r)); assert.equal(fs.existsSync(file), false);
   }
+  for (const [file, codes] of [[path.join(dir, 'none', 'a'), ['ENOENT', 'EACCES']], [path.join(dir, 'x'.repeat(200)), ['EINVAL']]]) { const bad = http.createServer(); bad.listen(file); const [error] = await new Promise((r) => bad.once('error', (...a) => r(a))); assert.ok(codes.includes(error.code), error.code); assert.equal(error.syscall, 'listen'); assert.equal(error.address, file); }
+  for (const bad of [null, 5, '']) assert.throws(() => http.createServer().listen({ path: bad }), { code: 'ERR_INVALID_ARG_VALUE' });
   fs.rmSync(dir, { recursive: true });
 });
 test('no header is smuggled into early hints, and none comes after the response has begun', async () => {

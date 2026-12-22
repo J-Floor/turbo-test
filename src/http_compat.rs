@@ -29,7 +29,8 @@ fn io_error(error: std::io::Error) -> Failure {
         ConnectionReset => "ECONNRESET",
         BrokenPipe => "EPIPE",
         TimedOut => "ETIMEDOUT",
-        _ => "ERR_HTTP_IO",
+        InvalidInput => "EINVAL",
+        _ => crate::runner::errno_name(&error).map_or("ERR_HTTP_IO", |(code, _)| code),
     };
     fail(code, &error.to_string())
 }
