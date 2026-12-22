@@ -54,7 +54,7 @@ function __resetProcessWarnings() {
 }
 function __installProcessWarnings() {
   Object.defineProperty(process, '_ev', { value: Object.create(null), writable: true, configurable: true });
-  const methods = ['on', 'off', 'once', 'emit', 'addListener', 'removeListener', 'removeAllListeners', 'listeners', 'listenerCount', 'prependListener', 'setMaxListeners'];
+  const methods = ['on', 'off', 'once', 'emit', 'addListener', 'removeListener', 'removeAllListeners', 'listeners', 'listenerCount', 'prependListener', 'prependOnceListener', 'rawListeners', 'eventNames', 'setMaxListeners', 'getMaxListeners'];
   for (const name of methods) process[name] = __EventEmitter.prototype[name];
   process.emitWarning = __emitProcessWarning;
   __resetProcessWarnings();

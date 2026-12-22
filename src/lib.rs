@@ -90,6 +90,8 @@ mod child_stdio;
 mod platform_constants;
 pub mod plugin_reporters;
 pub mod process_compat;
+#[cfg(unix)]
+mod process_ids;
 pub mod process_usage;
 
 pub mod http_compat;

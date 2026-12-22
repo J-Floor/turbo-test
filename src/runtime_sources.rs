@@ -117,6 +117,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 "/* __TT_NODE_PROCESS_USAGE__ */",
                 include_str!("node_process_usage.js"),
             ),
+            (
+                "/* __TT_NODE_PROCESS_IDS__ */",
+                include_str!("node_process_ids.js"),
+            ),
             ("/* __TT_NODE_FS_WALK__ */", include_str!("node_fs_walk.js")),
             (
                 "/* __TT_NODE_FS_WATCH__ */",
