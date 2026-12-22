@@ -41,6 +41,7 @@ mod legacy_addon_bridge;
 mod legacy_addon_source;
 mod legacy_addon_transport;
 pub mod location;
+pub mod mock_imports;
 pub mod mock_read;
 pub mod mock_scope;
 pub mod napi_host;
