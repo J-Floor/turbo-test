@@ -108,14 +108,16 @@ function __keyFromCryptoKey(key) {
   if (!__cryptoKeys.has(key)) throw __keyArgType('key', 'an instance of CryptoKey', key);
   const material = __subtleKeyMaterial.get(key);
   if (material.okp) return __keyObject(key.type, material.der, material.okp.toLowerCase());
-  return __createSecretKey(material.bytes);
+  if (!material.family) return __createSecretKey(material.bytes);
+  if (material.curve && material.curve !== 'P-256') __keyUnsupported(`A KeyObject of a ${material.curve} key`);
+  return __keyObject(key.type, material.der, material.family);
 }
 function __keyToCryptoKey(record, algorithm, extractable, usages) {
   const name = __subtleAlgoName(algorithm);
   if (record.type === 'secret') return __subtleSecretImport(name, new Uint8Array(record.der), algorithm, extractable, usages);
-  if (!__okpIs(record.algorithm)) throw new DOMException('Unsupported key conversion: ' + record.algorithm, 'NotSupportedError');
-  if (name !== record.algorithm.toUpperCase()) throw new DOMException('Invalid key type', 'DataError');
-  return __webOkpImported(__WEB_OKP[name], record.type, record.der, extractable, usages);
+  const backend = __subtleBackendOf(name);
+  if (!backend) throw new DOMException('Unsupported key conversion: ' + name, 'NotSupportedError');
+  return backend.importKey(record.type === 'private' ? 'pkcs8' : 'spki', record.der, name, extractable, usages, algorithm);
 }
 function __keyDecodePem(input) {
   const text = typeof input === 'string' ? input : new TextDecoder().decode(input);

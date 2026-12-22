@@ -20,6 +20,7 @@ pub mod coverage_branch;
 pub mod crypto_compat;
 #[cfg(feature = "dom-raster")]
 mod dom_raster;
+mod ec_curves;
 pub mod encrypted_pkcs8;
 pub(crate) mod error_stack;
 pub mod esbuild_path;
@@ -64,6 +65,7 @@ pub mod transform;
 pub mod vite_asset;
 mod vite_watch;
 pub mod vm_compat;
+pub mod webcrypto_compat;
 pub mod zlib_stream;
 
 pub mod message_port;

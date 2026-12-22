@@ -105,11 +105,11 @@ function __webOkpSigningMaterial(key, usage) {
   if (material.okp !== 'Ed25519') __webOkpFail('Key algorithm mismatch', 'InvalidAccessError');
   return material;
 }
-function __webOkpSign(key, data) {
+function __webOkpSign(_, key, data) {
   const material = __webOkpSigningMaterial(key, 'sign');
   return __subtleCryptoBufferOf(__okpSign('ed25519', __subtleBytes(data), material.der));
 }
-function __webOkpVerify(key, signature, data) {
+function __webOkpVerify(_, key, signature, data) {
   const material = __webOkpSigningMaterial(key, 'verify');
   return __okpVerify('ed25519', __subtleBytes(data), material.der, __subtleBytes(signature));
 }
