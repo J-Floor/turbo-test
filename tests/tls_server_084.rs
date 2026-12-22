@@ -10,12 +10,21 @@ fn node_control_preserves_tls_server_constructor_identity() {
         "identity.cjs",
         include_str!("data/compat-084/tls-server-identity.cjs"),
     );
-    let run = run_exe("node", &p.dir, &["--test", "identity.cjs"], &[]);
+    p.file(
+        "capability.cjs",
+        include_str!("data/compat-084/tls-server-capability.cjs"),
+    );
+    let run = run_exe(
+        "node",
+        &p.dir,
+        &["--test", "identity.cjs", "capability.cjs"],
+        &[],
+    );
     assert_eq!(run.code, Some(0), "{}", run.all());
 }
 
 #[test]
-fn tls_server_identity_is_available_while_transport_fails_explicitly() {
+fn tls_server_identity_and_construction_match_node() {
     let p = Project::new("tls-server-084");
     p.with_esbuild();
     p.file("package.json", r#"{"name":"tls-server-084"}"#);

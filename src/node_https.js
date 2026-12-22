@@ -28,8 +28,10 @@ function __httpsNodeOnly() {
 }
 function __httpsPem(value) {
   if (typeof value === 'string') return value;
-  if (Buffer.isBuffer(value)) return value.toString('utf8');
-  throw new TypeError('HTTPS CA certificates must be strings or Buffers');
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+  // createSecureContext takes a key as { pem } too
+  if (value !== null && typeof value === 'object' && value.pem !== undefined && !value.passphrase) return __httpsPem(value.pem);
+  throw Object.assign(new TypeError('TLS certificates and keys must be strings, Buffers, TypedArrays or DataViews'), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __httpsValidate(options) {
   for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'lookup', 'socketPath', 'ciphers']) {
@@ -54,13 +56,13 @@ function __httpsVersion(name) {
 // The certificate options both ends take, as lists of PEM strings, and the version range.
 function __httpsTlsOptions(options) {
   const result = {};
-  for (const name of ['ca', 'cert', 'key']) {
-    if (options[name] !== undefined) result[name] = [options[name]].flat().map(__httpsPem);
+  for (const name of ['ca', 'cert', 'key', 'crl']) {
+    if (options[name]) result[name] = [options[name]].flat().map(__httpsPem);
   }
   for (const name of ['minVersion', 'maxVersion']) {
-    if (options[name] !== undefined) result[name] = __httpsVersion(options[name]);
+    if (options[name] != null) result[name] = __httpsVersion(options[name]);
   }
-  return result;
+  return options.secureProtocol ? { ...result, ...__tlsMethod(options) } : result;
 }
 function __httpsRequest(input, options, callback) {
   __httpsNodeOnly();
@@ -75,19 +77,19 @@ function __httpsRequest(input, options, callback) {
 }
 function __httpsGet(...args) { const request = __httpsRequest(...args); request.end(); return request; }
 function __httpsServerContext(options) {
-  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ciphers']) {
+  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ALPNCallback', 'ciphers']) {
     if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
   }
   const context = __httpsTlsOptions(options);
   context.requestCert = !!options.requestCert;
   context.rejectUnauthorized = options.rejectUnauthorized !== false;
-  context.alpn = [options.ALPNProtocols ?? 'http/1.1'].flat().map(String);
+  context.alpn = options.ALPNProtocols === undefined ? ['http/1.1'] : __tlsProtocols(options.ALPNProtocols);
   return context;
 }
 // A bad or mismatched key throws here, as in Node, not when the server listens.
 function __httpsCheckedContext(options) {
   const context = __httpsServerContext(options);
-  if (context.cert || context.key) __httpNative('check', context);
+  if (context.cert && context.key) __httpNative('check', context);
   return context;
 }
 class __HttpsServer extends __HttpServer {

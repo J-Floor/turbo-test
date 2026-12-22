@@ -1,4 +1,4 @@
-use super::super::server_certificates;
+use super::super::peers::server_certificates;
 use super::*;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -45,6 +45,8 @@ fn a_self_signed_ca_certificate_that_the_client_names_is_the_servers() {
     ] {
         assert_eq!(judged(server, server, host, UnixTime::now()), Ok(()));
     }
+    // and one that a root in `ca` issued
+    assert_eq!(judged("issued", "ca", "localhost", UnixTime::now()), Ok(()));
 }
 
 #[test]
@@ -75,8 +77,9 @@ fn every_other_check_still_applies_to_it() {
     ));
     let expired = refused("expired", "expired", "localhost");
     assert!(matches!(expired, Expired | ExpiredContext { .. }));
-    // a CA certificate that another one issued is still not taken
-    assert!(matches!(refused("issued", "ca", "localhost"), Other(_)));
+    assert_eq!(refused("issued", "otherKey", "localhost"), UnknownIssuer);
+    // a root that is out of date vouches for nobody
+    assert_eq!(refused("issued", "expired", "localhost"), Expired);
 }
 
 #[test]

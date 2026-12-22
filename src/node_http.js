@@ -256,8 +256,8 @@ function __httpConnectionEvent(connection, event) {
   else __httpBodyEvent(connection, event);
 }
 function __httpSecured(connection, tls) {
-  const { protocol, ...agreed } = tls;
-  Object.assign(connection.socket, agreed, { getProtocol: () => protocol });
+  const { protocol, cipher, peerCertificates, ...agreed } = tls;
+  Object.assign(connection.socket, agreed, { getProtocol: () => protocol, getPeerCertificate: (detailed) => __tlsPeerCertificate(peerCertificates, detailed) });
   connection.secured = true;
   connection.server.emit('secureConnection', connection.socket);
 }

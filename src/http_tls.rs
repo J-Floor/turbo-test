@@ -1,12 +1,19 @@
 //! Node HTTPS uses rustls and the existing incremental HTTP decoder.
 //! DNS and the TLS handshake stay off the isolate thread. Plain HTTP does no TLS work.
+#[path = "http_tls_errors.rs"]
+mod errors;
+#[path = "http_tls_peers.rs"]
+mod peers;
 #[path = "http_tls_verifier.rs"]
 mod verifier;
 use super::{fail, io_error, Result};
-use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+pub(crate) use errors::caused_code;
+pub(crate) use peers::Judge;
+use peers::{server_certificates, terms, Clients};
+use rustls::pki_types::UnixTime;
 use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-    SupportedProtocolVersion,
+    ClientConfig, ClientConnection, ConnectionCommon, RootCertStore, ServerConfig,
+    ServerConnection, SideData, StreamOwned, SupportedProtocolVersion,
 };
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -19,7 +26,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
-pub(super) enum Socket {
+pub(crate) enum Socket {
     Plain(TcpStream),
     Secure(Box<TlsStream>),
     Accepted(
@@ -27,10 +34,10 @@ pub(super) enum Socket {
         Arc<Listening>,
     ),
 }
-/// A server's TLS settings. `checks` judges a client certificate the handshake let through.
-pub(super) struct Listening {
+/// A server's TLS settings. `clients` judges a client certificate the handshake let through.
+pub(crate) struct Listening {
     config: Arc<ServerConfig>,
-    checks: Option<Arc<dyn ClientCertVerifier>>,
+    clients: Option<Arc<Clients>>,
 }
 impl Socket {
     /// A server's TLS over an accepted connection; the handshake is driven by `handshake`.
@@ -40,18 +47,26 @@ impl Socket {
         let stream = Box::new(StreamOwned::new(session, tcp));
         Ok(Self::Accepted(stream, listening))
     }
-    /// What the handshake of an accepted connection agreed on, or None while it goes on.
+    /// What the handshake agreed on, or None while it goes on.
     pub fn handshake(&mut self) -> Result<Option<Value>> {
-        let Self::Accepted(tls, listening) = self else {
-            return Ok(Some(Value::Null));
-        };
-        if tls.conn.is_handshaking() {
-            if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
-                handshake_error(error)?;
+        match self {
+            Self::Plain(_) => Ok(Some(Value::Null)),
+            Self::Secure(tls) => {
+                unanswered(&mut tls.conn, &mut tls.sock).or_else(handshake_error)?;
+                Ok((!tls.conn.is_handshaking()).then(|| terms(&tls.conn)))
+            }
+            Self::Accepted(tls, listening) => {
+                unanswered(&mut tls.conn, &mut tls.sock)
+                    .or_else(handshake_error)
+                    .map_err(hung_up)?;
+                if tls.conn.is_handshaking() {
+                    return Ok(None);
+                }
+                let agreed = agreed(&tls.conn, listening.clients.as_deref())?;
+                sent_or_blocked(push(&mut tls.conn, &mut tls.sock)).map_err(io_error)?;
+                Ok(Some(agreed))
             }
         }
-        let done = !tls.conn.is_handshaking();
-        Ok(done.then(|| agreed(&tls.conn, listening.checks.as_deref())))
     }
     /// TLS records still waiting for the peer to read: written here, not yet sent.
     pub fn unsent(&self) -> bool {
@@ -61,48 +76,121 @@ impl Socket {
             Self::Accepted(tls, _) => tls.conn.wants_write(),
         }
     }
-    /// Announce the end of a server's data, so that the peer does not see a truncation.
-    pub fn close_notify(&mut self) {
-        if let Self::Accepted(tls, _) = self {
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
+    /// Announce the end of a side's data, so that the peer does not see a truncation: true once
+    /// that is out, or can no longer be.
+    pub fn close_notify(&mut self) -> bool {
+        match self {
+            Self::Plain(_) => {}
+            Self::Secure(tls) => tls.conn.send_close_notify(),
+            Self::Accepted(tls, _) => tls.conn.send_close_notify(),
         }
+        !matches!(self.flush(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
 }
-/// Why the client's certificate does not count, as Node's `authorizationError` names it.
-fn refusal(session: &ServerConnection, checks: &dyn ClientCertVerifier) -> Option<&'static str> {
-    let Some((leaf, rest)) = session.peer_certificates().and_then(<[_]>::split_first) else {
-        return Some("UNABLE_TO_GET_ISSUER_CERT");
-    };
-    match checks.verify_client_cert(leaf, rest, rustls::pki_types::UnixTime::now()) {
-        Ok(_) => None,
-        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
-            if self_issued(leaf) =>
-        {
-            Some("DEPTH_ZERO_SELF_SIGNED_CERT")
+/// Hand every waiting record to the socket: `WouldBlock` once it takes no more. Unlike rustls's
+/// own streams, which take in records while they send, so that a side that is blocked on either
+/// one stops both.
+fn push<S: SideData>(conn: &mut ConnectionCommon<S>, tcp: &mut TcpStream) -> std::io::Result<()> {
+    while conn.wants_write() {
+        match conn.write_tls(tcp) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            step => drop(step?),
         }
-        Err(rustls::Error::InvalidCertificate(error)) => Some(certificate_code(&error)),
-        Err(_) => Some("ERR_TLS_HANDSHAKE_FAILED"),
+    }
+    Ok(())
+}
+fn sent_or_blocked(step: std::io::Result<()>) -> std::io::Result<()> {
+    match step {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        step => step,
     }
 }
-fn self_issued(certificate: &[u8]) -> bool {
-    x509_parser::parse_x509_certificate(certificate)
-        .is_ok_and(|(_, parsed)| parsed.issuer() == parsed.subject())
+/// Encrypt some of `bytes`. rustls takes nothing while its buffer is full, which must not read
+/// as a dead socket: the records before these go out first.
+fn send<S: SideData>(
+    conn: &mut ConnectionCommon<S>,
+    tcp: &mut TcpStream,
+    bytes: &[u8],
+) -> std::io::Result<usize> {
+    push(conn, tcp)?;
+    let taken = conn.writer().write(bytes)?;
+    sent_or_blocked(push(conn, tcp)).map(|()| taken)
 }
-fn agreed(session: &ServerConnection, checks: Option<&dyn ClientCertVerifier>) -> Value {
-    let refused = checks.and_then(|checks| refusal(session, checks));
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let protocol = match session.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
-        _ => "TLSv1.3",
+/// Decrypted bytes, whether or not this side's own records can go out.
+fn receive<S: SideData>(
+    conn: &mut ConnectionCommon<S>,
+    tcp: &mut TcpStream,
+    bytes: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        match conn.reader().read(bytes) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => take_in(conn, tcp)?,
+            read => return read,
+        };
+    }
+}
+/// Take in what the peer sent; what is wrong with it goes back as an alert.
+fn take_in<S: SideData>(
+    conn: &mut ConnectionCommon<S>,
+    tcp: &mut TcpStream,
+) -> std::io::Result<usize> {
+    let size = loop {
+        match conn.read_tls(tcp) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            step => break step?,
+        }
     };
-    serde_json::json!({
-        "alpnProtocol": session.alpn_protocol().map(text),
-        "servername": session.server_name(),
-        "protocol": protocol,
-        "authorized": checks.is_some() && refused.is_none(),
-        "authorizationError": refused,
-    })
+    conn.process_new_packets().map_err(|error| {
+        let _ = push(conn, tcp);
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+    })?;
+    Ok(size)
+}
+/// A handshake up to this side's last flight, which stays unsent until the peer is judged: a
+/// peer that is refused must not take the handshake for done (as in Node). `complete_io` would
+/// send it.
+fn unanswered<S: SideData>(
+    conn: &mut ConnectionCommon<S>,
+    tcp: &mut TcpStream,
+) -> std::io::Result<()> {
+    while conn.is_handshaking() {
+        if conn.wants_write() {
+            push(conn, tcp)?;
+        } else if take_in(conn, tcp)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+/// A client TLS session over `tcp`, which may still be connecting, and its judge. The host
+/// matters to `servername` only, which is empty when the client names none.
+pub(crate) fn connecting(args: &Value, tcp: TcpStream) -> Result<(Socket, Judge)> {
+    let mut open = args.clone();
+    open["rejectUnauthorized"] = Value::Bool(false);
+    let stream = StreamOwned::new(session(&open, "localhost")?, tcp);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let judge = Judge::new(args, provider)?;
+    Ok((Socket::Secure(Box::new(stream)), judge))
+}
+/// A server's side of a finished handshake; a client that does not count is hung up on.
+fn agreed(session: &ServerConnection, clients: Option<&Clients>) -> Result<Value> {
+    let refused = clients.and_then(|clients| clients.refusal(session));
+    if refused.is_some() && clients.is_some_and(|clients| clients.required) {
+        return Err(fail("ECONNRESET", HUNG_UP));
+    }
+    let mut agreed = terms(session);
+    agreed["servername"] = session.server_name().into();
+    agreed["authorized"] = (clients.is_some() && refused.is_none()).into();
+    agreed["authorizationError"] = refused.into();
+    Ok(agreed)
+}
+const HUNG_UP: &str = "socket hang up";
+/// The server's words for a client that left.
+fn hung_up(mut failure: super::Failure) -> super::Failure {
+    if failure.code == "ECONNRESET" {
+        failure.message = HUNG_UP.into();
+    }
+    failure
 }
 impl From<TcpStream> for Socket {
     fn from(value: TcpStream) -> Self {
@@ -123,9 +211,9 @@ impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(tcp) => tcp.read(bytes),
-            Self::Secure(tls) => tls.read(bytes),
+            Self::Secure(tls) => receive(&mut tls.conn, &mut tls.sock, bytes),
             // a client that closes without close_notify has still closed
-            Self::Accepted(tls, _) => match tls.read(bytes) {
+            Self::Accepted(tls, _) => match receive(&mut tls.conn, &mut tls.sock, bytes) {
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
                 result => result,
             },
@@ -136,15 +224,15 @@ impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(tcp) => tcp.write(bytes),
-            Self::Secure(tls) => tls.write(bytes),
-            Self::Accepted(tls, _) => tls.write(bytes),
+            Self::Secure(tls) => send(&mut tls.conn, &mut tls.sock, bytes),
+            Self::Accepted(tls, _) => send(&mut tls.conn, &mut tls.sock, bytes),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Plain(tcp) => tcp.flush(),
-            Self::Secure(tls) => tls.flush(),
-            Self::Accepted(tls, _) => tls.flush(),
+            Self::Secure(tls) => push(&mut tls.conn, &mut tls.sock),
+            Self::Accepted(tls, _) => push(&mut tls.conn, &mut tls.sock),
         }
     }
 }
@@ -242,15 +330,18 @@ fn remember_socket(control: &Control, tcp: &TcpStream) -> Result<()> {
         Some(tcp.try_clone().map_err(io_error)?);
     control.check()
 }
-fn session(args: &Value, host: &str) -> Result<ClientConnection> {
+fn server_name(args: &Value, host: &str) -> Result<rustls::pki_types::ServerName<'static>> {
     let name = args["servername"]
         .as_str()
         .filter(|name| !name.is_empty())
         .unwrap_or(host)
         .trim_matches(['[', ']'])
         .to_owned();
-    let name = rustls::pki_types::ServerName::try_from(name)
-        .map_err(|_| fail("ERR_TLS_INVALID_SERVER_NAME", "Invalid TLS server name"))?;
+    rustls::pki_types::ServerName::try_from(name)
+        .map_err(|_| fail("ERR_TLS_INVALID_SERVER_NAME", "Invalid TLS server name"))
+}
+fn session(args: &Value, host: &str) -> Result<ClientConnection> {
+    let name = server_name(args, host)?;
     ClientConnection::new(config(args)?, name)
         .map_err(|e| fail("ERR_TLS_HANDSHAKE_FAILED", &e.to_string()))
 }
@@ -314,33 +405,21 @@ fn handshake_error(error: std::io::Error) -> Result<()> {
     ) {
         return Ok(());
     }
-    let code = match error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
-    {
-        Some(rustls::Error::InvalidCertificate(certificate)) => certificate_code(certificate),
-        _ => "ERR_TLS_HANDSHAKE_FAILED",
+    let code = errors::handshake_code(&error);
+    let message = match code.as_str() {
+        "ECONNRESET" => {
+            "Client network socket disconnected before secure TLS connection was established".into()
+        }
+        _ => error.to_string(),
     };
-    Err(fail(code, &error.to_string()))
+    Err(fail(&code, &message))
 }
-fn certificate_code(error: &rustls::CertificateError) -> &'static str {
-    use rustls::CertificateError::*;
-    match error {
-        UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-        NotValidForName | NotValidForNameContext { .. } => "ERR_TLS_CERT_ALTNAME_INVALID",
-        _ => certificate_use_code(error),
-    }
-}
-fn certificate_use_code(error: &rustls::CertificateError) -> &'static str {
-    use rustls::CertificateError::*;
-    match error {
-        Expired | ExpiredContext { .. } => "CERT_HAS_EXPIRED",
-        NotValidYet | NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
-        InvalidPurpose | InvalidPurposeContext { .. } => "INVALID_PURPOSE",
-        _ => "ERR_TLS_HANDSHAKE_FAILED",
-    }
-}
-fn add_pem(roots: &mut RootCertStore, pem: &[u8]) -> Result<()> {
+/// Add the certificates that `counts` lets through.
+fn add_pem(
+    roots: &mut RootCertStore,
+    pem: &[u8],
+    counts: impl Fn(&Certificate) -> bool,
+) -> Result<()> {
     let certificates = rustls_pemfile::certs(&mut &*pem)
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(io_error)?;
@@ -350,16 +429,22 @@ fn add_pem(roots: &mut RootCertStore, pem: &[u8]) -> Result<()> {
             "CA contains no PEM certificates",
         ));
     }
-    for certificate in certificates {
+    for certificate in certificates.into_iter().filter(counts) {
         roots
             .add(certificate)
             .map_err(|e| fail("ERR_TLS_INVALID_CA", &e.to_string()))?;
     }
     Ok(())
 }
-fn custom_trust(ca: &Value) -> Result<RootCertStore> {
+/// OpenSSL ends a chain only at a root, unless `allowPartialTrustChain` lets any named one do.
+fn is_anchor(args: &Value) -> impl Fn(&Certificate) -> bool {
+    let partial = args["allowPartialTrustChain"] == true;
+    let now = UnixTime::now();
+    move |certificate| partial || verifier::is_root(certificate, now)
+}
+fn custom_trust(args: &Value) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
-    let certificates = ca.as_array().ok_or_else(|| {
+    let certificates = args["ca"].as_array().ok_or_else(|| {
         fail(
             "ERR_INVALID_ARG_TYPE",
             "HTTPS CA must be a list of PEM strings",
@@ -369,18 +454,19 @@ fn custom_trust(ca: &Value) -> Result<RootCertStore> {
         let pem = pem
             .as_str()
             .ok_or_else(|| fail("ERR_INVALID_ARG_TYPE", "Invalid CA PEM"))?;
-        add_pem(&mut roots, pem.as_bytes())?;
+        add_pem(&mut roots, pem.as_bytes(), is_anchor(args))?;
     }
     Ok(roots)
 }
 fn trust(args: &Value) -> Result<RootCertStore> {
-    if let Some(ca) = args.get("ca") {
-        return custom_trust(ca);
+    if args.get("ca").is_some() {
+        return custom_trust(args);
     }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(file) = args["extraCa"].as_str() {
-        add_pem(&mut roots, &std::fs::read(file).map_err(io_error)?)?;
+        let pem = std::fs::read(file).map_err(io_error)?;
+        add_pem(&mut roots, &pem, is_anchor(args))?;
     }
     Ok(roots)
 }
@@ -395,20 +481,6 @@ fn named_certificates(args: &Value) -> Result<Certificates> {
     rustls_pemfile::certs(&mut &*std::fs::read(file).map_err(io_error)?)
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(io_error)
-}
-/// The check of the server's certificate against `roots`, which are not empty.
-fn server_certificates(
-    args: &Value,
-    roots: Arc<RootCertStore>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<Arc<verifier::ServerCertificates>> {
-    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
-        .build()
-        .map_err(config_error)?;
-    Ok(Arc::new(verifier::ServerCertificates {
-        webpki,
-        trusted: named_certificates(args)?,
-    }))
 }
 fn config_error(error: impl std::fmt::Display) -> super::Failure {
     fail("ERR_TLS_CONFIG", &error.to_string())
@@ -445,7 +517,8 @@ fn versions(args: &Value) -> Result<Vec<&'static SupportedProtocolVersion>> {
     }
     Ok(allowed)
 }
-type Certificates = Vec<rustls::pki_types::CertificateDer<'static>>;
+type Certificate = rustls::pki_types::CertificateDer<'static>;
+type Certificates = Vec<Certificate>;
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
     value
         .as_array()
@@ -487,15 +560,38 @@ fn key_error(error: rustls::Error) -> super::Failure {
 pub(super) fn check_identity(args: &Value) -> Result<()> {
     certified(args).map(drop)
 }
+/// What `createSecureContext` can tell about its options: a certificate or a key may be alone.
+pub(crate) fn check_context(args: &Value) -> Result<()> {
+    if args.get("cert").is_some() && certificates(&args["cert"])?.is_empty() {
+        return Err(fail(
+            "ERR_OSSL_PEM_NO_START_LINE",
+            "error:0480006C:PEM routines::no start line",
+        ));
+    }
+    if args.get("key").is_some() {
+        private_key(&args["key"])?;
+    }
+    if has_identity(args) {
+        certified(args)?;
+    }
+    versions(args)?;
+    peers::check_revocation_lists(args)
+}
+fn has_identity(args: &Value) -> bool {
+    ["cert", "key"].iter().all(|name| args.get(*name).is_some())
+}
 /// The default certificate and the ones `server.addContext` names.
 #[derive(Debug)]
 struct ByName {
-    default: Arc<rustls::sign::CertifiedKey>,
+    /// None fails each handshake that no name answers, as in Node.
+    default: Option<Arc<rustls::sign::CertifiedKey>>,
     names: Vec<(String, Arc<rustls::sign::CertifiedKey>)>,
 }
 fn matches_name(pattern: &str, name: &str) -> bool {
     match pattern.strip_prefix("*.") {
-        Some(domain) => name.split_once('.').is_some_and(|(_, rest)| rest == domain),
+        Some(domain) => name
+            .split_once('.')
+            .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(domain)),
         None => pattern.eq_ignore_ascii_case(name),
     }
 }
@@ -507,7 +603,7 @@ impl rustls::server::ResolvesServerCert for ByName {
         let name = hello.server_name().unwrap_or("");
         // the context added last wins, as in Node
         let named = self.names.iter().rev().find(|(p, _)| matches_name(p, name));
-        Some(Arc::clone(named.map_or(&self.default, |(_, key)| key)))
+        named.map(|(_, key)| key).or(self.default.as_ref()).cloned()
     }
 }
 fn by_name(args: &Value) -> Result<Arc<ByName>> {
@@ -521,92 +617,26 @@ fn by_name(args: &Value) -> Result<Arc<ByName>> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(ByName {
-        default: certified(args)?,
+        default: has_identity(args).then(|| certified(args)).transpose()?,
         names,
     }))
 }
-/// `requestCert`: ask for a client certificate from the `ca` roots (the public ones without it).
-fn client_checks(
-    args: &Value,
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
-    if args["requestCert"] != true {
-        return Ok(None);
-    }
-    rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(trust(args)?),
-        Arc::clone(provider),
-    )
-    .build()
-    .map(Some)
-    .map_err(config_error)
-}
-/// `rejectUnauthorized: false`: any certificate the client proves to own completes the
-/// handshake, as in Node; `refusal` judges it afterwards.
-#[derive(Debug)]
-struct AnyClient(Arc<dyn ClientCertVerifier>);
-impl ClientCertVerifier for AnyClient {
-    fn client_auth_mandatory(&self) -> bool {
-        false
-    }
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        self.0.root_hint_subjects()
-    }
-    fn verify_client_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
-        Ok(ClientCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(message, cert, dss)
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(message, cert, dss)
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.supported_verify_schemes()
-    }
-}
-fn handshake_verifier(
-    args: &Value,
-    checks: Option<&Arc<dyn ClientCertVerifier>>,
-) -> Arc<dyn ClientCertVerifier> {
-    match checks {
-        None => rustls::server::WebPkiClientVerifier::no_client_auth(),
-        Some(checks) if args["rejectUnauthorized"] == false => {
-            Arc::new(AnyClient(Arc::clone(checks)))
-        }
-        Some(checks) => Arc::clone(checks),
-    }
-}
-pub(super) fn server_config(args: &Value) -> Result<Arc<Listening>> {
+pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let checks = client_checks(args, &provider)?;
-    let verifier = handshake_verifier(args, checks.as_ref());
+    let clients = Clients::new(args, &provider)?;
+    let verifier = match &clients {
+        None => rustls::server::WebPkiClientVerifier::no_client_auth(),
+        Some(clients) => Arc::clone(clients) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    };
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions(args)?)
         .map_err(config_error)?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(by_name(args)?);
-    config.alpn_protocols = strings(&args["alpn"])
-        .map(|name| name.as_bytes().to_vec())
-        .collect();
+    config.alpn_protocols = peers::protocols(&args["alpn"]);
     Ok(Arc::new(Listening {
         config: Arc::new(config),
-        checks,
+        clients,
     }))
 }
 /// The client's own certificate, when it has one.
@@ -621,7 +651,7 @@ fn identified(
         .with_client_auth_cert(certificates(&args["cert"])?, private_key(&args["key"])?)
         .map_err(config_error)
 }
-/// How `config` checks the server. Without any root it keeps rustls's own check, which refuses all.
+/// How `config` checks the server.
 fn check_server(
     config: &mut ClientConfig,
     args: &Value,
@@ -631,7 +661,7 @@ fn check_server(
     let mut checks = config.dangerous();
     if args["rejectUnauthorized"] == false {
         checks.set_certificate_verifier(Arc::new(NoCertificateVerification(provider)));
-    } else if !roots.is_empty() {
+    } else {
         checks.set_certificate_verifier(server_certificates(args, roots, provider)?);
     }
     Ok(())
@@ -644,7 +674,11 @@ fn config(args: &Value) -> Result<Arc<ClientConfig>> {
         .map_err(config_error)?
         .with_root_certificates(Arc::clone(&roots));
     let mut config = identified(builder, args)?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // HTTPS requests speak HTTP/1.1; `tls.connect` names its own protocols
+    config.alpn_protocols = match args["alpn"].as_array() {
+        Some(_) => peers::protocols(&args["alpn"]),
+        None => vec![b"http/1.1".to_vec()],
+    };
     config.enable_sni = args["servername"] != "";
     check_server(&mut config, args, roots, provider)?;
     Ok(Arc::new(config))
