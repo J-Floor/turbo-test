@@ -192,6 +192,8 @@ const __inspector = {
 };
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
+/* __TT_NODE_WORKER_CHILD__ */
+/* __TT_NODE_WORKER__ */
 /* __TT_NODE_SQLITE__ */
 /* __TT_NODE_SURFACE_BACKEND__ */
 /* __TT_NODE_SURFACE_BACKEND_MORE__ */
@@ -246,5 +248,5 @@ for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors
 __runtimeTaskCapture = __captureBackendAsyncContext;
 const __runtimePortResourceClass = __AsyncResource;
 __runtimeTaskResource = () => new __runtimePortResourceClass('MESSAGEPORT');
-__runtimeBackendResets.push(__resetAsyncHooks, __resetAsyncContext, __httpReset, __asyncProcessReset, __tcpReset, __dnsReset, () => globalThis.__ttZlibClose());
+__runtimeBackendResets.push(__resetAsyncHooks, __resetAsyncContext, __httpReset, __asyncProcessReset, __workerReset, __tcpReset, __dnsReset, () => globalThis.__ttZlibClose());
 __runtimeBackendInstalled = true;

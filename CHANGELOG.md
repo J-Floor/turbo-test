@@ -5,6 +5,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ## [Unreleased]
 
+### Added
+
+- `worker_threads.Worker` runs workers, each in a Node process of its own. A
+  `SharedArrayBuffer` or `MessagePort` cannot be sent to one and throws.
+
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
 ### Added

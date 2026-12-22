@@ -243,6 +243,11 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_ASYNC_PROCESSES__ */",
                 include_str!("node_async_processes.js"),
             ),
+            (
+                "/* __TT_NODE_WORKER_CHILD__ */",
+                include_str!("node_worker_child.js"),
+            ),
+            ("/* __TT_NODE_WORKER__ */", include_str!("node_worker.js")),
             ("/* __TT_NODE_SQLITE__ */", include_str!("node_sqlite.js")),
             (
                 "/* __TT_NODE_SURFACE_BACKEND__ */",

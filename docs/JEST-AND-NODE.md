@@ -332,8 +332,14 @@ Passing Jest hooks does not prove Vitest config or fixture behavior.
 ## Compatibility notes
 
 `node:worker_threads` exposes supported main-thread metadata and Node MessagePorts.
-Its `Worker` constructor remains unsupported. Node ports stay separate from the
-browser `MessageChannel`/`MessagePort` installed by turbo-dom.
+Node ports stay separate from the browser `MessageChannel`/`MessagePort` installed by
+turbo-dom. Each `Worker` runs in a Node process of its own (`TURBO_NODE_EXECUTABLE`, else
+`node` on `PATH`), which creates the real Worker and relays its events; as under Vitest, no
+transforms or mocks apply in it. Memory cannot cross a process, so sending a
+`SharedArrayBuffer`, a `MessagePort` or a `WebAssembly.Module` throws an error that names it,
+and so does `env: SHARE_ENV`. Inside the worker, `process.pid` is that process's. Invalid
+`execArgv` flags are reported by the `error` event, not by the constructor.
+`performance.eventLoopUtilization()` starts at zero and is refreshed every 100 ms.
 
 An ES import of a missing export fails the whole file, so the built-in modules' ES exports carry
 Node 22's public names even where turbo-test has no implementation: such a name throws

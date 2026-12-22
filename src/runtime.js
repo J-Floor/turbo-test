@@ -4771,7 +4771,8 @@ const __worker_threads = {
   workerData: null,
   resourceLimits: {},
   SHARE_ENV: Symbol.for('nodejs.worker_threads.SHARE_ENV'),
-  Worker: class Worker { constructor() { __unavailable('worker_threads.Worker', 'tests run on one thread')(); } },
+  // the backend's (node_worker.js); a DOM context installs it on first use
+  Worker: __runtimeBackendUnavailable('worker_threads.Worker'),
   MessageChannel: __NodeMessageChannel,
   MessagePort: __NodeMessagePort,
   getEnvironmentData: (k) => __envData.get(k),
