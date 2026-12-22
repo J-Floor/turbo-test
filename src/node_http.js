@@ -48,7 +48,10 @@ function __httpEnsurePoll() {
 function __httpPoll() {
   __httpPollTimer = null;
   const events = __httpNative('poll');
-  for (const group of __httpEventGroups(events)) __hostCallback(__httpDispatchGroup, group);
+  // A listener that throws is uncaught; the other events and the next poll still run.
+  for (const group of __httpEventGroups(events)) {
+    try { __hostCallback(__httpDispatchGroup, group); } catch (error) { __reportUncaught(error, __httpPoll); }
+  }
   if (__httpConnections.size || __httpServers.size) __httpEnsurePoll();
 }
 // One socket read is one Node callback: its parser emits a message's headers, body and end

@@ -37,48 +37,61 @@ Object.assign(__http, __nodeHttp);
 // The HTTP transport is asynchronous so a server in the same isolate can make progress.
 // fetch resolves once the headers arrive and streams the body with backpressure; the streams
 // still open when a file's resources are reset fail with a TypeError, as a dropped connection does.
-const __fetchOpen = new Set();
-function __fetchFailOpen() { for (const fail of [...__fetchOpen]) fail(new TypeError('terminated')); }
-function __fetchBodyStream(incoming) {
+// Each open stream holds its signal, which an abort must still reach once the request is dropped.
+const __fetchOpen = new Map();
+function __fetchFailOpen() { for (const fail of [...__fetchOpen.keys()]) fail(new TypeError('terminated')); }
+function __fetchBodyStream(incoming, signal) {
   let fail;
   const stream = new ReadableStream({
     start(controller) {
       fail = (error) => { __fetchOpen.delete(fail); controller.error(error); incoming.destroy(); };
-      __fetchOpen.add(fail);
+      __fetchOpen.set(fail, signal);
       incoming.on('data', (chunk) => { controller.enqueue(new Uint8Array(chunk)); if (controller.desiredSize <= 0) incoming.pause(); });
       incoming.on('end', () => { __fetchOpen.delete(fail); controller.close(); });
-      incoming.on('error', fail);
+      incoming.on('error', (error) => fail(new TypeError('terminated', { cause: error })));
     },
     pull() { incoming.resume(); },
     cancel() { __fetchOpen.delete(fail); incoming.destroy(); },
   });
   return { stream, fail };
 }
-function __fetchResponse(url, init, incoming) {
+// The header lines as received: a repeated name stays apart for Headers to combine.
+function __fetchHeaders(incoming) {
+  const raw = incoming.rawHeaders, pairs = [];
+  for (let i = 0; i < raw.length; i += 2) pairs.push([raw[i], raw[i + 1]]);
+  return pairs;
+}
+// What the server sent, refused where Node's parser refuses it: control characters other than
+// tab in a header, and CR or LF in the reason phrase.
+function __fetchHead(incoming) {
+  if (/[\r\n]/.test(incoming.statusMessage) || incoming.rawHeaders.some((text) => /[\0-\x08\x0a-\x1f\x7f]/.test(text))) throw new TypeError('Invalid response head');
+  return new Headers(__fetchHeaders(incoming));
+}
+function __fetchResponse(init, incoming) {
   const method = String(init.method || 'GET').toUpperCase();
   const bodyless = method === 'HEAD' || incoming.statusCode === 204 || incoming.statusCode === 205 || incoming.statusCode === 304;
-  const opened = bodyless ? { stream: null, fail: null } : __fetchBodyStream(incoming);
+  const headers = __fetchHead(incoming);
+  const opened = bodyless ? { stream: null, fail: null } : __fetchBodyStream(incoming, init.signal);
   if (bodyless) incoming.resume();
-  const response = new Response(opened.stream, { status: incoming.statusCode, statusText: incoming.statusMessage, headers: incoming.headers });
-  globalThis.__ttSetResponseUrl(response, url);
+  const response = new Response(opened.stream, { status: incoming.statusCode, headers });
+  globalThis.__ttSetStatusText(response, incoming.statusMessage);
   return { response, fail: opened.fail };
 }
-function __fetchSend(request, body) {
-  if (body == null) { request.end(); return; }
-  Promise.resolve(globalThis.__ttBodyBytes(body)).then((bytes) => request.end(Buffer.from(bytes)), (error) => request.destroy(error));
-}
-globalThis.__ttFetchHttp = (url, init) => new Promise((resolve, reject) => {
-  const headers = Object.fromEntries(new Headers(init.headers));
+// The transport behind fetch: a hidden global, as the other hooks the shared runtime reads.
+Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writable: true, value: (url, init) => new Promise((resolve, reject) => {
+  const headers = Object.fromEntries(init.headers);
   let fail = null;
   const request = __http.request(url, { method: init.method || 'GET', headers }, (incoming) => {
-    const opened = __fetchResponse(url, init, incoming);
-    fail = opened.fail; resolve(opened.response);
+    try {
+      const opened = __fetchResponse(init, incoming);
+      fail = opened.fail; resolve(opened.response);
+    } catch (error) { reject(error); request.destroy(); }
   });
   request.on('error', reject);
   const signal = init.signal;
-  if (signal) signal.addEventListener('abort', () => { request.destroy(signal.reason); if (fail) fail(signal.reason); }, { once: true });
-  __fetchSend(request, init.body);
-});
+  if (signal) signal.addEventListener('abort', () => { if (fail) fail(signal.reason); request.destroy(signal.reason); }, { once: true });
+  request.end(init.body == null ? undefined : Buffer.from(init.body));
+}) });
 /* __TT_NODE_HTTPS__ */
 /* __TT_NODE_BLOCKLIST__ */
 const __net = { isIP: (input) => globalThis.__ttIsIP(input), isIPv4: (input) => globalThis.__ttIsIP(input) === 4, isIPv6: (input) => globalThis.__ttIsIP(input) === 6 }; __net.BlockList = __NodeBlockList; __net.default = __net;

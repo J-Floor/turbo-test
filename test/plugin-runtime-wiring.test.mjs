@@ -5,16 +5,17 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 const filename = fileURLToPath(new URL('../src/runtime.js', import.meta.url));
 const source = readFileSync(filename, 'utf8');
+const fetchSource = readFileSync(fileURLToPath(new URL('../src/node_fetch.js', import.meta.url)), 'utf8');
 function execute(code, context) {
   const instrument = globalThis.__turboInstrumentFragment;
   new vm.Script(instrument ? instrument(code, filename) : code, { filename }).runInContext(context);
 }
-function extract(start, end) {
-  const offset = source.indexOf(start);
+function extract(start, end, text = source) {
+  const offset = text.indexOf(start);
   assert.ok(offset >= 0, 'Runtime source marker must exist: ' + start);
-  const finish = source.indexOf(end, offset);
+  const finish = text.indexOf(end, offset);
   assert.ok(finish >= offset, 'Runtime source terminator must exist');
-  return { code: source.slice(offset, finish + end.length), line: source.slice(0, offset).split('\n').length };
+  return { code: text.slice(offset, finish + end.length), line: text.slice(0, offset).split('\n').length };
 }
 function runtime(options = {}) {
   const calls = [];
@@ -88,7 +89,7 @@ test('Response status wiring selects strict host mode and preserves disabled coe
   const state = { __TT_FETCH_MOCK: false };
   const context = vm.createContext(state);
   new vm.Script(readFileSync(helper, 'utf8'), { filename: helper }).runInContext(context);
-  const status = extract('  const __responseStatus = ', '\n');
+  const status = extract('const __responseStatus = ', '\n', fetchSource);
   execute('\n'.repeat(status.line - 1) + status.code + '\nglobalThis.status = __responseStatus;', context);
   assert.equal(state.status({ status: 999 }), 999);
   assert.equal(state.status({ status: 0 }), 200);
