@@ -203,8 +203,8 @@ timeouts (`server.setTimeout`, `socket`, request and response `setTimeout`, all 
 Node 22 baseline) fire as there; server header, request and keep-alive timeouts are validated but not enforced,
 and an HTTP socket's `setKeepAlive` has no effect.
 HTTP socket state reflects the real connection. Node mode also has native HTTPS clients
-with certificate verification and streamed responses. `tls.Server` supports type
-discrimination; construction and `tls.createServer` throw `ERR_TLS_UNSUPPORTED_SERVER`.
+with certificate verification and streamed responses, and `tls.connect` and
+`tls.createServer` on loopback (see below).
 Standard HTTP/HTTPS Agent instances support Node option defaults, callable/subclass
 construction, basic destination keys and registered socket cleanup. Requests honor
 Agent protocol/default ports. Per-Agent keepalive pools, scheduling queues and custom
@@ -275,9 +275,12 @@ roots. Agent options and request overrides are supported. Verification stays on 
 default; explicit per-request opt-out is isolated to that request. Prefer a trusted
 local test CA. DNS/connection/handshake work does not run on the guest JS thread.
 
-A self-signed server certificate with `CA:TRUE` is accepted when `ca` (or `NODE_EXTRA_CA_CERTS`)
-contains that same certificate, as in Node; its dates, host name and purpose still count. A CA
-certificate that another CA issued is not accepted as a server certificate, where Node accepts it.
+Certificates are judged by OpenSSL's rules, so that a test gets Node's verdict and code: how a path
+to a root in `ca` is found, and what every certificate of it must have (dates, purpose,
+`basicConstraints`, path length, key identifiers, name constraints, keys and digests of 112 bits,
+and a revocation list with `crl`). `tests/data/tls-chains` has the cases. Two things are not
+supported and refuse a certificate: resource extensions (RFC 3779) that are critical, and
+signatures with Ed448, DSA or RSA keys over 8192 bits.
 
 Responses use the existing readable-stream APIs. Requests support headers, bodies,
 Basic URL credentials, timeout notification and explicit destruction. HTTPS itself
@@ -288,12 +291,21 @@ chunks and closes descriptors before pipeline completion. Custom filesystem
 callbacks, abort-signal options and other unlisted file-stream options are not added.
 
 `https.createServer` serves on loopback in the Node environment with `key`, `cert`,
-`ca`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`
-and `addContext`; requests take `cert`, `key`, `minVersion` and `maxVersion`. Only TLS
-1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers` and `SNICallback` are not added, nor
-are `tls.connect` and `tls.createServer`, custom connection or hostname-verification
-callbacks, proxy tunnels and connection pooling. Unsupported configured TLS options fail with
-an explicit error. No TLS handshake or certificate store is created for ordinary
+`ca`, `crl`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`,
+`secureProtocol` and `addContext`; requests take `cert`, `key`, `crl` and the version options.
+Only TLS 1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers`, `SNICallback`, `ALPNCallback`, custom
+connection or hostname-verification callbacks, proxy tunnels and connection pooling are not added.
+
+`tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
+with the same certificate and version options, plus `checkServerIdentity`, `servername`,
+`secureContext`, `allowPartialTrustChain`, `handshakeTimeout` (none unless it is given),
+`addContext` and `setSecureContext`; the options of the TCP connection go to it. `socket` (TLS over an existing socket),
+`session`, `pskCallback`, `pskIdentityHint`, `requestOCSP`, `SNICallback`, `ALPNCallback`, `pfx`,
+`passphrase`, `ciphers`, `sigalgs`, `ecdhCurve`, `dhparam`, `ticketKeys`, `secureOptions` and the
+engine options throw `ERR_TLS_UNSUPPORTED_OPTION`. `honorCipherOrder`, `minDHSize`,
+`sessionTimeout`, `sessionIdContext` and `enableTrace` have no effect. The server's `connection`
+event gives the TLS socket itself, and no session is resumed. Unsupported configured HTTPS options
+fail with an explicit error. No TLS handshake or certificate store is created for ordinary
 non-HTTPS tests. DOM tests cannot opt into this client by changing guest globals.
 
 ## Tested Jest contracts

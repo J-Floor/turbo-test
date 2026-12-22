@@ -26,10 +26,15 @@ const __HttpsAgent = __agentConstructor(__HttpsAgentState);
 function __httpsNodeOnly() {
   if ((globalThis.__ttEnvName || 'node') !== 'node') throw __streamError('ERR_HTTPS_NODE_ENV_ONLY', 'HTTPS clients require the Node test environment');
 }
-function __httpsPem(value) {
+function __httpsPem(value, name) {
   if (typeof value === 'string') return value;
-  if (Buffer.isBuffer(value)) return value.toString('utf8');
-  throw new TypeError('HTTPS CA certificates must be strings or Buffers');
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+  throw __keyArgType('options.' + name, 'of type string or an instance of Buffer, TypedArray, or DataView', value);
+}
+// one PEM text or a list; an entry of a list of keys can be { pem }
+function __httpsPems(value, name) {
+  const plain = (entry) => (name === 'key' && entry?.pem !== undefined && !entry.passphrase ? entry.pem : entry);
+  return Array.isArray(value) ? value.map((entry) => __httpsPem(plain(entry), name)) : [__httpsPem(value, name)];
 }
 function __httpsValidate(options) {
   for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'lookup', 'socketPath', 'ciphers']) {
@@ -41,7 +46,7 @@ function __httpsValidate(options) {
 function __httpsParameters(options) {
   const result = {
     tls: true, servername: options.servername,
-    rejectUnauthorized: options.rejectUnauthorized ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0',
+    rejectUnauthorized: __tlsRejects(options),
     extraCa: process.env.NODE_EXTRA_CA_CERTS,
   };
   Object.assign(result, __httpsTlsOptions(options));
@@ -51,16 +56,18 @@ function __httpsVersion(name) {
   if (['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3'].includes(name)) return name;
   throw Object.assign(new TypeError(JSON.stringify(name) + ' is not a valid TLS protocol version'), { code: 'ERR_TLS_INVALID_PROTOCOL_VERSION' });
 }
+// An empty text asks for nothing, but it is no list of revocations.
+const __httpsGiven = (value, name) => Boolean(value) || (name === 'crl' && value === '');
 // The certificate options both ends take, as lists of PEM strings, and the version range.
 function __httpsTlsOptions(options) {
   const result = {};
-  for (const name of ['ca', 'cert', 'key']) {
-    if (options[name] !== undefined) result[name] = [options[name]].flat().map(__httpsPem);
+  for (const name of ['ca', 'cert', 'key', 'crl']) {
+    if (__httpsGiven(options[name], name)) result[name] = __httpsPems(options[name], name);
   }
   for (const name of ['minVersion', 'maxVersion']) {
-    if (options[name] !== undefined) result[name] = __httpsVersion(options[name]);
+    if (options[name] != null) result[name] = __httpsVersion(options[name]);
   }
-  return result;
+  return options.secureProtocol ? { ...result, ...__tlsMethod(options) } : result;
 }
 function __httpsRequest(input, options, callback) {
   __httpsNodeOnly();
@@ -75,19 +82,19 @@ function __httpsRequest(input, options, callback) {
 }
 function __httpsGet(...args) { const request = __httpsRequest(...args); request.end(); return request; }
 function __httpsServerContext(options) {
-  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ciphers']) {
+  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ALPNCallback', 'ciphers']) {
     if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
   }
   const context = __httpsTlsOptions(options);
-  context.requestCert = !!options.requestCert;
+  context.requestCert = options.requestCert === true;
   context.rejectUnauthorized = options.rejectUnauthorized !== false;
-  context.alpn = [options.ALPNProtocols ?? 'http/1.1'].flat().map(String);
+  context.alpn = options.ALPNProtocols === undefined ? ['http/1.1'] : __tlsProtocols(options.ALPNProtocols);
   return context;
 }
 // A bad or mismatched key throws here, as in Node, not when the server listens.
 function __httpsCheckedContext(options) {
   const context = __httpsServerContext(options);
-  if (context.cert || context.key) __httpNative('check', context);
+  if (context.cert && context.key) __httpNative('check', context);
   return context;
 }
 class __HttpsServer extends __HttpServer {

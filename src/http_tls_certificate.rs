@@ -1,0 +1,304 @@
+//! One certificate, as OpenSSL reads it: its names in comparable form, the extensions that count,
+//! its key's strength and who can have signed it.
+use rustls::pki_types::{SubjectPublicKeyInfoDer, UnixTime};
+use x509_parser::prelude::{
+    ASN1Time, AlgorithmIdentifier, AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage,
+    FromDer, GeneralName, KeyUsage, NSCertType, NameConstraints, ParsedExtension, X509Certificate,
+    X509Extension, X509Name,
+};
+use x509_parser::public_key::PublicKey;
+
+/// The attributes of each part of a name: OID and value, in the form that compares equal.
+pub(super) type Name = Vec<Vec<(Vec<u8>, Vec<u8>)>>;
+/// Case and the amount of white space do not tell names apart, nor does the type of the string.
+pub(super) fn comparable(name: &X509Name<'_>) -> Name {
+    let value = |text: &str| {
+        let words: Vec<_> = text.split_ascii_whitespace().collect();
+        words.join(" ").to_ascii_lowercase().into_bytes()
+    };
+    name.iter()
+        .map(|part| {
+            part.iter()
+                .map(|one| {
+                    let bytes = one.as_str().map_or_else(|_| one.as_slice().to_vec(), value);
+                    (one.attr_type().as_bytes().to_vec(), bytes)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The extensions that OpenSSL reads into a certificate: one that it cannot read, or that is there
+/// twice, spoils the certificate.
+const READ: [&str; 9] = [
+    "2.5.29.14",
+    "2.5.29.15",
+    "2.5.29.17",
+    "2.5.29.19",
+    "2.5.29.30",
+    "2.5.29.31",
+    "2.5.29.35",
+    "2.5.29.37",
+    "2.16.840.1.113730.1.1",
+];
+/// The others that may be critical: policies are not asked for, so nothing depends on them.
+const POLICIES: [&str; 4] = ["2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.54"];
+/// A proxy certificate, which TLS does not take.
+const PROXY: &str = "1.3.6.1.5.5.7.1.14";
+
+fn is_refused(extension: &X509Extension<'_>) -> bool {
+    let oid = extension.oid.to_id_string();
+    let handled = READ.contains(&oid.as_str()) || POLICIES.contains(&oid.as_str());
+    oid == PROXY || (extension.critical && !handled)
+}
+fn is_readable(extensions: &[X509Extension<'_>]) -> bool {
+    let known: Vec<_> = extensions
+        .iter()
+        .filter(|one| READ.contains(&one.oid.to_id_string().as_str()))
+        .collect();
+    known.iter().enumerate().all(|(at, one)| {
+        !matches!(one.parsed_extension(), ParsedExtension::ParseError { .. })
+            && known[..at].iter().all(|other| other.oid != one.oid)
+    })
+}
+
+/// How a certificate or a revocation list is signed: the kind of key, and the digest.
+pub(super) fn signing(algorithm: &AlgorithmIdentifier<'_>) -> Option<(&'static str, &'static str)> {
+    let oid = algorithm.algorithm.to_id_string();
+    SIGNINGS
+        .iter()
+        .find(|(known, _, _)| *known == oid)
+        .map(|(_, key, digest)| (*key, *digest))
+}
+const SIGNINGS: [(&str, &str, &str); 14] = [
+    ("1.2.840.113549.1.1.4", "rsa", "md5"),
+    ("1.2.840.113549.1.1.5", "rsa", "sha1"),
+    ("1.2.840.113549.1.1.14", "rsa", "sha224"),
+    ("1.2.840.113549.1.1.11", "rsa", "sha256"),
+    ("1.2.840.113549.1.1.12", "rsa", "sha384"),
+    ("1.2.840.113549.1.1.13", "rsa", "sha512"),
+    ("1.2.840.113549.1.1.10", "rsa", "pss"),
+    ("1.2.840.10045.4.1", "ec", "sha1"),
+    ("1.2.840.10045.4.3.1", "ec", "sha224"),
+    ("1.2.840.10045.4.3.2", "ec", "sha256"),
+    ("1.2.840.10045.4.3.3", "ec", "sha384"),
+    ("1.2.840.10045.4.3.4", "ec", "sha512"),
+    ("1.3.101.112", "ed25519", ""),
+    ("1.3.101.113", "ed448", ""),
+];
+/// OpenSSL's default security level asks for 112 bits.
+fn is_weak_digest(digest: &str) -> bool {
+    matches!(digest, "md5" | "sha1")
+}
+
+/// What OpenSSL's `X509_check_ca` tells.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Authority {
+    No,
+    Yes,
+    /// Without basicConstraints, only by an older sign: good for the root alone.
+    ByOldSign,
+}
+
+pub(super) struct Certificate<'a> {
+    pub der: &'a [u8],
+    pub parsed: X509Certificate<'a>,
+    pub subject: Name,
+    pub issuer: Name,
+    pub readable: bool,
+    /// Signed by its own key, as far as the names and identifiers tell.
+    pub self_signed: bool,
+}
+/// The first extension of the kind `$kind`.
+macro_rules! extension {
+    ($certificate:expr, $kind:ident) => {
+        $certificate
+            .parsed
+            .extensions()
+            .iter()
+            .find_map(|one| match one.parsed_extension() {
+                ParsedExtension::$kind(value) => Some(value),
+                _ => None,
+            })
+    };
+}
+impl<'a> Certificate<'a> {
+    pub fn read(der: &'a [u8]) -> Option<Self> {
+        let (_, parsed) = X509Certificate::from_der(der).ok()?;
+        let mut read = Self {
+            der,
+            subject: comparable(parsed.subject()),
+            issuer: comparable(parsed.issuer()),
+            readable: is_readable(parsed.extensions()),
+            self_signed: false,
+            parsed,
+        };
+        read.self_signed = read.self_issued() && read.names_authority(&read) && read.fits(&read);
+        Some(read)
+    }
+    pub fn self_issued(&self) -> bool {
+        self.issuer == self.subject
+    }
+    pub fn limits(&self) -> Option<&BasicConstraints> {
+        extension!(self, BasicConstraints)
+    }
+    pub fn key_usage(&self) -> Option<&KeyUsage> {
+        extension!(self, KeyUsage)
+    }
+    pub fn name_limits(&self) -> Option<&NameConstraints<'a>> {
+        extension!(self, NameConstraints)
+    }
+    pub fn alternatives(&self) -> &[GeneralName<'a>] {
+        extension!(self, SubjectAlternativeName).map_or(&[], |names| &names.general_names)
+    }
+    /// Where the certificate says its revocation lists are.
+    pub fn list_points(&self) -> Vec<&x509_parser::extensions::CRLDistributionPoint<'a>> {
+        extension!(self, CRLDistributionPoints)
+            .map_or_else(Vec::new, |points| points.points.iter().collect())
+    }
+    fn netscape(&self) -> Option<&NSCertType> {
+        extension!(self, NSCertType)
+    }
+    fn extended(&self) -> Option<&ExtendedKeyUsage<'a>> {
+        extension!(self, ExtendedKeyUsage)
+    }
+    pub fn has_unknown_demand(&self) -> bool {
+        self.parsed.extensions().iter().any(is_refused)
+    }
+
+    /// Whether `issuer` can be the authority that `identifier` names: by the key identifier, the
+    /// serial number and the issuer's own issuer, where they have them.
+    pub fn is_authority(&self, identifier: &AuthorityKeyIdentifier<'_>) -> bool {
+        let key = extension!(self, SubjectKeyIdentifier);
+        let same_key = match (&identifier.key_identifier, key) {
+            (Some(named), Some(own)) => named == own,
+            _ => true,
+        };
+        let serial = identifier.authority_cert_serial;
+        let same_serial = serial.is_none_or(|serial| serial == self.parsed.raw_serial());
+        same_key && same_serial && self.is_issued_as(identifier)
+    }
+    fn is_issued_as(&self, identifier: &AuthorityKeyIdentifier<'_>) -> bool {
+        let mut names = identifier.authority_cert_issuer.iter().flatten();
+        names
+            .find_map(|name| match name {
+                GeneralName::DirectoryName(name) => Some(comparable(name)),
+                _ => None,
+            })
+            .is_none_or(|name| name == self.issuer)
+    }
+    fn names_authority(&self, issuer: &Certificate<'_>) -> bool {
+        extension!(self, AuthorityKeyIdentifier)
+            .is_none_or(|identifier| issuer.is_authority(identifier))
+    }
+    /// Whether the signature is of the kind that the issuer's key makes.
+    fn fits(&self, issuer: &Certificate<'_>) -> bool {
+        signing(&self.parsed.signature_algorithm)
+            .is_some_and(|(key, _)| Some(key) == issuer.key_kind())
+    }
+    /// OpenSSL's `X509_check_issued`, before any signature is looked at.
+    pub fn may_come_from(&self, issuer: &Certificate<'_>) -> bool {
+        self.issuer == issuer.subject
+            && self.readable
+            && issuer.readable
+            && self.names_authority(issuer)
+            && self.fits(issuer)
+    }
+
+    fn key_kind(&self) -> Option<&'static str> {
+        match self.key_oid().as_str() {
+            "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => Some("rsa"),
+            "1.2.840.10045.2.1" => Some("ec"),
+            "1.3.101.112" => Some("ed25519"),
+            "1.3.101.113" => Some("ed448"),
+            _ => None,
+        }
+    }
+    fn key_oid(&self) -> String {
+        self.parsed.public_key().algorithm.algorithm.to_id_string()
+    }
+    pub fn key(&self) -> SubjectPublicKeyInfoDer<'_> {
+        self.parsed.public_key().raw.into()
+    }
+    /// Whether the key reaches the 112 bits of OpenSSL's default security level.
+    pub fn is_strong_key(&self) -> bool {
+        match self.parsed.public_key().parsed() {
+            Ok(PublicKey::RSA(key)) => key.key_size() >= 2048,
+            Ok(PublicKey::EC(key)) => key.key_size() >= 224,
+            _ => matches!(self.key_kind(), Some("ed25519" | "ed448")),
+        }
+    }
+    pub fn is_strongly_signed(&self) -> bool {
+        signing(&self.parsed.signature_algorithm).is_some_and(|(_, digest)| !is_weak_digest(digest))
+    }
+
+    /// Why the certificate does not count at `now`.
+    pub fn untimely(&self, now: UnixTime) -> Option<&'static str> {
+        let validity = self.parsed.validity();
+        untimely(validity.not_before, Some(validity.not_after), now).map(|early| match early {
+            true => "CERT_NOT_YET_VALID",
+            false => "CERT_HAS_EXPIRED",
+        })
+    }
+
+    pub fn authority(&self) -> Authority {
+        if self.key_usage().is_some_and(|usage| !usage.key_cert_sign()) {
+            return Authority::No;
+        }
+        match self.limits() {
+            Some(limits) if limits.ca => Authority::Yes,
+            Some(_) => Authority::No,
+            None => self.old_authority(),
+        }
+    }
+    fn old_authority(&self) -> Authority {
+        let version_1 = self.parsed.version().0 == 0 && self.self_signed;
+        let netscape = self.netscape().is_some_and(NSCertType::ssl_ca);
+        match version_1 || self.key_usage().is_some() || netscape {
+            true => Authority::ByOldSign,
+            false => Authority::No,
+        }
+    }
+    /// Whether the certificate suits the end of a connection that `uses` describes, as that end's
+    /// own or as an authority above it.
+    pub fn suits(&self, uses: &Uses, above: bool) -> bool {
+        if !self.extended().is_none_or(uses.extended) {
+            return false;
+        }
+        if above {
+            return self.authority() != Authority::No;
+        }
+        self.key_usage().is_none_or(uses.key) && self.netscape().is_none_or(uses.netscape)
+    }
+}
+
+/// True for too early, false for too late, None for in time.
+pub(super) fn untimely(from: ASN1Time, to: Option<ASN1Time>, now: UnixTime) -> Option<bool> {
+    let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+    if now < from.timestamp() {
+        return Some(true);
+    }
+    to.is_some_and(|to| now > to.timestamp()).then_some(false)
+}
+
+/// What the certificate of one end must allow, where it has the extension.
+pub(super) struct Uses {
+    key: fn(&KeyUsage) -> bool,
+    extended: fn(&ExtendedKeyUsage<'_>) -> bool,
+    netscape: fn(&NSCertType) -> bool,
+}
+pub(super) const SERVER: Uses = Uses {
+    key: |usage| usage.digital_signature() || usage.key_encipherment() || usage.key_agreement(),
+    extended: |extended| extended.server_auth || extended.other.iter().any(is_step_up),
+    netscape: NSCertType::ssl_server,
+};
+pub(super) const CLIENT: Uses = Uses {
+    key: |usage| usage.digital_signature() || usage.key_agreement(),
+    extended: |extended| extended.client_auth,
+    netscape: NSCertType::ssl_client,
+};
+/// The old "server gated" uses of Netscape and Microsoft.
+fn is_step_up(oid: &x509_parser::der_parser::Oid<'_>) -> bool {
+    let oid = oid.to_id_string();
+    oid == "2.16.840.1.113730.4.1" || oid == "1.3.6.1.4.1.311.10.3.3"
+}

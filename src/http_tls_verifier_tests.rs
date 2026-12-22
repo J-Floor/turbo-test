@@ -1,99 +1,97 @@
-use super::super::server_certificates;
+use super::super::errors::certificate_code;
+use super::super::peers;
 use super::*;
 use serde_json::{json, Value};
-use std::time::Duration;
 
-fn fixture(name: &str) -> Value {
-    let file = include_str!("../tests/data/tls-ca-server/certificates.json");
-    serde_json::from_str::<Value>(file).unwrap()[name].clone()
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+fn table(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+fn certificates(texts: &[&str]) -> Vec<CertificateDer<'static>> {
+    texts
+        .iter()
+        .flat_map(|text| super::super::pem_certificates(text))
+        .collect()
+}
+fn texts<'t>(all: &'t Value, names: &Value, kind: &str) -> Vec<&'t str> {
+    let names = names.as_array().unwrap().iter();
+    names
+        .map(|name| {
+            let file = format!("{}.{kind}", name.as_str().unwrap());
+            all[file].as_str().unwrap()
+        })
+        .collect()
+}
+
+/// Every row of the table that Node 24 filled in, the ones that no live test can serve too.
+#[test]
+fn chains_have_nodes_verdict() {
+    let all = table(include_str!("../tests/data/tls-chains/certificates.json"));
+    let cases = table(include_str!("../tests/data/tls-chains/cases.json"));
+    let mut wrong = Vec::new();
+    for case in cases.as_array().unwrap() {
+        let mut args = json!({
+            "ca": texts(&all, &case["ca"], "pem"),
+            "crl": texts(&all, &case["crl"], "crl"),
+            "allowPartialTrustChain": case["partial"],
+            "requestCert": true,
+        });
+        let sent = certificates(&texts(&all, &case["chain"], "pem"));
+        let server = peers::server_certificates(&args, provider()).unwrap();
+        let found = server.refusal(&sent[0], &sent[1..], UnixTime::now());
+        if json!(found) != case["server"] {
+            wrong.push(format!("{} server: {found:?}", case["name"]));
+        }
+        // Node leaves the partial chains to clients
+        args["allowPartialTrustChain"] = false.into();
+        let clients = peers::clients(&args, &provider()).unwrap().unwrap();
+        let found = clients.refusal(&sent);
+        if json!(found) != case["client"] {
+            wrong.push(format!("{} client: {found:?}", case["name"]));
+        }
+    }
+    assert!(cases.as_array().unwrap().len() > 150);
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// The verdict on `server`'s certificate for `host`, where the client's `ca` is `trusted`.
-fn judged(server: &str, trusted: &str, host: &str, now: UnixTime) -> Checked<()> {
-    let args = json!({ "ca": [fixture(trusted)] });
-    let roots = Arc::new(super::super::trust(&args).unwrap());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let checks = server_certificates(&args, roots, provider).unwrap();
-    let pem = fixture(server);
-    let leaf = rustls_pemfile::certs(&mut pem.as_str().unwrap().as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
+fn judged(server: &str, trusted: &str, host: &str) -> Option<&'static str> {
+    let all = table(include_str!(
+        "../tests/data/tls-ca-server/certificates.json"
+    ));
+    let args = json!({ "ca": [all[trusted]] });
+    let checks = peers::server_certificates(&args, provider()).unwrap();
+    let sent = certificates(&[all[server].as_str().unwrap()]);
     let name = ServerName::try_from(host.to_owned()).unwrap();
-    checks
-        .verify_server_cert(&leaf, &[], &name, &[], now)
-        .map(drop)
-}
-
-fn refused(server: &str, trusted: &str, host: &str) -> CertificateError {
-    match judged(server, trusted, host, UnixTime::now()) {
-        Err(Error::InvalidCertificate(error)) => error,
-        verdict => panic!("{server}: {verdict:?}"),
+    match checks.verify_server_cert(&sent[0], &[], &name, &[], UnixTime::now()) {
+        Ok(_) => None,
+        Err(Error::InvalidCertificate(error)) => Some(certificate_code(&error)),
+        Err(error) => panic!("{server}: {error}"),
     }
 }
-
 #[test]
-fn a_self_signed_ca_certificate_that_the_client_names_is_the_servers() {
+fn the_host_counts_after_the_chain() {
     for (server, host) in [
         ("ca", "localhost"),
         ("ca", "127.0.0.1"),
-        ("usable", "localhost"),
-        ("plain", "localhost"),
-        ("netscapeServer", "localhost"),
-        ("ownKeyId", "localhost"),
+        ("plain", "LOCALHOST"),
         ("otherHost", "other.example.com"),
     ] {
-        assert_eq!(judged(server, server, host, UnixTime::now()), Ok(()));
+        assert_eq!(judged(server, server, host), None, "{server}");
     }
+    let mismatch = Some("ERR_TLS_CERT_ALTNAME_INVALID");
+    assert_eq!(judged("otherHost", "otherHost", "localhost"), mismatch);
+    assert_eq!(judged("ca", "ca", "127.0.0.2"), mismatch);
+    let unknown = Some("DEPTH_ZERO_SELF_SIGNED_CERT");
+    assert_eq!(judged("otherHost", "ca", "localhost"), unknown);
 }
-
 #[test]
-fn every_other_check_still_applies_to_it() {
-    use CertificateError::*;
-    assert_eq!(refused("otherKey", "ca", "localhost"), UnknownIssuer);
-    // the same name and key, but not the certificate that the client named
-    assert_eq!(refused("renewed", "ca", "localhost"), UnknownIssuer);
-    assert_eq!(
-        refused("unreadable", "unreadable", "localhost"),
-        UnknownIssuer
-    );
-    assert_eq!(refused("signOnly", "signOnly", "localhost"), InvalidPurpose);
-    assert_eq!(
-        refused("clientOnly", "clientOnly", "localhost"),
-        InvalidPurpose
-    );
-    assert_eq!(refused("anyUse", "anyUse", "localhost"), InvalidPurpose);
-    for name in ["netscapeClient", "netscapeCa"] {
-        assert_eq!(refused(name, name, "localhost"), InvalidPurpose, "{name}");
-    }
-    // its own name, but the key of another authority
-    assert_eq!(refused("sameName", "sameName", "localhost"), UnknownIssuer);
-    let other = refused("otherHost", "otherHost", "localhost");
-    assert!(matches!(
-        other,
-        NotValidForName | NotValidForNameContext { .. }
-    ));
-    let expired = refused("expired", "expired", "localhost");
-    assert!(matches!(expired, Expired | ExpiredContext { .. }));
-    // a CA certificate that another one issued is still not taken
-    assert!(matches!(refused("issued", "ca", "localhost"), Other(_)));
-}
-
-#[test]
-fn its_own_dates_are_read_again() {
-    let pem = fixture("ca");
-    let der = rustls_pemfile::certs(&mut pem.as_str().unwrap().as_bytes())
-        .next()
-        .unwrap()
-        .unwrap();
-    let (_, certificate) = X509Certificate::from_der(&der).unwrap();
-    let at = |seconds: u64| {
-        in_time(
-            &certificate,
-            UnixTime::since_unix_epoch(Duration::from_secs(seconds)),
-        )
-    };
-    assert_eq!(at(0), Err(CertificateError::NotValidYet.into()));
-    assert_eq!(at(10_000_000_000), Err(CertificateError::Expired.into()));
-    assert_eq!(at(UnixTime::now().as_secs()), Ok(()));
+fn a_certificate_that_cannot_be_read_is_nobodys() {
+    let broken = CertificateDer::from(vec![0x30, 0x03, 1, 1, 1]);
+    let checks = peers::server_certificates(&json!({ "ca": [] }), provider()).unwrap();
+    let refused = checks.refusal(&broken, &[], UnixTime::now());
+    assert_eq!(refused, Some("ERR_TLS_HANDSHAKE_FAILED"));
+    assert_eq!(with_issuers(broken.clone(), &[]), [broken]);
 }

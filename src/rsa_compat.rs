@@ -13,7 +13,7 @@ use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
 use sha1_legacy::Sha1;
-use sha2::digest::const_oid::AssociatedOid;
+use sha2::digest::{const_oid::AssociatedOid, FixedOutputReset};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 enum Output {
@@ -122,6 +122,29 @@ fn sign(hash: &str, data: &[u8], key: &[u8]) -> Result<Output, String> {
 }
 fn verify(hash: &str, data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
     with_hash!(hash, verify_with(data, key, signature))
+}
+/// Whether `signature` is `key`'s (SPKI) over `data`: PKCS#1 v1.5, and false for a digest or key
+/// that is not supported.
+pub(crate) fn is_signed(hash: &str, data: &[u8], key: &[u8], signature: &[u8]) -> bool {
+    matches!(
+        verify(hash, data, key, signature),
+        Ok(Output::Verified(true))
+    )
+}
+/// The same with PSS, where the salt is as long as the digest (as in TLS).
+pub(crate) fn is_pss_signed(hash: &str, data: &[u8], key: &[u8], signature: &[u8]) -> bool {
+    let verdict = with_hash!(hash, verify_pss_with(data, key, signature));
+    matches!(verdict, Ok(Output::Verified(true)))
+}
+fn verify_pss_with<D: Digest + FixedOutputReset>(
+    data: &[u8],
+    key: &[u8],
+    signature: &[u8],
+) -> Result<Output, String> {
+    let verifier = rsa::pss::VerifyingKey::<D>::new(public(key)?);
+    let signature = rsa::pss::Signature::try_from(signature);
+    let verdict = signature.is_ok_and(|signature| verifier.verify(data, &signature).is_ok());
+    Ok(Output::Verified(verdict))
 }
 fn b64u(n: &BigUint) -> String {
     URL_SAFE_NO_PAD.encode(n.to_bytes_be())

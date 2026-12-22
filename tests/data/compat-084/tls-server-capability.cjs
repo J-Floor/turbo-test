@@ -1,17 +1,20 @@
+const testCase = globalThis.test || require('node:test');
 const assert = require('node:assert/strict');
 const tls = require('node:tls');
 
-test('TLS server construction reports its unsupported transport without calling listeners', () => {
+testCase('TLS server construction does not call its listener', () => {
   let called = false;
   const listener = () => { called = true; };
-  const unsupported = { code: 'ERR_TLS_UNSUPPORTED_SERVER', message: /TLS server transport is not supported/ };
-  assert.throws(() => new tls.Server({}, listener), unsupported);
-  assert.throws(() => tls.Server({}, listener), unsupported);
-  assert.throws(() => tls.createServer({}, listener), unsupported);
+  for (const server of [new tls.Server({}, listener), tls.Server({}, listener), tls.createServer({}, listener)]) {
+    assert.equal(server instanceof tls.Server, true);
+    assert.deepEqual(server.listeners('secureConnection'), [listener]);
+    assert.equal(server.listening, false);
+  }
   assert.equal(called, false);
 });
 
-test('subclassing a TLS Server does not make its transport available', () => {
+testCase('a class derived from the TLS Server constructs', () => {
   class Derived extends tls.Server {}
-  assert.throws(() => new Derived(), { code: 'ERR_TLS_UNSUPPORTED_SERVER' });
+  const server = new Derived();
+  assert.equal(server instanceof Derived && server instanceof tls.Server, true);
 });

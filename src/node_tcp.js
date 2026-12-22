@@ -132,10 +132,11 @@ class __TcpSocket extends __Duplex {
     if (this._tcpId !== null) throw __streamError('ERR_SOCKET_CONNECTING', 'TCP socket already has a connection');
     if (callback) this.once('connect', callback);
     this.connecting = true; __tcpResource(this, 'TCPWRAP');
-    try { this._tcpAttach(__tcpNative('connect', options).id); }
+    try { this._tcpAttach(__tcpNative('connect', this._tcpConnectOptions(options)).id); }
     catch (error) { __tcpLater(() => this.destroy(error)); }
     return this;
   }
+  _tcpConnectOptions(options) { return options; }
   _tcpAttach(id) {
     this._tcpId = id; __tcpSockets.set(id, this); __tcpOwnedSockets.add(this);
     this._tcpNativeClosed = __tcpTerminalBatch.has(id);
@@ -146,7 +147,7 @@ class __TcpSocket extends __Duplex {
     __tcpPreparePoll();
   }
   _tcpEvent(event) {
-    const handlers = { connect: __tcpConnected, data: __tcpData, end: __tcpEnd, write: __tcpWritten, finish: __tcpFinished, closed: __tcpClosed, error: __tcpErrored };
+    const handlers = { connect: __tcpConnected, data: __tcpData, end: __tcpEnd, write: __tcpWritten, finish: __tcpFinished, closed: __tcpClosed, error: __tcpErrored, secure: __tcpSecured };
     handlers[event.kind](this, event);
   }
   _read() { this._tcpPause(false); }
@@ -229,6 +230,7 @@ function __tcpConnected(socket, event) {
   socket._tcpActivity(); socket.emit('connect'); socket.emit('ready');
   socket._tcpSend(); if (socket._tcpFinal) socket._tcpFinish();
 }
+function __tcpSecured(socket, event) { socket._tlsSecured(event.tls); }
 function __tcpData(socket, event) {
   const bytes = Buffer.from(event.data, 'base64'); socket.bytesRead += bytes.length; socket._tcpActivity();
   if (!socket.push(bytes)) socket._tcpPause(true);
@@ -284,14 +286,16 @@ class __TcpServer extends __EventEmitter {
     return this;
   }
   _tcpListen(options) {
-    const result = __tcpNative('listen', options);
+    const result = __tcpNative('listen', this._tcpListenOptions(options));
     this._tcpId = result.id; this._tcpAddress = result.address; this.listening = true; this._tcpClosing = false;
     __tcpServers.set(result.id, this); __tcpReference(this, this._tcpRef);
     __tcpLater(() => { if (this.listening) this.emit('listening'); });
   }
+  _tcpListenOptions(options) { return options; }
+  _tcpAccepted() { return new __TcpSocket(this._tcpOptions); }
   _tcpEvent(event) {
     if (event.kind === 'serverError') { this.emit('error', __tcpFailure(event.error)); return; }
-    const socket = new __TcpSocket(this._tcpOptions); __tcpResource(socket, 'TCPWRAP'); socket._tcpAttach(event.id);
+    const socket = this._tcpAccepted(); __tcpResource(socket, 'TCPWRAP'); socket._tcpAttach(event.id);
     Object.assign(socket, event.address); socket.pending = false; this._tcpConnections.add(socket);
     socket.once('close', () => { this._tcpConnections.delete(socket); this._tcpCheckClosed(); });
     this.emit('connection', socket);
