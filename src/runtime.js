@@ -3331,11 +3331,45 @@ function __EventEmitter() {
   'use strict'; // a call without a receiver throws, as Node's
   if (this._ev === undefined || this._ev === Object.getPrototypeOf(this)._ev) this._ev = Object.create(null);
 }
+// 'newListener' and 'removeListener' name the function that was given, not its once() wrapper
+function __eventTold(emitter, state, told, name, listener) {
+  if (state[told]?.length) emitter.emit(told, name, listener?.listener ?? listener);
+}
+function __eventOnce(emitter, name, listener) {
+  function once(...args) { emitter.removeListener(name, once); return listener.apply(this, args); }
+  once.listener = listener;
+  return once;
+}
+// with a 'removeListener' listener each removal is told, that listener's own last
+function __eventRemoveEach(emitter, name) {
+  const names = name === undefined ? emitter.eventNames().filter((one) => one !== 'removeListener').concat('removeListener') : [name];
+  for (const one of names) for (const listener of emitter.rawListeners(one).reverse()) emitter.removeListener(one, listener);
+}
 class __EventEmitterMethods {
-  on(e, f) { const state = __eventState(this); (state[e] || (state[e] = [])).push(f); return this; }
-  once(e, f) { const self = this; function g(...a) { self.removeListener(e, g); return f.apply(this, a); } g.listener = f; return this.on(e, g); }
-  removeListener(e, f) { if (this._ev && this._ev[e]) this._ev[e] = this._ev[e].filter((x) => x !== f && x.listener !== f); return this; }
-  removeAllListeners(e) { if (!this._ev) return this; if (e !== undefined) delete this._ev[e]; else this._ev = Object.create(null); return this; }
+  on(e, f) {
+    const state = __eventState(this);
+    __eventTold(this, state, 'newListener', e, f);
+    (state[e] || (state[e] = [])).push(f);
+    return this;
+  }
+  once(e, f) { return this.on(e, __eventOnce(this, e, f)); }
+  // the one added last goes, when it was added more than once
+  removeListener(e, f) {
+    const list = __eventListeners(this, e);
+    const at = list.findLastIndex((x) => x === f || x.listener === f);
+    if (at < 0) return this;
+    if (list.length === 1) delete this._ev[e];
+    else this._ev[e] = list.toSpliced(at, 1);
+    __eventTold(this, this._ev, 'removeListener', e, f);
+    return this;
+  }
+  removeAllListeners(e) {
+    if (!this._ev) return this;
+    if (__eventListeners(this, 'removeListener').length) { __eventRemoveEach(this, e); return this; }
+    if (e !== undefined) delete this._ev[e];
+    else this._ev = Object.create(null);
+    return this;
+  }
   emit(e, ...a) {
     const listeners = __eventListeners(this, e).slice();
     if (e === 'error' && listeners.length === 0) __unhandledEventError(a[0]);
@@ -3345,7 +3379,16 @@ class __EventEmitterMethods {
   listeners(e) { return __eventListeners(this, e).map((f) => f.listener || f); }
   listenerCount(e) { return __eventListeners(this, e).length; }
   setMaxListeners(n) { this._maxListeners = n; return this; }
-  prependListener(e, f) { const state = __eventState(this); (state[e] || (state[e] = [])).unshift(f); return this; }
+  getMaxListeners() { return this._maxListeners ?? __EventEmitter.defaultMaxListeners; }
+  prependListener(e, f) {
+    const state = __eventState(this);
+    __eventTold(this, state, 'newListener', e, f);
+    (state[e] || (state[e] = [])).unshift(f);
+    return this;
+  }
+  prependOnceListener(e, f) { return this.prependListener(e, __eventOnce(this, e, f)); }
+  rawListeners(e) { return __eventListeners(this, e).slice(); }
+  eventNames() { return Reflect.ownKeys(this._ev || {}).filter((name) => this._ev[name].length); }
 }
 // Node exposes enumerable prototype methods; libraries such as Mongoose copy them with for-in.
 for (const name of Object.getOwnPropertyNames(__EventEmitterMethods.prototype).filter((name) => name !== 'constructor')) {
@@ -3360,6 +3403,7 @@ __EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
 /* __TT_NODE_FS_WATCH__ */
 /* __TT_NODE_WARNINGS__ */
 /* __TT_NODE_PROCESS_USAGE__ */
+/* __TT_NODE_PROCESS_IDS__ */
 // events.once / events.on as Node's: an 'error' event rejects (unless 'error' is awaited), an
 // aborted signal rejects with an AbortError, EventTarget sources use addEventListener.
 function __eventsAbortError(signal) {

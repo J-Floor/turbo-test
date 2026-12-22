@@ -47,13 +47,6 @@ function __processEnvironment(value) {
   }
   return result;
 }
-function __processSignal(signal) {
-  if (signal === undefined) return 15;
-  const { signals } = __os.constants;
-  if (typeof signal === 'string' && Object.hasOwn(signals, signal.toUpperCase())) return signals[signal.toUpperCase()];
-  if (signal === 0 || Object.values(signals).includes(signal)) return signal;
-  throw Object.assign(new TypeError('Unknown signal: ' + signal), { code: 'ERR_UNKNOWN_SIGNAL' });
-}
 function __processUnsupported(operation) {
   throw new Error('turbo-test: child_process.' + operation + ' is not supported; use a synchronous process API');
 }

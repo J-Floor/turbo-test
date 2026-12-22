@@ -13180,6 +13180,13 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
             "__ttUmask",
             crate::process_usage::native_umask,
         );
+        bind_fn(
+            scope,
+            global,
+            "__ttProcessIds",
+            crate::process_ids::native_ids,
+        );
+        bind_fn(scope, global, "__ttKill", crate::process_ids::native_kill);
     }
     // process.cwd(): the process's working directory, as vitest's workers report it; os.tmpdir()
     // and os.homedir() as Node computes them
