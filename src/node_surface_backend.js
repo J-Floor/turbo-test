@@ -37,13 +37,8 @@ __addMissing(__v8, { takeCoverage: () => {}, stopCoverage: () => {}, getHeapSpac
 __addMissing(__vm, { createScript: (code, options) => new __VmScript(code, options) });
 __addUnsupported(__vm, 'vm', 'measureMemory');
 
-const __readlinePromises = {
-  // as node:readline's interface here: there is no input, a question is answered with ''
-  createInterface: () => Object.assign(new __EventEmitter(), { question: () => Promise.resolve(''), close() {}, prompt() {}, write() {} }),
-};
-__addUnsupported(__readlinePromises, 'readline/promises', 'Interface Readline');
-__addMissing(__readline, { clearScreenDown: (stream, callback) => stream.write('\x1b[0J', callback), promises: __readlinePromises });
-__addUnsupported(__readline, 'readline', 'Interface emitKeypressEvents');
+__addUnsupported(__readlinePromises, 'readline/promises', 'Readline');
+__addUnsupported(__readline, 'readline', 'emitKeypressEvents');
 
 // dns and tls names no implementation has
 for (const [target, module] of [[__dns, 'dns'], [__dns.promises, 'dns/promises']]) __addUnsupported(target, module, 'lookupService resolveTlsa');

@@ -93,9 +93,9 @@ const __fdWriteAll = (fd, data, options) => {
   for (let done = 0; done < bytes.byteLength;) done += __fdTransfer('__fs_write', fd, bytes, done, bytes.byteLength - done, null);
 };
 const __fdOp = (op, fd, value) => __fsNative('__fs_fdOp', op)(op, fd, value);
-class FileHandle {
-  #fd;
-  constructor(fd) { this.#fd = fd; }
+class FileHandle extends __EventEmitter {
+  #fd; #uses = 1; #closing; #settle;
+  constructor(fd) { super(); this.#fd = fd; }
   get fd() { return this.#fd; }
   #open(syscall) { if (this.#fd < 0) throw __fileClosed(syscall); return this.#fd; }
   async read(...args) { return { __proto__: null, ...__fdRead(this.#open('read'), ...args) }; }
@@ -108,11 +108,22 @@ class FileHandle {
   async sync() { __fdOp('fsync', this.#open('fsync')); }
   async datasync() { __fdOp('fdatasync', this.#open('fdatasync')); }
   async chmod(mode) { __fdOp('fchmod', this.#open('fchmod'), __fsFileMode(mode, 'mode')); }
-  async close() {
-    if (this.#fd < 0) return;
+  // As Node: a stream over the handle holds the descriptor, so that close() waits for what the
+  // stream still has to write; 'close' tells the stream to finish.
+  close() {
+    if (this.#fd < 0) return Promise.resolve();
+    if (this.#closing) return this.#closing;
+    this.#closing = new Promise((resolve, reject) => { this.#settle = { resolve, reject }; });
+    this._release();
+    this.emit('close');
+    return this.#closing;
+  }
+  _retain() { this.#uses++; }
+  _release() {
+    if (--this.#uses) return;
     const fd = this.#fd;
     this.#fd = -1;
-    __fdOp('close', fd);
+    try { __fdOp('close', fd); this.#settle.resolve(); } catch (error) { this.#settle.reject(error); }
   }
   [Symbol.asyncDispose]() { return this.close(); }
 }

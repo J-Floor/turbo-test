@@ -1,7 +1,9 @@
 // Real descriptors; each turn transfers at most 64 KiB.
 function __fsStreamOptions(options, writing) {
   const value = typeof options === 'string' ? { encoding: options } : { ...options };
-  const allowed = new Set(['encoding', 'flags', 'mode', 'fd', 'autoClose', 'emitClose', 'start', 'highWaterMark']);
+  delete value._handle;
+  if (value.fd instanceof FileHandle) Object.assign(value, { _handle: value.fd, fd: value.fd.fd });
+  const allowed = new Set(['encoding', 'flags', 'mode', 'fd', 'autoClose', 'emitClose', 'start', 'highWaterMark', 'signal', '_handle']);
   if (!writing) allowed.add('end');
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw __fsArgumentError('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', `fs stream option ${key} is not supported`);
@@ -30,6 +32,19 @@ function __fsStreamInit(stream, path, options, writing) {
   stream.start = options.start;
   stream.bytesRead = 0;
   stream.bytesWritten = 0;
+  __fsStreamHandle(stream, options._handle);
+  if (options.signal !== undefined) __addAbortSignal(options.signal, stream);
+}
+// A stream over a FileHandle closes the handle, and ends when the handle is closed.
+function __fsStreamHandle(stream, handle) {
+  if (!handle) return;
+  handle._retain();
+  stream._closeFile = () => {
+    const closed = handle.close();
+    handle._release();
+    return closed;
+  };
+  handle.once('close', () => stream.close());
 }
 function __fsStreamConstruct(callback) {
   __realTimers.setImmediate(() => __fsStreamOpen(this, callback));
@@ -46,8 +61,10 @@ function __fsStreamDestroy(error, callback) {
   const fd = this.fd;
   this.fd = null;
   if (fd !== null) {
-    try { __fs.closeSync(fd); }
-    catch (failure) { error = error || failure; }
+    try {
+      if (this._closeFile) { this._closeFile().then(() => callback(error), (failure) => callback(error || failure)); return; }
+      __fs.closeSync(fd);
+    } catch (failure) { error = error || failure; }
   }
   callback(error);
 }
@@ -59,7 +76,7 @@ function __fsStreamClose(callback) {
   this.destroy();
 }
 function __fsStreamBaseOptions(options, writing) {
-  const base = { highWaterMark: 65536, ...options, autoDestroy: options.autoClose !== false, construct: __fsStreamConstruct };
+  const base = { highWaterMark: 65536, ...options, signal: undefined, autoDestroy: options.autoClose !== false, construct: __fsStreamConstruct };
   if (writing && options.encoding !== undefined) base.defaultEncoding = options.encoding;
   return base;
 }
@@ -132,4 +149,9 @@ Object.assign(__fs, {
   WriteStream: __FsWriteStream,
   createReadStream: (path, options) => new __FsReadStream(path, options),
   createWriteStream: (path, options) => new __FsWriteStream(path, options),
+});
+Object.assign(FileHandle.prototype, {
+  createReadStream(options) { return new __FsReadStream(undefined, { ...options, fd: this }); },
+  createWriteStream(options) { return new __FsWriteStream(undefined, { ...options, fd: this }); },
+  readLines(options) { return __readline.createInterface({ input: this.createReadStream(options), crlfDelay: Infinity }); },
 });
