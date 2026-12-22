@@ -11590,11 +11590,11 @@ fn resolve_spec_lookup<'s>(
         ensure_vitest_builtin(scope);
         return Some(vitest_key());
     }
-    if is_node_builtin(spec) {
-        ensure_node_builtin(scope, spec);
-        return Some(PathBuf::from(format!("<node:{spec}>")));
-    }
     let ref_hash = referrer.get_identity_hash().get();
+    if is_node_builtin(spec) {
+        let from = REGISTRY.with(|r| r.borrow().path_by_hash.get(&ref_hash).cloned());
+        return Some(builtin_import_key(scope, from.as_deref(), spec));
+    }
     REGISTRY.with(|r| {
         let reg = r.borrow();
         let from = reg.path_by_hash.get(&ref_hash)?;
@@ -11607,6 +11607,18 @@ fn resolve_spec_lookup<'s>(
             .or_else(|| from.parent().map(|p| p.to_path_buf()))?;
         resolve_spec(spec, &base)
     })
+}
+
+/// The module an ES `import` of a builtin in `from` links to: its registered mock, else the
+/// builtin itself. A package outside `server.deps.inline` keeps the builtin.
+fn builtin_import_key(scope: &mut v8::PinScope, from: Option<&Path>, spec: &str) -> PathBuf {
+    builtin_key_from(scope, from.and_then(Path::parent), spec)
+}
+
+fn builtin_key_from(scope: &mut v8::PinScope, dir: Option<&Path>, spec: &str) -> PathBuf {
+    ensure_node_builtin(scope, spec);
+    dir.and_then(|dir| applicable_builtin_mock_key(&dir.to_string_lossy(), spec))
+        .unwrap_or_else(|| PathBuf::from(format!("<node:{spec}>")))
 }
 
 /// The already-registered ESM or CJS synthetic module for `abs`, if the registry has one.
@@ -12470,8 +12482,8 @@ fn dynamic_import_target<'s>(
         return (Some(vitest_key()), true);
     }
     if is_node_builtin(spec) {
-        ensure_node_builtin(scope, spec);
-        return (Some(PathBuf::from(format!("<node:{spec}>"))), true);
+        let key = builtin_key_from(scope, from_dir, spec);
+        return (Some(key), true);
     }
     if let Some(key) =
         from_dir.and_then(|dir| registered_virtual_mock_key(&dir.to_string_lossy(), spec))

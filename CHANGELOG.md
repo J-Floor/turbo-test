@@ -30,6 +30,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   arguments throw Node's errors.
 - A module inside a bundled package has its own `__filename`, `__dirname` and `require`, not those of
   the package's entry.
+- `vi.mock` of a Node builtin also applies to `import()`, and to static imports when the project has no
+  esbuild.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
