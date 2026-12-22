@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   the package's entry.
 - `vi.mock` of a Node builtin also applies to `import()`, and to static imports when the project has no
   esbuild.
+- `node:os` reports the real system, user, load and CPUs on Linux; `tmpdir()` and `homedir()` follow
+  changes of `process.env`.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

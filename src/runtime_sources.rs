@@ -161,6 +161,7 @@ pub(crate) fn shared_runtime_source() -> String {
             (
                 "/* __TT_NODE_SMALL_NAMES__ */",
                 concat!(
+                    include_str!("node_os_facts.js"),
                     include_str!("node_stdio.js"),
                     include_str!("node_stream_operators.js"),
                     include_str!("node_fs_watch_file.js"),
