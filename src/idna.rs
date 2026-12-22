@@ -18,3 +18,23 @@ pub fn native_idna_to_ascii(
         }
     }
 }
+
+/// `__ttIdnaToUnicode(host)`: the host with its `xn--` labels decoded, for `url.domainToUnicode`
+/// and `url.format`. A label that does not decode stays as it is, as in Node.
+pub fn native_idna_to_unicode(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let host = args.get(0).to_rust_string_lossy(scope);
+    let labels: Vec<String> = host
+        .split('.')
+        .map(|label| match idna::domain_to_unicode(label) {
+            (unicode, Ok(())) => unicode,
+            _ => label.to_string(),
+        })
+        .collect();
+    if let Some(text) = v8::String::new(scope, &labels.join(".")) {
+        rv.set(text.into());
+    }
+}

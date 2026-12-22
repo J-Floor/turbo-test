@@ -1188,6 +1188,14 @@ if (typeof globalThis.TextDecoder === 'undefined') {
 }
 
 // ---- Web platform globals (bare V8 lacks these) ----
+// structuredClone refuses a URL and a URLSearchParams. The native half is not there yet when the
+// startup snapshot is made, so the first object marks both classes.
+let __urlsMarked = false;
+function __markUrlsUncloneable() {
+  if (__urlsMarked || !globalThis.__ttMarkUncloneable) return;
+  __urlsMarked = true;
+  for (const { prototype } of [__nodeURL, __nodeURLSearchParams]) globalThis.__ttMarkUncloneable(prototype, true);
+}
 if (typeof globalThis.URLSearchParams === 'undefined') {
   // WHATWG URLSearchParams, checked row by row against Node 26 (turbo-test#117). Names and values
   // are USVStrings: String() (a Symbol throws TypeError), lone surrogates -> U+FFFD.
@@ -1259,11 +1267,17 @@ if (typeof globalThis.URLSearchParams === 'undefined') {
     if (m !== undefined && m !== null) fromPairs(list, init, m);
     else fromRecord(list, init);
   };
+  const joinPairs = (name, pairs, breakLength) => {
+    if (!pairs.length) return `${name} {}`;
+    const length = pairs.reduce((n, pair) => n + __stripAnsi(pair).length + 2, -2);
+    return length > breakLength ? `${name} {\n  ${pairs.join(',\n  ')} }` : `${name} { ${pairs.join(', ')} }`;
+  };
   globalThis.URLSearchParams = class URLSearchParams {
     constructor(init = undefined) {
       // list of [name, value] pairs; not enumerable, as a real URLSearchParams has no own keys
       // (pretty-format prints `URLSearchParams {}`)
       Object.defineProperty(this, '_', { value: [], writable: true, enumerable: false, configurable: true });
+      __markUrlsUncloneable();
       if (init === undefined) return;
       if (initObjectLike(init)) { fillFromObjectLike(this._, init); return; }
       const s = usv(init);
@@ -1307,72 +1321,97 @@ if (typeof globalThis.URLSearchParams === 'undefined') {
     entries() { return iter(this, 'entries'); }
     // stable, by UTF-16 code units (Array#sort is stable and `<` compares code units)
     sort() { this._.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._update(); }
-    // a URL's searchParams writes its serialization back as the URL's query (WHATWG update steps:
-    // an empty list leaves no query)
-    _update() { if (this._writeQuery) this._writeQuery(this.toString()); }
+    // tells the URL of a searchParams that its query is out of date
+    _update() { if (this._changed) this._changed(); }
     toString() { return this._.map(([k, v]) => `${enc(k)}=${enc(v)}`).join('&'); }
     get [Symbol.toStringTag]() { return 'URLSearchParams'; }
     // Node's util.inspect rendering (vitest's loupe hands it the value): `URLSearchParams { 'a' => '1' }`,
     // one pair per line past `breakLength`.
     [Symbol.for('nodejs.util.inspect.custom')](depth, opts) {
+      if (!this._) return this; // the prototype
       const o = __inspectCustomOpts(opts);
       if (typeof depth === 'number') {
         if (depth < 0) return __sty(o, '[Object]', 'special');
         o.depth = depth - 1;
       }
       const out = this._.map(([k, v]) => `${__nodeInspect(k, o)} => ${__nodeInspect(v, o)}`);
-      const len = out.reduce((n, x) => n + __stripAnsi(x).length + 2, -2);
-      const name = (this.constructor && this.constructor.name) || 'URLSearchParams';
-      if (len > o.breakLength) return `${name} {\n  ${out.join(',\n  ')} }`;
-      return out.length ? `${name} { ${out.join(', ')} }` : `${name} {}`;
+      return joinPairs((this.constructor && this.constructor.name) || 'URLSearchParams', out, o.breakLength);
     }
   };
   Object.defineProperty(globalThis.URLSearchParams.prototype, Symbol.iterator, {
     value: globalThis.URLSearchParams.prototype.entries, writable: true, configurable: true,
   });
 }
+const __nodeURLSearchParams = globalThis.URLSearchParams;
 if (typeof globalThis.URL === 'undefined') {
+  const URLSearchParams = __nodeURLSearchParams, serialize = URLSearchParams.prototype.toString;
   const missing = (got) => { if (got < 1) throw __urlError('ERR_MISSING_ARGS', 'The "url" argument must be specified'); };
   const text = (value) => (value === undefined ? undefined : `${value}`);
   // [href, ...offsets of its parts] from the native parser (src/whatwg_url.rs)
   const parse = (input, base) => {
     const parts = globalThis.__ttUrlParse(input, base);
     if (parts) return parts;
-    const error = Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL', input });
-    throw base === undefined ? error : Object.assign(error, { base });
+    const error = Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL', input: input.toWellFormed() });
+    throw base === undefined ? error : Object.assign(error, { base: base.toWellFormed() });
   };
   // the parts of a parse, by their place in it
   const HREF = 0, SCHEME_END = 1, USER_START = 2, USER_END = 3, HOST_START = 4, HOST_END = 5, PORT_END = 6, PATH_START = 7, PATH_END = 8, QUERY_END = 9;
+  const HREF_START = 10, HREF_END = 11; // no such places: a slice from or to there is open
   // `?` or `#` alone reads as empty
   const marked = (part) => (part.length > 1 ? part : '');
   const blobOrigin = (path) => {
-    const inner = URL.parse(path);
-    return inner && /^https?:$/.test(inner.protocol) ? inner.origin : 'null';
+    const inner = /^https?:/i.test(path) && globalThis.__ttUrlParse(path);
+    return inner ? inner[HREF].slice(0, inner[SCHEME_END]) + '//' + inner[HREF].slice(inner[HOST_START], inner[PORT_END]) : 'null';
   };
+  let isUrl;
   // As Node's URL: a parse in a private field, so there are no own keys, and getters that slice it.
   class URL {
     #parts;
     #params;
+    // searchParams changed after the parse: the query is written when the URL is next read
+    #stale = false;
+    static { isUrl = (value) => #parts in value; }
     constructor(url, base = undefined) {
       missing(arguments.length);
       this.#parts = parse(`${url}`, text(base));
+      __markUrlsUncloneable();
     }
-    #slice(from, to) { return this.#parts[HREF].slice(this.#parts[from], this.#parts[to]); }
-    #set(member, value) { this.#parts = globalThis.__ttUrlSet(this.#parts[HREF], member, `${value}`) || this.#parts; }
+    #read() {
+      if (this.#stale) this.#writeQuery(serialize.call(this.#params));
+      return this.#parts;
+    }
+    #writeQuery(query) {
+      const parts = [...this.#parts], href = parts[HREF];
+      const head = href.slice(0, parts[PATH_END]) + (query && '?' + query);
+      parts[HREF] = head + href.slice(parts[QUERY_END]);
+      parts[QUERY_END] = head.length;
+      this.#parts = parts;
+      this.#stale = false;
+    }
+    #slice(from, to) {
+      const parts = this.#read();
+      return parts[HREF].slice(parts[from], parts[to]);
+    }
+    #set(member, value) {
+      const text = `${value}`, parts = this.#read();
+      this.#parts = globalThis.__ttUrlSet(parts[HREF], member, text) || parts;
+    }
+    #search() { return marked(this.#slice(PATH_END, QUERY_END)); }
     // the searchParams object stays the same for the URL's lifetime
-    #refreshParams() { if (this.#params) this.#params._ = new globalThis.URLSearchParams(this.search)._; }
-    toString() { return this.#parts[HREF]; }
-    get href() { return this.#parts[HREF]; }
+    #refreshParams() { if (this.#params) this.#params._ = new URLSearchParams(this.#search())._; }
+    toString() { return this.#read()[HREF]; }
+    get href() { return this.#read()[HREF]; }
     set href(value) {
       this.#parts = parse(`${value}`);
+      this.#stale = false;
       this.#refreshParams();
     }
     get origin() {
-      const protocol = this.protocol;
+      const protocol = this.#slice(HREF_START, SCHEME_END);
       if (/^(https?|wss?|ftp):$/.test(protocol)) return protocol + '//' + this.host;
-      return protocol === 'blob:' ? blobOrigin(this.pathname) : 'null';
+      return protocol === 'blob:' ? blobOrigin(this.#slice(PATH_START, PATH_END)) : 'null';
     }
-    get protocol() { return this.#parts[HREF].slice(0, this.#parts[SCHEME_END]); }
+    get protocol() { return this.#slice(HREF_START, SCHEME_END); }
     set protocol(value) { this.#set('protocol', value); }
     get username() { return this.#slice(USER_START, USER_END); }
     set username(value) { this.#set('username', value); }
@@ -1387,22 +1426,22 @@ if (typeof globalThis.URL === 'undefined') {
     set port(value) { this.#set('port', value); }
     get pathname() { return this.#slice(PATH_START, PATH_END); }
     set pathname(value) { this.#set('pathname', value); }
-    get search() { return marked(this.#slice(PATH_END, QUERY_END)); }
+    get search() { return this.#search(); }
     set search(value) {
       this.#set('search', value);
       this.#refreshParams();
     }
     get searchParams() {
       if (!this.#params) {
-        this.#params = new globalThis.URLSearchParams(this.search);
-        Object.defineProperty(this.#params, '_writeQuery', { value: (query) => this.#set('search', query) });
+        this.#params = new URLSearchParams(this.#search());
+        Object.defineProperty(this.#params, '_changed', { value: () => { this.#stale = true; } });
       }
       return this.#params;
     }
-    get hash() { return marked(this.#parts[HREF].slice(this.#parts[QUERY_END])); }
+    get hash() { return marked(this.#slice(QUERY_END, HREF_END)); }
     set hash(value) { this.#set('hash', value); }
     // JSON.stringify and pretty-format (vitest's diffs) show the href
-    toJSON() { return this.#parts[HREF]; }
+    toJSON() { return this.#read()[HREF]; }
     static canParse(url, base = undefined) {
       missing(arguments.length);
       return globalThis.__ttUrlParse(`${url}`, text(base)) !== undefined;
@@ -1410,7 +1449,7 @@ if (typeof globalThis.URL === 'undefined') {
     static parse(url, base = undefined) {
       missing(arguments.length);
       const input = `${url}`, against = text(base);
-      return URL.canParse(input, against) ? new URL(input, against) : null;
+      return globalThis.__ttUrlParse(input, against) ? new URL(input, against) : null;
     }
     static createObjectURL() { return 'blob:mock'; }
     static revokeObjectURL() {}
@@ -1428,6 +1467,7 @@ if (typeof globalThis.URL === 'undefined') {
     // `URL { href: …, origin: …, …, searchParams: URLSearchParams {…}, hash: … }`.
     [Symbol.for('nodejs.util.inspect.custom')]: {
       value(depth, opts) {
+        if (!isUrl(this)) return this; // the prototype
         const name = (this.constructor && this.constructor.name) || 'URL';
         if (typeof depth === 'number' && depth < 0) return `${name} {}`;
         const obj = {
@@ -1444,6 +1484,8 @@ if (typeof globalThis.URL === 'undefined') {
   });
   globalThis.URL = URL;
 }
+// node:url's own classes, whatever a test or a window puts in their place
+const __nodeURL = globalThis.URL;
 if (globalThis.URL && typeof globalThis.URL.parse !== 'function') {
   globalThis.URL.parse = (url, base) => { try { return new globalThis.URL(url, base); } catch { return null; } };
   globalThis.URL.canParse = (url, base) => { try { new globalThis.URL(url, base); return true; } catch { return false; } };
@@ -2180,7 +2222,7 @@ const __fileURLToPathPosix = (url) => {
   return decodeURIComponent(url.pathname);
 };
 globalThis.__fileURLToPath = (u) => {
-  const url = typeof u === 'string' ? new globalThis.URL(u) : u;
+  const url = typeof u === 'string' ? new __nodeURL(u) : u;
   if (url.protocol !== 'file:') throw __urlError('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file');
   return __ttWin() ? __fileURLToPathWin(url) : __fileURLToPathPosix(url);
 };
@@ -2210,7 +2252,7 @@ globalThis.__pathToFileURL = (p) => {
   else if (!path.startsWith('/')) path = globalThis.process.cwd() + '/' + path;
   const out = __ttNormSegs(path);
   const resolved = root + '/' + out.join('/') + (out.length ? trailing : '');
-  const url = new globalThis.URL(`file://${host}/`);
+  const url = new __nodeURL(`file://${host}/`);
   // Node's set: controls, space, "#%<>?[\]^`{|}~ and DEL (the setter encodes non-ASCII)
   url.pathname = resolved.replace(/[\x00-\x20"#%<>?[\\\]^`{|}~\x7f]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
   return url;
@@ -2623,7 +2665,11 @@ const __copyFile = (source, destination, mode, callback) => {
 const __fs = {
   Dirent,
   Stats,
-  existsSync: (p) => globalThis.__fs_existsSync(__fsPath(p)),
+  existsSync: (p) => {
+    let path;
+    try { path = __fsPath(p); } catch { return false; } // not a path, so nothing is there
+    return globalThis.__fs_existsSync(path);
+  },
   realpathSync: __realpathSync,
   readFileSync: __readFile,
   writeFileSync: (p, data, options) => __writeFile(p, data, false, options),
@@ -3612,7 +3658,7 @@ function __rawArray(ctx, value, keys, ctor, tag, prefix) {
   return __rawSpec(keys, braces, (rt) => __rawArrayItems(ctx, value, rt), '', 2);
 }
 function __rawMapSet(ctx, value, keys, prefix) {
-  const isMap = value instanceof Map;
+  const isMap = __isReal('Map', value);
   const braces = [`${prefix(isMap ? 'Map' : 'Set', `(${value.size})`)}{`, '}'];
   if (value.size === 0 && keys.length === 0) return `${braces[0]}}`;
   return __rawSpec(keys, braces, (rt) => {
@@ -3645,9 +3691,9 @@ function __rawTyped(ctx, value, keys, ctor, tag, prefix) {
   }, '', 2);
 }
 function __rawBoxed(ctx, value, keys) {
-  const type = value instanceof Number ? 'Number' : value instanceof String ? 'String' : 'Boolean';
+  const type = __isReal('Number', value) ? 'Number' : __isReal('String', value) ? 'String' : 'Boolean';
   const base = `[${type}: ${__inspectPrimitive(value.valueOf(), ctx, true)}]`;
-  if (value instanceof String) keys = keys.filter((k) => !/^(0|[1-9][0-9]*)$/.test(k));
+  if (__isReal('String', value)) keys = keys.filter((k) => !/^(0|[1-9][0-9]*)$/.test(k));
   if (keys.length === 0) return __sty(ctx, base, type.toLowerCase());
   return __rawSpec(keys, ['{', '}'], undefined, base);
 }
@@ -3701,15 +3747,15 @@ function __rawErr(value, keys, ctor) {
 // a function, regexp, date or error: its base text, alone when it has no keys to print
 function __rawBased(ctx, value, recurseTimes, keys, ctor) {
   if (typeof value === 'function') return __rawFn(ctx, value, keys, ctor);
-  if (value instanceof RegExp) return __rawRegExp(ctx, value, keys, recurseTimes);
-  if (value instanceof Date) return __rawDate(ctx, value, keys);
+  if (__isReal('RegExp', value)) return __rawRegExp(ctx, value, keys, recurseTimes);
+  if (__isReal('Date', value)) return __rawDate(ctx, value, keys);
   return __rawErr(value, keys, ctor);
 }
 function __rawIsBased(value) {
-  return typeof value === 'function' || value instanceof RegExp || value instanceof Date || value instanceof Error;
+  return typeof value === 'function' || __isReal('RegExp', value) || __isReal('Date', value) || value instanceof Error;
 }
 function __rawIsBoxed(value) {
-  return value instanceof Number || value instanceof String || value instanceof Boolean;
+  return __isReal('Number', value) || __isReal('String', value) || __isReal('Boolean', value);
 }
 function __rawWeak(ctx, value, keys, prefix) {
   return __rawSpec(keys, [`${prefix(value instanceof WeakMap ? 'WeakMap' : 'WeakSet', '')}{`, '}'], () => [__sty(ctx, '<items unknown>', 'special')]);
@@ -3729,7 +3775,7 @@ function __rawPlain(keys, ctor, tag, prefix) {
 // formatRaw's kind of value: a string when that alone is the result
 function __rawKind(ctx, value, recurseTimes, keys, ctor, tag, prefix) {
   if (Array.isArray(value)) return __rawArray(ctx, value, keys, ctor, tag, prefix);
-  if (value instanceof Map || value instanceof Set) return __rawMapSet(ctx, value, keys, prefix);
+  if (__isReal('Map', value) || __isReal('Set', value)) return __rawMapSet(ctx, value, keys, prefix);
   if (ArrayBuffer.isView(value) && !(value instanceof DataView)) return __rawTyped(ctx, value, keys, ctor, tag, prefix);
   return __rawOther(ctx, value, recurseTimes, keys, ctor, tag, prefix);
 }
@@ -4084,7 +4130,7 @@ function __legacyUrlFields(match, slashesDenoteHost) {
     hash: match[5] || null, search: match[4] || null, href: '' });
 }
 function __legacyUrlParse(input, parseQueryString = false, slashesDenoteHost = false) {
-  if (typeof input !== 'string') throw Object.assign(new TypeError('The url argument must be of type string'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (typeof input !== 'string') throw __argTypeError('url', 'of type string', input);
   const match = __legacyUrlParts(input.trim()), result = __legacyUrlFields(match, slashesDenoteHost);
   result.pathname = __legacyUrlPath(result, match);
   result.query = __legacyUrlQuery(result, parseQueryString);
@@ -4093,7 +4139,6 @@ function __legacyUrlParse(input, parseQueryString = false, slashesDenoteHost = f
   return result;
 }
 // Legacy formatting is used by Node redirect clients even with WHATWG URL parsing.
-const __nodeUrlFormatURL = globalThis.URL;
 const __urlFormatSlashed = new Set(['http:', 'https:', 'ftp:', 'gopher:', 'ws:', 'wss:']);
 function __urlFormatProtocol(value) {
   const protocol = value || '';
@@ -4128,19 +4173,24 @@ function __legacyUrlFormatObject(value) {
 }
 function __urlFormatOptions(options) {
   if (options === null || typeof options !== 'object') throw __urlError('ERR_INVALID_ARG_TYPE', 'URL format options must be an object');
-  if (options.unicode) throw __urlError('ERR_URL_UNSUPPORTED_FORMAT', 'Unicode hostname display is not supported');
 }
 function __whatwgUrlFormat(value, options = {}) {
   __urlFormatOptions(options);
-  const copy = new __nodeUrlFormatURL(value.href);
+  const copy = new __nodeURL(value.href);
   if (options.auth === false) { copy.username = ''; copy.password = ''; }
   if (options.fragment === false) copy.hash = '';
   if (options.search === false) copy.search = '';
-  return copy.href;
+  return options.unicode ? __unicodeHref(copy) : copy.href;
+}
+function __unicodeHref({ protocol, username, password, hostname, href }) {
+  if (!hostname) return href;
+  const credentials = username + (password && ':' + password);
+  const start = protocol.length + 2 + (credentials && credentials + '@').length;
+  return href.slice(0, start) + globalThis.__ttIdnaToUnicode(hostname) + href.slice(start + hostname.length);
 }
 function __legacyUrlFormat(value, options) {
   if (typeof value === 'string') value = __legacyUrlParse(value);
-  if (value instanceof __nodeUrlFormatURL) return __whatwgUrlFormat(value, options);
+  if (value instanceof __nodeURL) return __whatwgUrlFormat(value, options);
   if (!value || typeof value !== 'object') throw __urlError('ERR_INVALID_ARG_TYPE', 'URL must be an object or string');
   return __legacyUrlFormatObject(value);
 }
@@ -4213,113 +4263,10 @@ class __StringDecoder {
   end(buf) { const s = this._decode(this._bytes(buf === undefined ? new Uint8Array(0) : buf), true); this._rest = new Uint8Array(0); return s; }
 }
 // ---- assert / assert/strict ----
-function __fmtv(v) { try { return typeof v === 'string' ? JSON.stringify(v) : typeof v === 'bigint' ? v + 'n' : (v && typeof v === 'object') ? JSON.stringify(v) : String(v); } catch (e) { return String(v); } }
-const __isPrimOrNull = (x) => x === null || typeof x !== 'object';
-// deepEqual of two values not both objects
-function __deepEqPrim(a, b, strict) {
-  if (__isPrimOrNull(a) && __isPrimOrNull(b)) return strict ? Object.is(a, b) : (a == b || (a !== a && b !== b));
-  return false;
-}
-// deepEqual's shape check of two objects: their tag, or null when prototype (strict), tag or
-// array-ness differ
-function __deepEqTag(a, b, strict) {
-  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return null;
-  const tag = Object.prototype.toString.call(a);
-  if (tag !== Object.prototype.toString.call(b)) return null;
-  if (Array.isArray(a) !== Array.isArray(b)) return null;
-  return tag;
-}
-const __BOXED_TAGS = new Set(['[object Number]', '[object String]', '[object Boolean]', '[object BigInt]', '[object Symbol]']);
-function __fastByteComparison(a, b) { return globalThis.__ttFastBytesEnabled ? globalThis.__ttFastCompare(a, b) : 2; }
-function __deepEqView(a, b, strict) {
-  if (a.length !== b.length || a.byteLength !== b.byteLength) return false;
-  const comparison = __fastByteComparison(a, b);
-  if (comparison !== 2) return comparison === 0;
-  for (let i = 0; i < a.length; i++) if (strict ? !Object.is(a[i], b[i]) : a[i] != b[i]) return false;
-  return true;
-}
-function __deepEqRegExp(a, b) {
-  return a.source === b.source && a.flags === b.flags && a.lastIndex === b.lastIndex;
-}
-// deepEqual of the internal value of a date, regexp, error, typed array or boxed primitive
-function __deepEqValue(a, b, strict, tag) {
-  if (a instanceof Date) return a.getTime() === b.getTime();
-  if (a instanceof RegExp) return __deepEqRegExp(a, b);
-  if (a instanceof Error) return a.message === b.message && a.name === b.name;
-  if (ArrayBuffer.isView(a)) return __deepEqView(a, b, strict);
-  if (__BOXED_TAGS.has(tag)) return Object.is(a.valueOf(), b.valueOf());
-  return true;
-}
-// Loose-equal fallback for a Map key that b.has() misses: deep-equal k to some b-key with a
-// deep-equal value. (Used by __deepEqMap.)
-function __deepEqMapHit(k, v, b, strict, seen) {
-  for (const [k2, v2] of b) if (__deepEq(k, k2, strict, seen) && __deepEq(v, v2, strict, seen)) return true;
-  return false;
-}
-function __deepEqMapEntry(k, v, b, strict, seen) {
-  if (b.has(k)) return __deepEq(v, b.get(k), strict, seen);
-  // an object key (or, loosely, a primitive one) can still match a deep-equal key
-  if (strict && (k === null || typeof k !== 'object')) return false;
-  return __deepEqMapHit(k, v, b, strict, seen);
-}
-function __deepEqMap(a, b, strict, seen) {
-  if (a.size !== b.size) return false;
-  for (const [k, v] of a) if (!__deepEqMapEntry(k, v, b, strict, seen)) return false;
-  return true;
-}
-function __deepEqSetHit(v, b, strict, seen) {
-  for (const v2 of b) if (__deepEq(v, v2, strict, seen)) return true;
-  return false;
-}
-function __deepEqSetEntry(v, b, strict, seen) {
-  if (b.has(v)) return true;
-  if (strict && (v === null || typeof v !== 'object')) return false;
-  return __deepEqSetHit(v, b, strict, seen);
-}
-function __deepEqSet(a, b, strict, seen) {
-  if (a.size !== b.size) return false;
-  for (const v of a) if (!__deepEqSetEntry(v, b, strict, seen)) return false;
-  return true;
-}
-// deepEqual of the own enumerable keys (and, strictly, symbols)
-function __deepEqKeys(a, b, strict, seen) {
-  const own = (o) => { const ks = Object.keys(o); if (strict) for (const s of Object.getOwnPropertySymbols(o)) if (Object.prototype.propertyIsEnumerable.call(o, s)) ks.push(s); return ks; };
-  const ka = own(a), kb = own(b);
-  if (ka.length !== kb.length) return false;
-  for (const k of ka) {
-    if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
-    if (!__deepEq(a[k], b[k], strict, seen)) return false;
-  }
-  return true;
-}
-// deepEqual's cycle memo: true when a/b is already being compared (else it is recorded)
-function __deepEqSeen(seen, a, b) {
-  const memo = seen.get(a);
-  if (memo && memo.has(b)) return true;
-  if (memo) memo.add(b); else seen.set(a, new Set([b]));
-  return false;
-}
-// A Map or Set of entries must deep-equal before __deepEq walks own-keys; other objects pass.
-function __deepEqCollection(a, b, strict, seen) {
-  if (a instanceof Map) return __deepEqMap(a, b, strict, seen);
-  if (a instanceof Set) return __deepEqSet(a, b, strict, seen);
-  return true;
-}
-// `a === b` ends the comparison except for -0 vs 0 under strict, which splits on Object.is.
-function __deepEqSame(a, b, strict) { return a !== 0 || !strict || Object.is(a, b); }
-function __deepEqObjects(a, b, strict, seen, tag) {
-  if (__deepEqSeen(seen, a, b)) return true;
-  if (!__deepEqValue(a, b, strict, tag)) return false;
-  if (!__deepEqCollection(a, b, strict, seen)) return false;
-  return __deepEqKeys(a, b, strict, seen);
-}
-function __deepEq(a, b, strict, seen) {
-  if (a === b) return __deepEqSame(a, b, strict);
-  if (__isPrimOrNull(a) || __isPrimOrNull(b)) return __deepEqPrim(a, b, strict);
-  const tag = __deepEqTag(a, b, strict);
-  if (tag === null) return false;
-  return __deepEqObjects(a, b, strict, seen || new Map(), tag);
-}
+function __fmtv(v) { try { return typeof v === 'string' ? JSON.stringify(v) : typeof v === 'bigint' ? v + 'n' : (v && typeof v === 'object') ? JSON.stringify(v) : String(v); } catch (e) { return __fmtOdd(v); } }
+// what has no JSON (a cycle, a toJSON that throws) prints as util.inspect has it, and never throws
+function __fmtOdd(v) { try { return __nodeInspect(v); } catch { return Object.prototype.toString.call(v); } }
+/* __TT_NODE_DEEP_EQUAL__ */
 class __AssertionError extends Error {
   constructor(options) {
     options = options || {};
@@ -6819,11 +6766,16 @@ function __automockAccessor(source,target,key,spy) {
 function __automockArray(mod,spy,graph,depth) {
   return spy?__autospyArray(mod,depth,graph):[];
 }
+// vitest mocks functions, plain objects and modules: a URL, a Date or a Map stays what it is
+function __automockKeeps(value) {
+  return !globalThis.__ttJestProject && !/^\[object (Object|Module)\]$/.test(Object.prototype.toString.call(value));
+}
 function __automock(mod, depth, spy, graph=new WeakMap()) {
   if (!__autospyWalkable(mod)) return mod;
   if (graph.has(mod)) return graph.get(mod);
   if (typeof mod==='function') return __automockFn(mod,depth,spy,graph);
   if (Array.isArray(mod)) return __automockArray(mod,spy,graph,depth);
+  if (__automockKeeps(mod)) return mod;
   return __automockObj(mod,depth,spy,graph);
 }
 function __autospyWalkable(value) {return typeof value==='function' || (value && typeof value==='object');}

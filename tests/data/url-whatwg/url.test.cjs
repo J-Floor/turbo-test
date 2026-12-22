@@ -8,15 +8,20 @@ const { inspect } = require('node:util');
 
 const read = (name) => JSON.parse(readFileSync(join(__dirname, name), 'utf8'));
 const pick = (object, keys) => Object.fromEntries(keys.map((key) => [key, object[key]]));
-// Node takes a label that is `xn--` alone or not valid Punycode; the standard refuses both
-const nodeDiffers = (text) => /xn--(pokxncvks|\/|$)/i.test(text);
+// The suite refuses an ASCII host with a label that is `xn--` alone or not valid Punycode. Node
+// takes both, as the standard now does: these cases are checked for that.
+const isTaken = (text) => /xn--(pokxncvks|\/|$)/i.test(text);
 
 test('parses the web-platform-tests cases', () => {
-  const cases = read('urltestdata.json').filter((item) => typeof item !== 'string' && !nodeDiffers(item.input));
+  const cases = read('urltestdata.json').filter((item) => typeof item !== 'string');
   assert.ok(cases.length > 850);
   const wrong = [];
   for (const { input, base, failure, comment, relativeTo, searchParams, ...parts } of cases) {
     const url = URL.parse(input, base ?? undefined);
+    if (failure && isTaken(input)) {
+      if (!url) wrong.push({ input });
+      continue;
+    }
     const got = url && pick(url, Object.keys(parts));
     const want = failure ? null : pick(parts, Object.keys(parts));
     if (URL.canParse(input, base ?? undefined) !== !failure || inspect(got) !== inspect(want)) wrong.push({ input, base, got, want });
@@ -31,11 +36,15 @@ test('sets the members as the web-platform-tests cases do', () => {
   const wrong = [];
   let count = 0;
   for (const [member, cases] of Object.entries(members)) {
-    for (const { href, new_value: value, expected } of cases.filter((item) => !nodeDiffers(item.new_value))) {
+    for (const { href, new_value: value, expected } of cases) {
       count++;
       const url = new URL(href);
       try { url[member] = value; } catch (error) { if (member !== 'href') wrong.push({ member, href, value, error }); }
       const got = pick(url, Object.keys(expected));
+      if (isTaken(value)) {
+        if (url.hostname !== value) wrong.push({ member, value, got });
+        continue;
+      }
       if (inspect(got) !== inspect({ ...expected })) wrong.push({ member, href, value, got, expected });
     }
   }
@@ -125,4 +134,88 @@ test('serializes, prints and extends', () => {
 test('takes the origin of the URL in a blob URL', () => {
   const origins = ['blob:https://a.example:81/x', 'blob:ftp://a/x', 'blob:x', 'file:///x', 'foo://a/'].map((input) => new URL(input).origin);
   assert.deepEqual(origins, ['https://a.example:81', 'null', 'null', 'null', 'null']);
+});
+
+test('takes an ASCII host whose xn-- label does not decode', () => {
+  for (const host of ['xn--test.com', 'xn--example', 'xn--a.b', 'foo.xn--my-app.com', '1.xn--4db', 'a.xn--4db', 'xn--4db.a1']) {
+    assert.equal(new URL(`http://${host.toUpperCase()}/`).host, host);
+    const url = new URL('http://a:81/');
+    url.hostname = host;
+    assert.equal(url.host, host + ':81');
+    url.host = host + ':82';
+    assert.equal(url.href, `http://${host}:82/`);
+  }
+  assert.equal(new URL('file://xn--test/p').host, 'xn--test');
+  for (const host of ['xn--test.é', 'xn--a.1', '1\u05d0', 'xn--a%2541', '%5B::1]', '%2531', 'xn--a b']) {
+    assert.equal(URL.canParse(`http://${host}/`), false, host);
+  }
+});
+
+test('a right-to-left label sets no rules for its neighbours', () => {
+  // as in Node 24; the parser of Node 26 (ada 4.1) looks at the whole domain
+  const wholeDomain = /^(4\.[1-9]|[5-9])/.test(process.versions.ada ?? '');
+  for (const [host, ascii] of [['1.\u05d0', '1.xn--4db'], ['%d7%90。a-', 'xn--4db.a-']]) {
+    assert.equal(URL.parse(`http://${host}/`)?.host, wholeDomain ? undefined : ascii);
+    const url = new URL('http://a/');
+    url.hostname = host;
+    assert.equal(url.host, wholeDomain ? 'a' : ascii);
+  }
+});
+
+test('works on when a test replaces a static method or a getter', () => {
+  const { canParse, parse } = URL;
+  try {
+    URL.canParse = () => false;
+    assert.equal(URL.parse('http://a/').href, 'http://a/');
+    URL.canParse = () => true;
+    assert.equal(URL.parse('nope'), null);
+    URL.parse = () => null;
+    assert.equal(new URL('blob:http://a:81/b').origin, 'http://a:81');
+  } finally {
+    Object.assign(URL, { canParse, parse });
+  }
+  class Fixed extends URL { get search() { return '?over=1'; } get protocol() { return 'x:'; } get host() { return 'h'; } }
+  const fixed = new Fixed('http://a/?r=2');
+  assert.equal(String(fixed.searchParams), 'r=2');
+  fixed.searchParams.append('x', '1');
+  assert.equal(fixed.href, 'http://a/?r=2&x=1');
+  fixed.href = 'http://a/?s=3';
+  assert.equal(String(fixed.searchParams), 's=3');
+  assert.equal(fixed.origin, 'http://h');
+});
+
+test('prints the prototypes', () => {
+  assert.match(inspect(URL.prototype), /\[URL\] \{/);
+  assert.match(inspect(URLSearchParams.prototype), /URLSearchParams/);
+});
+
+test('writes many parameters fast', () => {
+  const url = new URL('http://a/' + 'x'.repeat(1e5));
+  const start = performance.now();
+  for (let i = 0; i < 1e4; i++) url.searchParams.append('k' + i, 'v');
+  for (let i = 0; i < 100; i++) url.searchParams.set('k0', i);
+  // a second is far above what one write of the query takes, and far below 10000 of them
+  assert.ok(performance.now() - start < 1000);
+  assert.equal(url.search.length, url.searchParams.toString().length + 1);
+  url.hash = 'h';
+  url.searchParams.delete('k0');
+  assert.ok(url.href.startsWith('http://a/xxx') && url.href.endsWith('&k9999=v#h'));
+  assert.equal(url.pathname.length, 1e5 + 1);
+});
+
+test('a pending change of searchParams comes before a setter and is lost to href', () => {
+  const url = new URL('data:x  ?a=1#h');
+  url.searchParams.append('b', '2');
+  url.hash = 'i';
+  assert.equal(url.href, 'data:x %20?a=1&b=2#i');
+  url.searchParams.append('c', '3');
+  assert.throws(() => { url.href = 'nope'; }, { code: 'ERR_INVALID_URL' });
+  assert.equal(url.search, '?a=1&b=2&c=3');
+  url.searchParams.append('d', '4');
+  url.href = 'http://a/?e=5';
+  assert.equal(url.href, 'http://a/?e=5');
+});
+
+test('an error holds well-formed text', () => {
+  assert.throws(() => new URL('\ud800', '\udc00'), { input: '\ufffd', base: '\ufffd' });
 });

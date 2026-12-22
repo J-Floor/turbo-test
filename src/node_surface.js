@@ -224,8 +224,7 @@ function __urlToHttpOptions(url) {
     ...__urlAuth(url),
   };
 }
-__addMissing(__urlModule, { Url, domainToASCII: (domain) => __urlHostname(String(domain)), resolve: __urlResolve, resolveObject: __urlResolveObject, urlToHttpOptions: __urlToHttpOptions });
-__addUnsupported(__urlModule, 'url', 'domainToUnicode');
+__addMissing(__urlModule, { Url, domainToASCII: (domain) => __urlHostname(String(domain)), domainToUnicode: (domain) => globalThis.__ttIdnaToUnicode(__urlHostname(String(domain))), resolve: __urlResolve, resolveObject: __urlResolveObject, urlToHttpOptions: __urlToHttpOptions });
 
 const __osMachines = { x64: 'x86_64', arm64: 'arm64', ia32: 'i686' };
 const __osMachine = () => {

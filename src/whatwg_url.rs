@@ -1,6 +1,6 @@
 //! The WHATWG URL parser behind the runtime's `URL`: `__ttUrlParse` and `__ttUrlSet`.
 //!
-//! The `url` crate reads the hosts (percent-decoding, UTS#46, IPv4, IPv6, forbidden code points).
+//! The `url` and `idna` crates read the hosts (UTS#46, IPv4, IPv6, forbidden code points).
 //! The rest is the standard's state machine written out here, because the crate departs from it,
 //! and from Node, on `file:` paths, drive letters, slash runs and opaque paths: it lists some
 //! sixty web-platform-tests cases as expected failures. tests/data/url-whatwg has those cases.
@@ -8,7 +8,7 @@
 //! `#` ends every state of the standard's parser and `?` every state before the query, so the
 //! fragment and the query are split off first and each step below reads a plain `&str`.
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use std::borrow::Cow;
 use url::Host;
 
@@ -108,6 +108,39 @@ fn split_port(text: &str) -> (&str, Option<&str>) {
         Some(at) => (&text[..at], Some(&text[at + 1..])),
         None => (text, None),
     }
+}
+
+/// The host of a special URL. Unlike the url crate, and as the standard and Node do it, an ASCII
+/// domain is only lower-cased: `xn--test.com` is a host although its label is not Punycode.
+fn parse_domain(name: &str) -> Option<String> {
+    if name.starts_with('[') {
+        return Some(Host::parse(name).ok()?.to_string());
+    }
+    let domain = percent_decode_str(name).decode_utf8_lossy();
+    let ascii = if domain.is_ascii() {
+        domain.to_ascii_lowercase()
+    } else {
+        labels_to_ascii(&domain)?
+    };
+    // decoded once already, and not an address that was escaped
+    if ascii.contains(['%', '[']) {
+        return None;
+    }
+    // without the prefix the crate has no label to refuse; an address never has one
+    match Host::parse(&ascii.replace("xn--", "--")).ok()? {
+        Host::Domain(_) => Some(ascii),
+        address => Some(address.to_string()),
+    }
+}
+
+/// Each label by itself, as Node does: a right-to-left label sets no rules for its neighbours, so
+/// `1.\u{5d0}` is a host.
+fn labels_to_ascii(domain: &str) -> Option<String> {
+    let labels: Result<Vec<_>, _> = domain
+        .split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+        .map(|label| idna::domain_to_ascii_cow(label.as_bytes(), idna::AsciiDenyList::URL))
+        .collect();
+    Some(labels.ok()?.join("."))
 }
 
 fn is_drive_letter(segment: &str) -> bool {
@@ -283,11 +316,10 @@ impl Record {
             return Some(String::new());
         }
         let host = if self.is_special() {
-            Host::parse(name)
+            parse_domain(name)?
         } else {
-            Host::parse_opaque(name)
+            Host::parse_opaque(name).ok()?.to_string()
         };
-        let host = host.ok()?.to_string();
         Some(if self.is_file() && host == "localhost" {
             String::new()
         } else {

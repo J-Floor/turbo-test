@@ -13318,6 +13318,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttIdnaToUnicode",
+        crate::idna::native_idna_to_unicode,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttUrlParse",
         crate::whatwg_url::native_url_parse,
     );
