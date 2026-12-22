@@ -134,9 +134,10 @@ function __deflateSync(input, options, decompress = false) {
 /* __TT_NODE_ZLIB__ */
 // The streaming classes and one-shot helpers come from node_zlib.js; the established sync
 // gzip / deflate helpers keep their own path.
-// Those do not check sizes: a call that names one takes the stream's path.
+// Those check no sizes and no trailing bytes: a call that asks for either takes the stream's path.
 function __zlibSized(name, plain) {
-  return (input, options) => (options?.maxOutputLength === undefined && options?.chunkSize === undefined ? plain(input, options) : __nodeZlib[name](input, options));
+  const asks = (options) => ['maxOutputLength', 'chunkSize', 'rejectGarbageAfterEnd'].some((key) => options?.[key] !== undefined);
+  return (input, options) => (asks(options) ? __nodeZlib[name](input, options) : plain(input, options));
 }
 const __zlib = Object.assign({}, __nodeZlib, {
   gzipSync: __zlibSized('gzipSync', (b, opts) => __gzipSync(b, opts)),
