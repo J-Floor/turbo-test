@@ -97,6 +97,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_buffer_ops.js"),
             ),
             (
+                "/* __TT_NODE_BUFFER_CLASS__ */",
+                include_str!("node_buffer_class.js"),
+            ),
+            (
                 "/* __TT_NODE_PORTS__ */",
                 include_str!("node_message_ports.js"),
             ),

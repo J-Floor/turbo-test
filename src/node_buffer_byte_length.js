@@ -13,7 +13,7 @@ function __bufferMemoryLength(value) {
   try { return __bufferArrayByteLength.call(value); } catch {}
   const shared = __bufferSharedGetter();
   if (shared) { try { return shared.call(value); } catch {} }
-  throw Object.assign(new TypeError('The string argument must be a string, Buffer, ArrayBuffer or ArrayBufferView'), { code: 'ERR_INVALID_ARG_TYPE' });
+  throw Object.assign(new TypeError(`The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received ${__bufferReceived(value)}`), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __bufferSurrogatePair(code, next) {
   return code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;

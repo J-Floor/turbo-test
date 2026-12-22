@@ -23,6 +23,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   what arrived, so the child waits instead of losing messages. The limit applies to one message.
 - A test file can have more than 32 live child processes, as in Node.
 - `node:sqlite` binds the numbered parameters `?1`, `?2` from an object, as `{ 1: value }`.
+- `Buffer.alloc` and `fill` repeat the whole fill value in its encoding: `Buffer.alloc(5, 'ab')` was
+  `aaaaa`. `Buffer.allocUnsafeSlow` and `copyBytesFrom` exist, `slice` shares its memory, and wrong
+  arguments throw Node's errors.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

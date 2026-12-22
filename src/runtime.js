@@ -1747,47 +1747,29 @@ if (typeof globalThis.global === 'undefined') globalThis.global = globalThis;
 /* __TT_WEB_STREAM_TRANSFORM__ */
 /* __TT_NODE_BUFFER_BYTE_LENGTH__ */
 /* __TT_NODE_BUFFER_OPS__ */
+/* __TT_NODE_BUFFER_CLASS__ */
 if (typeof globalThis.Buffer === 'undefined') {
-  const byteArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
-  class Buffer extends Uint8Array {
-    // Node's Buffer.from (node_buffer_ops.js), sharing the string encoders with Buffer#write.
-    static from(value, encodingOrOffset, length) { return __bufferFrom(Buffer, value, encodingOrOffset, length); }
-    static alloc(n, fill) { const b = new Buffer(n); if (fill != null) b.fill(typeof fill === 'string' ? fill.charCodeAt(0) : fill); return b; }
-    static allocUnsafe(n) { return new Buffer(n); }
-    static #validateByteArray(value) {
-      if (byteArrayTag.call(value) !== 'Uint8Array') throw Object.assign(new TypeError('The argument must be a Buffer or Uint8Array'), { code: 'ERR_INVALID_ARG_TYPE' });
-    }
-    static compare(a, b) {
-      Buffer.#validateByteArray(a);
-      Buffer.#validateByteArray(b);
-      if (globalThis.__ttFastBytesEnabled) { const result = globalThis.__ttFastCompare(a, b); if (result !== 2) return result; }
-      for (let i = 0; i < Math.min(a.length, b.length); i++) {
-        if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-      }
-      return Math.sign(a.length - b.length);
-    }
-    static byteLength(value, encoding) { return __bufferByteLength(value, encoding); }
-    static isEncoding(encoding) { return __bufferIsEncoding(encoding); }
-    static isBuffer(x) { return x instanceof Buffer; }
-    static concat(list, totalLength) { return __bufferConcat(Buffer, list, totalLength); }
+  class FastBuffer extends Uint8Array {
     // Instance byte operations live in node_buffer_ops.js (turbo-test#408, #409).
-    equals(other) { return Buffer.compare(this, other) === 0; }
+    equals(other) { return __bufferCompareWhole(this, __bufferUint8Arg(other, 'otherBuffer')) === 0; }
     compare(target, targetStart, targetEnd, sourceStart, sourceEnd) { return __bufferCompare(this, target, targetStart, targetEnd, sourceStart, sourceEnd); }
     copy(target, targetStart, sourceStart, sourceEnd) { return __bufferCopy(this, target, targetStart, sourceStart, sourceEnd); }
     write(string, offset, length, encoding) { return __bufferWrite(this, string, offset, length, encoding); }
+    fill(value, offset, end, encoding) { return __bufferFill(this, value, offset, end, encoding); }
     indexOf(value, byteOffset, encoding) { return __bufferIndexOf(this, value, byteOffset, encoding, true); }
     lastIndexOf(value, byteOffset, encoding) { return __bufferIndexOf(this, value, byteOffset, encoding, false); }
     includes(value, byteOffset, encoding) { return this.indexOf(value, byteOffset, encoding) !== -1; }
+    // Node's slice shares the memory, unlike Uint8Array's.
+    slice(start, end) { return this.subarray(start, end); }
     toString(encoding, start, end) { return __bufferToString(this, encoding, start, end); }
     toJSON() { return { type: 'Buffer', data: Array.from(this) }; }
+    inspect() { return __util.inspect(this); }
   }
+  const Buffer = __bufferClass(FastBuffer);
+  __bufferInstallMethods(Buffer, FastBuffer.prototype);
   __bufferInstallIntOps(Buffer.prototype);
   __bufferInstallInternalOps(Buffer.prototype);
   __bufferInstallSwaps(Buffer.prototype);
-  // Node's public static methods are enumerable; safer-buffer copies them with for-in.
-  for (const name of ['from', 'alloc', 'allocUnsafe', 'byteLength', 'isBuffer', 'isEncoding', 'concat', 'compare']) {
-    Object.defineProperty(Buffer, name, { enumerable: true });
-  }
   globalThis.Buffer = Buffer;
 }
 /* __TT_NODE_PORTS__ */
@@ -3289,7 +3271,7 @@ function __rawMapSet(ctx, value, keys, prefix) {
 function __rawBuffer(value, ctor) {
   const bytes = Array.from(value.subarray(0, 50), (b) => b.toString(16).padStart(2, '0')).join(' ');
   const more = value.length > 50 ? ` ... ${value.length - 50} more byte${value.length - 50 > 1 ? 's' : ''}` : '';
-  return `<${ctor || 'Buffer'}${bytes ? ` ${bytes}` : ''}${more}>`;
+  return `<${ctor || 'Buffer'} ${bytes}${more}>`;
 }
 function __rawTyped(ctx, value, keys, ctor, tag, prefix) {
   if (globalThis.Buffer && globalThis.Buffer.isBuffer && globalThis.Buffer.isBuffer(value)) return __rawBuffer(value, ctor);

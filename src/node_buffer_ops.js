@@ -40,6 +40,7 @@ function __bufferSeparated(text) {
 const __bufferBigReceived = (value) => `${value > 2n ** 32n || value < -(2n ** 32n) ? __bufferSeparated(String(value)) : value}n`;
 const __bufferRangeReceived = (value) => {
   if (typeof value === 'bigint') return __bufferBigReceived(value);
+  if (Object.is(value, -0)) return '-0';
   return Number.isInteger(value) && Math.abs(value) > 2 ** 32 ? __bufferSeparated(String(value)) : String(value);
 };
 
@@ -123,9 +124,18 @@ function __bufferUtf16Bytes(string, limit) {
   }
   return bytes;
 }
+// V8's own codecs for hex and base64, about a hundred times faster than a loop. They refuse what
+// Node reads leniently, so that text goes through the loops below.
+const __bufferNative = { toHex: Uint8Array.prototype.toHex, toBase64: Uint8Array.prototype.toBase64, fromHex: Uint8Array.fromHex, fromBase64: Uint8Array.fromBase64 };
+function __bufferNativeBytes(decode, string, options) {
+  try { return decode?.call(Uint8Array, string, options); } catch { return undefined; }
+}
 function __bufferHexBytes(string, limit) {
-  const bytes = [];
   const pairs = Math.min(Math.floor(string.length / 2), limit);
+  return __bufferNativeBytes(__bufferNative.fromHex, string.slice(0, pairs * 2)) || __bufferHexPairs(string, pairs);
+}
+function __bufferHexPairs(string, pairs) {
+  const bytes = [];
   for (let index = 0; index < pairs; index++) {
     const value = parseInt(string[index * 2], 16) * 16 + parseInt(string[index * 2 + 1], 16);
     if (Number.isNaN(value)) break;
@@ -149,6 +159,11 @@ function __bufferBase64Sextets(string) {
   return sextets;
 }
 function __bufferBase64Bytes(string, limit) {
+  const alphabet = string.includes('-') || string.includes('_') ? 'base64url' : 'base64';
+  const bytes = __bufferNativeBytes(__bufferNative.fromBase64, string, { alphabet });
+  return bytes ? bytes.subarray(0, limit) : __bufferBase64Loose(string, limit);
+}
+function __bufferBase64Loose(string, limit) {
   const bytes = [];
   let bits = 0;
   let pending = 0;
@@ -167,12 +182,14 @@ const __bufferWriteEncoders = Object.assign(Object.create(null), {
 });
 // Buffer.isEncoding (#434): the encoder table holds exactly Node's normalizeEncoding names.
 const __bufferIsEncoding = (encoding) => typeof encoding === 'string' && encoding.toLowerCase() in __bufferWriteEncoders;
-function __bufferWriteEncoder(encoding) {
-  if (!encoding) return __bufferUtf8Bytes;
+const __bufferUnknownEncoding = (encoding) =>
+  __bufferError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${typeof encoding === 'object' ? __util.inspect(encoding, { depth: 0 }) : encoding}`);
+function __bufferNamedEncoder(encoding) {
   const encoder = __bufferWriteEncoders[`${encoding}`.toLowerCase()];
-  if (!encoder) throw __bufferError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
+  if (!encoder) throw __bufferUnknownEncoding(encoding);
   return encoder;
 }
+const __bufferWriteEncoder = (encoding) => (encoding ? __bufferNamedEncoder(encoding) : __bufferUtf8Bytes);
 // Buffer.from(string, encoding): a non-string or empty encoding means utf8 (unlike write, where
 // only a falsy one does); csv-parse encodes its utf16le delimiters and BOM this way.
 function __bufferFromString(string, encoding) {
@@ -211,12 +228,12 @@ function __bufferUtf16String(bytes) {
   return __bufferCharString(units);
 }
 const __bufferUtf8String = (bytes) => new globalThis.TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes); // Node keeps a BOM
-const __bufferBase64String = (bytes) => globalThis.__b64encodeBytes(bytes);
+const __bufferBase64String = (bytes) => (__bufferNative.toBase64 ? __bufferNative.toBase64.call(bytes) : globalThis.__b64encodeBytes(bytes));
 const __bufferStringDecoders = Object.assign(Object.create(null), {
   utf8: __bufferUtf8String, 'utf-8': __bufferUtf8String,
   latin1: __bufferCharString, binary: __bufferCharString, ascii: (bytes) => __bufferCharString(bytes.map((byte) => byte & 0x7f)),
   ucs2: __bufferUtf16String, 'ucs-2': __bufferUtf16String, utf16le: __bufferUtf16String, 'utf-16le': __bufferUtf16String,
-  hex: (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+  hex: (bytes) => (__bufferNative.toHex ? __bufferNative.toHex.call(bytes) : Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')),
   base64: __bufferBase64String,
   // base64url: RFC 4648 §5 — `+` → `-`, `/` → `_`, no `=` padding (Node WHATWG, turbo-test#260).
   base64url: (bytes) => __bufferBase64String(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
@@ -224,11 +241,12 @@ const __bufferStringDecoders = Object.assign(Object.create(null), {
 function __bufferStringDecoder(encoding) {
   if (encoding === undefined) return __bufferUtf8String;
   const decoder = __bufferStringDecoders[`${encoding}`.toLowerCase()];
-  if (!decoder) throw __bufferError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
+  if (!decoder) throw __bufferUnknownEncoding(encoding);
   return decoder;
 }
 function __bufferToString(buffer, encoding, start, end) {
   const from = __bufferStringStart(start, buffer.length);
+  if (from === buffer.length) return '';
   const to = __bufferStringEnd(end, buffer.length);
   if (to <= from) return '';
   return __bufferStringDecoder(encoding)(new Uint8Array(buffer.buffer, buffer.byteOffset + from, to - from));
@@ -333,7 +351,8 @@ function __bufferReadBig(buffer, offset, spec, little) {
 const __bufferFloat = { size: 4, get: 'getFloat32', set: 'setFloat32' };
 const __bufferDouble = { size: 8, get: 'getFloat64', set: 'setFloat64' };
 function __bufferWriteFloat(buffer, value, offset, spec, little) {
-  const number = +value;
+  // V8's NaN of `+undefined` has other bits than the NaN that Node writes
+  const number = Number.isNaN(+value) ? NaN : +value;
   __bufferIntBounds(buffer, offset, spec.size);
   __bufferDataView(buffer)[spec.set](offset, number, little);
   return offset + spec.size;
@@ -408,27 +427,38 @@ function __bufferMatchAt(buffer, needle, at) {
   for (let index = 0; index < needle.length; index++) if (buffer[at + index] !== needle[index]) return false;
   return true;
 }
-function __bufferFindForward(buffer, needle, start) {
-  for (let at = start; at + needle.length <= buffer.length; at++) if (__bufferMatchAt(buffer, needle, at)) return at;
+function __bufferFindForward(buffer, needle, start, unit) {
+  for (let at = start; at + needle.length <= buffer.length; at += unit) if (__bufferMatchAt(buffer, needle, at)) return at;
   return -1;
 }
-function __bufferFindBackward(buffer, needle, start) {
-  for (let at = Math.min(start, buffer.length - needle.length); at >= 0; at--) if (__bufferMatchAt(buffer, needle, at)) return at;
+function __bufferFindBackward(buffer, needle, start, unit) {
+  const last = Math.min(start, buffer.length - needle.length);
+  for (let at = last - last % unit; at >= 0; at -= unit) if (__bufferMatchAt(buffer, needle, at)) return at;
   return -1;
 }
 function __bufferNeedle(value, encoding) {
   if (typeof value === 'number') return [(value >>> 0) & 255];
-  if (typeof value === 'string') return __bufferFromString(value, encoding === undefined ? 'utf8' : `${encoding}`);
+  if (typeof value === 'string') return __bufferNamedEncoder(encoding === undefined ? 'utf8' : encoding)(value, Infinity);
   if (value instanceof Uint8Array) return value;
   throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received ${__bufferReceived(value)}`);
+}
+// UTF-16 is searched by code units: a match, and the start, are at even offsets, and half a unit
+// at the end of either side does not count.
+const __bufferUtf16Names = ['ucs2', 'ucs-2', 'utf16le', 'utf-16le'];
+const __bufferUnitOf = (value, encoding) => (typeof value !== 'number' && __bufferUtf16Names.includes(`${encoding}`.toLowerCase()) ? 2 : 1);
+function __bufferFind(buffer, needle, start, unit, forward) {
+  const whole = (bytes) => bytes.subarray(0, bytes.length - bytes.length % unit);
+  const units = unit === 1 ? needle : whole(needle);
+  if (units.length === 0) return -1;
+  return (forward ? __bufferFindForward : __bufferFindBackward)(unit === 1 ? buffer : whole(buffer), units, start - start % unit, unit);
 }
 function __bufferIndexOf(buffer, value, byteOffset, encoding, forward) {
   if (typeof byteOffset === 'string') { encoding = byteOffset; byteOffset = undefined; }
   const offset = +byteOffset;
   const needle = __bufferNeedle(value, encoding);
-  const start = __bufferSearchStart(buffer.length, Number.isNaN(offset) ? (forward ? 0 : buffer.length) : Math.trunc(offset), needle.length, forward);
+  const start = __bufferSearchStart(buffer.length, Number.isNaN(offset) ? (forward ? 0 : buffer.length) : Math.trunc(offset) + 0, needle.length, forward);
   if (needle.length === 0 || start < 0) return start;
-  return forward ? __bufferFindForward(buffer, needle, start) : __bufferFindBackward(buffer, needle, start);
+  return __bufferFind(buffer, needle, start, __bufferUnitOf(value, encoding), forward);
 }
 
 // Buffer.from, as Node 26's lib/buffer.js: an (Shared)ArrayBuffer becomes a view over the same
@@ -440,7 +470,7 @@ const __bufferIsAnyArrayBuffer = (value) =>
 const __bufferOutOfBounds = (name) =>
   __bufferError(RangeError, 'ERR_BUFFER_OUT_OF_BOUNDS', `"${name}" is outside of buffer bounds`);
 function __bufferViewLength(length, maxLength) {
-  if (length === undefined) return maxLength;
+  if (length === undefined) return undefined; // to the end, whole bytes
   const n = +length;
   if (!(n > 0)) return 0;
   if (n > maxLength) throw __bufferOutOfBounds('length');
@@ -504,14 +534,15 @@ function __bufferReceiverBytes(view) {
   if (!ArrayBuffer.isView(view)) throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', 'argument must be a buffer');
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }
-// StringSlice: an empty buffer is '' whatever the indices; the end bound is checked before
-// an end below the start empties the range.
+// StringSlice: an empty buffer is '' whatever the indices, and an empty range is '' also outside
+// the buffer.
 function __bufferInternalSlice(view, start, end, encoding) {
   const bytes = __bufferReceiverBytes(view);
   if (bytes.length === 0) return '';
   const from = __bufferArrayIndex(start, 0), to = __bufferArrayIndex(end, bytes.length);
+  if (to <= from) return '';
   if (to > bytes.length) throw __bufferIndexError();
-  return to <= from ? '' : __bufferStringDecoder(encoding)(bytes.subarray(from, to));
+  return __bufferStringDecoder(encoding)(bytes.subarray(from, to));
 }
 function __bufferWriteReceiver(view, string) {
   const bytes = __bufferReceiverBytes(view);

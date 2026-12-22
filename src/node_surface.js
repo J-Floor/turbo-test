@@ -266,7 +266,7 @@ function __transcode(source, from, to) {
 }
 __addMissing(__buffer, {
   INSPECT_MAX_BYTES: 50,
-  SlowBuffer: function SlowBuffer(size) { return Buffer.allocUnsafe(size); },
+  SlowBuffer: function SlowBuffer(size) { return Buffer.allocUnsafeSlow(size); },
   isAscii: (input) => __surfaceBytes(input).every((byte) => byte < 128),
   isUtf8: __isUtf8Bytes,
   transcode: __transcode,
