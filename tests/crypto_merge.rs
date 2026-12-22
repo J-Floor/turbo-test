@@ -26,7 +26,7 @@ fn the_crypto_surfaces_agree_and_carry_jose_in_both_environments() {
         .unwrap();
         let run = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
         let report = json_report(&run);
-        assert_eq!(report["numPassedTests"], 6, "{environment}: {}", run.all());
+        assert_eq!(report["numPassedTests"], 7, "{environment}: {}", run.all());
         assert_eq!(report["numFailedTests"], 0, "{environment}: {}", run.all());
     }
 }

@@ -19,7 +19,7 @@ const __cryptoPbkdf2Async = function pbkdf2(password, salt, iterations, keyLengt
   __cryptoComplete(callback, [null, derived]);
 };
 
-const __cryptoHkdfHashLengths = { md5: 16, sha1: 20, sha256: 32 };
+const __cryptoHkdfHashLengths = { md5: 16, sha1: 20, sha256: 32, sha384: 48, sha512: 64 };
 function __cryptoHkdfError(Base, code, message) {
   return Object.assign(new Base(message), { code });
 }
@@ -52,12 +52,12 @@ function __cryptoHkdfExpand(algorithm, prk, info, keylen) {
   return out.buffer;
 }
 // Digests Node knows that the runtime's native HMAC does not implement.
-const __cryptoHkdfNodeOnlyDigests = /^(sha224|sha384|sha512(-224|-256)?|sha3-(224|256|384|512)|ripemd160|rmd160|blake2b512|blake2s256|sm3)$/;
+const __cryptoHkdfNodeOnlyDigests = /^(sha224|sha512-224|sha512-256|sha3-(224|256|384|512)|ripemd160|rmd160|blake2b512|blake2s256|sm3)$/;
 function __cryptoHkdfDigest(digest) {
   if (typeof digest !== 'string') throw __cryptoHkdfError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "digest" argument must be of type string. Received type ' + typeof digest);
   const name = digest.toLowerCase();
   if (name in __cryptoHkdfHashLengths) return name;
-  if (__cryptoHkdfNodeOnlyDigests.test(name)) throw __cryptoHkdfError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'hkdf digest ' + digest + ' is not supported by this runtime (md5, sha1 and sha256 only)');
+  if (__cryptoHkdfNodeOnlyDigests.test(name)) throw __cryptoHkdfError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'hkdf digest ' + digest + ' is not supported by this runtime (md5, sha1, sha256, sha384 and sha512 only)');
   throw __cryptoHkdfError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', 'Invalid digest: ' + digest);
 }
 function __cryptoHkdfSync(digest, ikm, salt, info, keylen) {

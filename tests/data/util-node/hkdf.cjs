@@ -30,7 +30,7 @@ testCase('hkdfSync throws the errors Node does',()=>{
  assert.equal(crypto.hkdfSync('sha256','k','s','i'.repeat(1024),8).byteLength,8);
  assert.throws(()=>crypto.hkdfSync(5,'k','s','i',8),{name:'TypeError',code:'ERR_INVALID_ARG_TYPE'});
  assert.throws(()=>crypto.hkdfSync('nope','k','s','i',8),{name:'TypeError',code:'ERR_CRYPTO_INVALID_DIGEST',message:'Invalid digest: nope'});
- assert.throws(()=>crypto.hkdfSync('sha512','k','s','i',8),{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'});
+ assert.throws(()=>crypto.hkdfSync('sha224','k','s','i',8),{code:'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'});
 });
 testCase('hkdf callback form delivers the ArrayBuffer asynchronously',async()=>{
  const expected=hex(crypto.hkdfSync('sha256','key','salt','info',16));

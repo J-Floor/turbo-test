@@ -27,6 +27,12 @@ test('hkdf derives the RFC 5869 key', () => {
   );
 });
 
+test('hkdf derives with SHA-384 and SHA-512', () => {
+  const derive = (hash) => hex(crypto.hkdfSync(hash, 'k', 's', 'i', 80));
+  assert.equal(derive('sha384'), 'c49ac0edfdf6f2aeab72ae96a060393625c51c2adc13073d62fa241cc93e795f717c76455e666341a05609fdcf2bf196dbca78132baa4dc1d9c96ae1294982db2385078ce393b91c7e7db8295934358e');
+  assert.equal(derive('sha512'), 'acb4a5817099e1cffbc2c598990cac54560fbca74dcbef9ede3d0b6013bcbc009297e649327b1584da7ea5d7fd384bd55c7d3bce5bdc40c7ea43de65f651be9c317f9a3d7abf7a32c3ac11130886ebe0');
+});
+
 test('HMAC SHA-512 agrees between createHmac, a secret KeyObject and subtle', async () => {
   const expected = '164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737';
   const data = 'what do ya want for nothing?';
