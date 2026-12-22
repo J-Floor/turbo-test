@@ -117,9 +117,11 @@ function __portDispatch(port, type, data, ports) {
   const handle = __portHandle(port);
   const event = __portEvent(port, type, data, ports);
   const listeners = __portMapGet(handle.listeners, type) || [];
-  for (const entry of listeners.slice()) __portCall(port, entry, type, data, event);
+  for (const entry of listeners.slice()) {
+    try { __portCall(port, entry, type, data, event); } catch (error) { __throwLater(error); }
+  }
   const handler = handle['on' + type];
-  if (typeof handler === 'function') handler.call(port, event);
+  if (typeof handler === 'function') __runListener(handler, port, event);
   return listeners.length > 0;
 }
 function __portStart(port) {
