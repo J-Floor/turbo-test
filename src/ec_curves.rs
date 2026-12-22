@@ -1,9 +1,11 @@
-//! Keys and ECDSA on P-256, P-384 and P-521 (`p256`, `p384`, `p521`), signatures as r and s of
+//! Keys, ECDSA and ECDH on P-256, P-384 and P-521 (`p256`, `p384`, `p521`), signatures as r and s of
 //! the curve's width each, over any SHA digest. P-256 and P-384 signatures are deterministic
 //! (RFC 6979), where OpenSSL's are random: both verify alike.
 
 use crate::rsa_compat::rng;
 use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier, RandomizedPrehashSigner};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::zeroize::Zeroizing;
 use p256::pkcs8::spki::SubjectPublicKeyInfoRef;
 use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use sha1_legacy::Sha1;
@@ -69,7 +71,82 @@ fn prehash(hash: &str, data: &[u8], width: usize) -> Result<Vec<u8>, String> {
     Ok(padded)
 }
 
+/// The bytes of a scalar on the curve WebCrypto calls `name`.
+fn width(name: &str) -> Result<usize, String> {
+    match name {
+        "P-256" => Ok(32),
+        "P-384" => Ok(48),
+        "P-521" => Ok(66),
+        _ => Err(format!("Unsupported named curve: {name}")),
+    }
+}
+
+/// ECDH: the x coordinate of `private * public`, as OpenSSL returns it.
+macro_rules! shared_x {
+    ($curve:ident, $secret:expr, $public:expr) => {{
+        let point = $public.to_projective() * *$secret.to_nonzero_scalar();
+        let encoded = $curve::AffinePoint::from(point).to_encoded_point(false);
+        let x = encoded.x().ok_or("ECDH produced the point at infinity")?;
+        Ok(x.to_vec())
+    }};
+}
+
 impl Secret {
+    /// The key whose scalar is the big-endian `bytes`, leading zeros left out or not.
+    pub(crate) fn from_scalar(name: &str, bytes: &[u8]) -> Result<Self, String> {
+        let width = width(name)?;
+        let mut scalar = Zeroizing::new(vec![0; width.saturating_sub(bytes.len())]);
+        scalar.extend_from_slice(bytes);
+        match name {
+            "P-256" => p256::SecretKey::from_slice(&scalar).map(Secret::P256),
+            "P-384" => p384::SecretKey::from_slice(&scalar).map(Secret::P384),
+            _ => p521::SecretKey::from_slice(&scalar).map(Secret::P521),
+        }
+        .map_err(text)
+    }
+
+    /// A SEC1 `ECPrivateKey`; its length tells the curve.
+    pub(crate) fn from_sec1_der(der: &[u8]) -> Result<Self, String> {
+        p256::SecretKey::from_sec1_der(der)
+            .map(Secret::P256)
+            .or_else(|_| p384::SecretKey::from_sec1_der(der).map(Secret::P384))
+            .or_else(|_| p521::SecretKey::from_sec1_der(der).map(Secret::P521))
+            .map_err(text)
+    }
+
+    pub(crate) fn public(&self) -> Public {
+        match self {
+            Secret::P256(key) => Public::P256(key.public_key()),
+            Secret::P384(key) => Public::P384(key.public_key()),
+            Secret::P521(key) => Public::P521(key.public_key()),
+        }
+    }
+
+    pub(crate) fn agree(&self, public: &Public) -> Result<Vec<u8>, String> {
+        match (self, public) {
+            (Secret::P256(secret), Public::P256(public)) => shared_x!(p256, secret, public),
+            (Secret::P384(secret), Public::P384(public)) => shared_x!(p384, secret, public),
+            (Secret::P521(secret), Public::P521(public)) => shared_x!(p521, secret, public),
+            _ => Err("The keys are on different curves".into()),
+        }
+    }
+
+    /// `signature` (r and s) as the DER `ECDSA-Sig-Value`.
+    pub(crate) fn der_signature(&self, signature: &[u8]) -> Result<Vec<u8>, String> {
+        macro_rules! encode {
+            ($curve:ident) => {
+                $curve::ecdsa::Signature::from_slice(signature)
+                    .map(|parsed| parsed.to_der().as_bytes().to_vec())
+            };
+        }
+        match self {
+            Secret::P256(_) => encode!(p256),
+            Secret::P384(_) => encode!(p384),
+            Secret::P521(_) => encode!(p521),
+        }
+        .map_err(text)
+    }
+
     /// A new key on the curve WebCrypto calls `name`.
     pub(crate) fn generate(name: &str) -> Result<Self, String> {
         let mut random = rng()?;
@@ -140,6 +217,22 @@ impl Public {
             _ => return Err(format!("Unsupported named curve: {name}")),
         }
         .map_err(text)
+    }
+
+    /// r and s from a DER signature, if it is one for this key's curve.
+    pub(crate) fn fixed_signature(&self, der: &[u8]) -> Option<Vec<u8>> {
+        macro_rules! decode {
+            ($curve:ident) => {
+                $curve::ecdsa::Signature::from_der(der)
+                    .map(|parsed| parsed.to_bytes().to_vec())
+                    .ok()
+            };
+        }
+        match self {
+            Public::P256(_) => decode!(p256),
+            Public::P384(_) => decode!(p384),
+            Public::P521(_) => decode!(p521),
+        }
     }
 
     pub(crate) fn der(&self) -> Result<Vec<u8>, String> {

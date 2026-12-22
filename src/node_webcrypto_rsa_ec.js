@@ -1,6 +1,6 @@
 // WebCrypto ECDSA (P-256, P-384, P-521) and RSA (RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP), following
 // Node 22's usage, format and error rules. Keys are held as PKCS#8 / SPKI. The usage and JWK
-// checks are those of node_webcrypto_okp.js.
+// checks are those of node_webcrypto_okp.js, the curves those of node_keys_ec.js.
 const __webSignUsages = { use: 'sig', private: ['sign'], public: ['verify'] };
 const __webJwkAlgs = (prefix) => ({ 'SHA-1': prefix + '1', 'SHA-256': prefix + '256', 'SHA-384': prefix + '384', 'SHA-512': prefix + '512' });
 const __WEB_RSA_EC = {
@@ -13,33 +13,14 @@ const __WEB_RSA_EC = {
   },
 };
 const __webHashes = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' };
-// An uncompressed point is 04 || x || y. An SPKI is `spki` || point, a PKCS#8 `pkcs8` || d ||
-// `mid` || point: the encodings OpenSSL writes.
-const __WEB_CURVES = {
-  'P-256': {
-    size: 32, mid: 'a144034200',
-    spki: '3059301306072a8648ce3d020106082a8648ce3d030107034200',
-    pkcs8: '308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420',
-  },
-  'P-384': {
-    size: 48, mid: 'a164036200',
-    spki: '3076301006072a8648ce3d020106052b81040022036200',
-    pkcs8: '3081b6020100301006072a8648ce3d020106052b8104002204819e30819b0201010430',
-  },
-  'P-521': {
-    size: 66, mid: 'a1818903818600',
-    spki: '30819b301006072a8648ce3d020106052b8104002303818600',
-    pkcs8: '3081ee020100301006072a8648ce3d020106052b810400230481d63081d30201010442',
-  },
-};
 function __webHash(hash) {
   const name = String(typeof hash === 'string' ? hash : hash?.name).toUpperCase();
   if (!Object.hasOwn(__webHashes, name)) __webOkpFail('Unrecognized hash: ' + name, 'NotSupportedError');
   return name;
 }
 function __webCurve(name) {
-  if (!Object.hasOwn(__WEB_CURVES, name)) __webOkpFail(`Unsupported named curve: ${name}`, 'NotSupportedError');
-  return __WEB_CURVES[name];
+  if (!Object.hasOwn(__EC_CURVES, name)) __webOkpFail(`Unsupported named curve: ${name}`, 'NotSupportedError');
+  return __EC_CURVES[name];
 }
 // runs a native step, whose failure WebCrypto reports under `name`
 function __webNative(name, message, step) {
@@ -65,15 +46,6 @@ function __webRsaEcKey(spec, kind, type, der, extractable, usages) {
   const algorithm = spec.family === 'rsa' ? __webRsaAlgorithm(spec, type, der, kind.hash) : { name: spec.name, namedCurve: kind.curve };
   return __subtleMakeKey(type, algorithm, extractable, new Set(usages), { family: spec.family, name: spec.name, der, ...kind });
 }
-function __webEcDer(curve, point, d) {
-  const prefix = Buffer.from(d ? curve.pkcs8 : curve.spki, 'hex');
-  return d ? Buffer.concat([prefix, d, Buffer.from(curve.mid, 'hex'), point]) : Buffer.concat([prefix, point]);
-}
-function __webEcPoint(curve, der) { return Buffer.from(der).subarray(der.length - 2 * curve.size - 1); }
-function __webEcPrivate(curve, der) {
-  const start = curve.pkcs8.length / 2;
-  return Buffer.from(der).subarray(start, start + curve.size);
-}
 function __webRsaGenerate(algorithm) {
   const exponent = BigInt('0x0' + Buffer.from(algorithm.publicExponent).toString('hex'));
   // the native call would keep only the low 32 bits
@@ -84,7 +56,7 @@ function __webRsaGenerate(algorithm) {
 function __webEcGenerate(name) {
   const curve = __webCurve(name);
   const privateDer = globalThis.__ttWebCrypto('ec-generate', '', Buffer.from(name));
-  return [privateDer, __webEcDer(curve, __webEcPoint(curve, privateDer))];
+  return [privateDer, __ecDer(curve, __ecPoint(curve, privateDer))];
 }
 function __webRsaEcGenerate(name, extractable, usages, algorithm) {
   const spec = __WEB_RSA_EC[name];
@@ -134,9 +106,9 @@ function __webEcJwkDer(spec, kind, jwk, type) {
   const curve = __webCurve(kind.curve);
   const point = Buffer.concat([Buffer.from([4]), __webEcJwkBytes(curve, jwk.x), __webEcJwkBytes(curve, jwk.y)]);
   const d = type === 'private' ? __webEcJwkBytes(curve, jwk.d) : undefined;
-  const der = __webEncodedDer(spec, kind, type, __webEcDer(curve, point, d));
+  const der = __webEncodedDer(spec, kind, type, __ecDer(curve, point, d));
   // the canonical key carries the point of `d`, which x and y must name
-  if (!__webEcPoint(curve, der).equals(point)) __webOkpFail('Invalid keyData');
+  if (!__ecPoint(curve, der).equals(point)) __webOkpFail('Invalid keyData');
   return der;
 }
 function __webRsaJwkDer(spec, kind, jwk, type) {
@@ -167,10 +139,10 @@ function __webRsaEcImport(format, keyData, name, extractable, usages, algorithm)
 }
 function __webEcJwkOf(material, key) {
   const curve = __webCurve(material.curve);
-  const point = __webEcPoint(curve, material.der);
+  const point = __ecPoint(curve, material.der);
   const half = (from) => point.subarray(from, from + curve.size).toString('base64url');
   const jwk = { kty: 'EC', crv: material.curve, x: half(1), y: half(1 + curve.size) };
-  if (key.type === 'private') jwk.d = __webEcPrivate(curve, material.der).toString('base64url');
+  if (key.type === 'private') jwk.d = __ecScalar(curve, material.der).toString('base64url');
   return jwk;
 }
 function __webRsaJwkOf(material, key) {
@@ -187,7 +159,7 @@ function __webRsaEcExport(format, material, key) {
   const type = { raw: 'public', spki: 'public', pkcs8: 'private' }[format];
   const offered = key.type === type && (format !== 'raw' || material.family === 'ec');
   if (!offered) __webOkpFail(`Unable to export ${material.name} ${key.type} key using ${format} format`, 'NotSupportedError');
-  return __subtleCryptoBufferOf(format === 'raw' ? __webEcPoint(__webCurve(material.curve), material.der) : material.der);
+  return __subtleCryptoBufferOf(format === 'raw' ? __ecPoint(__webCurve(material.curve), material.der) : material.der);
 }
 // the material of a key that may do `usage` under the algorithm the call names
 function __webRsaEcMaterial(algorithm, key, usage) {

@@ -1,4 +1,5 @@
 // Backend-only source. This text is never compiled into a DOM runtime.
+/* __TT_NODE_KEYS_EC__ */
 /* __TT_NODE_KEYS__ */
 /* __TT_NODE_KEYS_OKP__ */
 /* __TT_NODE_WEBCRYPTO_OKP__ */
