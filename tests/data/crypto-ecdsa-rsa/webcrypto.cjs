@@ -262,3 +262,22 @@ test('a key exports only in the formats of its type, and a missing parameter is 
   const aes = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
   await assert.rejects(subtle.sign('HMAC', aes, data), { name: 'InvalidAccessError' });
 });
+
+test('RSA KeyObjects sign over every SHA digest and read and write JWK', () => {
+  const { private: jwk, public: publicJwk } = NODE.RS256;
+  const privateKey = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+  const publicKey = crypto.createPublicKey({ key: publicJwk, format: 'jwk' });
+  const fields = ({ kty, n, e, d, p, q, dp, dq, qi }) => ({ kty, n, e, d, p, q, dp, dq, qi });
+  assert.deepEqual(fields(privateKey.export({ format: 'jwk' })), fields(jwk));
+  assert.deepEqual(publicKey.export({ format: 'jwk' }), { kty: 'RSA', n: publicJwk.n, e: publicJwk.e });
+  assert.equal(crypto.createPublicKey({ key: jwk, format: 'jwk' }).equals(publicKey), true);
+  for (const hash of ['sha1', 'sha224', 'RSA-SHA256', 'sha384', 'SHA512']) {
+    const signature = crypto.createSign(hash).update(data).sign(privateKey);
+    assert.equal(crypto.verify(hash, data, publicKey, signature), true, hash);
+    assert.equal(crypto.verify(hash === 'sha1' ? 'sha256' : 'sha1', data, publicKey, signature), false, hash);
+  }
+  assert.equal(crypto.sign('sha256', data, privateKey).toString('base64'), NODE.RS256.signature);
+  for (const wrong of [{ kty: 'RSA', n: publicJwk.n }, { ...jwk, p: jwk.q }]) {
+    assert.throws(() => crypto.createPrivateKey({ key: wrong, format: 'jwk' }), { code: 'ERR_CRYPTO_INVALID_JWK' });
+  }
+});

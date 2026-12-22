@@ -12,7 +12,9 @@ use rsa::rand_core::SeedableRng;
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
-use sha2::{Sha256, Sha384, Sha512};
+use sha1_legacy::Sha1;
+use sha2::digest::const_oid::AssociatedOid;
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 enum Output {
     Bytes(Vec<u8>),
@@ -83,45 +85,43 @@ fn generate(bits: usize, exponent: u32) -> Result<Output, String> {
         .map_err(|error| error.to_string())?;
     key_pair(&key)
 }
-fn sign(data: &[u8], key: &[u8]) -> Result<Output, String> {
-    let signer = SigningKey::<Sha256>::new(private(key)?);
+fn sign_with<D: Digest + AssociatedOid>(data: &[u8], key: &[u8]) -> Result<Output, String> {
+    let signer = SigningKey::<D>::new(private(key)?);
     let signature: Signature = signer
         .try_sign_with_rng(&mut rng()?, data)
         .map_err(|error| error.to_string())?;
     Ok(Output::Bytes(signature.to_vec()))
 }
-fn sign_sha384(data: &[u8], key: &[u8]) -> Result<Output, String> {
-    let signer = SigningKey::<Sha384>::new(private(key)?);
-    let signature: Signature = signer
-        .try_sign_with_rng(&mut rng()?, data)
-        .map_err(|error| error.to_string())?;
-    Ok(Output::Bytes(signature.to_vec()))
-}
-fn sign_sha512(data: &[u8], key: &[u8]) -> Result<Output, String> {
-    let signer = SigningKey::<Sha512>::new(private(key)?);
-    let signature: Signature = signer
-        .try_sign_with_rng(&mut rng()?, data)
-        .map_err(|error| error.to_string())?;
-    Ok(Output::Bytes(signature.to_vec()))
-}
-fn verify(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
-    let verifier = VerifyingKey::<Sha256>::new(public(key)?);
+fn verify_with<D: Digest + AssociatedOid>(
+    data: &[u8],
+    key: &[u8],
+    signature: &[u8],
+) -> Result<Output, String> {
+    let verifier = VerifyingKey::<D>::new(public(key)?);
     // rsa 0.9's byte conversion is infallible; verification still rejects bad lengths/data.
     Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
         |signature| verifier.verify(data, &signature).is_ok(),
     )))
 }
-fn verify_sha384(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
-    let verifier = VerifyingKey::<Sha384>::new(public(key)?);
-    Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
-        |signature| verifier.verify(data, &signature).is_ok(),
-    )))
+/// Calls the generic `$operation` with the digest `$hash` names.
+macro_rules! with_hash {
+    ($hash:expr, $operation:ident($($input:expr),*)) => {
+        match $hash {
+            "sha1" => $operation::<Sha1>($($input),*),
+            "sha224" => $operation::<Sha224>($($input),*),
+            "sha256" => $operation::<Sha256>($($input),*),
+            "sha384" => $operation::<Sha384>($($input),*),
+            "sha512" => $operation::<Sha512>($($input),*),
+            _ => Err("Unsupported digest".into()),
+        }
+    };
 }
-fn verify_sha512(data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
-    let verifier = VerifyingKey::<Sha512>::new(public(key)?);
-    Ok(Output::Verified(Signature::try_from(signature).is_ok_and(
-        |signature| verifier.verify(data, &signature).is_ok(),
-    )))
+/// PKCS#1 v1.5 over the digest `hash` names.
+fn sign(hash: &str, data: &[u8], key: &[u8]) -> Result<Output, String> {
+    with_hash!(hash, sign_with(data, key))
+}
+fn verify(hash: &str, data: &[u8], key: &[u8], signature: &[u8]) -> Result<Output, String> {
+    with_hash!(hash, verify_with(data, key, signature))
 }
 fn b64u(n: &BigUint) -> String {
     URL_SAFE_NO_PAD.encode(n.to_bytes_be())
@@ -133,10 +133,11 @@ fn from_b64u(jwk: &serde_json::Value, field: &str) -> Result<BigUint, String> {
     let bytes = URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|e| format!("Invalid base64url in JWK field {field}: {e}"))?;
-    if field == "n" && bytes.len() > 512 {
+    let number = BigUint::from_bytes_be(&bytes);
+    if field == "n" && number.bits() > 4096 {
         return Err(TOO_LARGE.into());
     }
-    Ok(BigUint::from_bytes_be(&bytes))
+    Ok(number)
 }
 fn export_jwk_public(bytes: &[u8]) -> Result<Output, String> {
     let key = public(bytes)?;
@@ -223,20 +224,18 @@ fn key_operation(name: &str, bytes: &[u8]) -> Result<Output, String> {
         _ => key_details(name, bytes),
     }
 }
+/// `name` is an operation, after `<digest>:` for a signature over another digest than SHA-256.
 fn operation(
     name: &str,
     inputs: &[Vec<u8>; 3],
     bits: usize,
     exponent: u32,
 ) -> Result<Output, String> {
+    let (hash, name) = name.split_once(':').unwrap_or(("sha256", name));
     match name {
         "generate" => generate(bits, exponent),
-        "sign" => sign(&inputs[0], &inputs[1]),
-        "sign-sha384" => sign_sha384(&inputs[0], &inputs[1]),
-        "sign-sha512" => sign_sha512(&inputs[0], &inputs[1]),
-        "verify" => verify(&inputs[0], &inputs[1], &inputs[2]),
-        "verify-sha384" => verify_sha384(&inputs[0], &inputs[1], &inputs[2]),
-        "verify-sha512" => verify_sha512(&inputs[0], &inputs[1], &inputs[2]),
+        "sign" => sign(hash, &inputs[0], &inputs[1]),
+        "verify" => verify(hash, &inputs[0], &inputs[1], &inputs[2]),
         "export-jwk-public" => export_jwk_public(&inputs[0]),
         "export-jwk-private" => export_jwk_private(&inputs[0]),
         "import-jwk-public" => import_jwk_public(&inputs[0]),

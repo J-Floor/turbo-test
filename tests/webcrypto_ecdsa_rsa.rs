@@ -32,7 +32,7 @@ fn webcrypto_ecdsa_and_rsa_interoperate_with_node() {
         node_passes(&p, "webcrypto.test.cjs");
         let run = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
         let r = json_report(&run);
-        assert_eq!(r["numPassedTests"], 15, "{environment}: {}", run.all());
+        assert_eq!(r["numPassedTests"], 16, "{environment}: {}", run.all());
         assert_eq!(r["numFailedTests"], 0, "{environment}: {}", run.all());
     }
 }

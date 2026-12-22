@@ -150,7 +150,14 @@ function __keyDecodeFormat(descriptor, context) {
   return descriptor.format === 'jwk' ? __keyDecodeJwk(descriptor.key, context) : __keyDecodeDer(descriptor);
 }
 function __keyDecodeJwk(jwk, context) {
+  if (jwk?.kty === 'RSA') return __rsaDecodeJwk(jwk, context);
   return jwk?.kty === 'EC' ? __ecDecodeJwk(jwk, context) : __okpDecodeJwk(jwk, context);
+}
+function __rsaDecodeJwk(jwk, context) {
+  const fail = (message) => Object.assign(new TypeError(message), { code: 'ERR_CRYPTO_INVALID_JWK' });
+  if (context === 'private' && jwk.d === undefined) throw fail('JWK does not contain private key material');
+  try { return { type: context, der: globalThis.__ttRsa('import-jwk-' + context, Buffer.from(JSON.stringify(jwk))) }; }
+  catch (error) { throw fail(String(error.message).includes('over 4096 bits') ? error.message : 'Invalid JWK RSA key'); }
 }
 // a private key's PKCS#8, from SEC1 or from an encrypted form
 function __keyPkcs8(decoded, passphrase) {
@@ -262,14 +269,11 @@ function __keyDsaEncoding(input, record) {
   if (encoding === 'ieee-p1363') return record.algorithm === 'ec' ? '-p1363' : '';
   throw __keyInvalidOption('dsaEncoding', encoding, 'is invalid');
 }
-// Node: an Ed25519 key signs without a digest; the others default to SHA-256. EC keys take any
-// SHA digest, named before the native operation; RSA ones SHA-256.
+// Node: an Ed25519 key signs without a digest; the others default to SHA-256. The SHA
+// digest is named before the native operation.
 function __keyDigestFor(record, algorithm) {
   if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return ''; }
-  const name = algorithm === null || algorithm === undefined ? 'sha256' : __keyAlgorithm(algorithm);
-  if (record.algorithm === 'ec') return name + ':';
-  if (name !== 'sha256') __keyUnsupported('Signing digest ' + String(algorithm));
-  return '';
+  return (algorithm === null || algorithm === undefined ? 'sha256' : __keyAlgorithm(algorithm)) + ':';
 }
 function __keySignOptions(input) {
   if (input && input.padding !== undefined) __keyUnsupported('ECDSA padding options');

@@ -74,7 +74,7 @@ function __okpJwk(record) {
 function __keyExportJwk(record, options) {
   if (record.type === 'private' && options.passphrase !== undefined) throw Object.assign(new Error('The selected key encoding jwk does not support encryption.'), { code: 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS' });
   if (record.algorithm === 'ec') return __ecJwk(record);
-  if (!__okpIs(record.algorithm)) __keyUnsupported('JWK export of ' + record.algorithm + ' keys');
+  if (record.algorithm === 'rsa') return JSON.parse(Buffer.from(globalThis.__ttRsa('export-jwk-' + record.type, record.der)).toString());
   return __okpJwk(record);
 }
 // Node's "Received ..." tail of an argument error
@@ -104,7 +104,6 @@ function __okpUnsupported(what) {
 function __okpValidateJwk(jwk, context) {
   if (jwk === null || typeof jwk !== 'object') throw __keyArgType('key', 'of type object', jwk);
   __jwkOneOf(jwk.kty, 'key.kty', ['RSA', 'EC', 'OKP']);
-  if (jwk.kty !== 'OKP') __keyUnsupported('JWK import of ' + jwk.kty + ' keys');
   __jwkString(jwk.crv, 'key.crv');
   __jwkOneOf(jwk.crv, 'key.crv', __JWK_CRVS);
   __jwkString(jwk.x, 'key.x');
