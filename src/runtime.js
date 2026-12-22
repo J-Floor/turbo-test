@@ -2328,7 +2328,7 @@ if (typeof globalThis.Buffer === 'undefined') {
     static byteLength(value, encoding) { return __bufferByteLength(value, encoding); }
     static isEncoding(encoding) { return __bufferIsEncoding(encoding); }
     static isBuffer(x) { return x instanceof Buffer; }
-    static concat(list) { const len = list.reduce((n, b) => n + b.length, 0); const out = new Buffer(len); let o = 0; for (const b of list) { out.set(b, o); o += b.length; } return out; }
+    static concat(list, totalLength) { return __bufferConcat(Buffer, list, totalLength); }
     // Instance byte operations live in node_buffer_ops.js (turbo-test#408, #409).
     equals(other) { return Buffer.compare(this, other) === 0; }
     compare(target, targetStart, targetEnd, sourceStart, sourceEnd) { return __bufferCompare(this, target, targetStart, targetEnd, sourceStart, sourceEnd); }
