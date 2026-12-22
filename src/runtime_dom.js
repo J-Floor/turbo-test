@@ -19,6 +19,11 @@ globalThis.sessionStorage = new __Storage();
 // LOADING at once, then (asynchronously) fires loadstart, progress (a non-empty Blob), load and
 // loadend; abort() while LOADING fires abort and loadend instead. Listeners are kept in order
 // (addEventListener deduplicated, on<type> handlers holding the slot of their first set).
+// reported like any DOM listener's error, so that it fails the run; Jest only logs it
+function __reportReaderError(error) {
+  if (!globalThis.__ttJestProject && typeof globalThis.reportError === 'function') globalThis.reportError(error);
+  else console.error(error);
+}
 if (typeof globalThis.FileReader === 'undefined') {
   const EVENTS = ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend'];
   // Keep the full host codec before DOM or page globals replace it.
@@ -77,7 +82,7 @@ if (typeof globalThis.FileReader === 'undefined') {
         try {
           if (typeof l.fn === 'function') l.fn.call(this, ev);
           else if (l.fn && typeof l.fn.handleEvent === 'function') l.fn.handleEvent(ev);
-        } catch (e) { console.error(e); } // reported, as jsdom's virtual console does
+        } catch (e) { __reportReaderError(e); }
       }
       return !ev.defaultPrevented;
     }
