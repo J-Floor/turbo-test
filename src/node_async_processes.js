@@ -113,8 +113,10 @@ function __asyncChildDuplex(child, fd) {
   return pipe;
 }
 const __asyncChildEnd = (child, fd) => (fd > 2 ? __asyncChildDuplex(child, fd) : fd ? __asyncChildReadable(child, fd) : __asyncChildWritable(child));
+// `stdio` belongs to the test, which may put a stream of its own there; the pipes stay in `_pipes`.
 function __asyncChildStreams(child, modes) {
-  child.stdio = modes.map((mode, fd) => (mode === 'pipe' ? __asyncChildEnd(child, fd) : null));
+  child._pipes = modes.map((mode, fd) => (mode === 'pipe' ? __asyncChildEnd(child, fd) : null));
+  child.stdio = [...child._pipes];
   [child.stdin, child.stdout, child.stderr] = child.stdio;
 }
 function __asyncChildSpawnError(child, data) {
@@ -123,7 +125,7 @@ function __asyncChildSpawnError(child, data) {
   child.emit('error', error);
 }
 function __asyncChildData(child, event) {
-  const stream = child.stdio[event.fd];
+  const stream = child._pipes[event.fd];
   if (!stream || stream.destroyed) return;
   if (!stream.push(Buffer.from(event.data, 'base64'))) __asyncChildControl(child, 'pause', { fd: event.fd });
 }
@@ -132,22 +134,22 @@ function __asyncChildExit(child, event) {
   child.emit('exit', event.code, event.signal);
   child._unfollow?.();
   // what nobody reads must not hold up 'close'
-  for (const stream of child.stdio.slice(1)) if (stream && !stream.destroyed) stream.resume();
+  for (const stream of child.stdio.slice(1)) if (stream?.readable) stream.resume();
 }
 function __asyncChildClose(child, event) {
   __asyncChildren.delete(child._id);
-  const streams = child.stdio.filter((stream) => stream && !stream.closed);
+  const streams = child._pipes.filter((stream) => stream && !stream.closed);
   let remaining = streams.length;
   const complete = () => { if (--remaining === 0) child.emit('close', event.code, event.signal); };
   if (!remaining) { __asyncChildLater(() => child.emit('close', event.code, event.signal)); return; }
   for (const stream of streams) {
     stream.once('close', complete);
-    if (stream === child.stdin || child.pid === undefined) stream.destroy();
+    if (stream === child._pipes[0] || child.pid === undefined) stream.destroy();
     else stream.resume();
   }
 }
 function __asyncChildStreamEvent(child, event) {
-  const stream = child.stdio[event.fd];
+  const stream = child._pipes[event.fd];
   if (!stream) return;
   if (event.kind === 'data') __asyncChildData(child, event);
   else if (event.kind === 'end') stream.push(null);
