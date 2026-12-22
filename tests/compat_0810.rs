@@ -25,7 +25,7 @@ test('supported crypto names work and arrays are fresh', () => {
  expect(crypto.getHashes()).toEqual(['md5','sha1','sha256']);
  for (const hash of crypto.getHashes()) expect(crypto.createHash(hash).update('test').digest('hex')).toMatch(/^[a-f0-9]+$/);
  expect(crypto.getCiphers()).toEqual(['aes-256-gcm']);
- expect(crypto.getCurves()).toEqual(['prime256v1']);
+ expect(crypto.getCurves()).toEqual(['prime256v1','secp384r1','secp521r1']);
  const names = crypto.getHashes(); names.pop(); expect(crypto.getHashes()).toHaveLength(3);
 });
 test.each(['node:http','node:https'])('%s Agent retains options', name => {
