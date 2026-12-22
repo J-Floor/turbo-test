@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
-pub const SCHEMA: &str = "jos-vitest-config/1";
+pub const SCHEMA: &str = "jos-vitest-config/2";
 /// The environments the runner implements. Anything else fails the file explicitly.
 pub const ENVIRONMENTS: &[&str] = &["node", "jsdom", "happy-dom", "edge-runtime"];
 
@@ -285,6 +285,15 @@ pub fn inline_regex_matches(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_of_an_older_host_is_refused() {
+        let old = r#"{"schema":"jos-vitest-config/1","root":"/r","projects":[]}"#;
+        assert_eq!(
+            parse(old).unwrap_err(),
+            format!("resolved config schema is not {SCHEMA}")
+        );
+    }
 
     #[test]
     fn parse_sorts_files_deterministically_for_sharding() {

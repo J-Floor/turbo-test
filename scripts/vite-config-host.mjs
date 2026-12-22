@@ -133,7 +133,7 @@ try {
     for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
       if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
     }
-    const config = { schema: "jos-vitest-config/1", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
+    const config = { schema: "jos-vitest-config/2", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
     if (!serve) {
       process.stdout.write(JSON.stringify(config, null, 1));
     } else {
