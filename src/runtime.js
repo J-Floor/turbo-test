@@ -2688,7 +2688,7 @@ class Dirent {
 class StatsBase {}
 for (const [name, bits] of Object.entries(__kinds)) {
   Object.defineProperty(Dirent.prototype, name, { value: function () { return this[__kType] === bits; }, writable: true, configurable: true });
-  Object.defineProperty(StatsBase.prototype, name, { value: function () { return (this.mode & __S_IFMT) === bits; }, writable: true, configurable: true });
+  Object.defineProperty(StatsBase.prototype, name, { value: function () { return (Number(this.mode) & __S_IFMT) === bits; }, writable: true, configurable: true });
 }
 const __statFields = ['dev', 'mode', 'nlink', 'uid', 'gid', 'rdev', 'blksize', 'ino', 'size', 'blocks', 'atimeMs', 'mtimeMs', 'ctimeMs', 'birthtimeMs'];
 class Stats extends StatsBase {
@@ -2697,11 +2697,28 @@ class Stats extends StatsBase {
 for (const t of ['atime', 'mtime', 'ctime', 'birthtime']) {
   Object.defineProperty(Stats.prototype, t, { get() { return new Date(Math.round(this[t + 'Ms'])); }, configurable: true, enumerable: false });
 }
+// `{ bigint: true }`: exact integers, and the times in nanoseconds too
+class BigIntStats extends StatsBase {
+  constructor(values) {
+    super();
+    const times = __statFields.slice(10);
+    __statFields.slice(0, 10).forEach((k, i) => { this[k] = values[i]; });
+    times.forEach((k, i) => { this[k] = values[10 + i] / 1000000n; });
+    times.forEach((k, i) => { this[k.replace('Ms', 'Ns')] = values[10 + i]; });
+  }
+}
+for (const t of ['atime', 'mtime', 'ctime', 'birthtime']) {
+  Object.defineProperty(BigIntStats.prototype, t, { get() { return new Date(Number(this[t + 'Ms'])); }, configurable: true, enumerable: false });
+}
+const __statBigint = (options) => Boolean(options && options.bigint);
+const __fdStat = (fd, options) => (__statBigint(options) ? new BigIntStats(__fdOp('fstat', fd, 1)) : new Stats(__fdOp('fstat', fd)));
 // statSync / lstatSync: `throwIfNoEntry: false` gives undefined for a missing entry.
 const __stat = (p, options, lstat) => {
-  try { return new Stats(globalThis.__fs_stat(__fsPath(p), lstat)); }
-  catch (e) { if (options && options.throwIfNoEntry === false && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return undefined; throw e; }
+  const bigint = __statBigint(options);
+  try { return new (bigint ? BigIntStats : Stats)(globalThis.__fs_stat(__fsPath(p), lstat, bigint)); }
+  catch (e) { if (__statMissing(e, options)) return undefined; throw e; }
 };
+const __statMissing = (e, options) => Boolean(options) && options.throwIfNoEntry === false && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
 // readdirSync: sorted names, or Dirents with `withFileTypes`; `recursive` walks breadth-first
 // as Node does (names relative to the base; a symlink to a directory is descended too).
 // readdir recursive: a dirent is a directory when its mode is S_IFDIR directly, or it's a symlink

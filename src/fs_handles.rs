@@ -412,6 +412,7 @@ pub fn native_write(
 
 /// native __fs_fdOp(op, fd, value): close / fstat / ftruncate / fsync / fdatasync / fchmod of an
 /// open descriptor (the op is the syscall Node names); fstat returns fs_stat's fields
+/// (as BigInts when `value` is 1)
 pub fn native_fd_op(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -421,6 +422,13 @@ pub fn native_fd_op(
     let fd = integer(scope, &args, 1);
     let value = integer(scope, &args, 2);
     let file = borrowed(fd);
+    if op == "fstat" && value == 1 {
+        match file.metadata() {
+            Ok(m) => rv.set(crate::runner::bigint_stats(scope, &m).into()),
+            Err(error) => throw_fs_error_at(scope, &error, &op, None),
+        }
+        return;
+    }
     let none = |()| Vec::new();
     let result = match op.as_str() {
         "fstat" => file.metadata().map(|m| stat_fields(&m).to_vec()),
