@@ -56,3 +56,17 @@ fn legacy_url_and_the_names_callers_check() {
         4,
     );
 }
+
+#[test]
+fn process_zlib_crypto_and_the_small_names() {
+    run_cases("surface-more", include_str!("data/node-surface/more.js"), 2);
+}
+
+#[test]
+fn process_names_without_an_implementation_stay_off_the_global() {
+    run_cases(
+        "surface-more-unsupported",
+        include_str!("data/node-surface/more-unsupported.js"),
+        1,
+    );
+}

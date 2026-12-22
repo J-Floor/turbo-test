@@ -180,6 +180,7 @@ const __inspector = {
 /* __TT_NODE_ASYNC_PROCESSES__ */
 /* __TT_NODE_SQLITE__ */
 /* __TT_NODE_SURFACE_BACKEND__ */
+/* __TT_NODE_SURFACE_BACKEND_MORE__ */
 Object.assign(globalThis.__nodeBuiltins, {
   http2: __http2,
   v8: __v8,
