@@ -144,6 +144,10 @@ pub(crate) fn backend_runtime_source() -> String {
             ("/* __TT_NODE_HTTP__ */", include_str!("node_http.js")),
             ("/* __TT_NODE_HTTPS__ */", include_str!("node_https.js")),
             (
+                "/* __TT_NODE_WEBSOCKET__ */",
+                include_str!("node_websocket.js"),
+            ),
+            (
                 "/* __TT_NODE_BLOCKLIST__ */",
                 include_str!("node_blocklist.js"),
             ),
