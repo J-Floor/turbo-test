@@ -233,11 +233,11 @@ fn write_env_packages(p: &Project, esbuild: bool) {
 
 /// A file in the node environment takes a package's `node` condition (vitest hands node_modules
 /// to Node, whose conditions are `node`, `import` / `require`, `default`), before `default`; a
-/// package's `module` key is no condition. A DOM file resolves as a browser-like one, as before.
+/// package's `module` key is no condition. A DOM file takes `node` too, as under vitest.
 #[test]
 fn the_node_condition_is_matched_in_the_node_environment() {
     for esbuild in [true, false] {
-        for (env, want) in [("node", "node"), ("jsdom", "default")] {
+        for (env, want) in [("node", "node"), ("jsdom", "node")] {
             let p = Project::new(&format!("cond-node-{esbuild}-{env}"));
             p.file("package.json", "{\"type\":\"module\"}\n");
             if esbuild {
