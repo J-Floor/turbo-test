@@ -3420,7 +3420,13 @@ fn run_project_mock_prepass(
     let shared = shared_mock_lets(src);
     let bind_esm_locals = needs_esm_mock_bindings(entry, &shared);
     let rewritten = if bind_esm_locals { &[][..] } else { &shared };
-    let p = write_entry_prepass(root, src, mocks, rewritten);
+    // the module-runner prepass requires from the entry's directory, so it can import them
+    let imports = match mr_enabled() {
+        true => crate::mock_imports::eager_imports(entry, src),
+        false => Vec::new(),
+    };
+    let imports = crate::mock_imports::import_lines(&imports);
+    let p = write_entry_prepass(root, src, &imports, mocks, rewritten);
     {
         let global = scope.get_current_context().global(scope);
         if let Some(key) = v8::String::new(scope, "__pendingMocks") {
@@ -3499,11 +3505,12 @@ fn run_entry_mocks_untransformed(
     // vitest transforms the whole file; in the script it becomes, `import.meta` is the
     // entry's and `require` (the JSX runtime's) resolves from it (turbo-test#79 item 1)
     let scoped = |code: String| scope_prepass_code(entry, entry_dir, &bindings, code);
+    let imports = preload_factory_imports(scope, entry, src);
     let prepass = run_prepass(
         scope,
         entry,
-        &scoped(format!("(() => {{\n{hoisted}\n{calls}}})();")),
-        &scoped(format!("(() => {{\n{calls}}})();")),
+        &scoped(format!("(() => {{\n{imports}{hoisted}\n{calls}}})();")),
+        &scoped(format!("(() => {{\n{imports}{calls}}})();")),
     );
     flush_prepass_mocks(scope);
     run_js(
@@ -3525,6 +3532,18 @@ fn run_entry_mocks_untransformed(
         }
     }
     Ok(())
+}
+
+/// Load the imports the factories read as they run (src/mock_imports.rs); returns the
+/// declarations that bind them in the prepass script.
+fn preload_factory_imports(scope: &mut v8::PinScope, entry: &Path, src: &str) -> String {
+    let imports = crate::mock_imports::eager_imports(entry, src);
+    if imports.is_empty() {
+        return String::new();
+    }
+    run_js_ok(scope, &crate::mock_imports::preload_script(&imports), entry);
+    pump_global_async(scope, "__ttPreloadImports");
+    crate::mock_imports::declarations(&imports)
 }
 
 /// Transform one untransformed-prepass script like the entry: TS/JSX, `import.meta`, the file's
@@ -3561,12 +3580,14 @@ fn scope_prepass_code(
 fn write_entry_prepass(
     root: &Path,
     src: &str,
+    imports: &str,
     mocks: &[(String, String)],
     shared: &[String],
 ) -> PathBuf {
     // React is imported here too: mock factories commonly reference the test's module-scope
     // `React` (e.g. `React.useEffect` inside a returned component) which isn't in this prepass.
     let mut content = String::from("import { vi } from 'vitest';\nimport React from 'react';\n");
+    content.push_str(imports);
     // vi.hoisted() declarations that the mock factories reference must exist in the prepass.
     for decl in extract_hoisted(src) {
         content.push_str(&decl);
@@ -6794,8 +6815,13 @@ fn mock_factory_error<'s>(
 /// Await async mock factories (globalThis.__resolvePendingMocks) by pumping microtasks
 /// until the returned promise settles, so the queue holds resolved exports before draining.
 fn resolve_pending_mocks(scope: &mut v8::PinScope) {
+    pump_global_async(scope, "__resolvePendingMocks");
+}
+
+/// Call the runtime's async global `name` and run the loop until its promise settles.
+fn pump_global_async(scope: &mut v8::PinScope, name: &str) {
     let global = scope.get_current_context().global(scope);
-    let key = v8::String::new(scope, "__resolvePendingMocks").unwrap();
+    let key = v8::String::new(scope, name).unwrap();
     let Some(f) = global
         .get(scope, key.into())
         .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
