@@ -127,8 +127,8 @@ impl Decoder {
         };
         let header: String = self.input.drain(..end + 4).map(char::from).collect();
         let (line, headers) = parse_headers(&header)?;
-        if interim_continue(&line, self.request) {
-            events.push(json!({"kind":"continue","id":id}));
+        if interim(&line, self.request) {
+            events.push(json!({"kind":"information","id":id,"line":line,"headers":headers}));
             return Ok(true);
         }
         let body = body_phase(&line, &headers, self.request, self.head)?;
@@ -136,7 +136,7 @@ impl Decoder {
         self.enter(body, self.upgrades(&line, &headers), &mut event);
         events.push(event);
         if matches!(self.phase, Phase::Fixed(0)) {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         Ok(true)
     }
@@ -168,13 +168,13 @@ impl Decoder {
         }
         Ok(())
     }
-    fn end(&mut self, id: u64, events: &mut Vec<Value>) {
+    fn end(&mut self, id: u64, events: &mut Vec<Value>, trailers: &[(String, String)]) {
         self.phase = if self.upgrade_after {
             Phase::Upgraded
         } else {
             Phase::Done
         };
-        events.push(json!({"kind":"end","id":id}));
+        events.push(json!({"kind":"end","id":id,"trailers":trailers}));
     }
     fn fixed(&mut self, id: u64, left: usize, events: &mut Vec<Value>) -> Result<bool> {
         if self.input.is_empty() {
@@ -184,7 +184,7 @@ impl Decoder {
         self.data(id, count, events)?;
         self.phase = Phase::Fixed(left - count);
         if left == count {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         Ok(true)
     }
@@ -237,8 +237,9 @@ impl Decoder {
             };
             end + 4
         };
-        self.input.drain(..count);
-        self.end(id, events);
+        let text: String = self.input.drain(..count).map(char::from).collect();
+        let trailers = parse_fields(text.split("\r\n"))?;
+        self.end(id, events, &trailers);
         Ok(true)
     }
     fn until_eof(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -254,7 +255,7 @@ impl Decoder {
     }
     fn eof(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
         if matches!(self.phase, Phase::Eof) {
-            self.end(id, events);
+            self.end(id, events, &[]);
         }
         if !matches!(self.phase, Phase::Done | Phase::Upgraded) {
             return Err(fail(
@@ -275,6 +276,9 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
     if first.split(' ').count() < minimum {
         return Err(fail("HPE_INVALID_CONSTANT", "Invalid HTTP start line"));
     }
+    Ok((first, parse_fields(lines)?))
+}
+fn parse_fields<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<(String, String)>> {
     let mut headers = Vec::new();
     for line in lines.filter(|line| !line.is_empty()) {
         let Some((key, value)) = line.split_once(':') else {
@@ -285,7 +289,7 @@ fn parse_headers(text: &str) -> Result<(String, Vec<(String, String)>)> {
         let value = value.trim_matches([' ', '\t']);
         headers.push((key.to_owned(), value.to_owned()));
     }
-    Ok((first, headers))
+    Ok(headers)
 }
 /// The name is a token and the value holds no bare CR or LF.
 fn check_field(key: &str, value: &str) -> Result<()> {
@@ -303,9 +307,11 @@ fn valid_header_name(key: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
-/// `100 Continue` is not the response: the real headers still follow.
-fn interim_continue(line: &str, request: bool) -> bool {
-    !request && line.split(' ').nth(1) == Some("100")
+/// A 1xx answer is not the response: the real headers still follow. A 101 hands the connection
+/// over instead.
+fn interim(line: &str, request: bool) -> bool {
+    let status = line.split(' ').nth(1).unwrap_or("");
+    !request && status.len() == 3 && status.starts_with('1') && status != "101"
 }
 fn asks_upgrade(headers: &[(String, String)]) -> bool {
     let connection = header(headers, "connection").unwrap_or("");
@@ -1297,7 +1303,7 @@ mod tests {
         let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(
             events_of(&mut decoder, wire),
-            ["continue", "headers", "end"]
+            ["information", "headers", "end"]
         );
     }
     #[test]

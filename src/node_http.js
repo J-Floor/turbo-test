@@ -126,7 +126,14 @@ function __httpWriteChunk(connection, bytes, offset, finish, callback) {
       else __httpWriteChunk(connection, bytes, end, finish, callback);
     });
     __httpEnsurePoll();
-  } catch (error) { __httpLater(() => callback(error)); }
+  } catch (error) { __httpWriteRefused(connection, error, callback); }
+}
+// The transport can have closed while the peer's answer still waits to be delivered. As in Node,
+// the answer comes first: the close event behind it settles the write.
+function __httpWriteRefused(connection, error, callback) {
+  const answerWaits = error.code === 'ERR_SOCKET_CLOSED' && connection.id && !connection.closed;
+  if (answerWaits) connection.callbacks.push(callback);
+  else __httpLater(() => callback(error));
 }
 function __httpForget(connection) {
   if (connection.closed) return false;
@@ -261,14 +268,32 @@ function __httpSecured(connection, tls) {
   connection.secured = true;
   connection.server.emit('secureConnection', connection.socket);
 }
+// A 1xx answer: Node emits 'information' for each, and 'continue' for a 100 as well.
+function __httpInformation(request, event) {
+  const { statusCode, statusMessage, httpVersion, httpVersionMajor, httpVersionMinor } = __httpStatusLine(event.line);
+  if (statusCode === 100) request.emit('continue');
+  request.emit('information', { statusCode, statusMessage, httpVersion, httpVersionMajor, httpVersionMinor, headers: __httpHeaderObject(event.headers), rawHeaders: event.headers.flat() });
+}
+function __httpVersion(text) {
+  const httpVersion = text.slice(5), [major, minor] = httpVersion.split('.');
+  return { httpVersion, httpVersionMajor: Number(major), httpVersionMinor: Number(minor) };
+}
+function __httpStatusLine(line) {
+  const [version, status, ...reason] = line.split(' ');
+  return { ...__httpVersion(version), statusCode: Number(status), statusMessage: reason.join(' ') };
+}
+function __httpRequestLine(line) {
+  const [method, url, version] = line.split(' ');
+  return { ...__httpVersion(version), method, url };
+}
 // The events that carry no part of a message.
 const __httpSideEvents = new Map([
-  ['continue', (connection) => connection.outgoing.emit('continue')],
+  ['information', (connection, event) => __httpInformation(connection.outgoing, event)],
   ['secureConnection', (connection, event) => __httpSecured(connection, event.tls)],
 ]);
 function __httpBodyEvent(connection, event) {
   if (event.kind === 'data') connection.incoming.push(Buffer.from(event.data, 'base64'));
-  else if (event.kind === 'end') __httpEnd(connection);
+  else if (event.kind === 'end') __httpEnd(connection, event.trailers);
   else if (event.kind === 'drain') connection.callbacks.splice(0).forEach((callback) => callback());
   else if (event.kind === 'close') __httpClosed(connection, event.error);
   else if (event.kind === 'idle') connection.socket.emit('timeout');
@@ -300,9 +325,19 @@ function __httpHeaderObject(pairs) {
   for (const [key, value] of pairs) __httpAddHeader(headers, key.toLowerCase(), value);
   return headers;
 }
+// Of these the first value counts (Node's matchKnownFields).
+const __httpSingleHeaders = new Set(['age', 'authorization', 'content-length', 'content-type', 'etag', 'expires', 'from', 'host', 'if-modified-since', 'if-unmodified-since',
+  'last-modified', 'location', 'max-forwards', 'proxy-authorization', 'referer', 'retry-after', 'server', 'user-agent']);
 function __httpAddHeader(headers, key, value) {
   if (key === 'set-cookie') { (headers[key] || (headers[key] = [])).push(value); return; }
-  headers[key] = headers[key] === undefined ? value : headers[key] + ', ' + value;
+  if (headers[key] === undefined) headers[key] = value;
+  else if (!__httpSingleHeaders.has(key)) headers[key] += (key === 'cookie' ? '; ' : ', ') + value;
+}
+// headersDistinct, trailersDistinct: every value of each name.
+function __httpDistinct(raw) {
+  const headers = Object.create(null);
+  for (let i = 0; i < raw.length; i += 2) (headers[raw[i].toLowerCase()] ||= []).push(raw[i + 1]);
+  return headers;
 }
 function __httpHeaders(connection, event) {
   const Incoming = connection.socket.encrypted && !connection.server ? __HttpsIncoming : __HttpIncoming;
@@ -331,8 +366,9 @@ function __httpServe(server, incoming, response) {
   response.writeContinue();
   server.emit('request', incoming, response);
 }
-function __httpEnd(connection) {
+function __httpEnd(connection, trailers = []) {
   if (!connection.incoming) return;
+  Object.assign(connection.incoming, { rawTrailers: trailers.flat(), trailers: __httpHeaderObject(trailers) });
   connection.incoming.complete = true;
   if (!connection.server) connection.outgoing._clearTimeout();
   connection.incoming.push(null);
@@ -371,8 +407,13 @@ function __httpOutgoingClosed(connection, error) {
 }
 function __httpIncomingClosed(incoming, error) {
   if (!incoming || incoming.destroyed) return;
-  if (!incoming.complete) { incoming.aborted = true; incoming.emit('aborted'); incoming.destroy(incoming.listenerCount('error') ? error || __streamError('ECONNRESET', 'Socket closed') : undefined); }
+  if (__httpCutOff(incoming)) { incoming.aborted = true; incoming.emit('aborted'); incoming.destroy(incoming.listenerCount('error') ? error || __streamError('ECONNRESET', 'Socket closed') : undefined); }
   else __httpIncomingCompleteClose(incoming);
+}
+// The message had not all arrived, or a server had neither read it nor answered yet.
+function __httpCutOff(incoming) {
+  const { server, outgoing } = incoming._connection;
+  return !incoming.complete || Boolean(server && !incoming.readableEnded && !outgoing?._transportFinished);
 }
 function __httpIncomingCompleteClose(incoming) {
   if (incoming.destroyed) return;
@@ -392,15 +433,16 @@ class __HttpIncoming extends __Readable {
   constructor(connection, event) {
     super({ autoDestroy: false });
     this._connection = connection; this.headers = __httpHeaderObject(event.headers);
-    this.rawHeaders = event.headers.flat(); this.complete = false; this.aborted = false;
-    const parts = event.line.split(' ');
-    const version = connection.server ? parts[2] : parts[0];
-    this.httpVersion = version.slice(5);
-    this.httpVersionMajor = Number(this.httpVersion.split('.')[0]); this.httpVersionMinor = Number(this.httpVersion.split('.')[1]);
-    if (connection.server) { this.method = parts[0]; this.url = parts[1]; this.on('error', () => {}); }
-    else { this.statusCode = Number(parts[1]); this.statusMessage = parts.slice(2).join(' '); }
+    this.rawHeaders = event.headers.flat(); this.rawTrailers = []; this.trailers = {}; this.complete = false; this.aborted = false;
+    Object.assign(this, connection.server ? __httpRequestLine(event.line) : __httpStatusLine(event.line));
+    if (connection.server) this.on('error', () => {});
     this.socket = connection.socket; this.connection = this.socket;
   }
+  // Made at the first read and kept, so what a listener deletes or sets stays.
+  get headersDistinct() { return this._headersDistinct ||= __httpDistinct(this.rawHeaders); }
+  set headersDistinct(value) { this._headersDistinct = value; }
+  get trailersDistinct() { return this._trailersDistinct ||= __httpDistinct(this.rawTrailers); }
+  set trailersDistinct(value) { this._trailersDistinct = value; }
   _read() {}
   setTimeout(delay, callback) {
     if (callback) this.on('timeout', callback);
@@ -457,7 +499,16 @@ class __HttpOutgoing extends __Writable {
     this._headers.delete(String(name).toLowerCase());
   }
   getHeaderNames() { return Array.from(this._headers.keys()); }
+  // The headers go out now, ahead of the body.
+  flushHeaders() {
+    if (!this.headersSent && !this.destroyed && !this._connectionError) __httpWrite(this._connection, this._head(), false, () => {});
+  }
   getHeaders() { return Object.fromEntries(Array.from(this._headers, ([key, entry]) => [key, entry.value])); }
+  // sent after a chunked body
+  addTrailers(headers) {
+    const pairs = Array.isArray(headers) ? headers : Object.entries(headers);
+    this._trailer = pairs.map(([name, value]) => { __httpHeaderName(name); return name + ': ' + __httpHeaderValue(value) + '\r\n'; }).join('');
+  }
   _noBody() { return false; }
   _write(chunk, encoding, callback) {
     const bytes = __httpBytes(chunk, encoding); this._bodySize += bytes.length;
@@ -467,7 +518,7 @@ class __HttpOutgoing extends __Writable {
   }
   _final(callback) {
     const head = this._head();
-    const tail = this._chunked ? Buffer.from('0\r\n\r\n') : Buffer.alloc(0);
+    const tail = this._chunked ? __httpLatinBytes('0\r\n' + (this._trailer || '') + '\r\n') : Buffer.alloc(0);
     __httpWrite(this._connection, Buffer.concat([head, tail]), this instanceof __HttpResponse, (error) => {
       if (!error) this._transportFinished = true;
       callback(error);
@@ -520,6 +571,20 @@ function __httpFrame(bytes, chunked) {
   if (!chunked || !bytes.length) return bytes;
   return Buffer.concat([Buffer.from(bytes.length.toString(16) + '\r\n'), bytes, Buffer.from('\r\n')]);
 }
+const __httpLinkFormat = /^(?:<[^>]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+function __httpCheckHints(hints) {
+  if (hints === null || typeof hints !== 'object' || Array.isArray(hints)) throw Object.assign(new TypeError('The "hints" argument must be of type object.' + __usageReceived(hints)), { code: 'ERR_INVALID_ARG_TYPE' });
+}
+function __httpCheckLink(link) {
+  if (!__httpLinkFormat.test(link)) throw Object.assign(new TypeError(`The argument 'hints' must be an array or string of format "</styles.css>; rel=preload; as=style". Received ${__util.inspect(link)}`), { code: 'ERR_INVALID_ARG_VALUE' });
+}
+function __httpEarlyHints(hints) {
+  __httpCheckHints(hints);
+  const { link, ...others } = hints, links = [link ?? []].flat();
+  links.forEach(__httpCheckLink);
+  if (!links.length) return '';
+  return ['Link: ' + links.join(', '), ...Object.entries(others).map(([name, value]) => name + ': ' + value)].join('\r\n') + '\r\n';
+}
 class __HttpResponse extends __HttpOutgoing {
   constructor(connection, incoming) {
     super(connection);
@@ -531,7 +596,13 @@ class __HttpResponse extends __HttpOutgoing {
     this.socket.setTimeout(delay);
     return this;
   }
-  writeContinue(callback) { __httpWrite(this._connection, Buffer.from('HTTP/1.1 100 Continue\r\n\r\n'), false, () => callback?.()); }
+  _inform(head, callback) { __httpWrite(this._connection, __httpLatinBytes('HTTP/1.1 ' + head + '\r\n'), false, () => callback?.()); }
+  writeContinue(callback) { this._inform('100 Continue\r\n', callback); }
+  writeProcessing(callback) { this._inform('102 Processing\r\n', callback); }
+  writeEarlyHints(hints, callback) {
+    const lines = __httpEarlyHints(hints);
+    if (lines) this._inform('103 Early Hints\r\n' + lines, callback);
+  }
   _noBody() { return this.req.method === 'HEAD' || this.statusCode === 204 || this.statusCode === 304; }
   _firstLine() {
     if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 999) throw new RangeError('Invalid HTTP status');
@@ -612,13 +683,10 @@ class __HttpRequest extends __HttpOutgoing {
       this.socket = connection.socket; this.connection = this.socket;
       __httpLater(() => this.emit('socket', this.socket)); __httpEnsurePoll();
       // Node sends the headers at once when the request waits for 100 Continue
-      if (this.hasHeader('expect')) __httpLater(() => this._flushExpectation());
+      if (this.hasHeader('expect')) __httpLater(() => this.flushHeaders());
     } catch (error) { this._connectionError = error; __httpLater(() => this.destroy(error)); }
   }
   _firstLine() { return this.method + ' ' + this.path + ' HTTP/1.1'; }
-  _flushExpectation() {
-    if (!this.headersSent && !this.destroyed) __httpWrite(this._connection, this._head(), false, () => {});
-  }
   _write(chunk, encoding, callback) {
     if (this._connectionError) { callback(this._connectionError); return; }
     super._write(chunk, encoding, callback);
