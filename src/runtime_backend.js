@@ -132,6 +132,8 @@ const __inspector = {
 };
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
+/* __TT_NODE_SURFACE_BACKEND__ */
+/* __TT_NODE_SURFACE_BACKEND_MORE__ */
 Object.assign(globalThis.__nodeBuiltins, {
   http2: __http2,
   v8: __v8,
@@ -163,6 +165,12 @@ Object.assign(globalThis.__nodeBuiltins, {
   'node:async_hooks': __async_hooks,
   vm: __vm,
   inspector: __inspector,
+  'readline/promises': __readlinePromises,
+  'node:readline/promises': __readlinePromises,
+  'inspector/promises': __inspectorPromises,
+  cluster: __cluster,
+  trace_events: __traceEvents,
+  wasi: __wasi,
 });
 // Prefix aliases must replace their DOM capability slots as well as the bare exports.
 for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(globalThis.__nodeBuiltins))) {

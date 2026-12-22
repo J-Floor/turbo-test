@@ -102,6 +102,15 @@ pub(crate) fn shared_runtime_source() -> String {
             ),
             ("/* __TT_NODE_STREAMS__ */", include_str!("node_streams.js")),
             (
+                "/* __TT_NODE_URL_RESOLVE__ */",
+                include_str!("node_url_resolve.js"),
+            ),
+            ("/* __TT_NODE_SURFACE__ */", include_str!("node_surface.js")),
+            (
+                "/* __TT_NODE_SURFACE_MORE__ */",
+                include_str!("node_surface_more.js"),
+            ),
+            (
                 "/* __TT_NODE_CONSOLE_TABLE__ */",
                 include_str!("node_console_table.js"),
             ),
@@ -169,6 +178,14 @@ pub(crate) fn backend_runtime_source() -> String {
             (
                 "/* __TT_NODE_ASYNC_PROCESSES__ */",
                 include_str!("node_async_processes.js"),
+            ),
+            (
+                "/* __TT_NODE_SURFACE_BACKEND__ */",
+                include_str!("node_surface_backend.js"),
+            ),
+            (
+                "/* __TT_NODE_SURFACE_BACKEND_MORE__ */",
+                include_str!("node_surface_backend_more.js"),
             ),
         ],
     )
