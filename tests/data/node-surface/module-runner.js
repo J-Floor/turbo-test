@@ -1,6 +1,7 @@
-// Under the module runner (the Vite host, the Vite module runner) an import of a built-in is its
-// require() object: the names Node has are read from it, and a name turbo-test does not support
-// loads and stays undefined.
+// Imports of built-ins under the Vite host and the Vite module runner. A name turbo-test does not
+// support always loads. Under the module runner (TURBO_VITE_MODULES) the import is the stand-in
+// that throws when used; with the host alone the transformed import reads require()'s object,
+// where the name is undefined.
 import { it, expect } from 'vitest';
 import process_, { argv0, execArgv, title } from 'node:process';
 import stream, { compose, duplexPair } from 'node:stream';
@@ -19,6 +20,7 @@ it('reads the names the built-ins have', () => {
 });
 
 it('keeps an unsupported name undefined for require() and the default import', () => {
-  expect([compose, stream.compose, require('node:stream').compose, require('node:util').MIMEType]).toEqual([undefined, undefined, undefined, undefined]);
+  expect([stream.compose, require('node:stream').compose, require('node:util').MIMEType]).toEqual([undefined, undefined, undefined]);
   expect('compose' in stream).toBe(false);
+  expect(typeof compose).toBe(process.env.TURBO_VITE_MODULES ? 'function' : 'undefined');
 });
