@@ -2649,3 +2649,16 @@ fn evaluated_conditions_drop_what_the_native_resolver_cannot_take() {
         (strings(&["node"]), vec![], None)
     );
 }
+
+#[test]
+fn a_vitest_files_overrides_leave_the_shared_resolve_memo_on() {
+    let dir = std::env::temp_dir().join(format!("tt-overrides-memo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.test.ts");
+    std::fs::write(&file, "").unwrap();
+    set_custom_resolve_options(&file);
+    // 0: no jest config, the condition under which workers share resolutions
+    assert_eq!(RESOLVE_CONFIG_ID.with(|c| c.get()), 0);
+    assert_eq!(OVERRIDES_ID.with(|c| c.get()), overrides_id());
+    let _ = std::fs::remove_dir_all(&dir);
+}

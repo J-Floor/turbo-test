@@ -161,6 +161,9 @@ thread_local! {
     static EXTERNAL_CONDITIONS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// `resolve_config_id` of the jest config the resolver options above come from (0: none).
     static RESOLVE_CONFIG_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A fingerprint of `package_overrides()` for the resolve memo's key: the memo shared between
+    /// workers is used whatever the file's conditions, main fields and externals' conditions are.
+    static OVERRIDES_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Set while resolve+drain of pending vi.mock factories is in progress. An async factory's
     /// `await import('<self>')` re-enters load_cjs(drain_mocks=true) for the real module; without
     /// this guard that nested call would drain (and clear) the very queue we're mid-resolving,
@@ -1014,7 +1017,7 @@ pub fn resolve_spec(spec: &str, from_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Resolutions keyed by specifier, importer, module/condition mode, config and pnpm opt-in.
-type ResolveKey = (String, PathBuf, bool, bool, u64, bool, bool, bool);
+type ResolveKey = (String, PathBuf, bool, bool, u64, bool, bool, bool, u64);
 type ResolveMemo = HashMap<ResolveKey, Option<PathBuf>>;
 
 /// Project mappings must retain their original import/require conditions.
@@ -1074,6 +1077,7 @@ fn resolve_spec_recorded(spec: &str, from_dir: &Path, esm: bool) -> Option<PathB
             crate::pnpm_ancestor::enabled(),
             crate::vue::enabled(from_dir),
             NODE_ENV_RESOLUTION.with(|c| c.get()),
+            OVERRIDES_ID.with(|c| c.get()),
         );
         if let Some(v) = RES_MEMO.with(|m| m.borrow().get(&key).cloned()) {
             if !crate::run_history::enabled() {
@@ -14756,10 +14760,13 @@ fn set_package_overrides(entry: &Path) {
     }
     CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow_mut().extend(conditions));
     CUSTOM_MAIN_FIELDS.with(|c| *c.borrow_mut() = fields);
+}
+
+fn overrides_id() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     package_overrides().hash(&mut h);
-    RESOLVE_CONFIG_ID.with(|c| c.set(h.finish()));
+    h.finish()
 }
 
 /// Read jest `moduleDirectories` and `customExportConditions` from the nearest jest config and
@@ -14767,6 +14774,7 @@ fn set_package_overrides(entry: &Path) {
 pub(crate) fn set_custom_resolve_options(entry: &Path) {
     set_jest_resolve_options(entry);
     set_package_overrides(entry);
+    OVERRIDES_ID.with(|c| c.set(overrides_id()));
 }
 
 fn set_jest_resolve_options(entry: &Path) {

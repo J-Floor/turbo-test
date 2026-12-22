@@ -148,3 +148,63 @@ fn each_projects_own_conditions_apply_to_its_files() {
     );
     passes_in_both_modes(&p, 3);
 }
+
+/// Workers share resolutions: files that import the same package from the same directory, whose
+/// projects or environments differ, must each get their own.
+#[test]
+fn shared_resolutions_are_kept_apart_by_conditions_across_workers() {
+    let p = project("conditions-evaluated-shared");
+    let entry = |name: &str, label: &str| {
+        format!(
+            "{{ extends: false, plugins: [added('{label}')], test: {{ name: '{name}', \
+             include: ['{name}*.test.js'] }} }}"
+        )
+    };
+    package(
+        &p,
+        "sharedpkg",
+        &[
+            "from-client",
+            "from-ssr",
+            "other-client",
+            "other-ssr",
+            "default",
+        ],
+    );
+    p.file(
+        "vitest.config.mjs",
+        &format!(
+            "{PER_ENVIRONMENT}export default {{ test: {{ projects: [{}, {}] }} }}\n",
+            entry("a", "from-"),
+            entry("b", "other-"),
+        ),
+    );
+    let cases = [
+        ("a", "node", "from-ssr"),
+        ("b", "node", "other-ssr"),
+        ("a-dom", "jsdom", "from-client"),
+        ("b-dom", "jsdom", "other-client"),
+    ];
+    for (name, environment, want) in cases {
+        for i in 0..3 {
+            p.file(
+                &format!("{name}{i}.test.js"),
+                &format!(
+                    "// @vitest-environment {environment}\n\
+                     import {{ expect, it }} from 'vitest'\n\
+                     import got from 'sharedpkg'\n\
+                     it('gets its own', () => expect(got).toBe('{want}'))\n"
+                ),
+            );
+        }
+    }
+    for variable in ["TURBO_VITE_HOST", "TURBO_VITE_MODULES"] {
+        let run = turbo_test(
+            &p.dir,
+            &["--jobs", "4", "--reporter", "json"],
+            &[(variable, "1")],
+        );
+        let report = json_report(&run);
+        assert_eq!(report["numPassedTests"], 12, "{variable}\n{}", run.all());
+    }
+}
