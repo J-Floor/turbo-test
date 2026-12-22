@@ -45,6 +45,9 @@ const serialiseTags = (tags) => (Array.isArray(tags) ? tags.map(serialiseTag) : 
 function serialiseProject(project, files) {
   const test = project.config;
   const vite = project.vite.config;
+  // Plugins add conditions per environment (`configEnvironment`), which the top-level options lack.
+  const client = vite.environments?.client?.resolve ?? vite.resolve;
+  const ssr = vite.environments?.ssr?.resolve ?? vite.ssr?.resolve;
   return {
     name: project.name,
     root: test.root,
@@ -84,6 +87,9 @@ function serialiseProject(project, files) {
       alias: serialiseAlias(vite.resolve?.alias),
       conditions: vite.resolve?.conditions,
       ssrConditions: vite.ssr?.resolve?.conditions,
+      clientConditions: client?.conditions,
+      clientMainFields: client?.mainFields,
+      ssrEnvironmentConditions: ssr?.conditions,
       mainFields: vite.resolve?.mainFields,
       extensions: vite.resolve?.extensions,
     },

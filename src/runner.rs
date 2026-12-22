@@ -151,6 +151,14 @@ thread_local! {
     /// moduleNameMapper object (turbo-test#335). Each entry maps a simple `^prefix(.*)$`
     /// pattern to a replacement path (`$1` is the capture). Empty when unconfigured.
     static MODULE_NAME_MAPPER: RefCell<Vec<NameMapping>> = const { RefCell::new(Vec::new()) };
+    /// vite `resolve.mainFields` of a DOM file under a vitest config (empty: `main`, `module`).
+    static CUSTOM_MAIN_FIELDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The condition / main-field overrides the kept node_modules of this worker's reused isolate
+    /// were evaluated under (`None` before its first file).
+    static DEPS_RESOLVED_OVERRIDES: RefCell<Option<PackageOverrides>> = const { RefCell::new(None) };
+    /// The extra export conditions of an import inside an externalised package of a vitest DOM
+    /// file (`ssr.resolve.conditions`, as Node gets them); `None` when they are the file's own.
+    static EXTERNAL_CONDITIONS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// `resolve_config_id` of the jest config the resolver options above come from (0: none).
     static RESOLVE_CONFIG_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Set while resolve+drain of pending vi.mock factories is in progress. An async factory's
@@ -466,7 +474,14 @@ fn base_resolve_options(
             ".ts", ".tsx", ".mjs", ".js", ".jsx", ".cjs", ".json", ".node",
         ]),
         condition_names: cond_names,
-        main_fields: strs(mains),
+        main_fields: CUSTOM_MAIN_FIELDS.with(|m| {
+            let fields = m.borrow();
+            if fields.is_empty() {
+                strs(mains)
+            } else {
+                fields.clone()
+            }
+        }),
         modules,
         // vitest/vite `resolve.alias` + `test.alias` (launcher → TURBO_ALIAS). oxc matches an alias
         // key exactly or as a `key/`-prefixed path, so `@` -> /abs/src turns `@/foo` into
@@ -634,20 +649,37 @@ fn node_env_conditions(
     }
 }
 
+/// The current file's extra conditions, main fields and external importers' conditions.
+type PackageOverrides = (Vec<String>, Vec<String>, Option<Vec<String>>);
+
+fn package_overrides() -> PackageOverrides {
+    (
+        CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow().clone()),
+        CUSTOM_MAIN_FIELDS.with(|c| c.borrow().clone()),
+        EXTERNAL_CONDITIONS.with(|c| c.borrow().clone()),
+    )
+}
+
 /// Whether the worker's kept node_modules were evaluated under the other condition set than
 /// `entry`'s: they are then stale for it (a package resolved with one set is never reused under
 /// the other) and the reuse reset evicts them.
 fn node_env_flipped() -> bool {
+    let overrides = package_overrides();
+    let overrides_changed = DEPS_RESOLVED_OVERRIDES
+        .with(|c| c.replace(Some(overrides.clone())))
+        .is_some_and(|before| before != overrides);
     // Under the Vite module runner every environment resolves its externals with Node's
-    // conditions (`export_conditions`), so a change of environment leaves nothing stale; Vite's
-    // own modules are keyed by project and environment.
+    // conditions (`export_conditions`), so a change of environment alone leaves nothing stale
+    // (Vite's own modules are keyed by project and environment); projects whose `ssr` conditions
+    // differ still do.
     if crate::vite_modules::enabled() {
-        return false;
+        return overrides_changed;
     }
     let now = NODE_ENV_RESOLUTION.with(|c| c.get());
-    DEPS_RESOLVED_NODE_ENV
+    let flipped = DEPS_RESOLVED_NODE_ENV
         .with(|c| c.replace(Some(now)))
-        .is_some_and(|before| before != now)
+        .is_some_and(|before| before != now);
+    flipped || overrides_changed
 }
 
 /// The resolvers by (nearest tsconfig, ESM importer, CJS-first resolution, require_fallback,
@@ -664,6 +696,7 @@ type ResolverCache = HashMap<
         Vec<String>,
         bool,
         bool,
+        Vec<String>,
     ),
     std::rc::Rc<ProjectResolver>,
 >;
@@ -675,7 +708,90 @@ fn resolver_for(from_dir: &Path, esm: bool) -> std::rc::Rc<ProjectResolver> {
 }
 
 /// `resolver_for`, optionally with the import conditions' `require` fallback (turbo-test#200).
+/// `resolve.conditions` and `resolve.mainFields` are for imports from inlined code only: from an
+/// externalised package the file's external conditions apply.
 fn resolver_with(
+    from_dir: &Path,
+    esm: bool,
+    require_fallback: bool,
+) -> std::rc::Rc<ProjectResolver> {
+    // where both sets are the same, whether the package is externalised does not matter
+    let external = EXTERNAL_CONDITIONS
+        .with(|c| c.borrow().clone())
+        .filter(|external| differs_from_inlined(external));
+    let Some(external) = external.filter(|_| externalised_dir(from_dir)) else {
+        return cached_resolver(from_dir, esm, require_fallback);
+    };
+    let inlined = CUSTOM_EXPORT_CONDITIONS.with(|c| c.replace(external));
+    let fields = CUSTOM_MAIN_FIELDS.with(RefCell::take);
+    let resolver = cached_resolver(from_dir, esm, require_fallback);
+    CUSTOM_EXPORT_CONDITIONS.with(|c| *c.borrow_mut() = inlined);
+    CUSTOM_MAIN_FIELDS.with(|c| *c.borrow_mut() = fields);
+    resolver
+}
+
+/// Whether an externalised package's conditions or main fields differ from the file's own.
+fn differs_from_inlined(external: &[String]) -> bool {
+    CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow().as_slice() != external)
+        || CUSTOM_MAIN_FIELDS.with(|c| !c.borrow().is_empty())
+}
+
+/// Whether vitest leaves the package `dir` lies in to Node: a node_modules one that
+/// `server.deps.inline` and `ssr.noExternal` do not name, that is not ES module syntax outside a
+/// module package, and, under the solid plugin, that does not depend on solid (the plugin inlines
+/// those).
+fn externalised_dir(dir: &Path) -> bool {
+    if !in_node_modules(dir) || inlined_dep(dir) {
+        return false;
+    }
+    let Some(root) = dir.ancestors().find(|a| a.join("package.json").is_file()) else {
+        return true;
+    };
+    !manifest_inlines(root)
+}
+
+/// Whether the `package.json` in `root` has its package inlined, memoized per worker like the
+/// other package.json answers: it parses the package's whole entry file.
+fn manifest_inlines(root: &Path) -> bool {
+    thread_local! {
+        static INLINES_MEMO: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new());
+    }
+    if let Some(v) = INLINES_MEMO.with(|m| m.borrow().get(root).copied()) {
+        return v;
+    }
+    let v = manifest_inlines_uncached(root);
+    INLINES_MEMO.with(|m| m.borrow_mut().insert(root.to_path_buf(), v));
+    v
+}
+
+fn manifest_inlines_uncached(root: &Path) -> bool {
+    let manifest = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    manifest.is_some_and(|manifest| {
+        let solid = std::env::var_os("TURBO_PLUGIN_BROWSER").is_some() && uses_solid(&manifest);
+        solid || untyped_esm(root, &manifest)
+    })
+}
+
+fn uses_solid(manifest: &serde_json::Value) -> bool {
+    manifest["name"] == "solid-js"
+        || ["dependencies", "peerDependencies"]
+            .iter()
+            .any(|key| manifest[*key].get("solid-js").is_some())
+}
+
+/// A package without `"type": "module"` whose `main` (what Node would load; `module` is not) is a
+/// `.js` file in ES module syntax: vitest inlines it, since Node cannot import it.
+fn untyped_esm(root: &Path, manifest: &serde_json::Value) -> bool {
+    let entry = manifest["main"].as_str().unwrap_or("index.js");
+    manifest["type"] != "module"
+        && entry.ends_with(".js")
+        && std::fs::read_to_string(root.join(entry))
+            .is_ok_and(|source| crate::transform::has_module_syntax(&source))
+}
+
+fn cached_resolver(
     from_dir: &Path,
     esm: bool,
     require_fallback: bool,
@@ -694,6 +810,7 @@ fn resolver_with(
         CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow().clone()),
         crate::vue::enabled(from_dir),
         NODE_ENV_RESOLUTION.with(|c| c.get()),
+        CUSTOM_MAIN_FIELDS.with(|c| c.borrow().clone()),
     );
     RESOLVERS.with(|m| {
         if let Some(r) = m.borrow().get(&key) {
@@ -9517,17 +9634,16 @@ fn native_register_virtual_mock(
     register_mock_value(scope, &key, exports);
 }
 
-/// Whether `dir` lies in a package the config's `server.deps.inline` names (TURBO_DEPS_INLINE,
-/// `*` = all): vitest runs such a package through its module runner, so its own imports see
+/// Whether `dir` lies in a package the config's `server.deps.inline` or
+/// `ssr.noExternal` names (TURBO_DEPS_INLINE, TURBO_SSR_NO_EXTERNAL; `*` = all): vitest runs such a package through its module runner, so its own imports see
 /// vi.mock like app code's (turbo-test#216). The owner is the package after the LAST
 /// `node_modules` (a scoped name takes two components).
 fn inlined_dep(dir: &Path) -> bool {
     if crate::resolved_config::inline_regex_matches(&format!("{}/", dir.to_string_lossy())) {
         return true;
     }
-    let Ok(list) = std::env::var("TURBO_DEPS_INLINE") else {
-        return false;
-    };
+    let mut list = env_list("TURBO_DEPS_INLINE");
+    list.extend(env_list("TURBO_SSR_NO_EXTERNAL"));
     let s = dir.to_string_lossy();
     let Some(i) = s.rfind("/node_modules/") else {
         return false;
@@ -9538,7 +9654,7 @@ fn inlined_dep(dir: &Path) -> bool {
         (true, Some(name)) => format!("{first}/{name}"),
         _ => first.to_string(),
     };
-    list.split('\u{1f}').any(|n| n == "*" || n == owner)
+    list.iter().any(|n| n == "*" || *n == owner)
 }
 
 /// The REAL exports of `abs`, never a registered mock: vi.importActual / importOriginal, and a
@@ -14518,16 +14634,142 @@ fn prepare_entry_thread_locals(entry_abs: &Path) {
     // CommonJS-first resolution for jest/node backends (sequelize/tslib/lexical get their working
     // require-condition build). Decided once per file from the project; vitest/React → ESM-first.
     CJS_FIRST_RESOLUTION.with(|c| c.set(cjs_first_project(entry_abs)));
-    NODE_ENV_RESOLUTION.with(|c| c.set(!needs_dom_source(entry_abs, &source)));
-    JEST_PROJECT.with(|c| c.set(jest_project(entry_abs)));
+    let node_env = !needs_dom_source(entry_abs, &source);
+    let jest = jest_project(entry_abs);
+    // a vitest DOM file resolves packages as vitest does (no implicit `browser`): the same
+    // base set as a node file; `set_package_overrides` adds what the config asks for
+    NODE_ENV_RESOLUTION.with(|c| c.set(node_env || vitest_package_rule(jest)));
+    JEST_PROJECT.with(|c| c.set(jest));
     // turbo-test#345: jest `moduleDirectories` and `customExportConditions` — read from the
     // nearest jest config and stash in thread-locals for the resolver.
     set_custom_resolve_options(entry_abs);
 }
 
+/// Whether a DOM file resolves packages as vitest does: not under jest (whose jsdom environment
+/// has the `browser` condition), and not for a config whose plugins turbo-test cannot tell the
+/// conditions of (`TURBO_DOM_LEGACY_CONDITIONS`, set by the launcher), which keep the browser-like
+/// set, so a framework plugin never leaves a DOM test with its server build.
+fn vitest_package_rule(jest: bool) -> bool {
+    !jest && std::env::var_os("TURBO_DOM_LEGACY_CONDITIONS").is_none()
+}
+
+/// A launcher env list (`TURBO_RESOLVE_CONDITIONS`, …).
+fn env_list(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            v.split('\u{1f}')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The extra conditions of an import inside an externalised package of a DOM file: the file's own
+/// (jest's), `ssr.resolve.conditions`, and the `browser` of a solid plugin before 2.11.15.
+fn external_conditions(ssr: Vec<String>) -> Vec<String> {
+    let mut external = CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow().clone());
+    external.extend(ssr);
+    if std::env::var("TURBO_PLUGIN_BROWSER").is_ok_and(|v| v == "all") {
+        external.push("browser".to_string());
+    }
+    external
+}
+
+/// The strings of a resolved config's list.
+fn evaluated_list(value: &serde_json::Value) -> Vec<String> {
+    let items = value.as_array().into_iter().flatten();
+    items.filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// The conditions of an evaluated config as the native resolver takes them: Vite's
+/// `development|production` placeholder is dropped (the base sets name `development` themselves,
+/// except Node's under the Vite module runner), `module` is no condition of Node's, and `solid`
+/// selects untransformed JSX.
+fn evaluated_conditions(value: &serde_json::Value) -> Vec<String> {
+    let mut conditions = evaluated_list(value);
+    conditions.retain(|c| !matches!(c.as_str(), "development|production" | "module" | "solid"));
+    conditions
+}
+
+/// A file's package overrides from its project's evaluated `resolve`: imports from inlined code
+/// take the conditions of its Vite environment (`client` for a DOM file, else `ssr`), Node's own
+/// take `ssr.resolve.conditions`, as Vitest passes them to its workers. Under the Vite module
+/// runner Vite resolves inlined code itself, which leaves only Node's.
+fn evaluated_overrides(
+    resolve: &serde_json::Value,
+    dom: bool,
+    vite_modules: bool,
+) -> PackageOverrides {
+    let node = evaluated_conditions(&resolve["ssrConditions"]);
+    if vite_modules {
+        return (node, Vec::new(), None);
+    }
+    if dom {
+        let conditions = evaluated_conditions(&resolve["clientConditions"]);
+        let fields = evaluated_list(&resolve["clientMainFields"]);
+        return (conditions, fields, Some(node));
+    }
+    let conditions = evaluated_conditions(&resolve["ssrEnvironmentConditions"]);
+    (conditions, Vec::new(), Some(node))
+}
+
+/// A file's package overrides from the launcher's env, which read them from the config's text:
+/// `resolve.conditions` + `resolve.mainFields` (a DOM file) or `ssr.resolve.conditions` (a node
+/// file, and the externalised packages of a DOM one). The solid plugin's `browser` is for every
+/// file; for the externalised packages of a DOM one only before its 2.11.15
+/// (`external_conditions`).
+fn text_overrides(dom: bool) -> PackageOverrides {
+    let ssr = env_list("TURBO_SSR_RESOLVE_CONDITIONS");
+    let (mut conditions, fields, external) = if dom {
+        (
+            env_list("TURBO_RESOLVE_CONDITIONS"),
+            env_list("TURBO_RESOLVE_MAIN_FIELDS"),
+            Some(ssr),
+        )
+    } else {
+        (ssr, Vec::new(), None)
+    };
+    if std::env::var_os("TURBO_PLUGIN_BROWSER").is_some() {
+        conditions.push("browser".to_string());
+    }
+    (conditions, fields, external)
+}
+
+/// Set the file's extra export conditions and main fields, from the evaluated config when the run
+/// has one (the config's text is then never read), else from what the launcher read in it.
+fn set_package_overrides(entry: &Path) {
+    CUSTOM_MAIN_FIELDS.with(|c| c.borrow_mut().clear());
+    EXTERNAL_CONDITIONS.with(|c| c.borrow_mut().take());
+    if jest_project(entry) {
+        return;
+    }
+    let dom = needs_dom_source(entry, &std::fs::read_to_string(entry).unwrap_or_default());
+    let project = crate::resolved_config::active().and_then(|r| r.project_of(entry));
+    let (conditions, fields, external) = match project {
+        Some(p) => evaluated_overrides(&p.raw["resolve"], dom, crate::vite_modules::enabled()),
+        None => text_overrides(dom),
+    };
+    if let Some(external) = external {
+        EXTERNAL_CONDITIONS.with(|c| *c.borrow_mut() = Some(external_conditions(external)));
+    }
+    CUSTOM_EXPORT_CONDITIONS.with(|c| c.borrow_mut().extend(conditions));
+    CUSTOM_MAIN_FIELDS.with(|c| *c.borrow_mut() = fields);
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    package_overrides().hash(&mut h);
+    RESOLVE_CONFIG_ID.with(|c| c.set(h.finish()));
+}
+
 /// Read jest `moduleDirectories` and `customExportConditions` from the nearest jest config and
 /// store them in thread-locals so `base_resolve_options()` picks them up (turbo-test#345).
 pub(crate) fn set_custom_resolve_options(entry: &Path) {
+    set_jest_resolve_options(entry);
+    set_package_overrides(entry);
+}
+
+fn set_jest_resolve_options(entry: &Path) {
     if let Some(config) = nearest_jest_config(entry.parent().unwrap_or(entry)) {
         apply_resolve_config(&config.dir, &config.text);
         return;

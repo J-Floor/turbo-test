@@ -2592,3 +2592,60 @@ fn configured_cjs_mapping_does_not_invent_frames_without_a_valid_map() {
     );
     crate::location::FRAMES_FOR_TEST.with(|value| value.set(false));
 }
+
+#[test]
+fn configured_main_fields_replace_the_default_ones() {
+    CUSTOM_MAIN_FIELDS.with(|c| *c.borrow_mut() = vec!["browser".to_string(), "main".to_string()]);
+    NODE_ENV_RESOLUTION.with(|c| c.set(true));
+    let configured = base_resolve_options(None, true, false);
+    CUSTOM_MAIN_FIELDS.with(|c| c.borrow_mut().clear());
+    let default = base_resolve_options(None, true, false);
+    NODE_ENV_RESOLUTION.with(|c| c.set(false));
+    assert_eq!(configured.main_fields, vec!["browser", "main"]);
+    assert_eq!(default.main_fields, vec!["main", "module"]);
+}
+
+#[test]
+fn a_package_manifest_is_judged_once_per_directory() {
+    let base = tmp("manifest-inlines");
+    let package = |name: &str, entry: &str| {
+        let root = base.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("index.js"), entry).unwrap();
+        root
+    };
+    let cjs = package("cjs", "module.exports = 1;\n");
+    assert!(!manifest_inlines(&cjs));
+    // the answer is kept, so the entry is not read and parsed again
+    package("cjs", "export default 1;\n");
+    assert!(!manifest_inlines(&cjs));
+    assert!(manifest_inlines(&package("esm", "export default 1;\n")));
+}
+
+#[test]
+fn evaluated_conditions_drop_what_the_native_resolver_cannot_take() {
+    let resolve = serde_json::json!({
+        "ssrConditions": ["node", "development|production", "module"],
+        "clientConditions": ["solid", "browser", "development|production"],
+        "clientMainFields": ["module", "main"],
+        "ssrEnvironmentConditions": ["added"],
+    });
+    let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        evaluated_overrides(&resolve, true, false),
+        (
+            strings(&["browser"]),
+            strings(&["module", "main"]),
+            Some(strings(&["node"]))
+        )
+    );
+    assert_eq!(
+        evaluated_overrides(&resolve, false, false),
+        (strings(&["added"]), vec![], Some(strings(&["node"])))
+    );
+    assert_eq!(
+        evaluated_overrides(&resolve, true, true),
+        (strings(&["node"]), vec![], None)
+    );
+}

@@ -2351,3 +2351,175 @@ fn the_worker_count_is_named_in_every_spelling() {
     }
     assert!(!names_jobs(&owned(&["--silent"])));
 }
+
+// ---- package conditions from the config -----------------------------------------------------
+
+fn package_env_of(text: &str) -> Vec<(&'static str, String)> {
+    package_condition_env(text)
+}
+
+#[test]
+fn the_dom_and_the_ssr_conditions_come_from_their_own_blocks() {
+    let env = package_env_of(
+        "export default { ssr: { resolve: { conditions: ['custom'] } },\n\
+         resolve: { conditions: ['browser', 'x'], mainFields: ['module', 'main'] } };",
+    );
+    assert_eq!(
+        env,
+        vec![
+            ("TURBO_RESOLVE_CONDITIONS", "browser\u{1f}x".to_string()),
+            ("TURBO_RESOLVE_MAIN_FIELDS", "module\u{1f}main".to_string()),
+            ("TURBO_SSR_RESOLVE_CONDITIONS", "custom".to_string()),
+        ]
+    );
+    assert_eq!(package_env_of("export default { test: {} };"), vec![]);
+    // a comment's conditions are not the config's
+    assert_eq!(
+        package_env_of("// resolve: { conditions: ['a'] }\nexport default {};"),
+        vec![]
+    );
+}
+
+#[test]
+fn unreadable_conditions_or_unknown_plugins_keep_the_browser_like_dom_set() {
+    let legacy = ("TURBO_DOM_LEGACY_CONDITIONS", "1".to_string());
+    for text in [
+        "const c = ['browser'];\nexport default { resolve: { conditions: c } };",
+        "export default { resolve: { mainFields: fields } };",
+        "const conditions = ['browser'];\nexport default { resolve: { conditions } };",
+        "export default { ssr: { resolve: { conditions: [...base] } } };",
+        "import p from 'some-plugin';\nexport default { plugins: [p()] };",
+        "export default { plugins: [{ name: 'inline' }] };",
+        "import react from '@vitejs/plugin-react';\nimport p from './local-plugin';\nexport default { plugins: [react(), p()] };",
+    ] {
+        assert!(package_env_of(text).contains(&legacy), "{text}");
+    }
+}
+
+#[test]
+fn a_config_whose_text_does_not_prove_its_plugins_is_unknown() {
+    let solid = "import solid from 'vite-plugin-solid';\n";
+    for body in [
+        "const plugins = [solid()];\nexport default { plugins };",
+        "const list = [solid()];\nexport default { plugins: list };",
+        "export default { plugins: [solid()].concat([]) };",
+        "export default { plugins: [solid(options)] };",
+        "export default { plugins: [solid({ ssr })] };",
+        "export default { plugins: [solid({ ssr: isServer })] };",
+        "export default { test: { projects: [{ plugins: [solid()] }] } };",
+        "export default { test: {} };",
+        "export default mergeConfig(base, { test: {} });",
+        "import base from './vite.config';\nexport default base;",
+        "const base = {};\nexport default { ...base, test: {} };",
+        "export default defineConfig(() => { return { plugins: [solid()] } });",
+        "export default { resolve: shared, plugins: [solid()] };",
+        "export default { plugins: [solid()], test: { name: 'a } };",
+    ] {
+        let text = format!("{solid}{body}");
+        assert_eq!(
+            plugin_conditions(&text),
+            PluginConditions::Unknown,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn known_plugins_are_told_apart() {
+    for text in [
+        "export default { plugins: [] };",
+        "import react from '@vitejs/plugin-react';\nimport { defineConfig } from 'vitest/config';\nexport default defineConfig({ plugins: [react()] });",
+        "import { resolve } from 'node:path';\nexport default defineConfig(({ mode }) => ({ test: { alias: { a: resolve('a') }, exclude: [...x] } }));",
+    ] {
+        assert_eq!(plugin_conditions(text), PluginConditions::Unchanged, "{text}");
+    }
+    let solid = "import solid from \"vite-plugin-solid\";\n";
+    for (body, want) in [
+        (
+            "export default { plugins: [solid()] };",
+            PluginConditions::Browser,
+        ),
+        (
+            "export default { plugins: [solid({ ssr: false })] };",
+            PluginConditions::Browser,
+        ),
+        (
+            "export default { plugins: [solid({ hot: false })] };",
+            PluginConditions::Browser,
+        ),
+        (
+            "export default { plugins: [solid({ ssr: true })] };",
+            PluginConditions::Unchanged,
+        ),
+    ] {
+        assert_eq!(plugin_conditions(&format!("{solid}{body}")), want, "{body}");
+    }
+    assert_eq!(
+        package_env_of(&format!("{solid}export default {{ plugins: [solid()] }};")),
+        vec![("TURBO_PLUGIN_BROWSER", "1".to_string())]
+    );
+}
+
+#[test]
+fn a_solid_ssr_option_is_not_the_ssr_block() {
+    let env = package_env_of(
+        "import solid from 'vite-plugin-solid';\n\
+         export default { plugins: [solid({ ssr: false })], resolve: { conditions: ['a'] },\n\
+         ssr: { resolve: { conditions: ['b'] } } };",
+    );
+    assert_eq!(
+        env,
+        vec![
+            ("TURBO_PLUGIN_BROWSER", "1".to_string()),
+            ("TURBO_RESOLVE_CONDITIONS", "a".to_string()),
+            ("TURBO_SSR_RESOLVE_CONDITIONS", "b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_plugin_keeps_the_explicit_conditions() {
+    assert_eq!(
+        package_env_of("import p from 'p';\nexport default { plugins: [p()], resolve: { conditions: ['custom'] } };"),
+        vec![
+            ("TURBO_DOM_LEGACY_CONDITIONS", "1".to_string()),
+            ("TURBO_RESOLVE_CONDITIONS", "custom".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn what_the_keys_do_not_show_leaves_the_plugins_unproven() {
+    for text in [
+        "const c = {};\nc.resolve.conditions = ['a'];\nexport default c;",
+        "const c = {};\nc.resolve = shared;\nexport default c;",
+        "const c = { plugins: [] };\nc.plugins.push(p);\nexport default c;",
+        "const p = (await import(name)).default;\nexport default { plugins: [] };",
+        "const p = require('./' + name);\nexport default { test: {} };",
+    ] {
+        assert_eq!(plugin_conditions(text), PluginConditions::Unknown, "{text}");
+    }
+    for text in [
+        "import path from 'node:path';\nexport default { test: { root: path.resolve('a'), dir: import.meta.resolve('b') } };",
+        "const fs = require('node:fs');\nexport default { test: {} };",
+    ] {
+        assert_eq!(plugin_conditions(text), PluginConditions::Unchanged, "{text}");
+    }
+}
+
+#[test]
+fn quoted_keys_and_ssr_no_external_are_read() {
+    assert_eq!(
+        package_env_of("export default { 'resolve': { \"conditions\": ['a'] } };"),
+        vec![("TURBO_RESOLVE_CONDITIONS", "a".to_string())]
+    );
+    for (value, names) in [("['a', 'b']", "a\u{1f}b"), ("'a'", "a"), ("true", "*")] {
+        assert_eq!(
+            package_env_of(&format!(
+                "export default {{ ssr: {{ noExternal: {value} }} }};"
+            )),
+            vec![("TURBO_SSR_NO_EXTERNAL", names.to_string())],
+            "{value}"
+        );
+    }
+}
