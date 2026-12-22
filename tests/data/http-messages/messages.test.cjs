@@ -79,3 +79,14 @@ for (const size of [413, 300000]) test('Expect: 100-continue through a proxy, re
   }
   up.close(); front.close();
 });
+test('a server on a socket path', async () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sock-'));
+  const get = (socketPath) => new Promise((done, fail) => http.get({ socketPath, path: '/x' }, (res) => { let all = ''; res.on('data', (c) => { all += c; }); res.on('end', () => done(all)); }).on('error', fail));
+  for (const [name, form] of [['a', (p, cb) => [p, cb]], ['b', (p, cb) => [{ path: p }, cb]]]) {
+    const file = path.join(dir, name), server = http.createServer((req, res) => res.end(req.url + ' ' + req.headers.host)); await new Promise((r) => server.listen(...form(file, r)));
+    assert.equal(server.address(), file); assert.ok(fs.statSync(file).isSocket()); assert.equal(await get(file), '/x localhost'); assert.equal(await get(file), '/x localhost');
+    const second = http.createServer(); second.listen(file); const [error] = await new Promise((r) => second.once('error', (...a) => r(a))); assert.equal(error.code, 'EADDRINUSE');
+    await new Promise((r) => server.close(r)); assert.equal(fs.existsSync(file), false);
+  }
+  fs.rmSync(dir, { recursive: true });
+});

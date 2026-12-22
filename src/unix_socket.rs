@@ -137,6 +137,19 @@ pub(crate) fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
     listener.accept().map(|(socket, _)| socket)
 }
 
+/// The file of a listening Unix socket, removed when its server closes.
+pub(crate) struct BoundPath(String);
+impl BoundPath {
+    pub(crate) fn of(path: Option<&str>) -> Option<Self> {
+        path.map(|path| Self(path.to_owned()))
+    }
+}
+impl Drop for BoundPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub(crate) fn set_nodelay(socket: &TcpStream, enabled: bool) -> io::Result<()> {
     if is_unix(socket) {
         return Ok(());

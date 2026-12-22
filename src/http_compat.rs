@@ -619,6 +619,8 @@ fn read_packet(
 struct Transport {
     next: u64,
     listeners: HashMap<u64, TcpListener>,
+    /// The socket files of the listeners on a path.
+    paths: HashMap<u64, crate::unix_socket::BoundPath>,
     /// The TLS settings of the listeners that are HTTPS servers.
     contexts: HashMap<u64, std::sync::Arc<tls::Listening>>,
     connections: HashMap<u64, Connection>,
@@ -633,16 +635,21 @@ impl Transport {
         Ok(self.next)
     }
     fn listen(&mut self, args: &Value) -> Result<Value> {
-        let listener = TcpListener::bind(arg_address(args)?).map_err(io_error)?;
+        let path = args["path"].as_str();
+        let listener = match path {
+            Some(path) => crate::unix_socket::bind(path),
+            None => TcpListener::bind(arg_address(args)?),
+        }
+        .map_err(io_error)?;
+        let file = crate::unix_socket::BoundPath::of(path);
         listener.set_nonblocking(true).map_err(io_error)?;
         raise_backlog(&listener);
-        let address = listener.local_addr().map_err(io_error)?;
+        let address = listening_address(&listener, path)?;
         let id = self.id()?;
         self.secure_listener(id, args)?;
         self.listeners.insert(id, listener);
-        Ok(
-            json!({"id":id,"port":address.port(),"address":address.ip().to_string(),"family":if address.is_ipv4(){"IPv4"}else{"IPv6"}}),
-        )
+        self.paths.extend(file.map(|file| (id, file)));
+        Ok(json!({"id":id,"address":address}))
     }
     fn secure_listener(&mut self, id: u64, args: &Value) -> Result<()> {
         if args["tls"] == true {
@@ -778,6 +785,7 @@ impl Transport {
     fn close(&mut self, args: &Value) -> Value {
         let id = args["id"].as_u64().unwrap_or(0);
         self.listeners.remove(&id);
+        self.paths.remove(&id);
         self.contexts.remove(&id);
         self.connections.remove(&id);
         self.secure.remove(&id);
@@ -785,11 +793,21 @@ impl Transport {
     }
     fn reset(&mut self) -> Value {
         self.listeners.clear();
+        self.paths.clear();
         self.contexts.clear();
         self.connections.clear();
         self.secure.clear();
         Value::Null
     }
+}
+/// What server.address() returns: the path, or the address, family and port.
+fn listening_address(listener: &TcpListener, path: Option<&str>) -> Result<Value> {
+    if let Some(path) = path {
+        return Ok(json!(path));
+    }
+    let address = listener.local_addr().map_err(io_error)?;
+    let family = if address.is_ipv4() { "IPv4" } else { "IPv6" };
+    Ok(json!({"port":address.port(),"address":address.ip().to_string(),"family":family}))
 }
 fn append_pending(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     if output.len() + bytes.len() > 8 * 1024 * 1024 {
@@ -831,16 +849,16 @@ fn accept_all(
     listener: &TcpListener,
     accepted: &mut Vec<(u64, TcpStream)>,
 ) -> Result<()> {
-    accept_with(server, || listener.accept(), accepted)
+    accept_with(server, || crate::unix_socket::accept(listener), accepted)
 }
 fn accept_with(
     server: u64,
-    mut accept: impl FnMut() -> std::io::Result<(TcpStream, SocketAddr)>,
+    mut accept: impl FnMut() -> std::io::Result<TcpStream>,
     accepted: &mut Vec<(u64, TcpStream)>,
 ) -> Result<()> {
     loop {
         match accept() {
-            Ok((socket, _)) => accepted.push((server, socket)),
+            Ok(socket) => accepted.push((server, socket)),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(io_error(error)),
         }
@@ -1083,8 +1101,10 @@ mod tests {
         let listening = transport
             .listen(&json!({"host":"127.0.0.1","port":0}))
             .unwrap();
-        let address =
-            SocketAddr::from(([127, 0, 0, 1], listening["port"].as_u64().unwrap() as u16));
+        let address = SocketAddr::from((
+            [127, 0, 0, 1],
+            listening["address"]["port"].as_u64().unwrap() as u16,
+        ));
         let clients: Vec<TcpStream> = (0..400)
             .map(|_| TcpStream::connect_timeout(&address, Duration::from_millis(250)).unwrap())
             .collect();

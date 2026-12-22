@@ -111,14 +111,7 @@ fn listening_socket(args: &Value) -> Result<(TcpListener, Value)> {
 struct Listener {
     socket: TcpListener,
     referenced: bool,
-    path: Option<String>,
-}
-impl Drop for Listener {
-    fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    _path: Option<crate::unix_socket::BoundPath>,
 }
 struct Connection {
     socket: TcpStream,
@@ -281,7 +274,7 @@ impl Transport {
             Listener {
                 socket,
                 referenced: true,
-                path: args["path"].as_str().map(str::to_owned),
+                _path: crate::unix_socket::BoundPath::of(args["path"].as_str()),
             },
         );
         Ok(json!({"id":id,"address":address}))

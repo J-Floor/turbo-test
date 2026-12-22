@@ -639,7 +639,7 @@ function __httpDefaultPort(options) {
   return options.defaultPort || options.agent?.defaultPort || (options.protocol === 'https:' ? 443 : 80);
 }
 function __httpTarget(options) {
-  options.hostname = options.hostname || options.host || '127.0.0.1';
+  options.hostname = options.hostname || options.host || 'localhost';
   options.port = __httpPort(options.port ?? options.defaultPort);
 }
 function __httpPort(value) {
@@ -732,9 +732,12 @@ function __httpRequest(input, options, callback) {
   return new __HttpRequest(normalized, callback);
 }
 function __httpGet(...args) { const request = __httpRequest(...args); request.end(); return request; }
+// A string that is no number names a Unix socket (Node's isPipeName).
+const __httpIsPath = (value) => typeof value === 'string' && value !== '' && !(Number(value) >= 0);
 function __httpListenOptions(args) {
   const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
-  const options = typeof args[0] === 'object' ? args[0] : { port: args[0], host: args[1] };
+  const options = typeof args[0] === 'object' && args[0] ? args[0] : __httpIsPath(args[0]) ? { path: args[0] } : { port: args[0], host: args[1] };
+  if (options.path !== undefined && options.port === undefined) return { callback, path: String(options.path) };
   const port = __httpPort(options.port ?? 0); const host = options.host || '127.0.0.1';
   return { callback, host, port };
 }
@@ -775,8 +778,8 @@ class __HttpServer extends __EventEmitter {
     if (this.listening) throw __streamError('ERR_SERVER_ALREADY_LISTEN', 'Server is already listening');
     const options = __httpListenOptions(args);
     try {
-      const address = __httpNative('listen', { ...options, ...this._listenExtra() }); this._id = address.id;
-      this._address = { port: address.port, address: address.address, family: address.family }; this.listening = true;
+      const bound = __httpNative('listen', { ...options, ...this._listenExtra() }); this._id = bound.id;
+      this._address = bound.address; this.listening = true;
       this._accept = __httpCapture((event) => __httpAccepted(this, event));
       __httpServers.set(this._id, this); __httpEnsurePoll();
       __httpLater(() => { this.emit('listening'); if (options.callback) options.callback(); });
