@@ -71,6 +71,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_message_ports.js"),
             ),
             (
+                "/* __TT_NODE_WEBCRYPTO_KEYS__ */",
+                include_str!("node_webcrypto_keys.js"),
+            ),
+            (
                 "/* __TT_NODE_CRYPTO_HASHES__ */",
                 include_str!("node_crypto_hashes.js"),
             ),
@@ -134,6 +138,10 @@ pub(crate) fn backend_runtime_source() -> String {
             (
                 "/* __TT_NODE_KEYS_OKP__ */",
                 include_str!("node_keys_okp.js"),
+            ),
+            (
+                "/* __TT_NODE_WEBCRYPTO_OKP__ */",
+                include_str!("node_webcrypto_okp.js"),
             ),
             ("/* __TT_NODE_AES__ */", include_str!("node_aes.js")),
             ("/* __TT_NODE_X509__ */", include_str!("node_x509.js")),

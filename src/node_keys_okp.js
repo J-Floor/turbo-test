@@ -52,7 +52,7 @@ function __okpImport(type, der, operation) {
   const algorithm = __okpMatch(der, operation === 'derive' ? 'private' : type);
   if (!algorithm) return undefined;
   const bytes = operation === 'derive' ? __okpDerive(algorithm, der) : Buffer.from(der);
-  return new __KeyObject(__keyToken, type, bytes, algorithm);
+  return __keyObject(type, bytes, algorithm);
 }
 function __okpGenerateKeyPair(type, options = {}) {
   __keyOptions(options);
@@ -151,5 +151,8 @@ function __diffieHellman(options) {
 function __keyEquals(self, other) {
   const mine = __keyRecords.get(self); const theirs = __keyRecords.get(other);
   if (!theirs) throw __keyArgType('otherKeyObject', 'an instance of KeyObject', other);
-  return mine.type === theirs.type && mine.algorithm === theirs.algorithm && Buffer.from(mine.der).equals(Buffer.from(theirs.der));
+  if (mine.type !== theirs.type || mine.algorithm !== theirs.algorithm) return false;
+  // secret bytes compare without an early exit
+  if (mine.type === 'secret') return mine.der.length === theirs.der.length && __crypto.timingSafeEqual(mine.der, theirs.der);
+  return Buffer.from(mine.der).equals(Buffer.from(theirs.der));
 }

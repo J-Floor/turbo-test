@@ -1990,6 +1990,7 @@ if (typeof globalThis.structuredClone === 'undefined') {
       if (!__isIterableValue(t)) throw new TypeError("Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.");
       transfer = [...t];
     }
+    if (__cryptoKeys.has(value)) return __cryptoKeyCopy(value);
     return globalThis.__ttStructuredClone(value, transfer);
   };
 }
@@ -2982,9 +2983,7 @@ function __subtleHmacHash(algorithm) {
   throw new DOMException(`Unsupported HMAC hash: ${name || hash}`, 'NotSupportedError');
 }
 function __subtleSecret(algorithm, extractable, usages, material) {
-  const key = { type: 'secret', extractable: !!extractable, algorithm, usages: Array.from(usages || []) };
-  __subtleKeyMaterial.set(key, { ...material, usages: new Set(key.usages) });
-  return key;
+  return __subtleMakeKey('secret', algorithm, extractable, usages, material);
 }
 function __subtleHmacKey(bytes, hash, extractable, usages, length = bytes.length * 8) {
   const algorithm = { name: 'HMAC', hash: { name: hash === 'sha1' ? 'SHA-1' : 'SHA-256' }, length };
@@ -3047,6 +3046,7 @@ function __subtleAesCrypt(decrypt, key, params, data) {
   try { return globalThis.__ttAesGcm(decrypt, key.bytes, iv, __subtleBytes(data), aad, tagLength); }
   catch (e) { throw new DOMException(e && e.message || String(e), 'OperationError'); }
 }
+/* __TT_NODE_WEBCRYPTO_KEYS__ */
 /* __TT_NODE_WEBCRYPTO_PBKDF2__ */
 const __subtleCrypto = {
   async digest(algorithm, data) {
@@ -3057,28 +3057,30 @@ const __subtleCrypto = {
     throw new DOMException(`Unrecognized algorithm name: ${name}`, 'NotSupportedError');
   },
   async importKey(format, keyData, algorithm, extractable, usages) {
-    if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
-    const bytes = __subtleBytes(keyData);
     const name = __subtleAlgoName(algorithm);
-    if (name === 'HMAC') return __subtleHmacKey(bytes, __subtleHmacHash(algorithm), extractable, usages);
-    if (name === 'AES-GCM') return __subtleAesKey(bytes, extractable, usages);
-    if (name === 'PBKDF2') return __subtlePbkdf2Key(bytes, extractable, usages);
-    throw new DOMException(`Unsupported import algorithm: ${name}`, 'NotSupportedError');
+    if (__subtleOkpNames.includes(name)) return __subtleOkp().importKey(format, keyData, name, extractable, usages);
+    if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
+    return __subtleSecretImport(name, __subtleBytes(keyData), algorithm, extractable, usages);
   },
   async generateKey(algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
+    if (__subtleOkpNames.includes(name)) return __subtleOkp().generate(name, extractable, usages);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
     if (name === 'AES-GCM') return __subtleGenerateAes(algorithm, extractable, usages);
     throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
   },
-  deriveBits: __subtlePbkdf2Bits,
+  async deriveBits(algorithm, key, length) { return __subtleKeyBits(algorithm, key, length, 'deriveBits'); },
+  deriveKey: __subtleDeriveKey,
+  exportKey: __subtleExportKey,
   async sign(algorithm, key, data) {
+    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().sign(key, data);
     const material = __subtleKeyMaterial.get(key);
     if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported sign algorithm', 'NotSupportedError');
     __subtleUsage(material, 'sign');
     return __subtleCryptoBufferOf(__subtleHmacDigest(material, data));
   },
   async verify(algorithm, key, signature, data) {
+    if (__subtleAlgoName(algorithm) === 'ED25519') return __subtleOkp().verify(key, signature, data);
     const material = __subtleKeyMaterial.get(key);
     if (__subtleAlgoName(algorithm) !== 'HMAC' || !material?.hash) throw new DOMException('Unsupported verify algorithm', 'NotSupportedError');
     __subtleUsage(material, 'verify');
@@ -3098,7 +3100,7 @@ const __subtleCrypto = {
     return __subtleCryptoBufferOf(__subtleAesCrypt(true, __subtleKeyMaterial.get(key), algorithm, data));
   },
 };
-for (const name of ['exportKey', 'deriveKey', 'wrapKey', 'unwrapKey']) {
+for (const name of ['wrapKey', 'unwrapKey']) {
   __subtleCrypto[name] = async () => { throw new DOMException(`${name} is not supported`, 'NotSupportedError'); };
 }
 
@@ -3138,7 +3140,7 @@ const __crypto = {
   timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
 };
 Object.assign(__crypto, __nodeCryptoHashes);
-for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
+for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'createSecretKey', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
   __crypto[name] = __runtimeBackendUnavailable('crypto.' + name);
 }
 // Empty metadata is safe to enumerate for shared HMAC imports; RSA constants are backend-only.
@@ -3932,7 +3934,7 @@ const __util = {
   debuglog: () => (() => {}),
   // assert.deepStrictEqual's comparison (turbo-test#422): key order never matters
   isDeepStrictEqual: (a, b) => __deepEq(a, b, true),
-  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x) },
+  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x), isKeyObject: (x) => __keyRecords.has(x), isCryptoKey: (x) => __cryptoKeys.has(x) },
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
 };
