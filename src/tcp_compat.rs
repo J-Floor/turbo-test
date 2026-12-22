@@ -429,6 +429,18 @@ impl Transport {
         self.connection(args)?.referenced = enabled;
         Ok(Value::Null)
     }
+    /// `socket.resetAndDestroy()`: the close that follows sends a RST.
+    fn reset_on_close(&mut self, args: &Value) -> Result<Value> {
+        let socket: &TcpStream = &self.connection(args)?.socket;
+        if crate::unix_socket::is_unix(socket) {
+            return Err(fail(
+                "ERR_INVALID_HANDLE_TYPE",
+                "This handle type cannot be sent",
+            ));
+        }
+        crate::socket_reset::arm(socket).map_err(io_error)?;
+        Ok(Value::Null)
+    }
     fn close(&mut self, args: &Value) -> Result<Value> {
         let id = number(args, "id")?;
         self.listeners.remove(&id);
@@ -559,6 +571,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("setKeepAlive", Transport::keepalive),
     ("ref", Transport::reference),
     ("close", Transport::close),
+    ("resetOnClose", Transport::reset_on_close),
     ("poll", Transport::poll),
     ("reset", |table, _| table.clear()),
 ];

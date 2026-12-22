@@ -241,7 +241,6 @@ const __osMachine = () => {
   return __osMachines[arch] || arch;
 };
 __addMissing(__os, { devNull: (globalThis.__ttPlatform === 'win32' ? '\\\\.\\nul' : '/dev/null'), machine: __osMachine });
-__addUnsupported(__os, 'os', 'getPriority setPriority');
 
 const __surfaceBytes = (input) => {
   if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -329,13 +328,12 @@ function __globCallback(pattern, options, callback) {
 async function* __globIterator(pattern, options) { yield* __fs.globSync(pattern, options); }
 __addMissing(__fs, { writevSync: __writevSync, readvSync: __readvSync, writev: __vectorCallback(__writevSync), readv: __vectorCallback(__readvSync), glob: __globCallback });
 __addMissing(__fs.promises, { glob: __globIterator });
-__addUnsupported(__fs, 'fs', 'unwatchFile watchFile');
-__addUnsupported(__fs.promises, 'fs/promises', 'lchmod watch');
+__addUnsupported(__fs.promises, 'fs/promises', 'lchmod');
 __addUnsupported(__assert, 'assert', 'Assert CallTracker partialDeepStrictEqual');
 __addUnsupported(__assertStrict, 'assert', 'Assert CallTracker partialDeepStrictEqual');
 
 const __perfHooks = globalThis.__nodeBuiltins.perf_hooks;
-__addUnsupported(__perfHooks, 'perf_hooks', 'Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming createHistogram');
+__addUnsupported(__perfHooks, 'perf_hooks', 'createHistogram');
 
 __addMissing(__worker_threads, { isInternalThread: false, threadName: '' });
 __addUnsupported(__worker_threads, 'worker_threads', 'BroadcastChannel moveMessagePortToContext postMessageToThread receiveMessageOnPort');

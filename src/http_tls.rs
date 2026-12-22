@@ -363,17 +363,29 @@ fn ready_socket(tls: &mut TlsStream) -> Result<()> {
 }
 fn connect(args: &Value, control: &Control) -> Result<Socket> {
     let (host, port) = endpoint(args)?;
-    let tcp = connect_tcp(host, port, control)?;
+    let tcp = connect_tcp(&hosts(args, host), port, control)?;
     remember_socket(control, &tcp)?;
     let mut tls = StreamOwned::new(session(args, host)?, tcp);
     handshake(&mut tls, control)?;
     ready_socket(&mut tls)?;
     Ok(Socket::Secure(Box::new(tls)))
 }
-fn connect_tcp(host: &str, port: u16, control: &Control) -> Result<TcpStream> {
-    let addresses = (host.trim_matches(['[', ']']), port)
-        .to_socket_addrs()
-        .map_err(|e| fail("ENOTFOUND", &e.to_string()))?;
+/// The addresses a request's `lookup` found, else the host itself.
+fn hosts<'a>(args: &'a Value, host: &'a str) -> Vec<&'a str> {
+    match args["addresses"].as_array() {
+        Some(found) => found.iter().filter_map(Value::as_str).collect(),
+        None => vec![host],
+    }
+}
+fn socket_addresses(hosts: &[&str], port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut addresses = Vec::new();
+    for host in hosts {
+        addresses.extend((host.trim_matches(['[', ']']), port).to_socket_addrs()?);
+    }
+    Ok(addresses)
+}
+fn connect_tcp(hosts: &[&str], port: u16, control: &Control) -> Result<TcpStream> {
+    let addresses = socket_addresses(hosts, port).map_err(|e| fail("ENOTFOUND", &e.to_string()))?;
     let mut failure = fail("ENOTFOUND", "HTTPS hostname has no addresses");
     for address in addresses {
         control.check()?;
@@ -722,7 +734,7 @@ mod tests {
         control.cancel();
         assert_eq!(control.check().unwrap_err().code, "ECONNRESET");
         assert_eq!(
-            connect_tcp("localhost", 0, &control).unwrap_err().code,
+            connect_tcp(&["localhost"], 0, &control).unwrap_err().code,
             "ECONNRESET"
         );
     }

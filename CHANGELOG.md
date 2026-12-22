@@ -9,6 +9,12 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 - `worker_threads.Worker` runs workers, each in a Node process of its own. A
   `SharedArrayBuffer` or `MessagePort` cannot be sent to one and throws.
+- Node names that test files use and the runtime lacked: `process.stdin`, `stdout` and
+  `stderr` as streams, `fs.watchFile`, the operators of `Readable` (`map`, `toArray` and
+  the others), `CustomEvent`, `punycode`, `resetAndDestroy`, `appendHeader`, `setHeaders`,
+  the `lookup` option of a request, `os.setPriority`, `performance.eventLoopUtilization`
+  and the `Performance*` globals. `process.execve` checks its arguments and is refused:
+  it would replace the test run.
 
 ### Fixed
 

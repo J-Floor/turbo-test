@@ -154,6 +154,17 @@ pub(crate) fn shared_runtime_source() -> String {
                 "/* __TT_NODE_CONSOLE_TABLE__ */",
                 include_str!("node_console_table.js"),
             ),
+            (
+                "/* __TT_NODE_SMALL_NAMES__ */",
+                concat!(
+                    include_str!("node_stdio.js"),
+                    include_str!("node_stream_operators.js"),
+                    include_str!("node_fs_watch_file.js"),
+                    include_str!("node_punycode.js"),
+                    include_str!("node_perf_more.js"),
+                    include_str!("node_small_names.js"),
+                ),
+            ),
             ("/* __TT_NODE_CONSOLE__ */", include_str!("node_console.js")),
             (
                 "/* __TT_NODE_WEB_STREAMS__ */",
@@ -327,6 +338,10 @@ pub(crate) fn backend_runtime_source() -> String {
             (
                 "/* __TT_NODE_SURFACE_BACKEND_MORE__ */",
                 include_str!("node_surface_backend_more.js"),
+            ),
+            (
+                "/* __TT_NODE_SMALL_NAMES_BACKEND__ */",
+                include_str!("node_small_names_backend.js"),
             ),
         ],
     )

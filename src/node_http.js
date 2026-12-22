@@ -505,7 +505,8 @@ class __HttpOutgoing extends __Writable {
     this.useChunkedEncodingByDefault = true; this._contentLength = undefined;
   }
   end(chunk, encoding, callback) {
-    if (!this.headersSent) this._contentLength = __httpBodyLength(typeof chunk === 'function' ? null : chunk, encoding);
+    // writes that still wait (corked, or for an address) are part of the body too
+    if (!this.headersSent && !this.writableLength) this._contentLength = __httpBodyLength(typeof chunk === 'function' ? null : chunk, encoding);
     return super.end(chunk, encoding, callback);
   }
   setHeader(name, value) {
@@ -704,6 +705,11 @@ class __HttpRequest extends __HttpOutgoing {
     this.setHeader('Host', __httpHostHeader(options));
     for (const [name, value] of Object.entries(options.headers || {})) this.setHeader(name, value);
     __httpAuthorization(this, options);
+    if (__httpNeedsLookup(options)) __httpLookup(this, options);
+    else this._open(options);
+  }
+  _open(options) {
+    const connection = this._connection;
     try {
       const result = __httpNative('connect', { host: options.hostname, port: options.port, head: options.method === 'HEAD', tunnel: options.method === 'CONNECT', path: options.socketPath, ...options._tls });
       connection.id = result.id; connection.socket = result.socket; __httpRegister(connection);
@@ -712,8 +718,15 @@ class __HttpRequest extends __HttpOutgoing {
       __httpLater(() => this.emit('socket', this.socket)); __httpEnsurePoll();
       // Node sends the headers at once when the request waits for 100 Continue
       if (this.hasHeader('expect')) __httpLater(() => this.flushHeaders());
-    } catch (error) { this._connectionError = error; __httpLater(() => this.destroy(error)); }
+    } catch (error) { this._refused(error); }
   }
+  _refused(error) { this._connectionError = error; __httpLater(() => this.destroy(error)); }
+  // a request whose address is still looked up: its writes wait in the stream
+  flushHeaders() {
+    if (this._constructed) super.flushHeaders();
+    else this._flushWaits = true;
+  }
+  destroy(error) { this._constructed = true; return super.destroy(error); }
   _firstLine() { return this.method + ' ' + this.path + ' HTTP/1.1'; }
   _write(chunk, encoding, callback) {
     if (this._connectionError) { callback(this._connectionError); return; }

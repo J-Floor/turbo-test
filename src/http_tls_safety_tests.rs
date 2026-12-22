@@ -35,7 +35,7 @@ fn lost_handshake_worker_reports_failure_and_drop_closes_its_socket() {
 #[test]
 fn refused_tcp_and_noncertificate_handshake_errors_keep_their_codes() {
     let expected = io_error(TcpStream::connect(("127.0.0.1", 0)).unwrap_err());
-    let error = connect_tcp("127.0.0.1", 0, &Control::default()).unwrap_err();
+    let error = connect_tcp(&["127.0.0.1"], 0, &Control::default()).unwrap_err();
     assert_eq!(error.code, expected.code);
     let error = handshake_error(std::io::Error::other("peer broke the TLS exchange")).unwrap_err();
     assert_eq!(error.code, "ERR_TLS_HANDSHAKE_FAILED");

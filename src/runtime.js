@@ -95,36 +95,8 @@ globalThis.process = {
   off: () => globalThis.process,
   once: () => globalThis.process,
   emit: () => false,
-  stdin: {
-    isTTY: false,
-    on() { return this; },
-    once() { return this; },
-    off() { return this; },
-    addListener() { return this; },
-    removeListener() { return this; },
-    removeAllListeners() { return this; },
-    emit() { return false; },
-    resume() { return this; },
-    pause() { return this; },
-    setRawMode() { return this; },
-    unref() { return this; },
-    ref() { return this; },
-    read() { return null; },
-  },
-  stdout: { write: (...a) => __streamWrite(1, a), isTTY: false },
-  stderr: { write: (...a) => __streamWrite(2, a), isTTY: false },
+  // stdin, stdout and stderr: node_stdio.js
 };
-// process.stdout/stderr.write (turbo-test#70): the text (a string, or bytes decoded as UTF-8) goes
-// to the process's stream as is (native `__ttWrite`); `--silent` drops it like console output. A
-// trailing callback runs once written, asynchronously, as Node's does. Always returns true.
-function __streamWrite(fd, args) {
-  const chunk = args[0];
-  const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-  const text = typeof chunk === 'string' ? chunk : (chunk instanceof Uint8Array ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(chunk) : String(chunk));
-  if (!globalThis.__TT_SILENT) globalThis.__ttWrite(fd, text);
-  if (cb) Promise.resolve().then(() => cb());
-  return true;
-}
 
 // ===========================================================================
 // Event loop + timers (M2). Native macro/micro/nextTick ordering.
@@ -4232,6 +4204,7 @@ __runtimeBackendSlot(globalThis.__nodeBuiltins, 'node:dns/promises');
 /* __TT_NODE_URL_RESOLVE__ */
 /* __TT_NODE_SURFACE__ */
 /* __TT_NODE_SURFACE_MORE__ */
+/* __TT_NODE_SMALL_NAMES__ */
 
 // ---- loader helpers (used by the CJS wrapper) ----
 globalThis.__keys = (o) =>

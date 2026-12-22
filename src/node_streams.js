@@ -606,7 +606,7 @@ function __readablePipe(source, destination, options = {}) {
   };
   const end = () => {
     source.off('data', data);
-    if (options.end !== false) destination.end();
+    if (options.end !== false && !destination._isStdio) destination.end();
     else unpipe();
   };
   const error = (failure) => {
@@ -1273,6 +1273,7 @@ function __pipelineRun(streams, callback) {
   // A flowing source may emit again before the next microtask.
   try { for (let index = 0; index < streams.length - 1; index++) streams[index].pipe(streams[index + 1]); }
   catch (error) { complete(error); }
+  __pipelineEndStdio(streams);
   return streams[streams.length - 1];
 }
 function __pipelineDestroy(streams, error, callback) {

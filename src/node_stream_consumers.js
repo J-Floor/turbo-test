@@ -16,6 +16,7 @@ async function __consumeText(stream) {
 }
 const __streamConsumers = {
   buffer: __consumeBuffer,
+  bytes: async (stream) => new Uint8Array(await __consumeArrayBuffer(stream)),
   arrayBuffer: __consumeArrayBuffer,
   text: __consumeText,
   json: async stream => JSON.parse(await __streamConsumers.text(stream)),

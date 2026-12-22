@@ -37,7 +37,7 @@ function __httpsPems(value, name) {
   return Array.isArray(value) ? value.map((entry) => __httpsPem(plain(entry), name)) : [__httpsPem(value, name)];
 }
 function __httpsValidate(options) {
-  for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'lookup', 'socketPath', 'ciphers']) {
+  for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'socketPath', 'ciphers']) {
     if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
   }
   if (options.rejectUnauthorized !== undefined && typeof options.rejectUnauthorized !== 'boolean') throw new TypeError('rejectUnauthorized must be a boolean');

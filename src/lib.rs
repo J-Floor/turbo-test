@@ -48,6 +48,7 @@ mod legacy_addon_bridge;
 mod legacy_addon_source;
 mod legacy_addon_transport;
 pub mod location;
+mod loop_idle;
 pub mod mock_read;
 pub mod mock_scope;
 pub mod napi_host;
@@ -92,6 +93,8 @@ mod platform_constants;
 pub mod plugin_reporters;
 pub mod process_compat;
 #[cfg(unix)]
+mod process_facts;
+#[cfg(unix)]
 mod process_ids;
 pub mod process_usage;
 
@@ -101,6 +104,9 @@ pub mod x509_compat;
 
 pub(crate) mod host_lookup;
 pub(crate) mod network_interfaces;
+mod socket_reset;
+#[cfg(unix)]
+mod stdin_compat;
 pub mod tcp_compat;
 pub(crate) mod udp_compat;
 pub(crate) mod udp_options;

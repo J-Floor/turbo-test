@@ -782,6 +782,14 @@ impl Transport {
             .retain(|&id, connection| poll_connection(id, connection, &mut events));
         Ok(Value::Array(events))
     }
+    /// `socket.resetAndDestroy()`: the close that follows sends a RST.
+    fn reset_on_close(&mut self, args: &Value) -> Result<Value> {
+        let id = args["id"].as_u64().unwrap_or(0);
+        if let Some(connection) = self.connections.get(&id) {
+            crate::socket_reset::arm(&connection.socket).map_err(io_error)?;
+        }
+        Ok(Value::Null)
+    }
     fn close(&mut self, args: &Value) -> Value {
         let id = args["id"].as_u64().unwrap_or(0);
         self.listeners.remove(&id);
@@ -935,6 +943,7 @@ fn operation(name: &str, args: &Value) -> Result<Value> {
             "setNoDelay" => table.set_nodelay(args),
             "poll" => table.poll(),
             "close" => Ok(table.close(args)),
+            "resetOnClose" => table.reset_on_close(args),
             "reset" => Ok(table.reset()),
             _ => Err(fail("ERR_INVALID_ARG_VALUE", "Unknown HTTP operation")),
         }

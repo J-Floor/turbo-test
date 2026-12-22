@@ -1,7 +1,7 @@
 // ---- the second set: the names fewer files import (Node 22; see node_surface.js) ----
 // node:process as an ES module has every name of Node's; the global `process` gains none
 __addEsmOnly(globalThis.process, { exitCode: undefined, _maxListeners: undefined });
-__addUnsupported(globalThis.process, 'process', '_debugEnd _debugProcess _fatalException _getActiveHandles _getActiveRequests _kill _linkedBinding _rawDebug _startProfilerIdleNotifier _stopProfilerIdleNotifier _tickCallback abort assert availableMemory binding constrainedMemory dlopen execve getActiveResourcesInfo getBuiltinModule hasUncaughtExceptionCaptureCallback initgroups loadEnvFile openStdin reallyExit ref setSourceMapsEnabled setUncaughtExceptionCaptureCallback setegid seteuid setgid setgroups setuid threadCpuUsage unref');
+__addUnsupported(globalThis.process, 'process', '_debugEnd _debugProcess _fatalException _getActiveHandles _getActiveRequests _kill _linkedBinding _rawDebug _startProfilerIdleNotifier _stopProfilerIdleNotifier _tickCallback assert binding dlopen getActiveResourcesInfo getBuiltinModule hasUncaughtExceptionCaptureCallback initgroups reallyExit setSourceMapsEnabled setUncaughtExceptionCaptureCallback setegid seteuid setgid setgroups setuid');
 
 __addUnsupported(__timers, 'timers', '_unrefActive active enroll unenroll');
 __addMissing(__path, { _makeLong: (path) => path });

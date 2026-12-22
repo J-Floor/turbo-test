@@ -12508,7 +12508,7 @@ fn return_data(
 
 // ---- bootstrap + public API ----------------------------------------------
 
-fn bind_fn(
+pub(crate) fn bind_fn(
     scope: &mut v8::PinScope,
     target: v8::Local<v8::Object>,
     name: &str,
@@ -13376,6 +13376,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         "__ttResidentSetSize",
         crate::process_usage::native_resident_set_size,
     );
+    bind_fn(scope, global, "__ttLoopIdle", crate::loop_idle::native_idle);
     #[cfg(unix)]
     {
         bind_fn(
@@ -13403,6 +13404,8 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
             crate::process_ids::native_ids,
         );
         bind_fn(scope, global, "__ttKill", crate::process_ids::native_kill);
+        crate::process_facts::install(scope, global);
+        crate::stdin_compat::install(scope, global);
     }
     // process.cwd(): the process's working directory, as vitest's workers report it; os.tmpdir()
     // and os.homedir() as Node computes them
@@ -14718,7 +14721,7 @@ const NODE_BUILTINS: &[&str] = &[
     "string_decoder", "timers", "timers/promises", "http", "http2", "https", "net", "tls", "zlib",
     "dns", "dns/promises", "tty", "constants", "dgram", "readline", "v8", "diagnostics_channel",
     "process", "async_hooks", "worker_threads", "vm", "inspector", "path/posix", "path/win32",
-    "inspector/promises", "readline/promises", "cluster", "trace_events", "wasi", "sys",
+    "inspector/promises", "readline/promises", "cluster", "trace_events", "wasi", "sys", "punycode",
 ];
 
 /// Builtins that exist only under the `node:` scheme: `require('sqlite')` is a package lookup,
@@ -16942,7 +16945,7 @@ fn step_macrotask(
     if crate::napi_host::keeps_loop_alive(scope) {
         let delay = call_global_number(scope, global, "__ttNextMacroDelay");
         let timeout = (delay >= 0.0).then(|| std::time::Duration::from_secs_f64(delay / 1000.0));
-        if crate::napi_host::wait_native_task(scope, timeout) {
+        if crate::loop_idle::during(|| crate::napi_host::wait_native_task(scope, timeout)) {
             return true;
         }
     }
@@ -16953,6 +16956,7 @@ fn step_macrotask(
 
 fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (bool, bool) {
     pace_fs_watch_io(scope, global);
+    pace_stdin(scope, global);
     // every environment: a DOM test can hold handles too, and each pace returns at once without
     pace_http_io(scope, global);
     (
@@ -16978,6 +16982,19 @@ fn finish_io_turn(
     call_global_bool(scope, global, "__stepMacro") || progressed
 }
 
+/// A test reads the run's stdin: wait for it in real time, as for any other handle.
+#[cfg(unix)]
+fn pace_stdin(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
+    if !crate::stdin_compat::has_pending_io() {
+        return;
+    }
+    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
+    call_global_bool(scope, global, "__ttPaced");
+    crate::loop_idle::during(|| crate::stdin_compat::wait_for_io(delay));
+}
+#[cfg(not(unix))]
+fn pace_stdin(_: &mut v8::PinScope, _: v8::Local<v8::Object>) {}
+
 // OS watch events arrive asynchronously, including in DOM tests. Only live watchers
 // pace timers; ordinary tests retain accelerated timer turns without a host sleep.
 fn pace_fs_watch_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
@@ -16990,7 +17007,8 @@ fn pace_fs_watch_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     } else {
         0.0
     };
-    std::thread::sleep(std::time::Duration::from_secs_f64(millis / 1000.0));
+    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
+    crate::loop_idle::during(|| std::thread::sleep(timeout));
 }
 
 /// Pace real HTTP handles against kernel readiness before the virtual timer step. This
@@ -17006,7 +17024,8 @@ fn pace_http_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         0.0
     };
     call_global_bool(scope, global, "__ttPaced");
-    crate::http_compat::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
+    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
+    crate::loop_idle::during(|| crate::http_compat::wait_for_io(timeout));
 }
 
 /// Child pipes keep virtual time paced only while this context owns active children; an
@@ -17026,7 +17045,8 @@ fn pace_async_process_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>
         0.0
     };
     call_global_bool(scope, global, "__ttPaced");
-    crate::async_process::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
+    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
+    crate::loop_idle::during(|| crate::async_process::wait_for_io(timeout));
     call_global_bool(scope, global, "__ttAsyncProcessPump")
 }
 
@@ -17045,7 +17065,8 @@ fn pace_tcp_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool 
         1.0
     };
     call_global_bool(scope, global, "__ttPaced");
-    crate::tcp_compat::wait_for_io(std::time::Duration::from_secs_f64(millis / 1000.0));
+    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
+    crate::loop_idle::during(|| crate::tcp_compat::wait_for_io(timeout));
     call_global_bool(scope, global, "__ttTcpPump")
 }
 

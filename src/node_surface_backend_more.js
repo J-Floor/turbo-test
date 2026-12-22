@@ -14,7 +14,7 @@ __addUnsupported(__dgram, 'dgram', '_createSocketHandle');
 
 // node:crypto's names no implementation here has: Node 22 has Cipher and Decipher as undefined
 __addMissing(__crypto, { Cipher: undefined, Decipher: undefined });
-__addUnsupported(__crypto, 'crypto', 'Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH Hash Hmac Sign Verify checkPrime checkPrimeSync createDiffieHellman createDiffieHellmanGroup createECDH generateKey generateKeySync generatePrime generatePrimeSync getCipherInfo getDiffieHellman getFips privateDecrypt privateEncrypt publicDecrypt publicEncrypt randomFill secureHeapUsed setEngine setFips');
+__addUnsupported(__crypto, 'crypto', 'Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH Hash Hmac Sign Verify checkPrime checkPrimeSync createDiffieHellman createDiffieHellmanGroup createECDH generateKey generateKeySync generatePrime generatePrimeSync getCipherInfo getDiffieHellman getFips privateDecrypt privateEncrypt publicDecrypt publicEncrypt secureHeapUsed setEngine setFips');
 
 // zlib.codes (both ways) and zlib.crc32 (Node 22.2)
 const __zlibCodes = {};
