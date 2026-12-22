@@ -27,7 +27,11 @@ fn fetch_decodes_response_bodies_like_nodes() {
         "{}",
         String::from_utf8_lossy(&node.stdout)
     );
-    let run = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
+    let run = turbo_test(
+        &p.dir,
+        &["--jobs", "1", "--node-features", "24", "--reporter", "json"],
+        &[],
+    );
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], 17, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());

@@ -817,7 +817,7 @@ function __writableChunk(state, chunk, encoding) {
   if (typeof chunk === 'string') return __writableString(state, chunk, encoding);
   if (Buffer.isBuffer(chunk)) return { chunk, encoding: 'buffer' };
   if (ArrayBuffer.isView(chunk)) return { chunk: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength), encoding: 'buffer' };
-  throw Object.assign(new TypeError('The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView'), { code: 'ERR_INVALID_ARG_TYPE' });
+  throw Object.assign(new TypeError(`The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${__bufferReceived(chunk)}`), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __writableIsWritable(stream) {
   const state = stream._ws;

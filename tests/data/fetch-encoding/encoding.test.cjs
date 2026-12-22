@@ -239,13 +239,18 @@ test('a slow reader keeps a large output from being decoded ahead', async () => 
 
 test('node:http gives the bytes of the body as they are', async () => {
   const bytes = packed(['gzip']);
-  await serveBodies([['gzip', bytes]], async (base) => {
-    const response = await new Promise((resolve, reject) => http.get(base + 0, resolve).on('error', reject));
+  let asked;
+  await serve((request, response) => {
+    asked = request.headers['accept-encoding'];
+    response.setHeader('content-encoding', 'gzip');
+    response.end(bytes);
+  }, async (base) => {
+    const response = await new Promise((resolve, reject) => http.get(base, resolve).on('error', reject));
     const chunks = [];
     for await (const chunk of response) chunks.push(chunk);
     assert.strictEqual(response.headers['content-encoding'], 'gzip');
     assert.ok(Buffer.concat(chunks).equals(bytes));
-    assert.strictEqual(response.req.getHeader('accept-encoding'), undefined);
+    assert.strictEqual(asked, undefined);
   });
 });
 
@@ -261,9 +266,10 @@ test('zlib names the input type it refuses', () => {
   assert.throws(() => zlib.gzip('a'), invalid('The "callback" argument must be of type function. Received undefined'));
   assert.throws(() => zlib.gzip('a', {}, 1), invalid('The "callback" argument must be of type function. Received type number (1)'));
 });
-test('the callback helpers take an ArrayBuffer, and nothing for an empty input', async () => {
+test('the callback helpers take an ArrayBuffer, any view, and nothing for an empty input', async () => {
   const run = (call, input) => new Promise((resolve, reject) => zlib[call](input, (error, result) => (error ? reject(error) : resolve(result))));
   assert.strictEqual(String(await run('gunzip', await run('gzip', new Uint8Array([97, 98]).buffer))), 'ab');
+  assert.strictEqual((await run('gunzip', await run('gzip', new Float64Array(2)))).length, 16);
   assert.strictEqual((await run('gunzip', await run('gzip', undefined))).length, 0);
 });
 
