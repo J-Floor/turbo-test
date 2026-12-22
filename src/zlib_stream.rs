@@ -6,7 +6,8 @@
 //! gets back the bytes that chunk produced, so compression state carries across chunks as
 //! in Node. A write with an output size gives that much and keeps the rest of its input, which
 //! `__ttZlibRead(id, size)` goes on with: a reader that stops early has not paid for the whole.
-//! The end of a Z_FINISH write, an error and `__ttZlibClose(id)` drop the handle.
+//! An error and `__ttZlibClose(id)` drop the handle; one that is finished stays, since another
+//! end or, for Gunzip, another member can follow.
 //!
 //! Deflate and raw deflate run on zlib-rs, a port of zlib with its window sizes, memory levels,
 //! strategies and preset dictionaries. Its match finder is zlib-ng's, so compressed bytes differ
@@ -56,7 +57,7 @@ pub enum ZlibError {
     Truncated,
     /// The stream was made with a preset dictionary, and none or another one was given.
     Dictionary(&'static str),
-    /// A write to a handle that was finished, failed or closed.
+    /// A write to a handle that failed or was closed.
     Closed,
     /// An error with its own message: a Brotli decoder's (with libbrotli's errno), or an
     /// output that does not fit.
@@ -474,6 +475,15 @@ impl Inflater {
     }
 }
 
+/// Input for a compressor that is finished: zlib reports it, and Node passes that on at an end only.
+fn finished(input: &mut &[u8], flush: u32) -> Result<bool> {
+    *input = &[];
+    match flush {
+        FINISH => Err(ZlibError::Truncated),
+        _ => Ok(true),
+    }
+}
+
 impl Packer {
     fn new(settings: Settings, body: Deflate, sum: Sum) -> Self {
         Packer {
@@ -538,6 +548,8 @@ impl Packer {
                 return Ok(done);
             }
             self.trailer = Some(self.sum.trailer());
+        } else if !input.is_empty() {
+            return finished(input, flush);
         }
         let trailer = self.trailer.get_or_insert_default();
         let now = trailer.len().min(space(out));
@@ -751,7 +763,7 @@ struct Handle {
 
 impl Handle {
     /// The next output of the write at hand, `size` bytes at most; the write is over when it is
-    /// less. A finished stream has no handle any more.
+    /// less.
     fn read(&mut self, write: &mut Write, size: usize) -> Result<(Vec<u8>, bool)> {
         ROOM.set(self.max.saturating_sub(self.produced));
         SIZE.set(size);
@@ -837,8 +849,8 @@ pub fn set_level(id: u64, level: u32, strategy: u32) {
     });
 }
 
-/// Feeds `input` with `flush` through handle `id`, returning the bytes it produced. The end of a
-/// Z_FINISH write or an error closes the handle.
+/// Feeds `input` with `flush` through handle `id`, returning the bytes it produced. An error
+/// closes the handle.
 pub fn write(id: u64, input: &[u8], flush: u32) -> Result<Vec<u8>> {
     write_part(id, input.to_vec(), flush, usize::MAX)
 }
@@ -869,11 +881,8 @@ pub fn read_part(id: u64, size: usize) -> Result<Option<Vec<u8>>> {
 
 fn go_on(id: u64, mut handle: Handle, mut write: Write, size: usize) -> Result<Vec<u8>> {
     let (out, done) = handle.read(&mut write, size)?;
-    let finished = done && write.flush == FINISH;
     handle.write = (!done).then_some(write);
-    if !finished {
-        OPEN.with(|open| open.borrow_mut().insert(id, handle));
-    }
+    OPEN.with(|open| open.borrow_mut().insert(id, handle));
     Ok(out)
 }
 

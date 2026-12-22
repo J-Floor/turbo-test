@@ -56,7 +56,7 @@ fn zlib_options_match_node_and_exchange_bytes_with_it() {
         &[("ZLIB_OPTIONS_OUT", written)],
     );
     let report = json_report(&run);
-    assert_eq!(report["numPassedTests"], 14, "{}", run.all());
+    assert_eq!(report["numPassedTests"], 18, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());
     node(&p.dir, &["-e", READ_WITH_NODE]);
 }

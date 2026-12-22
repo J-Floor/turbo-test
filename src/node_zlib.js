@@ -187,12 +187,13 @@ function __zlibDeliver(stream, size, result, callback) {
   if (result.error) { callback(result.error); return; }
   stream.bytesWritten += size;
   const goOn = () => __zlibGoOn(stream, callback);
-  if (__zlibPush(stream, result.output) || stream.destroyed) goOn();
+  // a piece smaller than chunkSize was the last one: nothing is left to hold back
+  if (__zlibPush(stream, result.output) || result.output.length < stream._chunkSize || stream.destroyed) goOn();
   else stream._zlibResume = goOn;
 }
 // False when the reader has enough for now.
 const __zlibPush = (stream, output) => !output.length || stream.push(Buffer.from(output.buffer, output.byteOffset, output.length));
-// A piece smaller than chunkSize was the last one, but the native side knows for sure.
+// Only the native side knows whether a piece of chunkSize was the last one.
 function __zlibGoOn(stream, callback) {
   if (stream.destroyed) { callback(); return; }
   const next = stream._zlibUnread();
@@ -233,14 +234,18 @@ function __ZlibBase(options, mode) {
 Object.setPrototypeOf(__ZlibBase, __Transform);
 Object.setPrototypeOf(__ZlibBase.prototype, __Transform.prototype);
 Object.assign(__ZlibBase.prototype, {
-  _transform(chunk, encoding, callback) { __zlibProcess(this, chunk, __zlibFlushKindOf(chunk) ?? this._writeFlush, callback); },
+  _transform(chunk, encoding, callback) {
+    if (__zlibLevelMarks.has(chunk)) __zlibMark(this, chunk, callback);
+    else __zlibProcess(this, chunk, __zlibFlushKindOf(chunk) ?? this._writeFlush, callback);
+  },
   _flush(callback) { __zlibProcess(this, __zlibEmpty, this._finishFlush, callback); },
   // the reader has room again: first for the rest of the write at hand
   _read() {
     const resume = this._zlibResume;
     this._zlibResume = null;
     if (resume) resume();
-    else __Transform.prototype._read.call(this);
+    // also when that was the end of the write: the next one may go on
+    __Transform.prototype._read.call(this);
   },
   _destroy(error, callback) { __zlibCloseHandle(this); callback(error); },
   flush(kind, callback) {
@@ -254,16 +259,25 @@ Object.assign(__ZlibBase.prototype, {
   _defaultFlush: 3,
   _nativeFlush: __zlibFlushKind,
 });
-// Node's params(): the level and strategy of what is written after the call.
+// Node's params(): the level and strategy of what is written after the call. An empty buffer of its
+// own stands for the change among the writes, so that it comes after the ones before it and before
+// the ones after it: a flush, and then the new level.
+const __zlibLevelMarks = new WeakMap();
+function __zlibMark(stream, mark, callback) {
+  __zlibProcess(stream, mark, 2, (error) => {
+    if (!error) __zlibSetLevel(stream, ...__zlibLevelMarks.get(mark));
+    callback(error);
+  });
+}
 const __ZlibParams = Object.create(__ZlibBase.prototype, {
   params: { writable: true, configurable: true, value: function params(level, strategy, callback) {
     __zlibRange(level, 'level', -1, 9);
     __zlibRange(strategy, 'strategy', 0, 4);
     if (this._level === level && this._strategy === strategy) { __streamTick(callback ?? __streamNoop); return; }
-    this.flush(2, () => {
-      __zlibSetLevel(this, level, strategy);
-      if (callback && !this.destroyed) callback();
-    });
+    if (this.writableEnded) { __zlibFlushEnded(this, callback); return; }
+    const mark = Buffer.alloc(0);
+    __zlibLevelMarks.set(mark, [level, strategy]);
+    this.write(mark, () => { if (callback && !this.destroyed) callback(); });
   } },
 });
 function __zlibSetLevel(stream, level, strategy) {

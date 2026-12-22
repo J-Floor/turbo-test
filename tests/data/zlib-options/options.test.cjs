@@ -2,7 +2,7 @@
 const test = globalThis.it ?? require('node:test').test;
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { Readable, pipeline } = require('node:stream');
+const { Readable, Writable, pipeline } = require('node:stream');
 const zlib = require('node:zlib');
 const { constants } = zlib;
 
@@ -14,6 +14,11 @@ function sample() {
   return Buffer.concat(Array(7).fill(Buffer.from(block)));
 }
 const DATA = sample();
+// Bytes that do not compress.
+function noise(size) {
+  let seed = 12345;
+  return Buffer.from(Array.from({ length: size }, () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) >> 16 & 255));
+}
 const WINDOWS = [8, 9, 10, 11, 12, 13, 14, 15];
 const PAIRS = [['deflate', 'inflate'], ['deflateRaw', 'inflateRaw'], ['gzip', 'gunzip']];
 // zlib's compressors have no window of 8 bits (they take 9), and gzip refuses it.
@@ -274,4 +279,94 @@ test('rejectGarbageAfterEnd takes one stream and no byte more', async () => {
     }
   }
   assert.equal(String(zlib.gunzipSync(Buffer.concat([zlib.gzipSync('one'), zlib.gzipSync('two')]))), 'onetwo');
+});
+
+// ways to read a codec to its end
+const upTo = (codec, event) => new Promise((resolve, reject) => { codec.on('error', reject).on(event, resolve); });
+const READERS = {
+  async iterate(codec) { const chunks = []; for await (const chunk of codec) chunks.push(chunk); return chunks; },
+  async data(codec) { const chunks = []; codec.on('data', (chunk) => chunks.push(chunk)); await upTo(codec, 'end'); return chunks; },
+  async readable(codec) {
+    const chunks = [];
+    codec.on('readable', () => { for (let chunk = codec.read(); chunk !== null; chunk = codec.read()) chunks.push(chunk); });
+    await upTo(codec, 'end');
+    return chunks;
+  },
+  slow: (codec) => READERS.sink(codec, (callback) => setImmediate(callback)),
+  sink: (codec, wait = (callback) => callback()) => new Promise((resolve, reject) => {
+    const chunks = [];
+    const sink = new Writable({ write(chunk, encoding, callback) { chunks.push(chunk); wait(callback); } });
+    pipeline(codec, sink, (error) => (error ? reject(error) : resolve(chunks)));
+  }),
+};
+const SIZES = [{}, { chunkSize: 1 << 20 }, { chunkSize: 1 << 20, highWaterMark: 1 << 21 }, { chunkSize: 20000 }, { chunkSize: 4096, highWaterMark: 100 }, { highWaterMark: 1 }, { readableHighWaterMark: 1000 }];
+const CODECS = [...PAIRS, ['gzip', 'unzip'], ['brotliCompress', 'brotliDecompress'], ['zstdCompress', 'zstdDecompress']];
+test('a codec ends for every chunkSize, highWaterMark and way to read', async () => {
+  const input = Buffer.concat([noise(30000), Buffer.alloc(40000, 7), noise(3000)]);
+  for (const [pack, unpack] of CODECS) {
+    const packed = zlib[pack + 'Sync'](input);
+    for (const options of SIZES) {
+      for (const [way, read] of Object.entries(READERS)) {
+        const label = [unpack, JSON.stringify(options), way].join(' ');
+        for (const step of [packed.length, 9000]) {
+          const reader = zlib['create' + upper(unpack)](options);
+          for (let at = 0; at < packed.length; at += step) reader.write(packed.subarray(at, at + step));
+          reader.end();
+          assert.ok(Buffer.concat(await read(reader)).equals(input), label);
+        }
+        const writer = zlib['create' + upper(pack)](options);
+        writer.write(input.subarray(0, 25000));
+        writer.end(input.subarray(25000));
+        assert.ok(zlib[unpack + 'Sync'](Buffer.concat(await read(writer))).equals(input), pack + label);
+      }
+    }
+  }
+});
+
+test('output that fits in one piece does not wait for a reader', async () => {
+  for (const [name, input] of [['Gzip', noise(200000)], ['Gunzip', zlib.gzipSync(noise(200000))]]) {
+    const codec = zlib['create' + name]({ chunkSize: 1 << 20 });
+    await new Promise((resolve) => codec.on('finish', resolve).end(input));
+    assert.ok(codec.readableLength > 100000);
+  }
+});
+
+test('params keeps what is written before and after it, waited for or not', async () => {
+  for (const [name, unpack] of [['Deflate', 'inflateSync'], ['DeflateRaw', 'inflateRawSync'], ['Gzip', 'gunzipSync']]) {
+    for (const wait of [false, true]) {
+      const codec = zlib['create' + name]();
+      const chunks = READERS.iterate(codec);
+      codec.write('first ');
+      const changed = new Promise((resolve) => codec.params(1, 0, resolve));
+      if (wait) await changed;
+      codec.write('second ');
+      codec.end('third');
+      await changed;
+      assert.equal(String(zlib[unpack](Buffer.concat(await chunks))), 'first second third');
+    }
+  }
+});
+
+test('a stream may be finished before its end', async () => {
+  const text = (chunks) => String(Buffer.concat(chunks));
+  const finish = { flush: constants.Z_FINISH };
+  for (const [pack, unpack] of PAIRS) {
+    const packed = await READERS.iterate(zlib['create' + upper(pack)](finish).end('d'));
+    assert.equal(String(zlib[unpack + 'Sync'](Buffer.concat(packed))), 'd');
+    assert.equal(text(await READERS.iterate(zlib['create' + upper(unpack)](finish).end(Buffer.concat(packed)))), 'd');
+    const early = zlib['create' + upper(pack)]();
+    const chunks = READERS.iterate(early);
+    early.write('e');
+    await new Promise((resolve) => early.flush(constants.Z_FINISH, resolve));
+    early.end();
+    assert.equal(String(zlib[unpack + 'Sync'](Buffer.concat(await chunks))), 'e');
+    const more = zlib['create' + upper(pack)](finish);
+    more.write('f');
+    more.end('g');
+    await assert.rejects(READERS.iterate(more), { code: 'Z_BUF_ERROR', errno: -5, message: 'unexpected end of file' });
+  }
+  const members = zlib.createGunzip(finish);
+  members.write(zlib.gzipSync('one '));
+  members.end(zlib.gzipSync('two'));
+  assert.equal(text(await READERS.iterate(members)), 'one two');
 });

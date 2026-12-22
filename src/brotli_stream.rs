@@ -156,9 +156,12 @@ impl Decoder {
     }
 }
 
-/// Compresses `input` and, for a flush, everything pending; Z_FINISH ends the stream.
+/// Compresses `input` and, for a flush, everything pending; Z_FINISH ends the stream, after which
+/// there is no more.
 fn encode(slot: &mut Option<Box<CompressorWriter<Vec<u8>>>>, input: &[u8], flush: u32) -> Vec<u8> {
-    let writer = slot.as_mut().expect("a finished Brotli handle is closed");
+    let Some(writer) = slot.as_mut() else {
+        return Vec::new();
+    };
     // A Vec sink takes every byte and the params were checked when the encoder was made.
     writer.write_all(input).expect("Brotli encoding into a Vec");
     if flush == FINISH {
@@ -173,7 +176,19 @@ fn encode(slot: &mut Option<Box<CompressorWriter<Vec<u8>>>>, input: &[u8], flush
 impl Encoder {
     /// The encoder takes a write whole: its output is not much larger than its input. Only the
     /// output is given in pieces.
-    fn write(&mut self, input: &mut &[u8], flush: u32, out: &mut Vec<u8>) -> bool {
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        flush: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
+        if self.writer.is_none() && !input.is_empty() {
+            return Err(ZlibError::Library {
+                message: "Compression failed",
+                code: "ERR_BROTLI_COMPRESSION_FAILED".into(),
+                errno: None,
+            });
+        }
         if self.given == self.ready.len() {
             self.ready = encode(&mut self.writer, input, flush);
             self.given = 0;
@@ -182,7 +197,7 @@ impl Encoder {
         let end = self.ready.len().min(self.given + space(out));
         out.extend_from_slice(&self.ready[self.given..end]);
         self.given = end;
-        end == self.ready.len()
+        Ok(end == self.ready.len())
     }
 }
 
@@ -194,7 +209,7 @@ impl LibraryCodec for BrotliCodec {
         out: &mut Vec<u8>,
     ) -> Result<bool, ZlibError> {
         match self {
-            BrotliCodec::Encode(encoder) => Ok(encoder.write(input, flush, out)),
+            BrotliCodec::Encode(encoder) => encoder.write(input, flush, out),
             BrotliCodec::Decode(decoder) => decoder.write(input, flush == FINISH, out),
         }
     }

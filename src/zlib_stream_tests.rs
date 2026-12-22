@@ -241,13 +241,19 @@ fn large_input_grows_the_output_through_many_rounds() {
 }
 
 #[test]
-fn handles_close_on_finish_error_close_and_reset() {
+fn handles_close_on_error_close_and_reset() {
     assert_eq!(open(99, 6, &[]), Err(ZlibError::Mode));
     let before = open_count();
     let id = open(DEFLATE, 6, &[]).unwrap();
     assert_eq!(open_count(), before + 1);
     write(id, b"x", FINISH).unwrap();
-    assert_eq!(write(id, b"x", NO_FLUSH), Err(ZlibError::Closed));
+    assert_eq!(write(id, b"", FINISH), Ok(vec![]));
+    assert_eq!(write(id, b"x", NO_FLUSH), Ok(vec![]));
+    assert_eq!(write(id, b"x", FINISH), Err(ZlibError::Truncated));
+    let brotli = open(BROTLI_ENCODE, 6, &[]).unwrap();
+    write(brotli, b"x", FINISH).unwrap();
+    assert_eq!(write(brotli, b"", FINISH), Ok(vec![]));
+    assert!(write(brotli, b"x", NO_FLUSH).is_err());
     let failed = open(INFLATE, 6, &[]).unwrap();
     assert!(write(failed, b"garbage!", NO_FLUSH).is_err());
     assert_eq!(write(failed, b"", FINISH), Err(ZlibError::Closed));
