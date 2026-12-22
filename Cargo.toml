@@ -84,6 +84,8 @@ flate2 = "1"
 brotli = "9"
 # its decoder (named for the decoder parameter type)
 brotli-decompressor = "6.3"
+# zlib's Zstd streams: the reference C library Node links (BSD-3-Clause), built by zstd-sys
+zstd-safe = { version = "7.4", default-features = false, features = ["std"] }
 # TextDecoder's legacy encodings (Shift_JIS, UTF-16, windows-125x, ...): the WHATWG Encoding
 # Standard implementation (turbo-test#119)
 encoding_rs = "0.8"

@@ -1,10 +1,10 @@
-// Streaming zlib (turbo-test#404) and Brotli over the native stateful handles of
-// src/zlib_stream.rs / src/brotli_stream.rs. Node's shape: function constructors (callable
+// Streaming zlib (turbo-test#404), Brotli and Zstd (Node 22.15) over the native stateful handles
+// of src/zlib_stream.rs / src/brotli_stream.rs / src/zstd_stream.rs. Node's shape: function constructors (callable
 // without new) whose prototypes chain through ZlibBase to Transform, so subclasses such as
 // crc32-stream's `class extends zlib.DeflateRaw` (archiver / zip-stream) override push and
 // _transform and call super._transform. Every chunk is compressed as it is written; flush()
 // and end() flush the compressor like Node's.
-const __zlibModes = { Deflate: 1, Inflate: 2, Gzip: 3, Gunzip: 4, DeflateRaw: 5, InflateRaw: 6, Unzip: 7, BrotliDecompress: 8, BrotliCompress: 9 };
+const __zlibModes = { Deflate: 1, Inflate: 2, Gzip: 3, Gunzip: 4, DeflateRaw: 5, InflateRaw: 6, Unzip: 7, BrotliDecompress: 8, BrotliCompress: 9, ZstdCompress: 10, ZstdDecompress: 11 };
 const __zlibError = (Type, code, message) => Object.assign(new Type(message), { code });
 // Node's Brotli params check: keys 0-8 (BROTLI_PARAM_* / BROTLI_DECODER_PARAM_*), number or
 // boolean values. The encoder's NPOSTFIX / NDIRECT (7, 8) have no setting in the Rust port.
@@ -44,12 +44,48 @@ function __zlibWriteError(stream, error) {
 function __zlibLimit(stream) {
   globalThis.__ttZlibLimit(stream._handle, stream._maxOutputLength);
 }
-// [level, params]: zlib modes take a level, Brotli modes (key, value) pairs for the native init.
-function __zlibConfig(options, mode) {
-  if (mode < 8) return [__gzipLevel(__deflateOptions(options)), undefined];
+// Node's Zstd params check: keys up to the mode's highest ZSTD_c_* / ZSTD_d_* constant, number or
+// boolean values. A value of -1 leaves the parameter unset, as in Node.
+const __zstdMaxParam = { 10: 402, 11: 100 };
+function __zstdParam(params, origKey, mode) {
+  const key = +origKey;
+  if (!(key >= 0 && key <= __zstdMaxParam[mode])) throw __zlibError(RangeError, 'ERR_ZSTD_INVALID_PARAM', `${origKey} is not a valid zstd parameter`);
+  const value = params[origKey];
+  if (typeof value !== 'number' && typeof value !== 'boolean') throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.params[key]" property must be of type number. Received ${__bufferReceived(value)}`);
+  return value >>> 0 === 0xffffffff ? [] : [key, value >>> 0];
+}
+function __zstdPledgedSize(size) {
+  if (size === undefined || size === null) return undefined;
+  if (!Number.isInteger(size)) throw __zlibError(TypeError, 'ERR_INVALID_ARG_VALUE', 'pledgedSrcSize should be an integer');
+  if (size < 0) throw __zlibError(TypeError, 'ERR_INVALID_ARG_VALUE', 'pledgedSrcSize may not be negative');
+  return size;
+}
+// Node 22 takes a view and ignores anything else; Node 24 also takes an ArrayBuffer and refuses
+// the rest.
+function __zstdDictionary(value) {
+  if (ArrayBuffer.isView(value)) return value;
+  if (value === undefined || !(globalThis.__ttNodeFeatures >= 24)) return undefined;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${__bufferReceived(value)}`);
+}
+function __zlibRejectFlushOptions(options) {
   for (const name of ['flush', 'finishFlush']) {
     if (options[name] !== undefined) throw __zlibError(Error, 'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION', `turbo-test: zlib option ${name} is unsupported`);
   }
+}
+function __zstdConfig(options, mode) {
+  __zlibRejectFlushOptions(options);
+  const params = options.params || {};
+  const dictionary = __zstdDictionary(options.dictionary);
+  const pledged = __zstdPledgedSize(options.pledgedSrcSize);
+  return [undefined, new Uint32Array(Object.keys(params).flatMap((key) => __zstdParam(params, key, mode))), { pledged, dictionary }];
+}
+// [level, params, zstd]: zlib modes take a level, Brotli and Zstd modes (key, value) pairs for the
+// native init.
+function __zlibConfig(options, mode) {
+  if (mode < 8) return [__gzipLevel(__deflateOptions(options)), undefined];
+  if (mode > 9) return __zstdConfig(options, mode);
+  __zlibRejectFlushOptions(options);
   const params = options.params || {};
   return [6, new Uint32Array(Object.keys(params).flatMap((key) => __brotliParam(params, key, mode === 9)))];
 }
@@ -62,8 +98,13 @@ function __zlibCloseHandle(stream) {
   if (stream._handle) globalThis.__ttZlibClose(stream._handle);
   stream._handle = null;
 }
+// Node 24 decodes every Zstd frame and fails on input ending inside one; Node 22 stops after the
+// first frame and takes what a cut one gives.
 function __zlibOpen(stream) {
-  stream._handle = globalThis.__ttZlibOpen(stream._zlibMode, stream._level, stream._params);
+  const zstd = stream._zstd;
+  stream._handle = zstd
+    ? globalThis.__ttZstdOpen(stream._zlibMode, stream._params, zstd.pledged, zstd.dictionary, globalThis.__ttNodeFeatures >= 24)
+    : globalThis.__ttZlibOpen(stream._zlibMode, stream._level, stream._params);
 }
 function __zlibProcess(stream, chunk, flush, callback) {
   // Native bytes are ready now; Node delivers zlib completion after current promise jobs.
@@ -97,11 +138,12 @@ function __zlibFlushEnded(stream, callback) {
 function __ZlibBase(options, mode) {
   options = options || {};
   const maxOutputLength = __zlibSizes(options);
-  const [level, params] = __zlibConfig(options, mode);
+  const [level, params, zstd] = __zlibConfig(options, mode);
   __Transform.call(this, options);
   this._zlibMode = mode;
   this._level = level;
   this._params = params;
+  this._zstd = zstd;
   this._maxOutputLength = maxOutputLength;
   this.bytesWritten = 0;
   __zlibOpen(this);
@@ -123,7 +165,7 @@ Object.assign(__ZlibBase.prototype, {
   _nativeFlush: __zlibFlushKind,
 });
 // Brotli streams flush with BROTLI_OPERATION_FLUSH by default; BROTLI_OPERATION_FINISH ends the
-// stream and the other operations flush.
+// stream and the other operations flush. Zstd's ZSTD_e_flush and ZSTD_e_end have the same values.
 const __BrotliBase = Object.create(__ZlibBase.prototype, {
   _defaultFlush: { value: 1, writable: true },
   _nativeFlush: { value: (kind) => (kind === 2 ? 4 : 2), writable: true },
