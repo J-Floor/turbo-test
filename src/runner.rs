@@ -9857,9 +9857,10 @@ fn take_jest_esm_modules(registry: &mut Registry) -> HashMap<PathBuf, v8::Global
         .collect()
 }
 
-/// __ttResetModules(): vi.resetModules() — drop loaded APP modules so the next import re-runs
-/// them (with any vi.doMock now in effect). Keeps node_modules (react/singletons) and the mock
-/// registry, so re-imports re-apply mocks + reuse the one shared react instance.
+/// __ttResetModules(): vi.resetModules() — drop loaded APP modules, whichever loader holds them,
+/// so the next import re-runs them (with any vi.doMock now in effect). Keeps node_modules
+/// (react/singletons) and the mock registry, so re-imports re-apply mocks + reuse the one shared
+/// react instance. Modules already linked keep the instances they import.
 fn native_reset_modules(
     _scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -9872,16 +9873,26 @@ fn native_reset_modules(
             .cjs_synth_by_path
             .keys()
             .chain(registry.cjs_exports.keys())
+            .chain(registry.esm_by_path.keys())
             .filter(|path| isolated_registry_path(path, &registry, virtual_scope))
             .cloned()
             .collect();
         for path in paths {
             remove_cached_mock(&mut registry, &path);
         }
-        if virtual_scope {
-            take_jest_esm_modules(&mut registry);
-        }
+        forget_mocked_actuals(&mut registry);
     });
+}
+
+/// A mocked app module keeps its factory's result across a reset, but not the real module that
+/// vi.importActual loaded beside it: the next call runs that one again.
+fn forget_mocked_actuals(registry: &mut Registry) {
+    let Registry {
+        mocks,
+        real_exports,
+        ..
+    } = registry;
+    real_exports.retain(|path, _| !(is_app_path(path) && mocks.contains_key(path)));
 }
 
 /// Snapshot of the app-level registry entries for isolateModules save/restore (#336).
