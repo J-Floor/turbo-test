@@ -16,11 +16,13 @@
 //!
 //! The Brotli modes (BROTLI_DECODE = 8, BROTLI_ENCODE = 9) are handles of the same table,
 //! opened with Node's init params; their codecs live in `src/brotli_stream.rs`.
+//! The Zstd modes (ZSTD_COMPRESS = 10, ZSTD_DECOMPRESS = 11) are opened by
+//! `src/zstd_stream.rs`.
 //!
 //! `__ttZlibLimit(id, bytes)` sets Node's `maxOutputLength` on a handle (the one-shot helpers
 //! do): a write that would produce more fails while decoding, before the output is allocated.
 
-use crate::brotli_stream::{BrotliCodec, BROTLI_DECODE, BROTLI_ENCODE};
+use crate::brotli_stream::{BROTLI_DECODE, BROTLI_ENCODE};
 use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -129,13 +131,18 @@ struct GzipIn {
     reject_garbage: bool,
 }
 
+/// A codec of a compression library behind a handle of the same table.
+pub(crate) trait LibraryCodec {
+    fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<()>;
+}
+
 enum Codec {
     Deflate(Compress),
     Inflate(Inflater),
     Gzip(GzipOut),
     Gunzip(GzipIn),
     Unzip(Vec<u8>),
-    Brotli(Box<BrotliCodec>),
+    Library(Box<dyn LibraryCodec>),
 }
 
 fn data_error(_: impl std::error::Error) -> ZlibError {
@@ -442,7 +449,7 @@ impl Codec {
             GUNZIP => Codec::Gunzip(GzipIn::new(reject)),
             UNZIP => Codec::Unzip(Vec::new()),
             BROTLI_DECODE | BROTLI_ENCODE => {
-                Codec::Brotli(Box::new(crate::brotli_stream::open(mode, params)?))
+                Codec::Library(Box::new(crate::brotli_stream::open(mode, params)?))
             }
             _ => return Err(ZlibError::Mode),
         })
@@ -470,7 +477,7 @@ impl Codec {
             Codec::Inflate(i) => i.write(input, finish, &mut out)?,
             Codec::Gzip(g) => g.write(input, flush, &mut out)?,
             Codec::Gunzip(g) => g.write(input, finish, &mut out)?,
-            Codec::Brotli(b) => b.write(input, flush, &mut out)?,
+            Codec::Library(c) => c.write(input, flush, &mut out)?,
             Codec::Unzip(pending) => {
                 let pending = std::mem::take(pending);
                 return self.unzip(pending, input, flush);
@@ -495,8 +502,17 @@ thread_local! {
 /// Opens a handle for Node zlib `mode` at compression `level` (0-9); Brotli modes take
 /// Node's (key, value) init `params` instead.
 pub fn open(mode: u32, level: u32, params: &[(u32, u32)]) -> Result<u64> {
+    Ok(insert(Codec::new(mode, level.min(9), params)?))
+}
+
+/// Opens a handle over a library codec.
+pub(crate) fn open_library(codec: Box<dyn LibraryCodec>) -> u64 {
+    insert(Codec::Library(codec))
+}
+
+fn insert(codec: Codec) -> u64 {
     let handle = Handle {
-        codec: Codec::new(mode, level.min(9), params)?,
+        codec,
         max: usize::MAX,
         produced: 0,
     };
@@ -505,7 +521,7 @@ pub fn open(mode: u32, level: u32, params: &[(u32, u32)]) -> Result<u64> {
         n.get()
     });
     OPEN.with(|open| open.borrow_mut().insert(id, handle));
-    Ok(id)
+    id
 }
 
 /// Limits all the output of handle `id` to `max` bytes (a no-op for a closed one).
@@ -548,7 +564,7 @@ pub fn open_count() -> usize {
     OPEN.with(|open| open.borrow().len())
 }
 
-fn throw_zlib_error(scope: &mut v8::PinScope, error: ZlibError) {
+pub(crate) fn throw_zlib_error(scope: &mut v8::PinScope, error: ZlibError) {
     let (message, code, errno) = error.node();
     let text = v8::String::new(scope, message).unwrap();
     let exception = v8::Exception::error(scope, text);
@@ -569,7 +585,7 @@ fn handle_id(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> u64 {
 }
 
 /// Brotli init params from a Uint32Array of (key, value) pairs (none for anything else).
-fn param_pairs(value: v8::Local<v8::Value>) -> Vec<(u32, u32)> {
+pub(crate) fn param_pairs(value: v8::Local<v8::Value>) -> Vec<(u32, u32)> {
     let bytes = crate::node_compat::bytes(value).unwrap_or_default();
     let words: Vec<u32> = bytes
         .as_chunks::<4>()

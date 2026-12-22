@@ -79,6 +79,7 @@ pub(crate) mod vite_modules;
 mod vite_watch;
 pub mod vm_compat;
 pub mod zlib_stream;
+pub mod zstd_stream;
 
 pub mod message_port;
 

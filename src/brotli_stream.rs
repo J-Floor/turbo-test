@@ -11,7 +11,7 @@
 //! that ends inside a stream is Z_BUF_ERROR "unexpected end of file"; bytes after a finished
 //! stream are ignored.
 
-use crate::zlib_stream::{check_room, ZlibError, FINISH, NO_FLUSH};
+use crate::zlib_stream::{check_room, LibraryCodec, ZlibError, FINISH, NO_FLUSH};
 use brotli::enc::backward_references::BrotliEncoderParams;
 use brotli::enc::encode::{set_parameter, BrotliEncoderParameter};
 use brotli::enc::StandardAlloc;
@@ -155,8 +155,8 @@ fn encode(
     out.append(writer.get_mut());
 }
 
-impl BrotliCodec {
-    pub fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<(), ZlibError> {
+impl LibraryCodec for BrotliCodec {
+    fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<(), ZlibError> {
         match self {
             BrotliCodec::Encode(slot) => {
                 encode(slot, input, flush, out);
