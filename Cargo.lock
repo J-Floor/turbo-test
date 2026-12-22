@@ -3748,6 +3748,7 @@ dependencies = [
  "turbo-dom-raster",
  "turbo-dom-v8",
  "unicode-id-start",
+ "webpki-root-certs",
  "webpki-roots",
  "x509-parser",
  "zeroize",
@@ -3943,6 +3944,15 @@ dependencies = [
  "phf_codegen 0.13.1",
  "string_cache",
  "string_cache_codegen",
+]
+
+[[package]]
+name = "webpki-root-certs"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
