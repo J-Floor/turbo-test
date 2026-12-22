@@ -1,4 +1,5 @@
-//! Owned loopback TCP handles. No guest callbacks or V8 handles enter the transport.
+//! Owned loopback TCP handles, and the datagram sockets of `udp_compat`. No guest callbacks or V8
+//! handles enter the transport.
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -321,12 +322,13 @@ struct Transport {
     next: u64,
     listeners: HashMap<u64, Listener>,
     connections: HashMap<u64, Connection>,
+    datagrams: crate::udp_compat::Datagrams,
 }
 impl Transport {
     fn id(&mut self) -> Result<u64> {
         allocate_id(
             &mut self.next,
-            self.listeners.len() + self.connections.len(),
+            self.listeners.len() + self.connections.len() + self.datagrams.len(),
         )
     }
 
@@ -421,6 +423,9 @@ impl Transport {
             listener.referenced = enabled;
             return Ok(Value::Null);
         }
+        if self.datagrams.reference(id, enabled) {
+            return Ok(Value::Null);
+        }
         self.connection(args)?.referenced = enabled;
         Ok(Value::Null)
     }
@@ -428,7 +433,18 @@ impl Transport {
         let id = number(args, "id")?;
         self.listeners.remove(&id);
         self.connections.remove(&id);
+        self.datagrams.close(id);
         Ok(Value::Null)
+    }
+    /// node:dgram's operations. Only `bind` makes a handle, so only it needs a free id.
+    fn datagram(&mut self, args: &Value, bytes: &[u8]) -> Value {
+        if args["op"] != "bind" {
+            return self.datagrams.call(0, args, bytes);
+        }
+        match self.id() {
+            Ok(id) => self.datagrams.call(id, args, bytes),
+            Err(_) => crate::udp_compat::too_many(),
+        }
     }
     fn accept(&mut self, server: u64, events: &mut Vec<Value>) -> Result<()> {
         for _ in 0..64 {
@@ -460,6 +476,7 @@ impl Transport {
         for id in ids {
             self.poll_connection(id, &mut events);
         }
+        self.datagrams.poll(&mut events);
         Ok(Value::Array(events))
     }
     fn poll_connection(&mut self, id: u64, events: &mut Vec<Value>) {
@@ -478,10 +495,15 @@ impl Transport {
     fn referenced(&self) -> bool {
         self.listeners.values().any(|h| h.referenced)
             || self.connections.values().any(|h| h.referenced)
+            || self.datagrams.referenced()
+    }
+    fn is_empty(&self) -> bool {
+        self.listeners.is_empty() && self.connections.is_empty() && self.datagrams.is_empty()
     }
     fn clear(&mut self) -> Result<Value> {
         self.listeners.clear();
         self.connections.clear();
+        self.datagrams.clear();
         Ok(Value::Null)
     }
 }
@@ -548,10 +570,13 @@ fn operation(name: &str, args: &Value) -> Result<Value> {
     TRANSPORT.with(|table| {
         let mut table = table.borrow_mut();
         let result = handler(&mut table, args);
-        ACTIVE.set(!table.listeners.is_empty() || !table.connections.is_empty());
-        REFERENCED.set(table.referenced());
+        note_activity(&table);
         result
     })
+}
+fn note_activity(table: &Transport) {
+    ACTIVE.set(!table.is_empty());
+    REFERENCED.set(table.referenced());
 }
 pub fn has_pending_io() -> bool {
     ACTIVE.get()
@@ -573,6 +598,33 @@ pub fn native_tcp(
     let encoded = args.get(1).to_rust_string_lossy(scope);
     let value = response(&name, &encoded);
     rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
+}
+/// `__ttDatagram(args, bytes)`: an operation of `udp_compat`, with the bytes that `send` sends.
+pub fn native_datagram(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let encoded = args.get(0).to_rust_string_lossy(scope);
+    let bytes = crate::node_compat::bytes(args.get(1)).unwrap_or_default();
+    let parsed = serde_json::from_str(&encoded).unwrap_or(Value::Null);
+    let value = TRANSPORT.with(|table| {
+        let mut table = table.borrow_mut();
+        let value = table.datagram(&parsed, &bytes);
+        note_activity(&table);
+        value
+    });
+    rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
+}
+/// `__ttDatagramPayload(number)`: the bytes of a message of the last poll.
+pub fn native_datagram_payload(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let number = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let bytes = TRANSPORT.with(|table| table.borrow_mut().datagrams.payload(number));
+    crate::node_compat::return_bytes(scope, &mut rv, bytes);
 }
 fn response(name: &str, encoded: &str) -> Value {
     let result = serde_json::from_str(encoded)
@@ -606,6 +658,7 @@ pub fn descriptors() -> Vec<libc::pollfd> {
                 revents: 0,
             });
         }
+        descriptors.extend(table.datagrams.descriptors());
         descriptors
     })
 }
@@ -623,10 +676,11 @@ fn interests(connection: &Connection) -> i16 {
 }
 #[cfg(unix)]
 pub fn wait_for_io(timeout: Duration) {
-    let mut descriptors = descriptors();
-    if descriptors.is_empty() {
+    if !has_pending_io() {
         return;
     }
+    // None while only a host name is looked up: the call then waits for the time alone.
+    let mut descriptors = descriptors();
     // The table owns every fd throughout this call; no guest code executes while polling.
     unsafe {
         libc::poll(
@@ -745,6 +799,16 @@ fn connecting_socket(address: SocketAddr) -> Result<TcpStream> {
 
 #[cfg(unix)]
 fn raw_connect(fd: libc::c_int, address: SocketAddr) -> libc::c_int {
+    with_raw_address(address, |raw, length| unsafe {
+        libc::connect(fd, raw, length)
+    })
+}
+/// Gives `call` the system's form of `address`, which lives for that call.
+#[cfg(unix)]
+pub(crate) fn with_raw_address<T>(
+    address: SocketAddr,
+    call: impl FnOnce(*const libc::sockaddr, libc::socklen_t) -> T,
+) -> T {
     match address {
         SocketAddr::V4(address) => {
             // Zero initializes the platform padding; sockaddr lengths are supplied explicitly.
@@ -763,13 +827,10 @@ fn raw_connect(fd: libc::c_int, address: SocketAddr) -> libc::c_int {
             {
                 raw.sin_len = std::mem::size_of_val(&raw) as _;
             }
-            unsafe {
-                libc::connect(
-                    fd,
-                    (&raw as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of_val(&raw) as _,
-                )
-            }
+            call(
+                (&raw as *const libc::sockaddr_in).cast(),
+                std::mem::size_of_val(&raw) as _,
+            )
         }
         SocketAddr::V6(address) => {
             let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -788,13 +849,10 @@ fn raw_connect(fd: libc::c_int, address: SocketAddr) -> libc::c_int {
             {
                 raw.sin6_len = std::mem::size_of_val(&raw) as _;
             }
-            unsafe {
-                libc::connect(
-                    fd,
-                    (&raw as *const libc::sockaddr_in6).cast(),
-                    std::mem::size_of_val(&raw) as _,
-                )
-            }
+            call(
+                (&raw as *const libc::sockaddr_in6).cast(),
+                std::mem::size_of_val(&raw) as _,
+            )
         }
     }
 }

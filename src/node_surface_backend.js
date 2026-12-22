@@ -28,7 +28,6 @@ class __SocketAddress {
 }
 __addMissing(__net, { SocketAddress: __SocketAddress, Stream: __net.Socket });
 __addMissing(__childProcess, { ChildProcess: __AsyncChildProcess });
-__addUnsupported(__dgram, 'dgram', 'Socket');
 __addMissing(__http2, { sensitiveHeaders: Symbol('nodejs.http2.sensitiveHeaders') });
 __addUnsupported(__http2, 'http2', 'getPackedSettings getUnpackedSettings performServerHandshake');
 __addUnsupported(__v8, 'v8', 'DefaultDeserializer DefaultSerializer Deserializer GCProfiler Serializer cachedDataVersionTag getCppHeapStatistics getHeapCodeStatistics getHeapSnapshot isStringOneByteRepresentation queryObjects setHeapSnapshotNearHeapLimit writeHeapSnapshot');

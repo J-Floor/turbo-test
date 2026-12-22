@@ -236,6 +236,14 @@ descriptors and custom lookup/local-bind options report explicit capability erro
 A write is limited to 32 MiB and native reads are bounded per poll. These additions
 provide local TCP transport, rather than full Node networking or MongoDB compatibility.
 
+`node:dgram` sockets are real UDP sockets on the TCP handles' event loop: `bind`, `send`,
+`connect`, membership, options, buffer sizes, `lookup`, `signal` and block lists work as in
+Node, with its error codes, for any address. Binding an imported file descriptor, `bindSync`,
+`connectSync` and the `udp.socket` diagnostics channel are not supported, nor is
+source-specific membership over IPv6. Datagrams to one host name leave in the order of their
+`send`, also where Node's thread pool mixes them. Windows has no address sharing, buffer sizes or
+`disconnect`. `os.networkInterfaces()` lists the host's interfaces on Unix.
+
 Fresh `vm` contexts support injected bindings, isolated globals, real values/errors
 and timeouts. `compileFunction` supports context extensions, parsing contexts, cached
 data, custom dynamic import callbacks and import attributes. Contextual calls and

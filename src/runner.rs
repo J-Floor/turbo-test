@@ -13445,6 +13445,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttNetworkInterfaces",
+        crate::network_interfaces::native_network_interfaces,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttIsProxy",
         crate::node_compat::native_is_proxy,
     );
@@ -13632,6 +13638,18 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         crate::async_process::native_async_process,
     );
     bind_fn(scope, global, "__ttTcp", crate::tcp_compat::native_tcp);
+    bind_fn(
+        scope,
+        global,
+        "__ttDatagram",
+        crate::tcp_compat::native_datagram,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttDatagramPayload",
+        crate::tcp_compat::native_datagram_payload,
+    );
     bind_fn(scope, global, "__ttDns", crate::dns_compat::native_dns);
     bind_fn(
         scope,
