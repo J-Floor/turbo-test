@@ -29,8 +29,15 @@ fn tls_error(error: crate::http_compat::Failure) -> Failure {
 }
 fn io_error(error: std::io::Error) -> Failure {
     Failure {
-        code: tls::caused_code(&error).unwrap_or_else(|| kind_code(error.kind()).into()),
+        code: tls::caused_code(&error).unwrap_or_else(|| plain_code(&error).into()),
         message: error.to_string(),
+    }
+}
+fn plain_code(error: &std::io::Error) -> &'static str {
+    // a terminal whose last program has gone
+    match error.raw_os_error() {
+        Some(libc::EIO) => "EIO",
+        _ => kind_code(error.kind()),
     }
 }
 fn kind_code(kind: std::io::ErrorKind) -> &'static str {

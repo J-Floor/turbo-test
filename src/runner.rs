@@ -13421,6 +13421,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         bind_fn(scope, global, "__ttKill", crate::process_ids::native_kill);
         crate::process_facts::install(scope, global);
         crate::stdin_compat::install(scope, global);
+        crate::tty_compat::install(scope, global);
     }
     // process.cwd(): the process's working directory, as vitest's workers report it; os.tmpdir()
     // and os.homedir() as Node computes them
@@ -16964,8 +16965,7 @@ fn step_macrotask(
         return true;
     }
     if crate::napi_host::keeps_loop_alive(scope) {
-        let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-        let timeout = (delay >= 0.0).then(|| std::time::Duration::from_secs_f64(delay / 1000.0));
+        let timeout = native_task_timeout(scope, global);
         if crate::loop_idle::during(|| crate::napi_host::wait_native_task(scope, timeout)) {
             return true;
         }
@@ -16973,6 +16973,33 @@ fn step_macrotask(
     let (child_progress, tcp_progress) = pace_backend_io(scope, global);
     let progressed = child_progress || tcp_progress;
     finish_io_turn(scope, global, promise, progressed)
+}
+
+/// How long the loop may wait for an addon alone: until the next timer (None: without end), or a
+/// moment when sockets, children or watchers have to be looked at too.
+fn native_task_timeout(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+) -> Option<std::time::Duration> {
+    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
+    let timer = (delay >= 0.0).then(|| std::time::Duration::from_secs_f64(delay / 1000.0));
+    let moment = std::time::Duration::from_millis(1);
+    if has_other_io() {
+        return Some(timer.map_or(moment, |timer| timer.min(moment)));
+    }
+    timer
+}
+
+fn has_other_io() -> bool {
+    #[cfg(unix)]
+    let stdin = crate::stdin_compat::has_pending_io();
+    #[cfg(not(unix))]
+    let stdin = false;
+    stdin
+        || crate::fs_watch::has_pending_io()
+        || crate::http_compat::has_pending_io()
+        || crate::async_process::has_pending_io()
+        || crate::tcp_compat::has_pending_io()
 }
 
 fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (bool, bool) {

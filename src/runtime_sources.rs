@@ -305,6 +305,7 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_READLINE__ */",
                 include_str!("node_readline.js"),
             ),
+            ("/* __TT_NODE_TTY__ */", include_str!("node_tty.js")),
             (
                 "/* __TT_NODE_ZLIB_CONSTANTS__ */",
                 include_str!("node_zlib_constants.js"),
