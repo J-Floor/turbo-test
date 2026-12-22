@@ -14,12 +14,13 @@ function __killFailure(errno) {
 // The tests share the runner's process: a signal to it reaches the listeners a test put on
 // `process`, and one nobody listens for is refused, as it would end the whole run.
 function __killSelf(pid, number) {
+  if (number < 0 || number > 64) throw __killFailure(22);
   const name = Object.entries(__os.constants.signals).find(([, value]) => value === number)?.[0];
   if (pid === process.pid && process.listenerCount(name)) {
     __realTimers.setImmediate(() => process.emit(name, name, number));
     return true;
   }
-  throw Object.assign(new Error(`turbo-test: process.kill(${pid}, '${name}') would end the test run itself`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
+  throw Object.assign(new Error(`turbo-test: process.kill(${pid}, ${name ? `'${name}'` : number}) would end the test run itself`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
 }
 // Node takes any number here, and a string that names a signal
 const __killSignal = (signal) => (typeof signal === 'number' ? signal | 0 : __processSignal(signal || 'SIGTERM'));
