@@ -423,11 +423,16 @@ function __followRealClock(due) {
   __loop.pacedSince = real;
   return due > __loop.now;
 }
+// The wall time since the last turn; none on a paced turn, where __followRealClock counts it.
+function __wallSinceLastTurn() {
+  const wall = __loop.realNow();
+  const delta = wall - __loop.lastWall;
+  if (delta > 0) __loop.lastWall = wall;
+  return __loop.paced ? 0 : delta;
+}
 __loop.stepMacro = function () {
   __loop.ticks++;
-  const wall = __loop.realNow();
-  const wallDelta = wall - __loop.lastWall;
-  if (wallDelta > 0) __loop.lastWall = wall;
+  const wallDelta = __wallSinceLastTurn();
   __dropStaleTimers();
   if (__loop.macro.length > 1) __loop.macro.sort(__byOrd);
   if (__loop.internal.length > 1) __loop.internal.sort(__byInternal);

@@ -66,5 +66,9 @@ for (const [name, scheme] of Object.entries(schemes)) {
 
 test('node:http exports the WebSocket globals', async () => {
   const exported = await import('node:http');
-  for (const name of ['WebSocket', 'CloseEvent', 'MessageEvent']) assert.equal(exported[name], globalThis[name], name);
+  for (const name of ['WebSocket', 'CloseEvent', 'MessageEvent']) {
+    assert.equal(exported[name].name, name);
+    // Node 22 has no CloseEvent global
+    if (globalThis[name]) assert.equal(exported[name], globalThis[name], name);
+  }
 });

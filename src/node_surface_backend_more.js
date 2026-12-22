@@ -1,7 +1,9 @@
 // ---- the second set, backend-only modules ----
 // The web globals node:http re-exports, where there is one; else a name of the ES module only.
+// Node 22 exports CloseEvent here and has no global of that name.
 for (const name of ['WebSocket', 'CloseEvent', 'MessageEvent']) {
-  if (!(name in __http)) Object.defineProperty(__http, name, { get: () => globalThis[name], enumerable: true, configurable: true });
+  const own = name === 'CloseEvent' ? __CloseEvent : undefined;
+  if (!(name in __http)) Object.defineProperty(__http, name, { get: () => globalThis[name] ?? own, enumerable: true, configurable: true });
 }
 __addUnsupported(__http, 'http', 'WebSocket CloseEvent MessageEvent');
 __addUnsupported(__http, 'http', '_connectionListener');
