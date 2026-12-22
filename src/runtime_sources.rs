@@ -43,6 +43,19 @@ pub(crate) fn shared_runtime_source() -> String {
                 "/* __TT_PLUGIN_MATCHER_EXPECT__ */",
                 include_str!("plugin_matcher_expect.js"),
             ),
+            (
+                "/* __TT_NODE_FETCH_HEADERS__ */",
+                include_str!("node_fetch_headers.js"),
+            ),
+            (
+                "/* __TT_NODE_FETCH_BODY__ */",
+                include_str!("node_fetch_body.js"),
+            ),
+            ("/* __TT_NODE_FETCH__ */", include_str!("node_fetch.js")),
+            (
+                "/* __TT_NODE_FORMDATA__ */",
+                include_str!("node_formdata.js"),
+            ),
             ("/* __TT_NODE_JSON__ */", include_str!("node_json.js")),
             ("/* __TT_VITE_RUNNER__ */", include_str!("vite_runner.js")),
             (
