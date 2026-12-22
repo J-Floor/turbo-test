@@ -264,9 +264,12 @@ The Unix file-stream backend supports piping downloads to real files in bounded
 chunks and closes descriptors before pipeline completion. Custom filesystem
 callbacks, abort-signal options and other unlisted file-stream options are not added.
 
-HTTPS servers, arbitrary `tls.connect`, client certificates, custom connection or
-hostname-verification callbacks, proxy tunnels, configurable cipher/version policy
-and connection pooling are not added. Unsupported configured TLS options fail with
+`https.createServer` serves on loopback in the Node environment with `key`, `cert`,
+`ca`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`
+and `addContext`; requests take `cert`, `key`, `minVersion` and `maxVersion`. Only TLS
+1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers` and `SNICallback` are not added, nor
+are `tls.connect` and `tls.createServer`, custom connection or hostname-verification
+callbacks, proxy tunnels and connection pooling. Unsupported configured TLS options fail with
 an explicit error. No TLS handshake or certificate store is created for ordinary
 non-HTTPS tests. DOM tests cannot opt into this client by changing guest globals.
 

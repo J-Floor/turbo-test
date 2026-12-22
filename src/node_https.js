@@ -1,6 +1,8 @@
 // HTTPS clients are native and Node-only. The ordinary HTTP path stays unchanged.
 class __HttpsSocket extends __HttpSocket {
   setTimeout(delay, callback) {
+    // after an upgrade there is no request left: the socket keeps its own timer
+    if (this._connection.upgraded) return super.setTimeout(delay, callback);
     if (callback) this.once('timeout', callback);
     const request = this._connection.outgoing;
     if (typeof request?.setTimeout !== 'function') throw __streamError('ERR_HTTP_UNSUPPORTED_TIMEOUT', 'Socket timeouts require a client request');
@@ -30,7 +32,7 @@ function __httpsPem(value) {
   throw new TypeError('HTTPS CA certificates must be strings or Buffers');
 }
 function __httpsValidate(options) {
-  for (const name of ['cert', 'key', 'pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'lookup', 'createConnection', 'socketPath', 'ciphers', 'minVersion', 'maxVersion']) {
+  for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'lookup', 'socketPath', 'ciphers']) {
     if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
   }
   if (options.rejectUnauthorized !== undefined && typeof options.rejectUnauthorized !== 'boolean') throw new TypeError('rejectUnauthorized must be a boolean');
@@ -42,7 +44,22 @@ function __httpsParameters(options) {
     rejectUnauthorized: options.rejectUnauthorized ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0',
     extraCa: process.env.NODE_EXTRA_CA_CERTS,
   };
-  if (options.ca !== undefined) result.ca = (Array.isArray(options.ca) ? options.ca : [options.ca]).map(__httpsPem);
+  Object.assign(result, __httpsTlsOptions(options));
+  return result;
+}
+function __httpsVersion(name) {
+  if (['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3'].includes(name)) return name;
+  throw Object.assign(new TypeError(JSON.stringify(name) + ' is not a valid TLS protocol version'), { code: 'ERR_TLS_INVALID_PROTOCOL_VERSION' });
+}
+// The certificate options both ends take, as lists of PEM strings, and the version range.
+function __httpsTlsOptions(options) {
+  const result = {};
+  for (const name of ['ca', 'cert', 'key']) {
+    if (options[name] !== undefined) result[name] = [options[name]].flat().map(__httpsPem);
+  }
+  for (const name of ['minVersion', 'maxVersion']) {
+    if (options[name] !== undefined) result[name] = __httpsVersion(options[name]);
+  }
   return result;
 }
 function __httpsRequest(input, options, callback) {
@@ -57,5 +74,43 @@ function __httpsRequest(input, options, callback) {
   return new __HttpRequest(merged, callback);
 }
 function __httpsGet(...args) { const request = __httpsRequest(...args); request.end(); return request; }
-function __httpsServerUnsupported() { throw __streamError('ERR_HTTPS_UNSUPPORTED_SERVER', 'HTTPS server transport is not supported'); }
-Object.assign(__https, { Agent: __HttpsAgent, globalAgent: new __HttpsAgent(), request: __httpsRequest, get: __httpsGet, createServer: __httpsServerUnsupported });
+function __httpsServerContext(options) {
+  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ciphers']) {
+    if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
+  }
+  const context = __httpsTlsOptions(options);
+  context.requestCert = !!options.requestCert;
+  context.rejectUnauthorized = options.rejectUnauthorized !== false;
+  context.alpn = [options.ALPNProtocols ?? 'http/1.1'].flat().map(String);
+  return context;
+}
+// A bad or mismatched key throws here, as in Node, not when the server listens.
+function __httpsCheckedContext(options) {
+  const context = __httpsServerContext(options);
+  if (context.cert || context.key) __httpNative('check', context);
+  return context;
+}
+class __HttpsServer extends __HttpServer {
+  constructor(options, listener) {
+    __httpsNodeOnly();
+    super(options, listener);
+    this._context = __httpsCheckedContext(typeof options === 'object' && options ? options : {});
+    this._contexts = [];
+  }
+  _listenExtra() { return { ...this._context, tls: true, contexts: this._contexts }; }
+  addContext(name, context) {
+    const named = __httpsTlsOptions(context);
+    __httpNative('check', named);
+    this._contexts.push({ name: String(name), ...named });
+    this._secure();
+  }
+  setSecureContext(options) {
+    this._context = __httpsCheckedContext(options);
+    this._secure();
+  }
+  _secure() {
+    if (this.listening) __httpNative('secure', { id: this._id, ...this._listenExtra() });
+  }
+}
+Object.assign(__https, { Agent: __HttpsAgent, globalAgent: new __HttpsAgent(), request: __httpsRequest, get: __httpsGet,
+  Server: __HttpsServer, createServer: (options, listener) => new __HttpsServer(options, listener) });
