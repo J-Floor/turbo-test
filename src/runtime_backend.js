@@ -84,12 +84,7 @@ globalThis.__ttFetchHttp = (url, init) => new Promise((resolve, reject) => {
 const __net = { isIP: (input) => globalThis.__ttIsIP(input), isIPv4: (input) => globalThis.__ttIsIP(input) === 4, isIPv6: (input) => globalThis.__ttIsIP(input) === 6 }; __net.BlockList = __NodeBlockList; __net.default = __net;
 /* __TT_NODE_TCP__ */
 Object.assign(__net, __nodeTcp);
-// HTTP clients inspect this constructor even on plain HTTP paths. Its identity must not
-// imply that a fake listener supplies TLS: construction still reports the capability limit.
-function __TlsServer() { throw Object.assign(new Error('TLS server transport is not supported'), { code: 'ERR_TLS_UNSUPPORTED_SERVER' }); }
-Object.setPrototypeOf(__TlsServer.prototype, __net.Server.prototype);
-Object.setPrototypeOf(__TlsServer, __net.Server);
-const __tls = { Server: __TlsServer, TLSSocket: class extends __EventEmitter { connect() { return this; } }, connect: () => new __EventEmitter(), createSecureContext: () => ({}), createServer: __TlsServer, checkServerIdentity: () => undefined, rootCertificates: [] }; __tls.default = __tls;
+/* __TT_NODE_TLS__ */
 function __gzipBytes(input) {
   if (typeof input === 'string') return Buffer.from(input);
   if (input instanceof ArrayBuffer) return new Uint8Array(input);

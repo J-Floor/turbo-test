@@ -1,6 +1,6 @@
 //! Nonblocking loopback HTTP transport. No V8 handles or callbacks cross native threads.
 #[path = "http_tls.rs"]
-mod tls;
+pub(crate) mod tls;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -10,9 +10,9 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
-struct Failure {
-    code: String,
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) code: String,
+    pub(crate) message: String,
 }
 type Result<T> = std::result::Result<T, Failure>;
 fn fail(code: &str, message: &str) -> Failure {

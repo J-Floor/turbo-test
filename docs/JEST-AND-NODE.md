@@ -186,8 +186,8 @@ timeouts (`server.setTimeout`, `socket`, request and response `setTimeout`, all 
 Node 22 baseline) fire as there; server header, request and keep-alive timeouts are validated but not enforced,
 and an HTTP socket's `setKeepAlive` has no effect.
 HTTP socket state reflects the real connection. Node mode also has native HTTPS clients
-with certificate verification and streamed responses. `tls.Server` supports type
-discrimination; construction and `tls.createServer` throw `ERR_TLS_UNSUPPORTED_SERVER`.
+with certificate verification and streamed responses, and `tls.connect` and
+`tls.createServer` on loopback (see below).
 Standard HTTP/HTTPS Agent instances support Node option defaults, callable/subclass
 construction, basic destination keys and registered socket cleanup. Requests honor
 Agent protocol/default ports. Per-Agent keepalive pools, scheduling queues and custom
@@ -267,9 +267,13 @@ callbacks, abort-signal options and other unlisted file-stream options are not a
 `https.createServer` serves on loopback in the Node environment with `key`, `cert`,
 `ca`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`
 and `addContext`; requests take `cert`, `key`, `minVersion` and `maxVersion`. Only TLS
-1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers` and `SNICallback` are not added, nor
-are `tls.connect` and `tls.createServer`, custom connection or hostname-verification
-callbacks, proxy tunnels and connection pooling. Unsupported configured TLS options fail with
+1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers`, `SNICallback`, custom connection
+or hostname-verification callbacks, proxy tunnels and connection pooling are not added.
+
+`tls.connect` and `tls.createServer` use the loopback TCP transport with the same
+certificate and version options, plus `ALPNProtocols` and `addContext` (before
+`listen`). Wrapping an existing socket (`socket`), Unix paths and renegotiation are not
+added; `getPeerCertificate()` gives the leaf's names, dates, fingerprint and DER. Unsupported configured TLS options fail with
 an explicit error. No TLS handshake or certificate store is created for ordinary
 non-HTTPS tests. DOM tests cannot opt into this client by changing guest globals.
 

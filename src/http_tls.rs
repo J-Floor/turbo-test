@@ -17,7 +17,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
-pub(super) enum Socket {
+pub(crate) enum Socket {
     Plain(TcpStream),
     Secure(Box<TlsStream>),
     Accepted(
@@ -26,7 +26,7 @@ pub(super) enum Socket {
     ),
 }
 /// A server's TLS settings. `checks` judges a client certificate the handshake let through.
-pub(super) struct Listening {
+pub(crate) struct Listening {
     config: Arc<ServerConfig>,
     checks: Option<Arc<dyn ClientCertVerifier>>,
 }
@@ -38,18 +38,24 @@ impl Socket {
         let stream = Box::new(StreamOwned::new(session, tcp));
         Ok(Self::Accepted(stream, listening))
     }
-    /// What the handshake of an accepted connection agreed on, or None while it goes on.
+    /// What the handshake agreed on, or None while it goes on.
     pub fn handshake(&mut self) -> Result<Option<Value>> {
-        let Self::Accepted(tls, listening) = self else {
-            return Ok(Some(Value::Null));
-        };
-        if tls.conn.is_handshaking() {
-            if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
-                handshake_error(error)?;
+        match self {
+            Self::Plain(_) => Ok(Some(Value::Null)),
+            Self::Secure(tls) => {
+                if tls.conn.is_handshaking() {
+                    settled(tls.conn.complete_io(&mut tls.sock))?;
+                }
+                Ok((!tls.conn.is_handshaking()).then(|| terms(&tls.conn)))
+            }
+            Self::Accepted(tls, listening) => {
+                if tls.conn.is_handshaking() {
+                    settled(tls.conn.complete_io(&mut tls.sock))?;
+                }
+                let done = !tls.conn.is_handshaking();
+                Ok(done.then(|| agreed(&tls.conn, listening.checks.as_deref())))
             }
         }
-        let done = !tls.conn.is_handshaking();
-        Ok(done.then(|| agreed(&tls.conn, listening.checks.as_deref())))
     }
     /// TLS records still waiting for the peer to read: written here, not yet sent.
     pub fn unsent(&self) -> bool {
@@ -61,11 +67,87 @@ impl Socket {
     }
     /// Announce the end of a server's data, so that the peer does not see a truncation.
     pub fn close_notify(&mut self) {
-        if let Self::Accepted(tls, _) = self {
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
+        match self {
+            Self::Plain(_) => return,
+            Self::Secure(tls) => tls.conn.send_close_notify(),
+            Self::Accepted(tls, _) => tls.conn.send_close_notify(),
+        }
+        let _ = self.flush();
+    }
+}
+/// A non-blocking step of a handshake: not ready yet is not a failure.
+fn settled(step: std::io::Result<(usize, usize)>) -> Result<()> {
+    step.map(drop).or_else(handshake_error)
+}
+/// What either end learns from a finished handshake.
+fn terms(session: &rustls::CommonState) -> Value {
+    let protocol = match session.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "TLSv1.3",
+    };
+    let leaf = session.peer_certificates().and_then(<[_]>::first);
+    serde_json::json!({
+        "alpnProtocol": session.alpn_protocol().map(|name| String::from_utf8_lossy(name)),
+        "protocol": protocol,
+        "peerCertificate": leaf.map(|der| super::encoded(der)),
+    })
+}
+/// `tls.connect`'s check of the server. The handshake lets any certificate the server proves
+/// to own through, and this judges it before any data goes out, so that the error carries
+/// Node's code (a self-signed certificate is told from an unknown issuer).
+pub(crate) struct Judge {
+    verifier: Arc<rustls::client::WebPkiServerVerifier>,
+    name: rustls::pki_types::ServerName<'static>,
+    /// `rejectUnauthorized`: a refused certificate fails the connection.
+    pub required: bool,
+}
+impl Judge {
+    /// Why the server's certificate does not count, as `authorizationError` names it.
+    pub fn refusal(&self, socket: &Socket) -> Option<&'static str> {
+        use rustls::client::danger::ServerCertVerifier;
+        let Socket::Secure(tls) = socket else {
+            return None;
+        };
+        let (leaf, rest) = tls.conn.peer_certificates()?.split_first()?;
+        let now = rustls::pki_types::UnixTime::now();
+        match self
+            .verifier
+            .verify_server_cert(leaf, rest, &self.name, &[], now)
+        {
+            Ok(_) => None,
+            Err(error) => Some(refusal_code(error, leaf)),
         }
     }
+}
+fn refusal_code(error: rustls::Error, leaf: &[u8]) -> &'static str {
+    match error {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            if self_issued(leaf) =>
+        {
+            "DEPTH_ZERO_SELF_SIGNED_CERT"
+        }
+        rustls::Error::InvalidCertificate(error) => certificate_code(&error),
+        _ => "ERR_TLS_HANDSHAKE_FAILED",
+    }
+}
+/// A client TLS session over `tcp`, which may still be connecting, and its judge.
+pub(crate) fn connecting(args: &Value, host: &str, tcp: TcpStream) -> Result<(Socket, Judge)> {
+    let mut open = args.clone();
+    open["rejectUnauthorized"] = Value::Bool(false);
+    let stream = StreamOwned::new(session(&open, host)?, tcp);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(trust(args)?),
+        provider,
+    )
+    .build()
+    .map_err(config_error)?;
+    let judge = Judge {
+        verifier,
+        name: server_name(args, host)?,
+        required: args["rejectUnauthorized"] != false,
+    };
+    Ok((Socket::Secure(Box::new(stream)), judge))
 }
 /// Why the client's certificate does not count, as Node's `authorizationError` names it.
 fn refusal(session: &ServerConnection, checks: &dyn ClientCertVerifier) -> Option<&'static str> {
@@ -89,18 +171,11 @@ fn self_issued(certificate: &[u8]) -> bool {
 }
 fn agreed(session: &ServerConnection, checks: Option<&dyn ClientCertVerifier>) -> Value {
     let refused = checks.and_then(|checks| refusal(session, checks));
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let protocol = match session.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
-        _ => "TLSv1.3",
-    };
-    serde_json::json!({
-        "alpnProtocol": session.alpn_protocol().map(text),
-        "servername": session.server_name(),
-        "protocol": protocol,
-        "authorized": checks.is_some() && refused.is_none(),
-        "authorizationError": refused,
-    })
+    let mut agreed = terms(session);
+    agreed["servername"] = session.server_name().into();
+    agreed["authorized"] = (checks.is_some() && refused.is_none()).into();
+    agreed["authorizationError"] = refused.into();
+    agreed
 }
 impl From<TcpStream> for Socket {
     fn from(value: TcpStream) -> Self {
@@ -240,15 +315,18 @@ fn remember_socket(control: &Control, tcp: &TcpStream) -> Result<()> {
         Some(tcp.try_clone().map_err(io_error)?);
     control.check()
 }
-fn session(args: &Value, host: &str) -> Result<ClientConnection> {
+fn server_name(args: &Value, host: &str) -> Result<rustls::pki_types::ServerName<'static>> {
     let name = args["servername"]
         .as_str()
         .filter(|name| !name.is_empty())
         .unwrap_or(host)
         .trim_matches(['[', ']'])
         .to_owned();
-    let name = rustls::pki_types::ServerName::try_from(name)
-        .map_err(|_| fail("ERR_TLS_INVALID_SERVER_NAME", "Invalid TLS server name"))?;
+    rustls::pki_types::ServerName::try_from(name)
+        .map_err(|_| fail("ERR_TLS_INVALID_SERVER_NAME", "Invalid TLS server name"))
+}
+fn session(args: &Value, host: &str) -> Result<ClientConnection> {
+    let name = server_name(args, host)?;
     ClientConnection::new(config(args)?, name)
         .map_err(|e| fail("ERR_TLS_HANDSHAKE_FAILED", &e.to_string()))
 }
@@ -563,7 +641,7 @@ fn handshake_verifier(
         Some(checks) => Arc::clone(checks),
     }
 }
-pub(super) fn server_config(args: &Value) -> Result<Arc<Listening>> {
+pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let checks = client_checks(args, &provider)?;
     let verifier = handshake_verifier(args, checks.as_ref());
@@ -599,7 +677,13 @@ fn config(args: &Value) -> Result<Arc<ClientConfig>> {
         .map_err(config_error)?
         .with_root_certificates(trust(args)?);
     let mut config = identified(builder, args)?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // HTTPS requests speak HTTP/1.1; `tls.connect` names its own protocols
+    config.alpn_protocols = match args["alpn"].as_array() {
+        Some(_) => strings(&args["alpn"])
+            .map(|name| name.as_bytes().to_vec())
+            .collect(),
+        None => vec![b"http/1.1".to_vec()],
+    };
     config.enable_sni = args["servername"] != "";
     if args["rejectUnauthorized"] == false {
         config
