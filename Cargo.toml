@@ -107,9 +107,11 @@ encoding_rs = "0.8"
 # JSX module that does not transform fails with its report, as vite's oxc transform does
 # (turbo-test#113)
 ariadne = { package = "rolldown-ariadne", version = "=0.6.0" }
-# UTS#46 ToASCII for the URL polyfill's host parse: `new URL('http://ü.com').host`
-# must come back as `xn--tda.com` like Node/vitest (turbo-test#259).
+# UTS#46 ToASCII for the hosts of the legacy `url.parse` (turbo-test#259)
 idna = "1"
+# The WHATWG host parser and percent-encode sets of the runtime's `URL` (src/whatwg_url.rs)
+url = "2.5"
+percent-encoding = "2.3"
 # jest `moduleNameMapper` keys are ECMAScript regexes, lookaround and backreferences included
 # (turbo-test#335)
 fancy-regex = "0.20"

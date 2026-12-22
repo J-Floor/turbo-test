@@ -10,23 +10,27 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
-/// Set once an object is marked with `worker_threads.markAsUncloneable`. Only then does the
+/// Set once an object is marked (`worker_threads.markAsUncloneable`) or a URL is made. Only then does the
 /// serializer ask about every object it meets, so clones of unmarked data cost nothing extra.
 static MARKED: AtomicBool = AtomicBool::new(false);
 
-fn uncloneable_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
-    let name = v8::String::new(scope, "turbo-test#uncloneable").unwrap();
+fn private<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, name).unwrap();
     v8::Private::for_api(scope, Some(name))
 }
 
-fn is_uncloneable(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
-    let key = uncloneable_key(scope);
+/// The mark on an object, and the one on a prototype that counts for every instance.
+const OBJECT_MARK: &str = "turbo-test#uncloneable";
+const CLASS_MARK: &str = "turbo-test#uncloneable-class";
+
+fn has_mark(scope: &mut v8::PinScope, object: v8::Local<v8::Object>, mark: &str) -> bool {
+    let key = private(scope, mark);
     object.has_private(scope, key).unwrap_or(false)
 }
 
 /// Throws for a marked object, with the message it was marked with.
 fn throw_uncloneable<'s>(scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s, v8::Object>) {
-    let key = uncloneable_key(scope);
+    let key = private(scope, OBJECT_MARK);
     let message = object
         .get_private(scope, key)
         .and_then(|message| v8::Local::<v8::String>::try_from(message).ok());
@@ -36,9 +40,30 @@ fn throw_uncloneable<'s>(scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s,
     }
 }
 
-/// native __ttMarkUncloneable(object, message?): the structured clone of `object` (or of anything
-/// holding it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it, with
-/// `message` in place of the usual text.
+fn is_uncloneable(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+    has_mark(scope, object, OBJECT_MARK) || is_of_uncloneable_class(scope, object)
+}
+
+fn is_of_uncloneable_class(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+    let mut object = object;
+    // V8 refuses a proxy by itself; reading its prototype here would run a trap
+    while !object.is_proxy() {
+        let next = object.get_prototype(scope);
+        let Some(next) = next.and_then(|next| v8::Local::<v8::Object>::try_from(next).ok()) else {
+            return false;
+        };
+        if has_mark(scope, next, CLASS_MARK) {
+            return true;
+        }
+        object = next;
+    }
+    false
+}
+
+/// native __ttMarkUncloneable(object, how?): the structured clone of `object` (or of anything
+/// holding it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it. A
+/// string in `how` is the message in place of the usual one; `true` says that `object` is a
+/// prototype and the mark is for its instances.
 pub fn native_mark_uncloneable(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -47,7 +72,12 @@ pub fn native_mark_uncloneable(
     let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let key = uncloneable_key(scope);
+    let mark = if args.get(1).is_true() {
+        CLASS_MARK
+    } else {
+        OBJECT_MARK
+    };
+    let key = private(scope, mark);
     object.set_private(scope, key, args.get(1));
     MARKED.store(true, Ordering::Relaxed);
 }

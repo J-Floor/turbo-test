@@ -13556,6 +13556,24 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         "__ttIdnaToAscii",
         crate::idna::native_idna_to_ascii,
     );
+    bind_fn(
+        scope,
+        global,
+        "__ttIdnaToUnicode",
+        crate::idna::native_idna_to_unicode,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttUrlParse",
+        crate::whatwg_url::native_url_parse,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttUrlSet",
+        crate::whatwg_url::native_url_set,
+    );
     install_runtime_flags(scope);
     let prelude = runtime_prelude();
     if !prelude.is_empty() {

@@ -645,9 +645,9 @@ class __HttpResponse extends __HttpOutgoing {
   }
 }
 function __httpInput(input) {
-  if (typeof input !== 'string' && !(input instanceof URL)) return { ...input };
-  const url = new URL(String(input));
-  return { protocol: url.protocol, hostname: url.hostname, port: url.port || undefined, path: url.pathname + url.search, auth: __httpUrlAuth(url) };
+  const url = typeof input === 'string' ? new URL(input) : input;
+  if (!__isUrlLike(url)) return { ...input };
+  return { ...url, protocol: url.protocol, hostname: url.hostname, port: url.port || undefined, path: (url.pathname || '') + (url.search || ''), auth: __httpUrlAuth(url) };
 }
 function __httpUrlAuth(url) {
   if (!url.username && !url.password) return undefined;

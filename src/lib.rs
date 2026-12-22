@@ -80,6 +80,7 @@ pub(crate) mod vite_modules;
 mod vite_watch;
 pub mod vm_compat;
 pub mod webcrypto_compat;
+pub mod whatwg_url;
 pub mod zlib_stream;
 pub mod zstd_stream;
 

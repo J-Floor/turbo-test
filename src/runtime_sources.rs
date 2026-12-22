@@ -57,6 +57,10 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_formdata.js"),
             ),
             ("/* __TT_NODE_JSON__ */", include_str!("node_json.js")),
+            (
+                "/* __TT_NODE_DEEP_EQUAL__ */",
+                include_str!("node_deep_equal.js"),
+            ),
             ("/* __TT_VITE_RUNNER__ */", include_str!("vite_runner.js")),
             (
                 "/* __TT_ENV_PROFILES__ */",
