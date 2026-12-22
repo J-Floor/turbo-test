@@ -38,6 +38,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `process.getActiveResourcesInfo()` names open file watchers, child processes, sockets and servers.
 - What a socket wrote right before `destroy()` reaches the peer, such as the answer that refuses an
   upgrade.
+- A loop that awaits `fs.promises` operations no longer keeps timers, sockets and watchers waiting.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

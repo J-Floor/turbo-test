@@ -2236,7 +2236,22 @@ const __busySleepMs = (ms) => {
   const end = Date.now() + ms;
   while (Date.now() < end) { /* spin */ }
 };
-const __promised = (f) => (...a) => { try { return Promise.resolve(f(...a)); } catch (e) { return Promise.reject(e); } };
+// An fs.promises operation is done at the call, and its promise settles from the event loop, as in
+// Node: a loop that awaits file operations lets timers, sockets and watchers have their turn. The
+// operations of one turn settle together, in their order.
+let __fsSettling = { gen: -1, jobs: [] };
+function __settleLater(job) {
+  if (__fsSettling.gen !== __loop.gen || !__fsSettling.jobs.length) {
+    const batch = __fsSettling = { gen: __loop.gen, jobs: [] };
+    __scheduleInternal(() => { for (const next of batch.jobs.splice(0)) next(); }, 0);
+  }
+  __fsSettling.jobs.push(job);
+}
+const __promisedCall = (operation) => new Promise((resolve, reject) => {
+  try { const value = operation(); __settleLater(() => resolve(value)); }
+  catch (error) { __settleLater(() => reject(error)); }
+});
+const __promised = (f) => (...a) => __promisedCall(() => f(...a));
 const __fsArgumentError = (code, message, Type = TypeError) => Object.assign(new Type(message), { code });
 const __fsCheckedPath = (value, name) => {
   const valid = typeof value === 'string' || Buffer.isBuffer(value) || value instanceof URL;
@@ -2330,7 +2345,7 @@ const __fs = {
   readdirSync: __readdir,
   symlinkSync: (target, p) => globalThis.__fs_symlinkSync(__fsPathValue(target), __fsPath(p)),
   promises: {
-    symlink: (target, p) => { try { __fs.symlinkSync(target, p); return Promise.resolve(); } catch (e) { return Promise.reject(e); } },
+    symlink: __promised((target, p) => __fs.symlinkSync(target, p)),
     readFile: __promised((p, options) => __readFile(__fsHandleFd(p), options)),
     writeFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, false, options)),
     appendFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, true, options)),

@@ -98,16 +98,16 @@ class FileHandle extends __EventEmitter {
   constructor(fd) { super(); this.#fd = fd; }
   get fd() { return this.#fd; }
   #open(syscall) { if (this.#fd < 0) throw __fileClosed(syscall); return this.#fd; }
-  async read(...args) { return { __proto__: null, ...__fdRead(this.#open('read'), ...args) }; }
-  async write(...args) { return { __proto__: null, ...__fdWrite(this.#open('write'), ...args) }; }
-  async readFile(options) { return __fdReadAll(this.#open('read'), options); }
-  async writeFile(data, options) { __fdWriteAll(this.#open('write'), data, options); }
+  read(...args) { return __promisedCall(() => ({ __proto__: null, ...__fdRead(this.#open('read'), ...args) })); }
+  write(...args) { return __promisedCall(() => ({ __proto__: null, ...__fdWrite(this.#open('write'), ...args) })); }
+  readFile(options) { return __promisedCall(() => __fdReadAll(this.#open('read'), options)); }
+  writeFile(data, options) { return __promisedCall(() => __fdWriteAll(this.#open('write'), data, options)); }
   appendFile(data, options) { return this.writeFile(data, options); }
-  async stat(options) { return __fdStat(this.#open('fstat'), options); }
-  async truncate(len) { __fdOp('ftruncate', this.#open('ftruncate'), len || 0); }
-  async sync() { __fdOp('fsync', this.#open('fsync')); }
-  async datasync() { __fdOp('fdatasync', this.#open('fdatasync')); }
-  async chmod(mode) { __fdOp('fchmod', this.#open('fchmod'), __fsFileMode(mode, 'mode')); }
+  stat(options) { return __promisedCall(() => __fdStat(this.#open('fstat'), options)); }
+  truncate(len) { return __promisedCall(() => { __fdOp('ftruncate', this.#open('ftruncate'), len || 0); }); }
+  sync() { return __promisedCall(() => { __fdOp('fsync', this.#open('fsync')); }); }
+  datasync() { return __promisedCall(() => { __fdOp('fdatasync', this.#open('fdatasync')); }); }
+  chmod(mode) { return __promisedCall(() => { __fdOp('fchmod', this.#open('fchmod'), __fsFileMode(mode, 'mode')); }); }
   // As Node: a stream over the handle holds the descriptor, so that close() waits for what the
   // stream still has to write; 'close' tells the stream to finish.
   close() {
