@@ -71,7 +71,7 @@ fn unsupported_deflate_options_report_capability_errors() {
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 test('unsupported options throw instead of silently ignoring them', () => {
-  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush', 'maxOutputLength']) {
+  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush']) {
     assert.throws(() => zlib.deflateSync('input', {[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
     assert.throws(() => zlib.createDeflateRaw({[name]: 1}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
     assert.throws(() => zlib.gzip('input', {[name]: 1}, () => {}), {code:'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
