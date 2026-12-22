@@ -92,11 +92,16 @@ function __webOkpJwkOf(material, key) {
   const alg = curve === 'ed25519' ? { alg: material.okp } : {};
   return { key_ops: key.usages, ext: key.extractable, ...alg, ...__okpJwk({ algorithm: curve, type: key.type, der: material.der }) };
 }
+// spki and pkcs8 each write one type of key; what `raw` writes depends on the algorithm
+function __webExportType(format, key) {
+  const type = { spki: 'public', pkcs8: 'private' }[format];
+  if (type && key.type !== type) __webOkpFail(`Key must be a ${type} key`, 'InvalidAccessError');
+}
 function __webOkpExport(format, material, key) {
   if (format === 'jwk') return __webOkpJwkOf(material, key);
   if (!Object.hasOwn(__WEB_OKP_FORMATS, format)) __webOkpFail(`Unsupported key format: ${format}`, 'NotSupportedError');
-  const [type] = __WEB_OKP_FORMATS[format];
-  if (key.type !== type) __webOkpFail(`Unable to export ${material.okp} ${key.type} key using ${format} format`, 'NotSupportedError');
+  __webExportType(format, key);
+  if (format === 'raw' && key.type !== 'public') __webOkpFail(`Unable to export ${material.okp} ${key.type} key using ${format} format`, 'NotSupportedError');
   return __subtleCryptoBufferOf(format === 'raw' ? __okpRaw(material.der) : material.der);
 }
 function __webOkpSigningMaterial(key, usage) {
@@ -105,11 +110,11 @@ function __webOkpSigningMaterial(key, usage) {
   if (material.okp !== 'Ed25519') __webOkpFail('Key algorithm mismatch', 'InvalidAccessError');
   return material;
 }
-function __webOkpSign(key, data) {
+function __webOkpSign(_, key, data) {
   const material = __webOkpSigningMaterial(key, 'sign');
   return __subtleCryptoBufferOf(__okpSign('ed25519', __subtleBytes(data), material.der));
 }
-function __webOkpVerify(key, signature, data) {
+function __webOkpVerify(_, key, signature, data) {
   const material = __webOkpSigningMaterial(key, 'verify');
   return __okpVerify('ed25519', __subtleBytes(data), material.der, __subtleBytes(signature));
 }

@@ -73,7 +73,8 @@ function __okpJwk(record) {
 }
 function __keyExportJwk(record, options) {
   if (record.type === 'private' && options.passphrase !== undefined) throw Object.assign(new Error('The selected key encoding jwk does not support encryption.'), { code: 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS' });
-  if (!__okpIs(record.algorithm)) __keyUnsupported('JWK export of ' + record.algorithm + ' keys');
+  if (record.algorithm === 'ec') return __ecJwk(record);
+  if (record.algorithm === 'rsa') return JSON.parse(Buffer.from(globalThis.__ttRsa('export-jwk-' + record.type, record.der)).toString());
   return __okpJwk(record);
 }
 // Node's "Received ..." tail of an argument error
@@ -103,7 +104,6 @@ function __okpUnsupported(what) {
 function __okpValidateJwk(jwk, context) {
   if (jwk === null || typeof jwk !== 'object') throw __keyArgType('key', 'of type object', jwk);
   __jwkOneOf(jwk.kty, 'key.kty', ['RSA', 'EC', 'OKP']);
-  if (jwk.kty !== 'OKP') __keyUnsupported('JWK import of ' + jwk.kty + ' keys');
   __jwkString(jwk.crv, 'key.crv');
   __jwkOneOf(jwk.crv, 'key.crv', __JWK_CRVS);
   __jwkString(jwk.x, 'key.x');
@@ -137,6 +137,11 @@ function __dhShared(mine, publicDer) {
   if (shared.some((byte) => byte !== 0)) return shared;
   throw Object.assign(new Error('error:1C8000A4:Provider routines::failed during derivation'), { code: 'ERR_OSSL_FAILED_DURING_DERIVATION' });
 }
+// two EC keys on different curves, which OpenSSL reports itself
+function __dhCheckCurves(mine, theirs) {
+  if (mine.algorithm !== 'ec' || __ecCurve(mine.der) === __ecCurve(theirs.der)) return;
+  throw Object.assign(new Error('error:1C8000CB:Provider routines::mismatching domain parameters'), { code: 'ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS' });
+}
 // Node 22 crypto.diffieHellman(options): KeyObjects only, a private key may stand in for the
 // public one, and a callback argument is ignored
 function __diffieHellman(options) {
@@ -145,6 +150,7 @@ function __diffieHellman(options) {
   if (mine.type !== 'private') throw Object.assign(new TypeError('Invalid key object type ' + mine.type + ', expected private.'), { code: 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE' });
   const compatible = mine.algorithm === theirs.algorithm && (mine.algorithm === 'ec' || mine.algorithm === 'x25519');
   if (!compatible) throw Object.assign(new Error('Incompatible key types for Diffie-Hellman: ' + mine.algorithm + ' and ' + theirs.algorithm), { code: 'ERR_CRYPTO_INCOMPATIBLE_KEY' });
+  __dhCheckCurves(mine, theirs);
   const publicDer = theirs.type === 'private' ? __keyBackend(theirs.algorithm)('derive', theirs.der) : theirs.der;
   return Buffer.from(__dhShared(mine, publicDer));
 }

@@ -62,5 +62,5 @@ const __nodeCryptoHashes = { createHmac: __cryptoCreateHmac, hash: __cryptoHash 
 Object.assign(__nodeCryptoHashes, {
   getCiphers: () => ['aes-256-gcm'],
   getHashes: __cryptoHashNames,
-  getCurves: () => ['prime256v1'],
+  getCurves: () => ['prime256v1', 'secp384r1', 'secp521r1'],
 });

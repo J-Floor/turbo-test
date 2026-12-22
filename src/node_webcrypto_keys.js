@@ -1,5 +1,6 @@
 // CryptoKey, the registry behind KeyObject, and the WebCrypto operations every key shares. The
-// Ed25519 / X25519 operations are the backend's (src/node_webcrypto_okp.js), reached on first use.
+// Ed25519 / X25519, ECDSA and RSA operations are the backend's (src/node_webcrypto_okp.js,
+// src/node_webcrypto_rsa_ec.js), reached on first use.
 const __cryptoKeyToken = {};
 const __cryptoKeys = new WeakSet();
 // KeyObject -> { type, der, algorithm }; a secret key's `der` is its bytes
@@ -41,6 +42,31 @@ function __subtleOkp() {
   if (!__subtleOkpBackend) throw new DOMException('Ed25519/X25519 backend unavailable', 'NotSupportedError');
   return __subtleOkpBackend;
 }
+const __subtleRsaEcNames = ['ECDSA', 'RSASSA-PKCS1-V1_5', 'RSA-PSS', 'RSA-OAEP'];
+let __subtleRsaEcBackend;
+function __subtleRsaEc() {
+  if (!__subtleRsaEcBackend) __runtimeEnsureBackend();
+  if (!__subtleRsaEcBackend) throw new DOMException('ECDSA/RSA backend unavailable', 'NotSupportedError');
+  return __subtleRsaEcBackend;
+}
+// the backend of an asymmetric algorithm, if `name` is one
+function __subtleBackendOf(name) {
+  if (__subtleOkpNames.includes(name)) return __subtleOkp();
+  return __subtleRsaEcNames.includes(name) ? __subtleRsaEc() : undefined;
+}
+// the backend that signs under `name`: X25519 and RSA-OAEP are no signature algorithms
+function __subtleSignerOf(name) {
+  if (name === 'X25519' || name === 'RSA-OAEP') throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+  return __subtleBackendOf(name);
+}
+function __subtleHmacMaterial(algorithm, key, usage) {
+  const material = __subtleKeyMaterial.get(key) || {};
+  if (__subtleAlgoName(algorithm) !== 'HMAC') throw new DOMException(`Unsupported ${usage} algorithm`, 'NotSupportedError');
+  // an RSA, EC, OKP or AES key cannot key an HMAC
+  if (material.family || !material.hash) throw new DOMException(`Unable to use this key to ${usage}`, 'InvalidAccessError');
+  __subtleUsage(material, usage);
+  return material;
+}
 function __subtleSecretImport(name, bytes, algorithm, extractable, usages) {
   if (name === 'HMAC') return __subtleHmacKey(bytes, __subtleHmacHash(algorithm), extractable, usages);
   if (name === 'AES-GCM') return __subtleAesKey(bytes, extractable, usages);
@@ -73,5 +99,5 @@ async function __subtleExportKey(format, key) {
   if (!material) throw new TypeError('key must be a CryptoKey');
   if (!key.extractable) throw new DOMException('key is not extractable', 'InvalidAccessError');
   if (material.okp) return __subtleOkp().exportKey(format, material, key);
-  return material.rsa ? __subtleExportRsa(format, material, key) : __subtleExportSecret(format, material);
+  return material.family ? __subtleRsaEc().exportKey(format, material, key) : __subtleExportSecret(format, material);
 }

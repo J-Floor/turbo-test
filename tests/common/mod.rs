@@ -237,6 +237,17 @@ pub fn turbo_test(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
     run_exe(env!("CARGO_BIN_EXE_turbo-test"), cwd, args, env)
 }
 
+/// Runs `file` of `p` under `node --test`, the control for a fixture that turbo-test runs too.
+pub fn node_passes(p: &Project, file: &str) {
+    let output = Command::new("node")
+        .args(["--test", file])
+        .current_dir(&p.dir)
+        .output()
+        .expect("Node is required as the control");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "Node: {shown}");
+}
+
 /// A `--reporter json` file entry's outcome: vitest's `passed` / `failed`, or `error` for a file
 /// that failed to load (failed with no test and a load-error `message`).
 pub fn file_status(t: &serde_json::Value) -> String {

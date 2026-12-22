@@ -13705,6 +13705,12 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         crate::async_hooks::native_set_promise_hooks,
     );
     bind_fn(scope, global, "__ttRsa", crate::rsa_compat::native_rsa);
+    bind_fn(
+        scope,
+        global,
+        "__ttWebCrypto",
+        crate::webcrypto_compat::native_webcrypto,
+    );
     bind_fn(scope, global, "__ttX509", crate::x509_compat::native_x509);
     bind_fn(
         scope,

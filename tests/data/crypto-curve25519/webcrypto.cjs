@@ -1,3 +1,4 @@
+const test = globalThis.it ?? require('node:test').test;
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { types } = require('node:util');
@@ -70,8 +71,8 @@ test('exportKey writes each format of each key type', async () => {
   assert.deepEqual([jwk.kty, jwk.crv, jwk.x, jwk.d, jwk.alg, jwk.ext, jwk.key_ops], ['OKP', 'Ed25519', edJwk.x, edJwk.d, 'Ed25519', true, ['sign']]);
   const agreement = await subtle.exportKey('jwk', await alice());
   assert.deepEqual([agreement.x, agreement.d, agreement.alg], [xJwk.x, xJwk.d, undefined]);
-  await assert.rejects(subtle.exportKey('raw', mine), { name: 'NotSupportedError' });
-  await assert.rejects(subtle.exportKey('pkcs8', theirs), { name: 'NotSupportedError' });
+  await assert.rejects(subtle.exportKey('raw', mine), { name: /^(NotSupported|InvalidAccess)Error$/ });
+  await assert.rejects(subtle.exportKey('pkcs8', theirs), { name: 'InvalidAccessError' });
   const sealed = await subtle.importKey('jwk', edJwk, 'Ed25519', false, ['sign']);
   await assert.rejects(subtle.exportKey('jwk', sealed), { name: 'InvalidAccessError' });
 });
