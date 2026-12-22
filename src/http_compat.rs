@@ -464,6 +464,7 @@ struct Connection {
     /// An upgraded connection closes each direction by itself.
     read_shut: bool,
     write_shut: bool,
+    handshaking: bool,
 }
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, request: bool, head: bool) -> Result<Self> {
@@ -480,6 +481,7 @@ impl Connection {
             linger: None,
             read_shut: false,
             write_shut: false,
+            handshaking: false,
         })
     }
     fn write(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -491,6 +493,7 @@ impl Connection {
         }
         let written = self.finish && self.output.is_empty();
         if written {
+            self.socket.close_notify();
             return self.wind_down();
         }
         Ok(false)
@@ -538,7 +541,8 @@ impl Connection {
         was_pending && !self.pending_ack && !self.finish
     }
     fn flush(&mut self) -> Result<bool> {
-        flush_output(&mut self.socket, &self.output, &mut self.sent)
+        let written = flush_output(&mut self.socket, &self.output, &mut self.sent)?;
+        Ok(written && !self.socket.unsent())
     }
     fn read(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
         if self.read_shut {
@@ -607,6 +611,8 @@ fn read_packet(
 struct Transport {
     next: u64,
     listeners: HashMap<u64, TcpListener>,
+    /// The TLS settings of the listeners that are HTTPS servers.
+    contexts: HashMap<u64, std::sync::Arc<tls::Listening>>,
     connections: HashMap<u64, Connection>,
     secure: HashMap<u64, tls::Pending>,
 }
@@ -623,10 +629,23 @@ impl Transport {
         listener.set_nonblocking(true).map_err(io_error)?;
         let address = listener.local_addr().map_err(io_error)?;
         let id = self.id()?;
+        self.secure_listener(id, args)?;
         self.listeners.insert(id, listener);
         Ok(
             json!({"id":id,"port":address.port(),"address":address.ip().to_string(),"family":if address.is_ipv4(){"IPv4"}else{"IPv6"}}),
         )
+    }
+    fn secure_listener(&mut self, id: u64, args: &Value) -> Result<()> {
+        if args["tls"] == true {
+            self.contexts.insert(id, tls::server_config(args)?);
+        }
+        Ok(())
+    }
+    /// `addContext` / `setSecureContext` on a listening server.
+    fn secure(&mut self, args: &Value) -> Result<Value> {
+        let id = args["id"].as_u64().unwrap_or(0);
+        self.contexts.insert(id, tls::server_config(args)?);
+        Ok(Value::Null)
     }
     fn connect(&mut self, args: &Value) -> Result<Value> {
         if args["tls"] == true {
@@ -718,12 +737,25 @@ impl Transport {
             accept_all(server, listener, &mut accepted)?;
         }
         for (server, socket) in accepted {
-            let info = socket_info(&socket)?;
-            let id = self.id()?;
-            self.connections
-                .insert(id, Connection::new(socket, true, false)?);
-            events.push(json!({"kind":"accept","id":id,"server":server,"socket":info}));
+            self.accepted(server, socket, events)?;
         }
+        Ok(())
+    }
+    fn accepted(&mut self, server: u64, tcp: TcpStream, events: &mut Vec<Value>) -> Result<()> {
+        let mut info = socket_info(&tcp)?;
+        let connection = match self.contexts.get(&server) {
+            Some(config) => {
+                info["encrypted"] = Value::Bool(true);
+                let socket = tls::Socket::accepted(std::sync::Arc::clone(config), tcp)?;
+                let mut connection = Connection::new(socket, true, false)?;
+                connection.handshaking = true;
+                connection
+            }
+            None => Connection::new(tcp, true, false)?,
+        };
+        let id = self.id()?;
+        self.connections.insert(id, connection);
+        events.push(json!({"kind":"accept","id":id,"server":server,"socket":info}));
         Ok(())
     }
     fn poll(&mut self) -> Result<Value> {
@@ -737,12 +769,14 @@ impl Transport {
     fn close(&mut self, args: &Value) -> Value {
         let id = args["id"].as_u64().unwrap_or(0);
         self.listeners.remove(&id);
+        self.contexts.remove(&id);
         self.connections.remove(&id);
         self.secure.remove(&id);
         Value::Null
     }
     fn reset(&mut self) -> Value {
         self.listeners.clear();
+        self.contexts.clear();
         self.connections.clear();
         self.secure.clear();
         Value::Null
@@ -807,6 +841,12 @@ fn poll_connection(id: u64, connection: &mut Connection, events: &mut Vec<Value>
     if let Some(deadline) = connection.linger {
         return poll_linger(id, connection, deadline, events);
     }
+    if connection.handshaking {
+        return poll_handshake(id, connection, events);
+    }
+    poll_exchange(id, connection, events)
+}
+fn poll_exchange(id: u64, connection: &mut Connection, events: &mut Vec<Value>) -> bool {
     let was_pending = connection.pending_ack;
     let result = connection.write(id, events).and_then(|closed| {
         if closed {
@@ -822,6 +862,20 @@ fn poll_connection(id: u64, connection: &mut Connection, events: &mut Vec<Value>
         Ok(true) => {
             events.push(json!({"kind":"close","id":id}));
             false
+        }
+        Err(error) => {
+            events.push(json!({"kind":"close","id":id,"error":error_value(&error)}));
+            false
+        }
+    }
+}
+fn poll_handshake(id: u64, connection: &mut Connection, events: &mut Vec<Value>) -> bool {
+    match connection.socket.handshake() {
+        Ok(None) => true,
+        Ok(Some(tls)) => {
+            connection.handshaking = false;
+            events.push(json!({"kind":"secureConnection","id":id,"tls":tls}));
+            true
         }
         Err(error) => {
             events.push(json!({"kind":"close","id":id,"error":error_value(&error)}));
@@ -848,6 +902,8 @@ fn operation(name: &str, args: &Value) -> Result<Value> {
         match name {
             "listen" => table.listen(args),
             "connect" => table.connect(args),
+            "secure" => table.secure(args),
+            "check" => tls::check_identity(args).map(|()| Value::Null),
             "send" => table.send(args),
             "setNoDelay" => table.set_nodelay(args),
             "poll" => table.poll(),
