@@ -352,6 +352,22 @@ function __stepMacroPick(m, it) {
   const useInternal = it && (!m || it.due < m.due);
   return { useInternal, due: useInternal ? it.due : m.due };
 }
+// While the drive loop waits on a real handle (a socket, a child process) the clock follows real
+// time and never jumps: true while the next timer is not due yet.
+globalThis.__ttPaced = () => {
+  __loop.pacedSince ??= __loop.realNow();
+  __loop.paced = true;
+};
+function __followRealClock(due) {
+  if (!__loop.paced) { __loop.pacedSince = null; return false; }
+  __loop.paced = false;
+  // all the real time since the last turn, past the next timer too: with a 1 ms poll timer
+  // always pending, a clock stopping at the next due time would count 1 ms per turn
+  const real = __loop.realNow();
+  __loop.now += Math.max(0, real - __loop.pacedSince);
+  __loop.pacedSince = real;
+  return due > __loop.now;
+}
 __loop.stepMacro = function () {
   __loop.ticks++;
   __dropStaleTimers();
@@ -361,6 +377,7 @@ __loop.stepMacro = function () {
   const it = __loop.internal[0];
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
+  if (__followRealClock(pick.due)) return true;
   if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
   if (pick.useInternal) __fireInternalTimer(it);
   else __fireMacroTimer(m);
