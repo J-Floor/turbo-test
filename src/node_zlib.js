@@ -27,11 +27,14 @@ function __zlibFinite(value, name) {
 function __zlibOutOfRange(name, range, value) {
   return __zlibError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${range}. Received ${value}`);
 }
-// Node checks chunkSize (at least Z_MIN_CHUNK) and takes maxOutputLength up to buffer.kMaxLength,
-// its default; the one-shot helpers enforce the latter.
-function __zlibSizes(options) {
-  const { chunkSize, maxOutputLength } = options;
-  if (__zlibFinite(chunkSize, 'options.chunkSize') && chunkSize < 64) throw __zlibOutOfRange('options.chunkSize', '>= 64', chunkSize);
+// The size of the pieces a stream gives, at least Z_MIN_CHUNK.
+function __zlibChunkSize({ chunkSize }) {
+  if (!__zlibFinite(chunkSize, 'options.chunkSize')) return 16384;
+  if (chunkSize < 64) throw __zlibOutOfRange('options.chunkSize', '>= 64', chunkSize);
+  return Math.min(Math.trunc(chunkSize), 0xffffffff);
+}
+// Up to buffer.kMaxLength, its default. The one-shot helpers enforce it.
+function __zlibMaxOutput({ maxOutputLength }) {
   const max = __bufferEngineLimits.MAX_LENGTH;
   if (!__zlibFinite(maxOutputLength, 'options.maxOutputLength')) return max;
   if (maxOutputLength >= 1 && maxOutputLength <= max) return maxOutputLength;
@@ -42,7 +45,7 @@ function __zlibWriteError(stream, error) {
   return __zlibError(RangeError, error.code, `Cannot create a Buffer larger than ${stream._maxOutputLength} bytes`);
 }
 function __zlibLimit(stream) {
-  globalThis.__ttZlibLimit(stream._handle, stream._maxOutputLength);
+  globalThis.__ttZlibLimit(__zlibHandle(stream), stream._maxOutputLength);
 }
 // Node's checkRangesOrGetDefault; the native side takes whole numbers.
 function __zlibRange(value, name, min, max, fallback) {
@@ -50,10 +53,9 @@ function __zlibRange(value, name, min, max, fallback) {
   if (value < min || value > max) throw __zlibOutOfRange(name, `>= ${min} and <= ${max}`, value);
   return Math.trunc(value);
 }
-function __zlibLevel(options) {
-  const level = __zlibRange(options.level, 'options.level', -1, 9, -1);
-  return level === -1 ? 6 : level;
-}
+const __zlibLevel = (options) => __zlibRange(options.level, 'options.level', -1, 9, -1);
+// zlib's own meaning of the default level -1
+const __zlibNativeLevel = (level) => (level === -1 ? 6 : level);
 // 0 is the default window: 15 bits, or for the decoders of a header the size it names. Only those
 // decoders take 0 (or null) from the caller, and gzip has no window of 8 bits.
 const __zlibHeaderDecoders = [2, 4, 7];
@@ -64,22 +66,18 @@ function __zlibWindowBits(options, mode) {
 }
 // The native init's (key, value) pairs of src/zlib_stream.rs.
 const __zlibKeys = { rejectGarbageAfterEnd: 1 << 16, windowBits: (1 << 16) + 1, memLevel: (1 << 16) + 2, strategy: (1 << 16) + 3 };
-function __zlibParams(options, mode) {
-  const windowBits = __zlibWindowBits(options, mode);
+function __zlibParams(options, windowBits) {
   const memLevel = __zlibRange(options.memLevel, 'options.memLevel', 1, 9, 8);
   const strategy = __zlibRange(options.strategy, 'options.strategy', 0, 4, 0);
   return new Uint32Array([
     __zlibKeys.windowBits, windowBits, __zlibKeys.memLevel, memLevel, __zlibKeys.strategy, strategy,
-    __zlibKeys.rejectGarbageAfterEnd, __zlibRejectsGarbage(options, mode),
+    __zlibKeys.rejectGarbageAfterEnd, Number(options.rejectGarbageAfterEnd === true),
   ]);
 }
-// Inflate and Gunzip take Node's rejectGarbageAfterEnd as an init param: bytes after the end of
-// the stream are an ERR_TRAILING_JUNK_AFTER_STREAM_END error (a zero byte after a gzip member, any
-// other byte after a deflate stream; another gzip member is read as usual).
-function __zlibRejectsGarbage(options, mode) {
-  const value = options.rejectGarbageAfterEnd;
+// With it any byte after the end of the stream is an ERR_TRAILING_JUNK_AFTER_STREAM_END error;
+// another gzip member is one too.
+function __zlibCheckGarbage({ rejectGarbageAfterEnd: value }) {
   if (value !== undefined && typeof value !== 'boolean') throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.rejectGarbageAfterEnd" property must be of type boolean. Received ${__bufferReceived(value)}`);
-  return Number(Boolean(value) && (mode === 2 || mode === 4));
 }
 // Node's Zstd params check: keys up to the mode's highest ZSTD_c_* / ZSTD_d_* constant, number or
 // boolean values. A value of -1 leaves the parameter unset, as in Node.
@@ -135,7 +133,10 @@ function __zstdConfig(options, mode) {
 // [level, params, zstd, dictionary]: zlib modes take a level and all modes (key, value) pairs for
 // the native init.
 function __zlibConfig(options, mode) {
-  if (mode < 8) return [__zlibLevel(options), __zlibParams(options, mode), undefined, __zlibDictionary(options.dictionary)];
+  if (mode < 8) {
+    const windowBits = __zlibWindowBits(options, mode);
+    return [__zlibLevel(options), __zlibParams(options, windowBits), undefined, __zlibDictionary(options.dictionary)];
+  }
   if (mode > 9) return __zstdConfig(options, mode);
   __zlibRejectFlushOptions(options);
   const params = options.params || {};
@@ -154,30 +155,49 @@ function __zlibCloseHandle(stream) {
 // first frame and takes what a cut one gives.
 function __zlibOpen(stream) {
   const zstd = stream._zstd;
-  stream._handle = zstd
+  return zstd
     ? globalThis.__ttZstdOpen(stream._zlibMode, stream._params, zstd.pledged, zstd.dictionary, globalThis.__ttNodeFeatures >= 24)
-    : globalThis.__ttZlibOpen(stream._zlibMode, stream._level, stream._params, stream._dictionary);
+    : globalThis.__ttZlibOpen(stream._zlibMode, __zlibNativeLevel(stream._level), stream._params, stream._dictionary);
+}
+// The native state (hundreds of kilobytes for a compressor) is made at the first use, so a stream
+// that is never written costs nothing. `_handle` is undefined until then, and null once closed.
+function __zlibHandle(stream) {
+  if (stream._handle === undefined) stream._handle = __zlibOpen(stream);
+  return stream._handle;
+}
+// What only the native side can refuse is refused by the constructor, as in Node.
+function __zlibOpenChecked(stream) {
+  if (stream._zlibMode > 7 && (stream._params.length || stream._zstd?.dictionary)) __zlibHandle(stream);
+}
+// A step of a write: { output } (undefined once the write is over) or { error }. A write gives one piece of chunkSize; the
+// next one is made when the reader has taken it, so a reader that stops early stops the work.
+function __zlibStep(stream, run) {
+  if (__zlibHandle(stream) === null) return { error: __zlibError(Error, 'ERR_ZLIB_BINDING_CLOSED', 'zlib binding closed') };
+  try { return { output: run(stream._handle) }; }
+  catch (error) { stream._handle = null; return { error: __zlibWriteError(stream, error) }; }
 }
 function __zlibProcess(stream, chunk, flush, callback) {
   // Native bytes are ready now; Node delivers zlib completion after current promise jobs.
-  const result = __zlibProcessNow(stream, chunk, flush);
+  const result = __zlibStep(stream, (handle) => globalThis.__ttZlibWrite(handle, chunk, flush, stream._chunkSize));
+  if (!result.error) stream._zlibUnread = () => __zlibStep(stream, (handle) => globalThis.__ttZlibRead(handle, stream._chunkSize));
   __realTimers.setImmediate(() => __zlibDeliver(stream, chunk.length, result, callback));
-}
-function __zlibProcessNow(stream, chunk, flush) {
-  if (!stream._handle) return { error: __zlibError(Error, 'ERR_ZLIB_BINDING_CLOSED', 'zlib binding closed') };
-  try {
-    const output = globalThis.__ttZlibWrite(stream._handle, chunk, flush);
-    if (flush === 4) stream._handle = null;
-    return { output };
-  } catch (error) { stream._handle = null; return { error: __zlibWriteError(stream, error) }; }
 }
 function __zlibDeliver(stream, size, result, callback) {
   if (stream.destroyed) { if (!result.error) callback(); return; }
   if (result.error) { callback(result.error); return; }
   stream.bytesWritten += size;
-  const out = result.output;
-  if (out.length) stream.push(Buffer.from(out.buffer, out.byteOffset, out.length));
-  callback();
+  const goOn = () => __zlibGoOn(stream, callback);
+  if (__zlibPush(stream, result.output) || stream.destroyed) goOn();
+  else stream._zlibResume = goOn;
+}
+// False when the reader has enough for now.
+const __zlibPush = (stream, output) => !output.length || stream.push(Buffer.from(output.buffer, output.byteOffset, output.length));
+// A piece smaller than chunkSize was the last one, but the native side knows for sure.
+function __zlibGoOn(stream, callback) {
+  if (stream.destroyed) { callback(); return; }
+  const next = stream._zlibUnread();
+  if (!next.error && next.output === undefined) { callback(); return; }
+  __realTimers.setImmediate(() => __zlibDeliver(stream, 0, next, callback));
 }
 const __zlibFlushKind = (kind) => __zlibRange(kind, 'kind', 0, 5, 3);
 // Node: after end() a flush callback waits for 'end', or runs at once when already finished.
@@ -188,12 +208,17 @@ function __zlibFlushEnded(stream, callback) {
 }
 function __ZlibBase(options, mode) {
   options = options || {};
-  const maxOutputLength = __zlibSizes(options);
+  // in the order of Node's checks
   const [level, params, zstd, dictionary] = __zlibConfig(options, mode);
+  const chunkSize = __zlibChunkSize(options);
   const [flush, finishFlush] = __zlibFlushOptions(options, mode);
+  const maxOutputLength = __zlibMaxOutput(options);
+  __zlibCheckGarbage(options);
   __Transform.call(this, options);
   this._zlibMode = mode;
   this._level = level;
+  this._strategy = mode < 8 ? options.strategy || 0 : undefined;
+  this._chunkSize = chunkSize;
   this._params = params;
   this._zstd = zstd;
   this._dictionary = dictionary;
@@ -201,13 +226,22 @@ function __ZlibBase(options, mode) {
   this._finishFlush = __zlibMaxFlush(flush, finishFlush);
   this._maxOutputLength = maxOutputLength;
   this.bytesWritten = 0;
-  __zlibOpen(this);
+  this._handle = undefined;
+  this._zlibResume = null;
+  __zlibOpenChecked(this);
 }
 Object.setPrototypeOf(__ZlibBase, __Transform);
 Object.setPrototypeOf(__ZlibBase.prototype, __Transform.prototype);
 Object.assign(__ZlibBase.prototype, {
   _transform(chunk, encoding, callback) { __zlibProcess(this, chunk, __zlibFlushKindOf(chunk) ?? this._writeFlush, callback); },
   _flush(callback) { __zlibProcess(this, __zlibEmpty, this._finishFlush, callback); },
+  // the reader has room again: first for the rest of the write at hand
+  _read() {
+    const resume = this._zlibResume;
+    this._zlibResume = null;
+    if (resume) resume();
+    else __Transform.prototype._read.call(this);
+  },
   _destroy(error, callback) { __zlibCloseHandle(this); callback(error); },
   flush(kind, callback) {
     if (typeof kind === 'function') { callback = kind; kind = undefined; }
@@ -216,10 +250,27 @@ Object.assign(__ZlibBase.prototype, {
     this.write(__zlibFlushBuffers.get(flush), callback);
   },
   close(callback) { if (callback) __streamDefer(callback); this.destroy(); },
-  reset() { __zlibCloseHandle(this); __zlibOpen(this); },
+  reset() { __zlibCloseHandle(this); this._handle = undefined; },
   _defaultFlush: 3,
   _nativeFlush: __zlibFlushKind,
 });
+// Node's params(): the level and strategy of what is written after the call.
+const __ZlibParams = Object.create(__ZlibBase.prototype, {
+  params: { writable: true, configurable: true, value: function params(level, strategy, callback) {
+    __zlibRange(level, 'level', -1, 9);
+    __zlibRange(strategy, 'strategy', 0, 4);
+    if (this._level === level && this._strategy === strategy) { __streamTick(callback ?? __streamNoop); return; }
+    this.flush(2, () => {
+      __zlibSetLevel(this, level, strategy);
+      if (callback && !this.destroyed) callback();
+    });
+  } },
+});
+function __zlibSetLevel(stream, level, strategy) {
+  if (stream.destroyed) return;
+  Object.assign(stream, { _level: level, _strategy: strategy });
+  if (stream._handle) globalThis.__ttZlibLevel(stream._handle, __zlibNativeLevel(level), strategy);
+}
 // Brotli streams flush with BROTLI_OPERATION_FLUSH by default; BROTLI_OPERATION_FINISH ends the
 // stream and the other operations flush. Zstd's ZSTD_e_flush and ZSTD_e_end have the same values.
 const __BrotliBase = Object.create(__ZlibBase.prototype, {
@@ -233,7 +284,7 @@ function __zlibClass(name) {
     __ZlibBase.call(this, options, mode);
   } }[name];
   Object.setPrototypeOf(ctor, __ZlibBase);
-  Object.setPrototypeOf(ctor.prototype, mode < 8 ? __ZlibBase.prototype : __BrotliBase);
+  Object.setPrototypeOf(ctor.prototype, mode < 8 ? __ZlibParams : __BrotliBase);
   return ctor;
 }
 // One-shot helpers run the buffer through a stream, as Node's zlibBuffer / zlibBufferSync.
@@ -256,7 +307,7 @@ function __zlibSync(ctor) {
     const bytes = __gzipBytes(input);
     const stream = new ctor(options);
     __zlibLimit(stream);
-    const { output, error } = __zlibProcessNow(stream, bytes, stream._finishFlush);
+    const { output, error } = __zlibStep(stream, (handle) => globalThis.__ttZlibWrite(handle, bytes, stream._finishFlush));
     __zlibCloseHandle(stream);
     if (error) throw error;
     return Buffer.from(output);

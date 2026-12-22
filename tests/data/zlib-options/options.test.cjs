@@ -2,6 +2,7 @@
 const test = globalThis.it ?? require('node:test').test;
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { Readable, pipeline } = require('node:stream');
 const zlib = require('node:zlib');
 const { constants } = zlib;
 
@@ -136,7 +137,10 @@ test('finishFlush reads what a cut stream gives, and flush writes at once', asyn
   const eager = zlib.createDeflateRaw({ flush: constants.Z_SYNC_FLUSH });
   const first = await new Promise((resolve) => { eager.once('data', resolve); eager.write('abc'); });
   assert.equal(String(zlib.inflateRawSync(first, { finishFlush })), 'abc');
-  eager.close();
+  const rest = [];
+  eager.on('data', (chunk) => rest.push(chunk));
+  await new Promise((resolve, reject) => eager.once('end', resolve).once('error', reject).end('def'));
+  assert.equal(String(zlib.inflateRawSync(Buffer.concat([first, ...rest]))), 'abcdef');
   for (const kind of [constants.Z_PARTIAL_FLUSH, constants.Z_BLOCK, constants.Z_FULL_FLUSH]) {
     const codec = zlib.createDeflate();
     const chunks = [];
@@ -166,4 +170,108 @@ test('options are checked as Node checks them', () => {
   assert.throws(() => zlib.createDeflate({ windowBits: 0 }), { code: 'ERR_OUT_OF_RANGE' });
   assert.throws(() => zlib.createDeflate({ dictionary: 'text' }), { code: 'ERR_INVALID_ARG_TYPE', message: /^The "options\.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer\./ });
   assert.throws(() => zlib.createDeflate().flush(6), { code: 'ERR_OUT_OF_RANGE' });
+});
+
+// the options that HTTP clients decode a body with
+test('a stream with a flush option ends, in every form', async () => {
+  const flush = constants.Z_SYNC_FLUSH;
+  for (const options of [{ flush, finishFlush: flush }, { flush }]) {
+    for (const [pack, unpack] of PAIRS) {
+      for (const packed of [await call(pack, DATA, options), await stream(pack, DATA, options)]) {
+        const whole = options.finishFlush ? options : {};
+        assert.ok((await call(unpack, packed, whole)).equals(DATA));
+        assert.ok((await stream(unpack, packed, whole)).equals(DATA));
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+          pipeline(Readable.from([packed]), zlib['create' + upper(unpack)](whole), (error) => (error ? reject(error) : resolve()))
+            .on('data', (chunk) => chunks.push(chunk));
+        });
+        assert.ok(Buffer.concat(chunks).equals(DATA));
+      }
+    }
+  }
+});
+
+test('output comes in pieces of chunkSize, and only as the reader takes them', async () => {
+  const size = 20_000_000;
+  const packed = zlib.gzipSync(Buffer.alloc(size));
+  for (const chunkSize of [64, 1000, undefined]) {
+    for (const name of ['deflateRaw', 'inflate']) {
+      const codec = zlib['create' + upper(name)]({ chunkSize });
+      const sizes = [];
+      codec.on('data', (chunk) => sizes.push(chunk.length));
+      await new Promise((resolve, reject) => codec.on('end', resolve).on('error', reject).end(name === 'inflate' ? zlib.deflateSync(DATA) : DATA));
+      assert.ok(Math.max(...sizes) <= (chunkSize ?? 16384));
+      assert.ok(chunkSize !== 64 || name === 'deflateRaw' || sizes.length > 40);
+    }
+  }
+  // nobody reads
+  const idle = zlib.createGunzip();
+  idle.end(packed);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(idle.readableLength > 0 && idle.readableLength < 200_000, String(idle.readableLength));
+  // then somebody does
+  let read = 0;
+  for await (const chunk of idle) read += chunk.length;
+  assert.equal(read, size);
+  // the reader stops
+  const stopped = zlib.createGunzip();
+  let seen = 0;
+  await new Promise((resolve) => {
+    stopped.on('data', (chunk) => { seen += chunk.length; if (seen > 100_000) stopped.destroy(); }).on('close', resolve).end(packed);
+  });
+  assert.ok(seen < 200_000, String(seen));
+});
+
+test('a stream that is never written costs next to nothing', () => {
+  const before = process.memoryUsage().rss;
+  const streams = Array.from({ length: 3000 }, () => zlib.createDeflate());
+  const grown = (process.memoryUsage().rss - before) / 2 ** 20;
+  assert.equal(streams.length, 3000);
+  assert.ok(grown < 150, grown + ' MiB');
+});
+
+test('options are checked in the order of Node', () => {
+  const wrong = [['windowBits', 99], ['level', 10], ['memLevel', 0], ['strategy', 9], ['dictionary', 1], ['chunkSize', 1], ['flush', 9], ['finishFlush', 9], ['maxOutputLength', 0], ['rejectGarbageAfterEnd', 1]];
+  while (wrong.length) {
+    assert.throws(() => zlib.createDeflate(Object.fromEntries(wrong)), ({ message }) => message.includes(`"options.${wrong[0][0]}"`), wrong[0][0]);
+    wrong.shift();
+  }
+});
+
+test('params changes the level of what follows', async () => {
+  for (const name of ['deflate', 'gzip']) {
+    const codec = zlib['create' + upper(name)]({ level: 0 });
+    const chunks = [];
+    codec.on('data', (chunk) => chunks.push(chunk));
+    codec.write(DATA);
+    await new Promise((resolve) => codec.params(9, constants.Z_DEFAULT_STRATEGY, resolve));
+    assert.equal(codec._level, 9);
+    const stored = Buffer.concat(chunks).length;
+    assert.ok(stored > DATA.length);
+    await new Promise((resolve) => codec.once('end', resolve).end(DATA));
+    const packed = Buffer.concat(chunks);
+    // Node leaves the level of a gzip stream as it is
+    if (name === 'deflate') assert.ok(packed.length - stored < 1500, String(packed.length - stored));
+    assert.ok(zlib.unzipSync(packed).equals(Buffer.concat([DATA, DATA])));
+    await new Promise((resolve) => { const same = zlib.createDeflate({ level: 3 }); same.params(3, 0, () => { same.close(); resolve(); }); });
+  }
+  const codec = zlib.createDeflate();
+  assert.throws(() => codec.params(10, 0), { code: 'ERR_OUT_OF_RANGE', message: 'The value of "level" is out of range. It must be >= -1 and <= 9. Received 10' });
+  assert.throws(() => codec.params(1, 5), { code: 'ERR_OUT_OF_RANGE', message: 'The value of "strategy" is out of range. It must be >= 0 and <= 4. Received 5' });
+});
+
+test('rejectGarbageAfterEnd takes one stream and no byte more', async () => {
+  const error = { name: 'TypeError', code: 'ERR_TRAILING_JUNK_AFTER_STREAM_END' };
+  for (const [pack, unpack] of [...PAIRS, ['gzip', 'unzip'], ['deflate', 'unzip']]) {
+    const packed = zlib[pack + 'Sync']('one');
+    const options = { rejectGarbageAfterEnd: true };
+    assert.equal(String(zlib[unpack + 'Sync'](packed, options)), 'one');
+    for (const after of [packed, Buffer.from('x'), Buffer.from([0])]) {
+      const joined = Buffer.concat([packed, after]);
+      assert.throws(() => zlib[unpack + 'Sync'](joined, options), error, unpack);
+      await assert.rejects(stream(unpack, joined, options, packed.length), error);
+    }
+  }
+  assert.equal(String(zlib.gunzipSync(Buffer.concat([zlib.gzipSync('one'), zlib.gzipSync('two')]))), 'onetwo');
 });

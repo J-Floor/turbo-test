@@ -13257,6 +13257,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttZlibRead",
+        crate::zlib_stream::native_zlib_read,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttZlibLevel",
+        crate::zlib_stream::native_zlib_level,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttZlibClose",
         crate::zlib_stream::native_zlib_close,
     );

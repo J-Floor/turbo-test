@@ -1110,7 +1110,7 @@ fn native_zlib_handles_return_bytes_and_throw_node_errors() {
                   return JSON.stringify(seen);
                 })()"#
             ),
-            r#"[true,"native zlib","Error|invalid zlib mode|ERR_INVALID_ARG_VALUE|","Error|Initialization failed|ERR_ZLIB_INITIALIZATION_FAILED|","brotli","Error|Decompression failed|ERR__ERROR_FORMAT_PADDING_2|-15","Error|Expected a byte view||","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|","Error|invalid compressed data|Z_DATA_ERROR|-3","Error|unexpected end of file|Z_BUF_ERROR|-5","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|"]"#
+            r#"[true,"native zlib","Error|invalid zlib mode|ERR_INVALID_ARG_VALUE|","Error|Initialization failed|ERR_ZLIB_INITIALIZATION_FAILED|","brotli","Error|Decompression failed|ERR__ERROR_FORMAT_PADDING_2|-15","Error|Expected a byte view||","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|","Error|incorrect header check|Z_DATA_ERROR|-3","Error|unexpected end of file|Z_BUF_ERROR|-5","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|"]"#
         );
     });
 }

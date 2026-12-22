@@ -1051,8 +1051,9 @@ function __Transform(options = {}) {
   __streamInit(this, options);
   __readableInit(this, options);
   __writableInit(this, options);
-  if (options.transform) this._transform = options.transform;
-  if (options.flush) this._flush = options.flush;
+  // functions only, as in Node: zlib's `flush` option is a number
+  if (typeof options.transform === 'function') this._transform = options.transform;
+  if (typeof options.flush === 'function') this._flush = options.flush;
 }
 Object.setPrototypeOf(__Transform, __Duplex);
 Object.setPrototypeOf(__Transform.prototype, __Duplex.prototype);

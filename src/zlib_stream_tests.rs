@@ -192,7 +192,7 @@ fn run_rejecting(mode: u32, chunks: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 #[test]
-fn reject_garbage_after_end_applies_to_inflate_and_gunzip() {
+fn reject_garbage_after_end_applies_to_every_decoder() {
     let junk = Err(ZlibError::TrailingJunk);
     let deflated = run(DEFLATE, b"hi", 8).unwrap();
     assert_eq!(
@@ -211,17 +211,15 @@ fn reject_garbage_after_end_applies_to_inflate_and_gunzip() {
         b"hi"
     );
     let two = [member.clone(), member.clone()];
-    assert_eq!(run_rejecting(GUNZIP, &two).unwrap(), b"hihi");
-    assert_eq!(run_rejecting(GUNZIP, &[two.concat()]).unwrap(), b"hihi");
+    assert_eq!(run_rejecting(GUNZIP, &two), junk);
+    assert_eq!(run_rejecting(GUNZIP, &[two.concat()]), junk);
+    assert_eq!(run_rejecting(UNZIP, &[two.concat()]), junk);
     assert_eq!(run_rejecting(GUNZIP, &[member.clone(), vec![0, 0]]), junk);
-    assert_eq!(
-        run_rejecting(GUNZIP, &[member, b"junk".to_vec()]),
-        Err(ZlibError::Data("incorrect header check"))
-    );
+    assert_eq!(run_rejecting(GUNZIP, &[member, b"junk".to_vec()]), junk);
     let raw = run(DEFLATERAW, b"hi", 8).unwrap();
     let id = open(INFLATERAW, 6, &[(REJECT_GARBAGE_AFTER_END, 1)]).unwrap();
     let with_junk = [raw, b"junk".to_vec()].concat();
-    assert_eq!(write(id, &with_junk, FINISH).unwrap(), b"hi");
+    assert_eq!(write(id, &with_junk, FINISH), junk);
 }
 
 #[test]
@@ -339,6 +337,62 @@ fn a_limited_handle_stops_before_its_output_passes_the_limit() {
         let error = write(short, &packed, FINISH).unwrap_err();
         assert_eq!(error.node().1, "ERR_BUFFER_TOO_LARGE", "{unpack}");
     }
+}
+
+/// The output of a write in pieces of `size` bytes, each checked against it.
+fn in_pieces(id: u64, input: &[u8], flush: u32, size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut piece = Some(write_part(id, input.to_vec(), flush, size).unwrap());
+    while let Some(bytes) = piece {
+        assert!(bytes.len() <= size, "{} > {size}", bytes.len());
+        out.extend(bytes);
+        piece = read_part(id, size).unwrap();
+    }
+    out
+}
+
+#[test]
+fn a_write_gives_its_output_in_pieces() {
+    let text: Vec<u8> = (0..60_000u32).map(|i| (i % 251 * (i >> 9)) as u8).collect();
+    for (pack, unpack) in [
+        (DEFLATE, INFLATE),
+        (DEFLATERAW, INFLATERAW),
+        (GZIP, GUNZIP),
+        (GZIP, UNZIP),
+        (BROTLI_ENCODE, BROTLI_DECODE),
+    ] {
+        for size in [64, 100, 4096] {
+            let packer = open(pack, 6, &[]).unwrap();
+            let mut packed = in_pieces(packer, &text[..30_000], SYNC_FLUSH, size);
+            packed.extend(in_pieces(packer, &text[30_000..], FINISH, size));
+            let reader = open(unpack, 6, &[]).unwrap();
+            let read = in_pieces(reader, &packed, FINISH, size);
+            assert!(read == text, "{pack} {size}");
+        }
+    }
+    let mut members = gzip_member(b"one");
+    members.extend(gzip_member(&text));
+    let reader = open(GUNZIP, 6, &[]).unwrap();
+    let read = in_pieces(reader, &members, FINISH, 64);
+    assert!(read == [b"one", &text[..]].concat());
+}
+
+#[test]
+fn a_new_level_holds_for_the_rest() {
+    for mode in [DEFLATE, GZIP, INFLATE] {
+        let id = open(mode, 0, &[]).unwrap();
+        set_level(id, 9, 0);
+        close(id);
+        set_level(id, 9, 0);
+    }
+    let id = open(DEFLATE, 0, &[]).unwrap();
+    let mut packed = write(id, TEXT, SYNC_FLUSH).unwrap();
+    let stored = packed.len();
+    assert!(stored > TEXT.len());
+    set_level(id, 9, 0);
+    packed.extend(write(id, TEXT, FINISH).unwrap());
+    assert!(packed.len() - stored < TEXT.len() / 2);
+    assert_eq!(run(INFLATE, &packed, 64).unwrap(), [TEXT, TEXT].concat());
 }
 
 #[test]
