@@ -103,7 +103,7 @@ class FileHandle extends __EventEmitter {
   async readFile(options) { return __fdReadAll(this.#open('read'), options); }
   async writeFile(data, options) { __fdWriteAll(this.#open('write'), data, options); }
   appendFile(data, options) { return this.writeFile(data, options); }
-  async stat() { return new Stats(__fdOp('fstat', this.#open('fstat'))); }
+  async stat(options) { return __fdStat(this.#open('fstat'), options); }
   async truncate(len) { __fdOp('ftruncate', this.#open('ftruncate'), len || 0); }
   async sync() { __fdOp('fsync', this.#open('fsync')); }
   async datasync() { __fdOp('fdatasync', this.#open('fdatasync')); }
@@ -136,7 +136,7 @@ Object.assign(__fs, {
   closeSync: (fd) => { __fdOp('close', __fdChecked(fd)); },
   readSync: (fd, ...args) => __fdRead(__fdChecked(fd), ...args).bytesRead,
   writeSync: (fd, ...args) => __fdWrite(__fdChecked(fd), ...args).bytesWritten,
-  fstatSync: (fd) => new Stats(__fdOp('fstat', __fdChecked(fd))),
+  fstatSync: (fd, options) => __fdStat(__fdChecked(fd), options),
   ftruncateSync: (fd, len) => { __fdOp('ftruncate', __fdChecked(fd), len || 0); },
   fsyncSync: (fd) => { __fdOp('fsync', __fdChecked(fd)); },
   fdatasyncSync: (fd) => { __fdOp('fdatasync', __fdChecked(fd)); },

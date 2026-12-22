@@ -14528,7 +14528,7 @@ fn fs_readdir(
     rv.set(v8::Array::new_with_elements(scope, &items).into());
 }
 
-/// native fs.stat(path, lstat) -> Node's Stats fields in order (dev, mode, nlink, uid, gid, rdev,
+/// native fs.stat(path, lstat, bigint) -> Node's Stats fields in order (dev, mode, nlink, uid, gid, rdev,
 /// blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs); a failure throws Node's
 /// `stat` / `lstat` error.
 fn fs_stat(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -14543,12 +14543,65 @@ fn fs_stat(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         Ok(m) => m,
         Err(e) => return throw_fs_error(scope, &e, if lstat { "lstat" } else { "stat" }, &p),
     };
+    if args.get(2).boolean_value(scope) {
+        rv.set(bigint_stats(scope, &m).into());
+        return;
+    }
     let fields = stat_fields(&m);
     let items: Vec<v8::Local<v8::Value>> = fields
         .iter()
         .map(|v| v8::Number::new(scope, *v).into())
         .collect();
     rv.set(v8::Array::new_with_elements(scope, &items).into());
+}
+
+/// The integer fields of Node's BigIntStats (dev to blocks), then atimeNs, mtimeNs, ctimeNs and
+/// birthtimeNs: exact, where a double loses digits.
+pub(crate) fn bigint_stats<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    m: &std::fs::Metadata,
+) -> v8::Local<'s, v8::Array> {
+    let ns = |t: std::io::Result<std::time::SystemTime>| {
+        let since = t
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        since.map_or(0, |d| d.as_nanos() as i64)
+    };
+    #[cfg(unix)]
+    let (fields, times) = {
+        use std::os::unix::fs::MetadataExt;
+        let ids = [
+            m.dev(),
+            m.mode() as u64,
+            m.nlink(),
+            m.uid() as u64,
+            m.gid() as u64,
+        ];
+        let sizes = [m.rdev(), m.blksize(), m.ino(), m.size(), m.blocks()];
+        let at = |seconds: i64, ns: i64| seconds * 1_000_000_000 + ns;
+        let times = [
+            at(m.atime(), m.atime_nsec()),
+            at(m.mtime(), m.mtime_nsec()),
+            at(m.ctime(), m.ctime_nsec()),
+        ];
+        ([ids, sizes].concat(), times)
+    };
+    #[cfg(not(unix))]
+    let (fields, times) = {
+        let numbers = stat_fields(m);
+        let whole = numbers[..10].iter().map(|n| *n as u64).collect::<Vec<_>>();
+        let modified = ns(m.modified());
+        (whole, [ns(m.accessed()), modified, modified])
+    };
+    let [atime, mtime, ctime] = times;
+    let times = [atime, mtime, ctime, ns(m.created())];
+    let fields = fields
+        .iter()
+        .map(|n| v8::BigInt::new_from_u64(scope, *n).into())
+        .collect::<Vec<v8::Local<v8::Value>>>();
+    let times = times.map(|n| v8::BigInt::new_from_i64(scope, n).into());
+    let items = fields.into_iter().chain(times).collect::<Vec<_>>();
+    v8::Array::new_with_elements(scope, &items)
 }
 
 /// Node's Stats fields of `m`, in fs_stat's order (also fstat's, turbo-test#420).
@@ -14561,7 +14614,13 @@ pub(crate) fn stat_fields(m: &std::fs::Metadata) -> [f64; 14] {
     #[cfg(unix)]
     let fields: [f64; 14] = {
         use std::os::unix::fs::MetadataExt;
-        let ctime = m.ctime() as f64 * 1000.0 + m.ctime_nsec() as f64 / 1e6;
+        // (exact before 1970 too)
+        let at = |seconds: i64, ns: i64| seconds as f64 * 1000.0 + ns as f64 / 1e6;
+        let [atime, mtime, ctime] = [
+            at(m.atime(), m.atime_nsec()),
+            at(m.mtime(), m.mtime_nsec()),
+            at(m.ctime(), m.ctime_nsec()),
+        ];
         [
             m.dev() as f64,
             m.mode() as f64,
@@ -14573,8 +14632,8 @@ pub(crate) fn stat_fields(m: &std::fs::Metadata) -> [f64; 14] {
             m.ino() as f64,
             m.size() as f64,
             m.blocks() as f64,
-            ms(m.accessed()),
-            ms(m.modified()),
+            atime,
+            mtime,
             ctime,
             ms(m.created()),
         ]
