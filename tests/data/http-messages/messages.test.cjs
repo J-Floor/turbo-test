@@ -31,11 +31,11 @@ test('early hints need a valid link and nothing more', () => {
 const gone = async (options, body) => {
   const seen = []; let over; const done = new Promise((r) => { over = r; });
   const s = http.createServer((q, r) => { if (options.read) q.resume(); r.writeProcessing(); q.on('aborted', () => seen.push('aborted')); q.on('error', (e) => seen.push('error:' + e.code)); q.on('close', () => seen.push('request:' + q.complete)); r.on('close', () => { seen.push('response:' + r.writableEnded + ':' + r.destroyed); setTimeout(over, 10); }); }); const port = await listen(s);
-  const q = http.request({ port, host: '127.0.0.1', method: 'POST', headers: options.headers }); q.on('error', () => {}); q.once('information', () => q.destroy()); if (options.open) q.write(body); else q.end(body); await done; s.close(); return seen.sort();
+  const q = http.request({ port, host: '127.0.0.1', method: 'POST', headers: options.headers }); q.on('error', () => {}); q.once('information', () => q.destroy()); if (options.open) q.write(body); else q.end(body); await done; s.close(); return seen;
 };
 test('a client that goes away closes the response, body read', async () => { assert.deepEqual(await gone({ read: true }, 'gone'), ['request:true', 'response:false:true']); });
-test('a client that goes away closes the response, body not read', async () => { assert.deepEqual(await gone({}, 'gone'), ['aborted', 'error:ECONNRESET', 'request:true', 'response:false:true']); });
-test('a client that goes away in its body aborts the request', async () => { assert.deepEqual(await gone({ read: true, open: true, headers: { 'content-length': 10 } }, 'half'), ['aborted', 'error:ECONNRESET', 'request:false', 'response:false:true']); });
+test('a client that goes away closes the response, body not read', async () => { assert.deepEqual(await gone({}, 'gone'), ['aborted', 'response:false:true', 'error:ECONNRESET', 'request:true']); });
+test('a client that goes away in its body aborts the request', async () => { assert.deepEqual(await gone({ read: true, open: true, headers: { 'content-length': 10 } }, 'half'), ['aborted', 'response:false:true', 'error:ECONNRESET', 'request:false']); });
 test('trailers arrive with the end of the message', async () => {
   const s = http.createServer((q, r) => { q.resume(); q.on('end', () => { r.writeHead(200, { trailer: 'x-sum' }); r.write('body'); r.addTrailers({ 'X-Sum': q.trailers['x-in'], 'x-two': 'b' }); r.end(); }); }); const port = await listen(s);
   const q = http.request({ port, host: '127.0.0.1', method: 'POST', headers: { trailer: 'x-in' } }); q.write('a'); q.addTrailers({ 'x-in': '42' }); q.end(); const [r] = await once(q, 'response'); r.resume(); await once(r, 'end'); s.close();
@@ -89,4 +89,23 @@ test('a server on a socket path', async () => {
     await new Promise((r) => server.close(r)); assert.equal(fs.existsSync(file), false);
   }
   fs.rmSync(dir, { recursive: true });
+});
+test('no header is smuggled into early hints, and none comes after the response has begun', async () => {
+  const errors = [], attempt = (run) => { try { run(); errors.push('none'); } catch (e) { errors.push(e.code); } }, link = '</a.css>; rel=preload';
+  const s = http.createServer((q, r) => {
+    for (const hints of [{ link, 'x-a': '1\r\nb: 2' }, { link, 'x a': '1' }, { link: link + '\r\nx: y' }, { link: '<a\r\nx: y>; rel=preload' }]) attempt(() => r.writeEarlyHints(hints));
+    r.write('a'); attempt(() => r.writeProcessing()); attempt(() => r.writeContinue()); attempt(() => r.writeEarlyHints({ link })); r.end('b');
+  });
+  const answer = await call(await listen(s), 'GET', {}); s.close(); assert.equal(answer.text, 'ab');
+  assert.deepEqual(errors, ['ERR_INVALID_CHAR', 'ERR_INVALID_HTTP_TOKEN', 'ERR_INVALID_ARG_VALUE', 'ERR_INVALID_ARG_VALUE', 'ERR_HTTP_HEADERS_SENT', 'ERR_HTTP_HEADERS_SENT', 'ERR_HTTP_HEADERS_SENT']);
+});
+test('a malformed trailer is a client error', async () => {
+  const s = http.createServer((q, r) => { q.on('error', () => {}); q.resume(); }); const told = new Promise((r) => s.on('clientError', (e, socket) => { r(e.code); socket.destroy(); })); const c = net.connect(await listen(s), '127.0.0.1'); c.on('error', () => {});
+  c.write('POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nbad header\r\n\r\n'); assert.equal(await told, 'HPE_INVALID_HEADER_TOKEN'); c.destroy(); s.close();
+});
+test('a request read to its end closes before its response ends', async () => {
+  const seen = []; const s = http.createServer((q, r) => { q.resume(); q.on('close', () => { seen.push('request'); setTimeout(() => r.end(), 5); }); r.on('close', () => seen.push('response')); }); await call(await listen(s), 'POST', {}, 'hi'); await new Promise((r) => setTimeout(r, 20)); s.close(); assert.deepEqual(seen, ['request', 'response']);
+});
+test('a signal closes a listening http server', async () => {
+  const stop = new AbortController(), s = http.createServer(); s.listen({ port: 0, host: '127.0.0.1', signal: stop.signal }, () => stop.abort()); await once(s, 'close'); assert.equal(s.listening, false); assert.throws(() => http.createServer().listen({ port: 0, signal: 'x' }), { code: 'ERR_INVALID_ARG_TYPE' });
 });
