@@ -3162,6 +3162,19 @@ function __getRandomValues(array) {
   bytes.set(globalThis.__ttRandomBytes(length));
   return array;
 }
+// The `length` bytes of `view` from `start`; a range outside it is Node's out-of-range error.
+function __viewRange(view, start, length) {
+  if (!(start >= 0 && length >= 0 && start + length <= view.byteLength)) throw Object.assign(new RangeError('The value of "size + offset" is out of range'), { code: 'ERR_OUT_OF_RANGE' });
+  return new Uint8Array(view.buffer, view.byteOffset + start, length);
+}
+// crypto.randomFillSync (Node 7.10 and later): `offset` and `size` count the view's elements.
+function __randomFillSync(target, offset = 0, size) {
+  const view = ArrayBuffer.isView(target) ? target : new Uint8Array(target);
+  const unit = view.BYTES_PER_ELEMENT || 1;
+  const length = size === undefined ? view.byteLength - offset * unit : size * unit;
+  __viewRange(view, offset * unit, length).set(__secureRandomBytes(length));
+  return target;
+}
 const __crypto = {
   randomUUID: () => {
     const b = __secureRandomBytes(16);
@@ -3170,6 +3183,7 @@ const __crypto = {
     return `${h[0]}${h[1]}${h[2]}${h[3]}-${h[4]}${h[5]}-${h[6]}${h[7]}-${h[8]}${h[9]}-${h[10]}${h[11]}${h[12]}${h[13]}${h[14]}${h[15]}`;
   },
   randomBytes: __secureRandomBytes,
+  randomFillSync: __randomFillSync,
   getRandomValues: __getRandomValues,
   randomInt: (min, max) => { if (max === undefined) { max = min; min = 0; } return min + (__pseudoRandomBytes(4).reduce((a, x) => a * 256 + x, 0) % (max - min)); },
   createHash: __createHash,
@@ -3978,7 +3992,7 @@ const __util = {
   debuglog: () => (() => {}),
   // assert.deepStrictEqual's comparison (turbo-test#422): key order never matters
   isDeepStrictEqual: (a, b) => __deepEq(a, b, true),
-  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x) },
+  types: { isPromise: (x) => x && typeof x.then === 'function', isDate: __utilIsDate, isRegExp: (x) => x instanceof RegExp, isNativeError: (x) => x instanceof Error, isArrayBuffer: (x) => x instanceof ArrayBuffer, isTypedArray: (x) => ArrayBuffer.isView(x), isUint8Array: (x) => x instanceof Uint8Array },
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
 };
