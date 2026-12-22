@@ -11,7 +11,7 @@ function __cryptoHashAlgorithm(algorithm) {
 }
 function __cryptoCreateHmac(algorithm, key, options) {
   const name = __cryptoHashAlgorithm(algorithm);
-  const secret = __cryptoHashBytes(key, options && options.encoding);
+  const secret = __cryptoHashBytes(__cryptoKeyInput(key), options && options.encoding);
   const chunks = [];
   let finalized = false;
   const api = {

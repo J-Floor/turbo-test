@@ -36,16 +36,16 @@ function __subtlePbkdf2Params(algorithm, length) {
   if (bits % 8) throw new DOMException('length must be a multiple of 8', 'OperationError');
   return { hash, salt, iterations, bits };
 }
-function __subtlePbkdf2Material(key) {
+function __subtlePbkdf2Material(key, usage) {
   const material = __subtleKeyMaterial.get(key);
   if (!material) throw new TypeError('key must be a CryptoKey');
   if (!material.pbkdf2) throw new DOMException('Key algorithm is not PBKDF2', 'InvalidAccessError');
-  __subtleUsage(material, 'deriveBits');
+  __subtleUsage(material, usage);
   return material;
 }
-async function __subtlePbkdf2Bits(algorithm, key, length) {
+function __subtlePbkdf2Bits(algorithm, key, length, usage) {
   if (__subtleAlgoName(algorithm) !== 'PBKDF2') throw new DOMException('Unsupported derivation algorithm', 'NotSupportedError');
-  const material = __subtlePbkdf2Material(key);
+  const material = __subtlePbkdf2Material(key, usage);
   const { hash, salt, iterations, bits } = __subtlePbkdf2Params(algorithm, length);
   if (bits === 0) return new ArrayBuffer(0);
   try { return __subtleCryptoBufferOf(globalThis.__ttCryptoHashes('pbkdf2-' + hash, material.bytes, salt, iterations, bits / 8)); }

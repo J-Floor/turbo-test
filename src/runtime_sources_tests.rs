@@ -19,7 +19,7 @@ fn markers_expand_exactly_without_changing_unrelated_source() {
 fn shared_payload_does_not_contain_backend_implementations() {
     let shared = shared_runtime_source();
     for marker in [
-        "class __KeyObject",
+        "class KeyObject",
         "class __X509Certificate",
         "class __HttpRequest",
         "const __asyncChildren",
@@ -36,7 +36,7 @@ fn shared_payload_does_not_contain_backend_implementations() {
     assert!(shared.contains("class __NodeMessageChannel"));
     assert!(!shared.contains("/* __TT_"));
     let backend = backend_runtime_source();
-    assert!(backend.contains("class __KeyObject"));
+    assert!(backend.contains("class KeyObject"));
     assert!(backend.contains("function __cryptoPbkdf2"));
     assert!(backend.contains("__runtimeBackendInstalled = true"));
     assert!(!backend.contains("/* __TT_"));
