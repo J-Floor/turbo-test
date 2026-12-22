@@ -6630,7 +6630,7 @@ globalThis.expect.poll = function poll(fn, options = {}) {
     return function __VITEST_POLL_CHAIN__(...args) {
       const STACK_TRACE_ERROR = new Error('STACK_TRACE_ERROR');
       const withStack = (err) => {
-        if (err && typeof err === 'object' && STACK_TRACE_ERROR.stack !== undefined) err.stack = STACK_TRACE_ERROR.stack.replace(STACK_TRACE_ERROR.message, err.message);
+        if (err && typeof err === 'object' && STACK_TRACE_ERROR.stack !== undefined) err.stack = STACK_TRACE_ERROR.stack.replace(STACK_TRACE_ERROR.message, () => err.message);
         return err;
       };
       const onPollFail = (err, last) => {
@@ -7738,7 +7738,7 @@ async function __ttImportsSettled() {
 // timers); under fake timers each check first advances them by the interval. A timeout's error
 // carries the stack of the call (`copyStackTrace` from a STACK_TRACE_ERROR made there).
 const __copyStackTrace = (target, source) => {
-  if (source.stack !== undefined) target.stack = source.stack.replace(source.message, target.message);
+  if (source.stack !== undefined) target.stack = source.stack.replace(source.message, () => target.message);
   return target;
 };
 function __waitFor(callback, options = {}) {
@@ -11168,7 +11168,7 @@ function __hookArm(h, ctx) {
     __loop.lastWall = __loop.realNow();
     const timer = __scheduleInternal(() => {
       const err = new Error(`Hook timed out in ${ms}ms.\nIf this is a long-running hook, pass a timeout value as the last argument or configure it globally with "hookTimeout".`);
-      err.stack = String(h.site.stack).replace('STACK_TRACE_ERROR', err.message);
+      err.stack = String(h.site.stack).replace('STACK_TRACE_ERROR', () => err.message);
       const abort = ctx && __ctxAborts.get(ctx);
       if (abort) abort.abort(err);
       reject(err);
@@ -11379,10 +11379,10 @@ function __runTestBody(t, ctx, timeoutMs) {
       // describe( call returned: no enclosing describe( frames)
       const frames = String(t.stackTrace.stack).split('\n');
       const own = frames.findIndex((l, i) => i > 0 && !!globalThis.__ttFile && l.includes(globalThis.__ttFile));
-      // vitest 4.1.12 keeps the registration stack's STACK_TRACE_ERROR header; a jest project
-      // heads it with the timeout's message (turbo-test#426)
+      // headed by the timeout's message, as a jest project (turbo-test#426) and vitest 5 do:
+      // vitest 4 left the internal STACK_TRACE_ERROR there, which reporters showed as the error
       const stack = (own < 0 ? frames : frames.slice(0, own + 1)).join('\n');
-      err.stack = globalThis.__ttJestProject ? stack.replace('STACK_TRACE_ERROR', err.message) : stack;
+      err.stack = stack.replace('STACK_TRACE_ERROR', () => err.message);
       // the context's signal aborts with the timeout error (vitest's `withTimeout`)
       t.abort.abort(err);
       reject(err);
