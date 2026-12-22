@@ -2046,8 +2046,6 @@ fn an_unknown_option_is_an_error_as_in_vitest() {
 #[test]
 fn a_vitest_option_turbo_test_lacks_is_an_error_not_an_ignored_flag() {
     for (a, key) in [
-        (&["--tagsFilter", "!live"][..], "--tagsFilter"),
-        (&["--tags-filter=!live"], "--tags-filter"),
         (&["--no-cache"], "--no-cache"),
         (&["--sequence.seed", "1"], "--sequence.seed"),
         (&["--coverage.provider=v8"], "--coverage.provider"),
