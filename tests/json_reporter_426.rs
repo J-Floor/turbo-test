@@ -1,9 +1,9 @@
-//! The JSON reporter keeps a file-level hook error and, in jest projects, a timed-out test's
-//! message (turbo-test#426). Oracle: vitest 4.1.12's JSON reporter (turbo-test's vitest target) on
-//! these files: a timeout's failureMessages entry is the registration stack headed by
-//! `Error: STACK_TRACE_ERROR`; a file's `message` is the first error of the file task (its
-//! top-level beforeAll / afterAll hooks), and a nested suite's hook error stays on that suite (the
-//! file message is empty). A jest project heads the stack with the timeout message instead.
+//! The JSON reporter keeps a file-level hook error and a timed-out test's message
+//! (turbo-test#426). Oracle: vitest 4.1.12's JSON reporter (turbo-test's vitest target) on these
+//! files, except a timeout's failureMessages entry: the registration stack headed by the timeout's
+//! message, as vitest 5 writes it (vitest 4 left the internal `STACK_TRACE_ERROR` there). A file's
+//! `message` is the first error of the file task (its top-level beforeAll / afterAll hooks), and a
+//! nested suite's hook error stays on that suite (the file message is empty).
 #![cfg(unix)]
 mod common;
 use common::{json_report, turbo_test, Project};
@@ -68,10 +68,8 @@ describe('d', () => { it('never runs', () => {}); });
     let timeout = t["assertionResults"][0]["failureMessages"][0]
         .as_str()
         .unwrap();
-    assert!(
-        timeout.starts_with("Error: STACK_TRACE_ERROR\n    at "),
-        "{timeout}"
-    );
+    let head = format!("Error: Test timed out in 50ms.\n{TIMEOUT_HINT}\n    at ");
+    assert!(timeout.starts_with(&head), "{timeout}");
     assert_eq!(t["status"], "failed");
     assert_eq!(t["message"], "");
     let messages: Vec<(&str, &str)> = ["u.test.js", "w.test.js", "x.test.js"]
@@ -123,5 +121,39 @@ fn json_reporter_heads_a_timeout_with_its_message_in_a_jest_project() {
             "Error: Test timed out in 50ms.\n{TIMEOUT_HINT}\n    at "
         )),
         "{timeout}"
+    );
+}
+
+/// The errors that carry a captured stack keep their own message in its header, also when it
+/// holds `$&`, which a plain string replacement would expand to the internal placeholder.
+#[test]
+fn a_captured_stack_is_headed_by_the_errors_own_message() {
+    let p = Project::new("json-reporter-captured-stack");
+    p.with_esbuild();
+    p.file("package.json", r#"{"type":"module"}"#);
+    p.file(
+        "s.test.js",
+        r#"import { it, vi, expect } from 'vitest';
+it('poll', async () => { await expect.poll(() => 'a', { timeout: 20 }).toBe('$&'); });
+it('waitFor', async () => { await vi.waitFor(() => new Promise(() => {}), { timeout: 20 }); });
+it('soft then timeout', async () => { expect.soft(1).toBe(2); await new Promise(() => {}); }, 30);
+"#,
+    );
+    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    let report = json_report(&run);
+    let heads: Vec<&str> = file_result(&report, "s.test.js")["assertionResults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["failureMessages"][0].as_str().unwrap())
+        .map(|m| m.lines().next().unwrap())
+        .collect();
+    assert_eq!(
+        heads,
+        vec![
+            "Error: expected 'a' to be '$&' // Object.is equality",
+            "Error: Timed out in waitFor!",
+            "Error: Test timed out in 30ms.",
+        ]
     );
 }
