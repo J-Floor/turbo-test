@@ -5,7 +5,7 @@
 // perf_hooks.monitorEventLoopDelay's IntervalHistogram. Entries are sorted by start time as
 // Node's are, a mark's `detail` is a structured clone, and a missing argument or a bad
 // timestamp throws Node's error.
-const __perfEntries = { mark: [], measure: [] };
+const __perfEntries = { mark: [], measure: [], resource: [] };
 const __perfMarkTimes = new Map();
 const __perfFail = (Type, code, message) => __codecError(Type, code, message);
 const __perfMissing = (name) => __perfFail(TypeError, 'ERR_MISSING_ARGS', `The "${name}" argument must be specified`);
@@ -13,6 +13,8 @@ const __perfBadTimestamp = (value) => __perfFail(TypeError, 'ERR_PERFORMANCE_INV
 const __perfBadType = (name, type, value) => __perfFail(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type ${type}. Received ${__bufferReceived(value)}`);
 const __inspectCustom = Symbol.for('nodejs.util.inspect.custom');
 // the entries, histogram and their kin are class expressions so no global binding is declared
+const __resourceTimingKeys = ['initiatorType', 'nextHopProtocol', 'workerStart', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
+  'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'deliveryType', 'responseStatus'];
 const __PerformanceEntry = class PerformanceEntry {
   #fields;
   constructor(name, entryType, startTime, duration) { this.#fields = { name, entryType, startTime, duration }; }
@@ -35,6 +37,82 @@ const __PerformanceMeasure = class PerformanceMeasure extends __PerformanceEntry
   constructor(name, startTime, duration, detail) { super(name, 'measure', startTime, duration); this.#detail = detail; }
   get detail() { return this.#detail; }
   toJSON() { return { ...super.toJSON(), detail: this.#detail }; }
+};
+// what a fetch learned about its timing (the Fetch specification's timing info), under the names
+// of the Resource Timing specification
+const __PerformanceResourceTiming = class PerformanceResourceTiming extends __PerformanceEntry {
+  #timing;
+  constructor(name, startTime, duration, timing) { super(name, 'resource', startTime, duration); this.#timing = timing; }
+  toJSON() { return { ...super.toJSON(), ...this.#timing }; }
+  static { for (const key of __resourceTimingKeys) Object.defineProperty(this.prototype, key, { get() { return this.#timing[key]; }, enumerable: true, configurable: true }); }
+};
+function __resourceTiming(info, initiatorType, cacheMode, responseStatus, deliveryType) {
+  const connection = info.finalConnectionTimingInfo || {};
+  return {
+    initiatorType, nextHopProtocol: connection.ALPNNegotiatedProtocol, workerStart: info.finalServiceWorkerStartTime,
+    redirectStart: info.redirectStartTime, redirectEnd: info.redirectEndTime, fetchStart: info.postRedirectStartTime,
+    domainLookupStart: connection.domainLookupStartTime, domainLookupEnd: connection.domainLookupEndTime,
+    connectStart: connection.connectionStartTime, connectEnd: connection.connectionEndTime, secureConnectionStart: connection.secureConnectionStartTime,
+    requestStart: info.finalNetworkRequestStartTime, responseStart: info.finalNetworkResponseStartTime, responseEnd: info.endTime,
+    // the headers count as 300 bytes; a response of the cache sent nothing
+    transferSize: cacheMode === 'local' ? 0 : info.encodedBodySize + 300,
+    encodedBodySize: info.encodedBodySize, decodedBodySize: info.decodedBodySize, deliveryType, responseStatus,
+  };
+}
+function __perfMarkResource(info, url, initiatorType, global, cacheMode, bodyInfo, responseStatus, deliveryType = '') {
+  if (cacheMode !== '' && cacheMode !== 'local') throw __perfFail(TypeError, 'ERR_INTERNAL_ASSERTION', 'cache must be an empty string or \'local\'');
+  return __perfRecord(new __PerformanceResourceTiming(url, info.startTime, info.endTime - info.startTime, __resourceTiming(info, initiatorType, cacheMode, responseStatus, deliveryType)));
+}
+// ---- PerformanceObserver: each observer gets the entries of its types, batched per turn ----
+const __perfObservers = new Set();
+function __perfRecord(entry) {
+  __perfEntries[entry.entryType].push(entry);
+  for (const observer of __perfObservers) observer.take(entry);
+  return entry;
+}
+const __PerformanceObserverEntryList = class PerformanceObserverEntryList {
+  #entries;
+  constructor(entries) { this.#entries = entries.sort((a, b) => a.startTime - b.startTime); }
+  getEntries() { return [...this.#entries]; }
+  getEntriesByType(type) { return this.#entries.filter((entry) => entry.entryType === type); }
+  getEntriesByName(name, type) { return this.#entries.filter((entry) => entry.name === name && (type === undefined || entry.entryType === type)); }
+};
+function __perfObservedTypes({ entryTypes, type } = {}) {
+  if (entryTypes === undefined && type === undefined) throw __perfFail(TypeError, 'ERR_MISSING_ARGS', 'The "options.entryTypes" or "options.type" argument must be specified');
+  if (entryTypes !== undefined && type !== undefined) throw __perfFail(TypeError, 'ERR_INVALID_ARG_VALUE', "The property 'options.entryTypes' options.entryTypes can not set with options.type together");
+  if (entryTypes !== undefined && !Array.isArray(entryTypes)) throw __perfFail(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.entryTypes" property must be string[]. Received ${__bufferReceived(entryTypes)}`);
+  return (entryTypes || [type]).filter((name) => Object.hasOwn(__perfEntries, name));
+}
+const __PerformanceObserver = class PerformanceObserver {
+  #callback; #buffer = []; #types = new Set(); #due = false; #mode;
+  #state = { take: (entry) => { if (this.#types.has(entry.entryType)) this.#push(entry); } };
+  constructor(callback) {
+    if (typeof callback !== 'function') throw __perfBadType('callback', 'function', callback);
+    this.#callback = callback;
+  }
+  static get supportedEntryTypes() { return Object.keys(__perfEntries); }
+  #push(entry) {
+    this.#buffer.push(entry);
+    if (this.#due) return;
+    this.#due = true;
+    __realTimers.setImmediate(() => { this.#due = false; this.#deliver(); });
+  }
+  #deliver() {
+    const entries = this.takeRecords();
+    if (entries.length) this.#callback.call(this, new __PerformanceObserverEntryList(entries), this);
+  }
+  observe(options) {
+    const types = __perfObservedTypes(options);
+    const mode = options.entryTypes ? 'multiple' : 'single';
+    if ((this.#mode ??= mode) !== mode) throw new globalThis.DOMException(`PerformanceObserver can not change to ${mode} observation${mode === 'single' ? '' : 's'}`, 'InvalidModificationError');
+    if (options.entryTypes) this.#types.clear();
+    for (const type of types) this.#types.add(type);
+    if (this.#types.size) __perfObservers.add(this.#state);
+    if (options.buffered && options.type) this.#replay(options.type);
+  }
+  #replay(type) { for (const entry of __perfEntries[type] || []) this.#push(entry); }
+  disconnect() { __perfObservers.delete(this.#state); this.#types.clear(); this.#buffer = []; this.#mode = undefined; }
+  takeRecords() { return this.#buffer.splice(0); }
 };
 const __perfDetail = (options) => (options != null && options.detail != null ? globalThis.structuredClone(options.detail) : null);
 // a mark's start time from the options: `startTime` or the clock
@@ -90,20 +168,18 @@ function __perfMark(now, name, options) {
   const startTime = __perfMarkStart(options, now);
   __perfMarkTimes.set(name, startTime);
   const entry = new __PerformanceMark(name, startTime, __perfDetail(options));
-  __perfEntries.mark.push(entry);
-  return entry;
+  return __perfRecord(entry);
 }
 function __perfMeasure(now, name, startOrOptions, endMark) {
   if (typeof name !== 'string') throw __perfBadType('name', 'string', name);
   const { start, duration } = __perfMeasureSpan(startOrOptions, endMark, now);
   const entry = new __PerformanceMeasure(name, start, duration, __perfDetail(startOrOptions));
-  __perfEntries.measure.push(entry);
-  return entry;
+  return __perfRecord(entry);
 }
 // Node's filterBufferMapByNameAndType: a type picks one buffer (an unknown type none), a name
 // filters, and the result is in start-time order
 function __perfSelect(name, type) {
-  let list = [...__perfEntries.mark, ...__perfEntries.measure];
+  let list = Object.values(__perfEntries).flat();
   if (type !== undefined) list = Object.hasOwn(__perfEntries, type) ? [...__perfEntries[type]] : [];
   if (name !== undefined) list = list.filter((entry) => entry.name === name);
   return list.sort((a, b) => a.startTime - b.startTime);
@@ -122,6 +198,8 @@ function __perfClearMarks(name) {
 function __perfReset() {
   __perfEntries.mark = [];
   __perfEntries.measure = [];
+  __perfEntries.resource = [];
+  __perfObservers.clear();
   __perfMarkTimes.clear();
 }
 function __perfMethods(now) {
@@ -135,6 +213,9 @@ function __perfMethods(now) {
     },
     getEntriesByType(...args) { if (!args.length) throw __perfMissing('type'); return __perfSelect(undefined, `${args[0]}`); },
     clearMarks(name) { __perfClearMarks(name); },
+    markResourceTiming(...args) { return __perfMarkResource(...args); },
+    clearResourceTimings(name) { __perfClear('resource', name === undefined ? undefined : `${name}`); },
+    setResourceTimingBufferSize() {},
     clearMeasures(name) { __perfClear('measure', name === undefined ? undefined : `${name}`); },
   };
 }
@@ -282,3 +363,6 @@ if (typeof globalThis.performance === 'undefined') {
   globalThis.performance = { now: () => __loop.elapsed() - __perfOrigin, timeOrigin: __perfOrigin };
 }
 __perfInstall(globalThis.performance);
+for (const type of [__PerformanceObserver, __PerformanceObserverEntryList]) {
+  if (!(type.name in globalThis)) Object.defineProperty(globalThis, type.name, { value: type, writable: true, configurable: true });
+}
