@@ -175,7 +175,7 @@ fn unsupported_node_tls_options_fail_before_creating_a_connection() {
     );
     p.file("options.test.cjs", r#"const https=require('node:https');
       test('unsupported client credentials fail explicitly',()=>{
-        expect(()=>https.request('https://localhost',{cert:'not-a-client-certificate'})).toThrow(/cert.*not supported/);
+        expect(()=>https.request('https://localhost',{pfx:'not-a-client-bundle'})).toThrow(/pfx.*not supported/);
         expect(()=>https.get('https://localhost',{ca:[42]})).toThrow(TypeError);
       });"#);
     let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
