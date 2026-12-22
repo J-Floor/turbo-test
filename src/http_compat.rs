@@ -545,6 +545,13 @@ impl Connection {
         }
         Instant::now() >= deadline
     }
+    /// An upgraded socket destroyed right after a write: as in Node, what the kernel takes at once
+    /// still reaches the peer. (A plain response is held back until the end of the turn.)
+    fn last_write(&mut self) {
+        if matches!(self.decoder.phase, Phase::Upgraded) {
+            let _ = self.flush();
+        }
+    }
     fn defer_eof_for_ack(&self, was_pending: bool) -> bool {
         was_pending && !self.pending_ack && !self.finish
     }
@@ -795,7 +802,9 @@ impl Transport {
         self.listeners.remove(&id);
         self.paths.remove(&id);
         self.contexts.remove(&id);
-        self.connections.remove(&id);
+        if let Some(mut connection) = self.connections.remove(&id) {
+            connection.last_write();
+        }
         self.secure.remove(&id);
         Value::Null
     }

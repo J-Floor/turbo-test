@@ -228,9 +228,9 @@ class __TcpSocket extends __Duplex {
   _tcpSend() {
     const pending = this._tcpWrite;
     if (!pending || pending.sent || this.destroyed || this._tcpNativeClosed) return;
-    if (this._tcpId === null) { pending.callback(__streamError('ERR_SOCKET_CLOSED', 'TCP socket is not connected')); return; }
-    try { pending.sent = true; __tcpNative('send', { id: this._tcpId, data: pending.bytes.toString('base64') }); this._tcpActivity(); __tcpPreparePoll(); }
-    catch (error) { this._tcpWrite = null; pending.callback(error); }
+    pending.sent = true;
+    const done = __tcpHandOver(this, pending.bytes);
+    if (done) { this._tcpWrite = null; pending.callback(done.error); }
   }
   _final(callback) {
     this._tcpFinal = callback;
@@ -243,7 +243,7 @@ class __TcpSocket extends __Duplex {
   }
   _destroy(error, callback) {
     this.connecting = false; this.pending = false;
-    if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId }); __tcpSockets.delete(this._tcpId); }
+    if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId, data: __tcpUnwritten(this) }); __tcpSockets.delete(this._tcpId); }
     this._tcpId = null; this._tcpNativeClosed = true;
     this._tcpClearTimeout(); __tcpPreparePoll(); callback(error);
   }
@@ -323,6 +323,20 @@ function __tcpErrored(socket, event) {
   const error = __tcpConnectError(socket, __tcpFailure(event.error));
   socket._tcpNativeClosed = true;
   __tcpRetirePendingWrite(socket, error, true);
+}
+// Gives a write to the native side. The answer says that it is over: taken at once, or failed.
+function __tcpHandOver(socket, bytes) {
+  if (socket._tcpId === null) return { error: __streamError('ERR_SOCKET_CLOSED', 'TCP socket is not connected') };
+  try {
+    const taken = __tcpNative('send', { id: socket._tcpId, data: bytes.toString('base64') });
+    socket._tcpActivity(); __tcpPreparePoll();
+    return taken === true ? {} : null;
+  } catch (error) { return { error }; }
+}
+// The writes that wait behind the one the native side has: Node had already made them.
+function __tcpUnwritten(socket) {
+  if (!socket._tcpWrite?.sent) return '';
+  return Buffer.concat(socket._ws.buffered.map((job) => __tcpBytes(job.chunk, job.encoding))).toString('base64');
 }
 // As libuv completes a dying handle's write requests (Node calls every write callback once): a
 // write the retired handle never sent fails with `error` (the connection's error, or EPIPE

@@ -145,6 +145,8 @@ struct Connection {
     sent: usize,
     ack: bool,
     finishing: bool,
+    /// Why a write failed at once; the next poll reports it.
+    failed: Option<Failure>,
 }
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, connecting: bool) -> Result<Self> {
@@ -164,6 +166,7 @@ impl Connection {
             sent: 0,
             ack: false,
             finishing: false,
+            failed: None,
         })
     }
     fn connected(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -233,6 +236,23 @@ impl Connection {
         }
         self.finish(id, events)
     }
+    fn opening(&self) -> bool {
+        self.connecting || self.handshaking || self.held
+    }
+    /// As libuv, a write is tried at once: true when the kernel took all of it.
+    fn write_now(&mut self) -> bool {
+        if !self.opening() {
+            self.failed = self.flush(0, &mut Vec::new()).err();
+        }
+        !self.ack
+    }
+    /// A socket destroyed right after its writes: Node gave them to the kernel when they were
+    /// made, so what the kernel takes at once still reaches the peer.
+    fn last_write(&mut self) {
+        if !self.opening() && !self.write_closed && self.sent < self.output.len() {
+            let _ = self.flush(0, &mut Vec::new());
+        }
+    }
     /// True once no TLS record is left waiting for the peer to read.
     fn sent_on(&mut self) -> Result<bool> {
         if !self.socket.unsent() {
@@ -266,6 +286,9 @@ impl Connection {
     fn poll(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
         if !self.ready(id, events)? {
             return Ok(false);
+        }
+        if let Some(error) = self.failed.take() {
+            return Err(error);
         }
         self.flush(id, events)?;
         self.read(id, events)?;
@@ -377,7 +400,7 @@ impl Transport {
         connection.output = bytes;
         connection.sent = 0;
         connection.ack = true;
-        Ok(Value::Null)
+        Ok(Value::Bool(connection.write_now()))
     }
     /// The guest lets a held connection go on.
     fn proceed(&mut self, args: &Value) -> Result<Value> {
@@ -444,7 +467,12 @@ impl Transport {
     fn close(&mut self, args: &Value) -> Result<Value> {
         let id = number(args, "id")?;
         self.listeners.remove(&id);
-        self.connections.remove(&id);
+        if let Some(mut connection) = self.connections.remove(&id) {
+            if args["data"].is_string() {
+                connection.output.extend(decoded_write(args)?);
+            }
+            connection.last_write();
+        }
         self.datagrams.close(id);
         Ok(Value::Null)
     }

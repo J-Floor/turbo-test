@@ -35,6 +35,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:os` reports the real system, user, load and CPUs on Linux; `tmpdir()` and `homedir()` follow
   changes of `process.env`.
 - `process.getActiveResourcesInfo()` names open file watchers, child processes, sockets and servers.
+- What a socket wrote right before `destroy()` reaches the peer, such as the answer that refuses an
+  upgrade.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
