@@ -276,9 +276,10 @@ fn errors_map_to_nodes_message_code_and_errno() {
             ("zlib binding closed", "ERR_ZLIB_BINDING_CLOSED", None),
         ),
         (
-            ZlibError::Brotli {
-                errno: -15,
+            ZlibError::Library {
+                message: "Decompression failed",
                 code: "ERR__ERROR_FORMAT_PADDING_2".into(),
+                errno: Some(-15),
             },
             (
                 "Decompression failed",
@@ -310,4 +311,35 @@ fn errors_map_to_nodes_message_code_and_errno() {
     for (error, (message, code, errno)) in cases {
         assert_eq!(node(error), (message, code.to_string(), errno));
     }
+}
+
+#[test]
+fn a_limited_handle_stops_before_its_output_passes_the_limit() {
+    let big = vec![b'a'; 1_000_000];
+    for (pack, unpack) in [
+        (DEFLATE, INFLATE),
+        (GZIP, GUNZIP),
+        (GZIP, UNZIP),
+        (DEFLATERAW, INFLATERAW),
+        (BROTLI_ENCODE, BROTLI_DECODE),
+    ] {
+        let packed = write(open(pack, 6, &[]).unwrap(), &big, FINISH).unwrap();
+        let exact = open(unpack, 6, &[]).unwrap();
+        limit(exact, big.len());
+        assert_eq!(write(exact, &packed, FINISH).unwrap(), big, "{unpack}");
+        let short = open(unpack, 6, &[]).unwrap();
+        limit(short, 1000);
+        let error = write(short, &packed, FINISH).unwrap_err();
+        assert_eq!(error.node().1, "ERR_BUFFER_TOO_LARGE", "{unpack}");
+    }
+}
+
+#[test]
+fn a_limit_counts_every_write_and_bounds_compression_too() {
+    let packer = open(DEFLATE, 0, &[]).unwrap();
+    limit(packer, 40);
+    assert!(write(packer, &[1; 10], SYNC_FLUSH).is_ok());
+    let error = write(packer, &[1; 30], FINISH).unwrap_err();
+    assert_eq!(error.node().1, "ERR_BUFFER_TOO_LARGE");
+    limit(packer, 1);
 }

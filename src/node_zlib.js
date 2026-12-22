@@ -17,6 +17,33 @@ function __brotliParam(params, origKey, encode) {
   if (encode && key > 6) throw __zlibError(Error, 'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION', `turbo-test: Brotli parameter ${key} is unsupported`);
   return [key, Number(value)];
 }
+// Node's validateFiniteNumber: false leaves the default (undefined, NaN).
+function __zlibFinite(value, name) {
+  if (value === undefined || Number.isNaN(value)) return false;
+  if (typeof value !== 'number') throw __zlibError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" property must be of type number. Received ${__bufferReceived(value)}`);
+  if (!Number.isFinite(value)) throw __zlibOutOfRange(name, 'a finite number', value);
+  return true;
+}
+function __zlibOutOfRange(name, range, value) {
+  return __zlibError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${range}. Received ${value}`);
+}
+// Node checks chunkSize (at least Z_MIN_CHUNK) and takes maxOutputLength up to buffer.kMaxLength,
+// its default; the one-shot helpers enforce the latter.
+function __zlibSizes(options) {
+  const { chunkSize, maxOutputLength } = options;
+  if (__zlibFinite(chunkSize, 'options.chunkSize') && chunkSize < 64) throw __zlibOutOfRange('options.chunkSize', '>= 64', chunkSize);
+  const max = __bufferEngineLimits.MAX_LENGTH;
+  if (!__zlibFinite(maxOutputLength, 'options.maxOutputLength')) return max;
+  if (maxOutputLength >= 1 && maxOutputLength <= max) return maxOutputLength;
+  throw __zlibOutOfRange('options.maxOutputLength', `>= 1 and <= ${max}`, maxOutputLength);
+}
+function __zlibWriteError(stream, error) {
+  if (error.code !== 'ERR_BUFFER_TOO_LARGE') return error;
+  return __zlibError(RangeError, error.code, `Cannot create a Buffer larger than ${stream._maxOutputLength} bytes`);
+}
+function __zlibLimit(stream) {
+  globalThis.__ttZlibLimit(stream._handle, stream._maxOutputLength);
+}
 // [level, params]: zlib modes take a level, Brotli modes (key, value) pairs for the native init.
 // Inflate and Gunzip take Node's rejectGarbageAfterEnd as an init param: bytes after the end of
 // the stream are an ERR_TRAILING_JUNK_AFTER_STREAM_END error (a zero byte after a gzip member, any
@@ -58,7 +85,7 @@ function __zlibProcessNow(stream, chunk, flush) {
     const output = globalThis.__ttZlibWrite(stream._handle, chunk, flush);
     if (flush === 4) stream._handle = null;
     return { output };
-  } catch (error) { stream._handle = null; return { error }; }
+  } catch (error) { stream._handle = null; return { error: __zlibWriteError(stream, error) }; }
 }
 function __zlibDeliver(stream, size, result, callback) {
   if (stream.destroyed) { if (!result.error) callback(); return; }
@@ -78,11 +105,13 @@ function __zlibFlushEnded(stream, callback) {
 }
 function __ZlibBase(options, mode) {
   options = options || {};
+  const maxOutputLength = __zlibSizes(options);
   const [level, params] = __zlibConfig(options, mode);
   __Transform.call(this, options);
   this._zlibMode = mode;
   this._level = level;
   this._params = params;
+  this._maxOutputLength = maxOutputLength;
   this.bytesWritten = 0;
   __zlibOpen(this);
 }
@@ -125,6 +154,7 @@ function __zlibAsync(ctor) {
     if (typeof callback !== 'function') throw new TypeError('The "callback" argument must be of type function');
     const bytes = __gzipBytes(input);
     const stream = new ctor(options);
+    __zlibLimit(stream);
     const chunks = [];
     stream.on('data', (chunk) => chunks.push(chunk));
     stream.on('error', (error) => callback(error));
@@ -136,9 +166,10 @@ function __zlibSync(ctor) {
   return function(input, options) {
     const bytes = __gzipBytes(input);
     const stream = new ctor(options);
-    const handle = stream._handle;
-    stream._handle = null;
-    return Buffer.from(globalThis.__ttZlibWrite(handle, bytes, 4));
+    __zlibLimit(stream);
+    const { output, error } = __zlibProcessNow(stream, bytes, 4);
+    if (error) throw error;
+    return Buffer.from(output);
   };
 }
 const __nodeZlib = {};

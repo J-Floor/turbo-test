@@ -13218,6 +13218,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttZlibLimit",
+        crate::zlib_stream::native_zlib_limit,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttZlibWrite",
         crate::zlib_stream::native_zlib_write,
     );

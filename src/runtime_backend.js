@@ -122,7 +122,7 @@ function __gzipSync(input, options = {}, decompress = false) {
 }
 function __deflateOptions(options) {
   const value = options || {};
-  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush', 'maxOutputLength']) {
+  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush']) {
     if (value[name] !== undefined) throw Object.assign(new Error(`turbo-test: zlib option ${name} is unsupported`), {code: 'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
   }
   return value;
@@ -134,7 +134,16 @@ function __deflateSync(input, options, decompress = false) {
 /* __TT_NODE_ZLIB__ */
 // The streaming classes and one-shot helpers come from node_zlib.js; the established sync
 // gzip / deflate helpers keep their own path.
-const __zlib = Object.assign({}, __nodeZlib, { gzipSync: (b, opts) => __gzipSync(b, opts), gunzipSync: (b, opts) => __gzipSync(b, opts, true), deflateSync: (b, opts) => __deflateSync(b, opts), inflateSync: (b, opts) => __deflateSync(b, opts, true) }); __zlib.default = __zlib;
+// Those do not check sizes: a call that names one takes the stream's path.
+function __zlibSized(name, plain) {
+  return (input, options) => (options?.maxOutputLength === undefined && options?.chunkSize === undefined ? plain(input, options) : __nodeZlib[name](input, options));
+}
+const __zlib = Object.assign({}, __nodeZlib, {
+  gzipSync: __zlibSized('gzipSync', (b, opts) => __gzipSync(b, opts)),
+  gunzipSync: __zlibSized('gunzipSync', (b, opts) => __gzipSync(b, opts, true)),
+  deflateSync: __zlibSized('deflateSync', (b, opts) => __deflateSync(b, opts)),
+  inflateSync: __zlibSized('inflateSync', (b, opts) => __deflateSync(b, opts, true)),
+}); __zlib.default = __zlib;
 /* __TT_NODE_ZLIB_CONSTANTS__ */
 /* __TT_NODE_COMPRESSION_STREAMS__ */
 const __tty = { isatty: () => false, ReadStream: __EventEmitter, WriteStream: __EventEmitter }; __tty.default = __tty;

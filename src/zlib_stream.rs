@@ -16,6 +16,9 @@
 //!
 //! The Brotli modes (BROTLI_DECODE = 8, BROTLI_ENCODE = 9) are handles of the same table,
 //! opened with Node's init params; their codecs live in `src/brotli_stream.rs`.
+//!
+//! `__ttZlibLimit(id, bytes)` sets Node's `maxOutputLength` on a handle (the one-shot helpers
+//! do): a write that would produce more fails while decoding, before the output is allocated.
 
 use crate::brotli_stream::{BrotliCodec, BROTLI_DECODE, BROTLI_ENCODE};
 use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
@@ -42,8 +45,13 @@ pub enum ZlibError {
     Truncated,
     /// A write to a handle that was finished, failed or closed.
     Closed,
-    /// A Brotli decoder error: libbrotli's errno and Node's code for it.
-    Brotli { errno: i32, code: String },
+    /// An error with its own message: a Brotli decoder's (with libbrotli's errno), or an
+    /// output that does not fit.
+    Library {
+        message: &'static str,
+        code: String,
+        errno: Option<i32>,
+    },
     /// Params the codec does not take (Node's failed handle init).
     Init,
     /// A mode that is not one of Node's zlib / Brotli modes.
@@ -59,9 +67,11 @@ impl ZlibError {
             ZlibError::Data(message) => (*message, "Z_DATA_ERROR", Some(-3)),
             ZlibError::Truncated => ("unexpected end of file", "Z_BUF_ERROR", Some(-5)),
             ZlibError::Closed => ("zlib binding closed", "ERR_ZLIB_BINDING_CLOSED", None),
-            ZlibError::Brotli { errno, code } => {
-                return ("Decompression failed", code.clone(), Some(*errno))
-            }
+            ZlibError::Library {
+                message,
+                code,
+                errno,
+            } => return (message, code.clone(), *errno),
             ZlibError::Init => (
                 "Initialization failed",
                 "ERR_ZLIB_INITIALIZATION_FAILED",
@@ -132,10 +142,38 @@ fn data_error(_: impl std::error::Error) -> ZlibError {
     ZlibError::Data("invalid compressed data")
 }
 
-fn grow(out: &mut Vec<u8>) {
-    if out.len() == out.capacity() {
-        out.reserve(out.capacity().max(256));
+thread_local! {
+    /// The output bytes the running write may still produce.
+    static ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+fn output_error(message: &'static str, code: &str) -> ZlibError {
+    ZlibError::Library {
+        message,
+        code: code.into(),
+        errno: None,
     }
+}
+
+/// Fails once `out` holds more than the running write may produce.
+pub(crate) fn check_room(out: &[u8]) -> Result<()> {
+    if out.len() > ROOM.get() {
+        let message = "Output exceeds maxOutputLength";
+        return Err(output_error(message, "ERR_BUFFER_TOO_LARGE"));
+    }
+    Ok(())
+}
+
+/// Makes room in a full `out`, never for more than one byte past the limit.
+pub(crate) fn grow(out: &mut Vec<u8>) -> Result<()> {
+    check_room(out)?;
+    if out.len() == out.capacity() {
+        let past = (ROOM.get() - out.len()).saturating_add(1);
+        let more = out.capacity().max(256).min(past);
+        let failed = output_error("Memory allocation failed", "ERR_MEMORY_ALLOCATION_FAILED");
+        out.try_reserve_exact(more).map_err(|_| failed)?;
+    }
+    Ok(())
 }
 
 fn compress_flush(flush: u32) -> FlushCompress {
@@ -161,7 +199,7 @@ fn compress(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     loop {
-        grow(out);
+        grow(out)?;
         let (before, written) = (c.total_in(), out.len());
         let status = c.compress_vec(input, out, flush).map_err(data_error)?;
         input = &input[(c.total_in() - before) as usize..];
@@ -180,7 +218,7 @@ fn inflate<'a>(
     out: &mut Vec<u8>,
 ) -> Result<Option<&'a [u8]>> {
     loop {
-        grow(out);
+        grow(out)?;
         let (before, written) = (d.total_in(), out.len());
         let status = d
             .decompress_vec(input, out, FlushDecompress::None)
@@ -442,32 +480,55 @@ impl Codec {
     }
 }
 
+/// An open codec with its output limit.
+struct Handle {
+    codec: Codec,
+    max: usize,
+    produced: usize,
+}
+
 thread_local! {
-    static OPEN: RefCell<HashMap<u64, Codec>> = RefCell::new(HashMap::new());
+    static OPEN: RefCell<HashMap<u64, Handle>> = RefCell::new(HashMap::new());
     static NEXT_ID: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Opens a handle for Node zlib `mode` at compression `level` (0-9); Brotli modes take
 /// Node's (key, value) init `params` instead.
 pub fn open(mode: u32, level: u32, params: &[(u32, u32)]) -> Result<u64> {
-    let codec = Codec::new(mode, level.min(9), params)?;
+    let handle = Handle {
+        codec: Codec::new(mode, level.min(9), params)?,
+        max: usize::MAX,
+        produced: 0,
+    };
     let id = NEXT_ID.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
-    OPEN.with(|open| open.borrow_mut().insert(id, codec));
+    OPEN.with(|open| open.borrow_mut().insert(id, handle));
     Ok(id)
+}
+
+/// Limits all the output of handle `id` to `max` bytes (a no-op for a closed one).
+pub fn limit(id: u64, max: usize) {
+    OPEN.with(|open| {
+        if let Some(handle) = open.borrow_mut().get_mut(&id) {
+            handle.max = max;
+        }
+    });
 }
 
 /// Feeds `input` with `flush` through handle `id`, returning the bytes it produced. A
 /// Z_FINISH write or an error closes the handle.
 pub fn write(id: u64, input: &[u8], flush: u32) -> Result<Vec<u8>> {
-    let mut codec = OPEN
+    let mut handle = OPEN
         .with(|open| open.borrow_mut().remove(&id))
         .ok_or(ZlibError::Closed)?;
-    let out = codec.write(input, flush)?;
+    ROOM.set(handle.max.saturating_sub(handle.produced));
+    let out = handle.codec.write(input, flush)?;
+    check_room(&out)?;
+    handle.produced = handle.produced.saturating_add(out.len());
     if flush != FINISH {
-        OPEN.with(|open| open.borrow_mut().insert(id, codec));
+        OPEN.with(|open| open.borrow_mut().insert(id, handle));
     }
     Ok(out)
 }
@@ -537,6 +598,17 @@ pub fn native_zlib_open(
         Ok(id) => rv.set_double(id as f64),
         Err(error) => throw_zlib_error(scope, error),
     }
+}
+
+/// `__ttZlibLimit(id, bytes)`: the handle's `maxOutputLength`.
+pub fn native_zlib_limit(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = handle_id(scope, args.get(0));
+    let max = args.get(1).integer_value(scope).unwrap_or(0).max(0);
+    limit(id, usize::try_from(max).unwrap_or(usize::MAX));
 }
 
 /// `__ttZlibWrite(id, bytes, flush)`: the produced bytes as a Uint8Array, or a thrown Error
