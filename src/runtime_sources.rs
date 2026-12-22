@@ -194,6 +194,11 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_WEBCRYPTO_OKP__ */",
                 include_str!("node_webcrypto_okp.js"),
             ),
+            (
+                "/* __TT_NODE_WEBCRYPTO_RSA_EC__ */",
+                include_str!("node_webcrypto_rsa_ec.js"),
+            ),
+            ("/* __TT_NODE_KEYS_EC__ */", include_str!("node_keys_ec.js")),
             ("/* __TT_NODE_AES__ */", include_str!("node_aes.js")),
             ("/* __TT_NODE_X509__ */", include_str!("node_x509.js")),
             (

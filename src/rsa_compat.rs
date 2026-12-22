@@ -1,10 +1,12 @@
-//! Real RSA PKCS#1 v1.5 / SHA-256 for the Flux Assistant RS256 path (#349).
+//! Real RSA PKCS#1 v1.5 / SHA-2 signatures, keys and JWKs.
 //! Key generation and private-operation blinding use a fresh OS-seeded CSPRNG.
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::elliptic_curve::zeroize::Zeroizing;
 use rand_chacha::ChaCha20Rng;
+use rsa::pkcs1;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
+use rsa::pkcs8::spki::SubjectPublicKeyInfoRef;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use rsa::rand_core::SeedableRng;
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
@@ -19,7 +21,7 @@ enum Output {
     Details(usize, String),
 }
 
-fn rng() -> Result<ChaCha20Rng, String> {
+pub(crate) fn rng() -> Result<ChaCha20Rng, String> {
     rng_with_entropy(|seed| {
         getrandom::getrandom(seed).map_err(|error| format!("OS entropy failed: {error}"))
     })
@@ -41,13 +43,28 @@ fn public_der(key: &RsaPublicKey) -> Result<Vec<u8>, String> {
         .map(|value| value.as_bytes().to_vec())
         .map_err(|error| error.to_string())
 }
-fn private(bytes: &[u8]) -> Result<RsaPrivateKey, String> {
+/// The `rsa` crate's largest public modulus.
+const TOO_LARGE: &str = "turbo-test: RSA keys over 4096 bits are not supported";
+/// The modulus bytes of an RSA SPKI.
+fn modulus_length(spki: &[u8]) -> Option<usize> {
+    let info = SubjectPublicKeyInfoRef::try_from(spki).ok()?;
+    let key = pkcs1::RsaPublicKey::try_from(info.subject_public_key.raw_bytes()).ok()?;
+    Some(key.modulus.as_bytes().len())
+}
+/// Why a public key was refused: its size, if that is past the limit.
+fn refusal(spki: &[u8], error: impl std::fmt::Display) -> String {
+    if modulus_length(spki).is_some_and(|length| length > 512) {
+        return TOO_LARGE.into();
+    }
+    error.to_string()
+}
+pub(crate) fn private(bytes: &[u8]) -> Result<RsaPrivateKey, String> {
     let key = RsaPrivateKey::from_pkcs8_der(bytes).map_err(|error| error.to_string())?;
     key.validate().map_err(|error| error.to_string())?;
     Ok(key)
 }
-fn public(bytes: &[u8]) -> Result<RsaPublicKey, String> {
-    RsaPublicKey::from_public_key_der(bytes).map_err(|error| error.to_string())
+pub(crate) fn public(bytes: &[u8]) -> Result<RsaPublicKey, String> {
+    RsaPublicKey::from_public_key_der(bytes).map_err(|error| refusal(bytes, error))
 }
 fn valid_parameters(bits: usize, exponent: u32) -> bool {
     (512..=4096).contains(&bits) && exponent >= 3 && !exponent.is_multiple_of(2)
@@ -116,6 +133,9 @@ fn from_b64u(jwk: &serde_json::Value, field: &str) -> Result<BigUint, String> {
     let bytes = URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|e| format!("Invalid base64url in JWK field {field}: {e}"))?;
+    if field == "n" && bytes.len() > 512 {
+        return Err(TOO_LARGE.into());
+    }
     Ok(BigUint::from_bytes_be(&bytes))
 }
 fn export_jwk_public(bytes: &[u8]) -> Result<Output, String> {
@@ -157,16 +177,16 @@ fn import_jwk_public(bytes: &[u8]) -> Result<Output, String> {
         .map_err(|e| e.to_string())?;
     Ok(Output::Bytes(public_der(&key)?))
 }
+fn private_from_jwk(jwk: &serde_json::Value) -> Result<RsaPrivateKey, String> {
+    let primes = vec![from_b64u(jwk, "p")?, from_b64u(jwk, "q")?];
+    let (n, e) = (from_b64u(jwk, "n")?, from_b64u(jwk, "e")?);
+    let key = RsaPrivateKey::from_components(n, e, from_b64u(jwk, "d")?, primes);
+    key.map_err(|e| e.to_string())
+}
 fn import_jwk_private(bytes: &[u8]) -> Result<Output, String> {
     let jwk: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Invalid JWK JSON: {e}"))?;
-    let key = RsaPrivateKey::from_components(
-        from_b64u(&jwk, "n")?,
-        from_b64u(&jwk, "e")?,
-        from_b64u(&jwk, "d")?,
-        vec![from_b64u(&jwk, "p")?, from_b64u(&jwk, "q")?],
-    )
-    .map_err(|e| e.to_string())?;
+    let key = private_from_jwk(&jwk)?;
     key.validate().map_err(|e| e.to_string())?;
     Ok(Output::Bytes(private_der(&key)?))
 }

@@ -23,6 +23,7 @@ pub mod crypto_compat;
 pub mod dns_compat;
 #[cfg(feature = "dom-raster")]
 mod dom_raster;
+mod ec_curves;
 pub mod encrypted_pkcs8;
 pub(crate) mod error_stack;
 pub mod esbuild_path;
@@ -78,6 +79,7 @@ pub(crate) mod vite_host;
 pub(crate) mod vite_modules;
 mod vite_watch;
 pub mod vm_compat;
+pub mod webcrypto_compat;
 pub mod zlib_stream;
 pub mod zstd_stream;
 
