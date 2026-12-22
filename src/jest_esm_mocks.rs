@@ -173,10 +173,10 @@ fn evaluate_namespace<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     module: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    if module.instantiate_module(scope, resolve_callback) != Some(true) {
+    if !instantiate_guarded(scope, module) {
         return None;
     }
-    let evaluation = module.evaluate(scope)?;
+    let evaluation = evaluate_guarded(scope, module)?;
     chain_evaluation(scope, evaluation, module.get_module_namespace())
 }
 
