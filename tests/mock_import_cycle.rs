@@ -319,3 +319,105 @@ fn an_unfinished_factory_does_not_reach_the_next_file() {
         assert_eq!(json_report(&run)["numPassedTests"], 2, "{}", run.all());
     }
 }
+
+/// Each factory waits for the next one's mock; the last one waits for the first, which is not
+/// there yet, and gets the original.
+#[test]
+fn factories_that_wait_for_each_other_end_with_the_original() {
+    passes(
+        "mock-ring-two",
+        &[
+            (
+                "m0.ts",
+                r#"export const v = 'o0';
+"#,
+            ),
+            (
+                "m1.ts",
+                r#"export const v = 'o1';
+"#,
+            ),
+            (
+                "t.test.ts",
+                r#"import { it, expect, vi } from 'vitest';
+vi.mock('./m0', async (io) => { const o = await io<any>(); const n: any = await import('./m1'); return { v: 'm0(' + o.v + ',' + n.v + ')' }; });
+vi.mock('./m1', async (io) => { const o = await io<any>(); const n: any = await import('./m0'); return { v: 'm1(' + o.v + ',' + n.v + ')' }; });
+it('ring', async () => { const all = [];
+all.push(((await import('./m0')) as any).v);
+all.push(((await import('./m1')) as any).v);
+expect(all.join(' ')).toBe('m0(o0,m1(o1,o0)) m1(o1,o0)'); });
+"#,
+            ),
+        ],
+    );
+    passes(
+        "mock-ring-three",
+        &[
+            (
+                "m0.ts",
+                r#"export const v = 'o0';
+"#,
+            ),
+            (
+                "m1.ts",
+                r#"export const v = 'o1';
+"#,
+            ),
+            (
+                "m2.ts",
+                r#"export const v = 'o2';
+"#,
+            ),
+            (
+                "t.test.ts",
+                r#"import { it, expect, vi } from 'vitest';
+vi.mock('./m0', async (io) => { const o = await io<any>(); const n: any = await import('./m1'); return { v: 'm0(' + o.v + ',' + n.v + ')' }; });
+vi.mock('./m1', async (io) => { const o = await io<any>(); const n: any = await import('./m2'); return { v: 'm1(' + o.v + ',' + n.v + ')' }; });
+vi.mock('./m2', async (io) => { const o = await io<any>(); const n: any = await import('./m0'); return { v: 'm2(' + o.v + ',' + n.v + ')' }; });
+it('ring', async () => { const all = [];
+all.push(((await import('./m0')) as any).v);
+all.push(((await import('./m1')) as any).v);
+all.push(((await import('./m2')) as any).v);
+expect(all.join(' ')).toBe('m0(o0,m1(o1,m2(o2,o0))) m1(o1,m2(o2,o0)) m2(o2,o0)'); });
+"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn factories_that_wait_for_each_other_through_module_bodies_end_too() {
+    passes(
+        "mock-ring-bodies",
+        &[
+            (
+                "b.ts",
+                r#"export const v = 'b';
+"#,
+            ),
+            (
+                "c.ts",
+                r#"export const v = 'c';
+"#,
+            ),
+            (
+                "usec.ts",
+                r#"const c: any = await import('./c'); export const u = 'c:' + c.v;
+"#,
+            ),
+            (
+                "useb.ts",
+                r#"const b: any = await import('./b'); export const u = 'b:' + b.v;
+"#,
+            ),
+            (
+                "t.test.ts",
+                r#"import { it, expect, vi } from 'vitest';
+vi.mock('./b', async () => { const m = await import('./usec'); return { v: 'mb(' + m.u + ')' }; });
+vi.mock('./c', async () => { const m = await import('./useb'); return { v: 'mc(' + m.u + ')' }; });
+it('tla', async () => { const b: any = await import('./b'); const c: any = await import('./c'); expect(b.v + ' ' + c.v).toBe('mb(c:mc(b:b)) mc(b:b)'); });
+"#,
+            ),
+        ],
+    );
+}

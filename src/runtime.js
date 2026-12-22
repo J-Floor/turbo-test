@@ -7525,12 +7525,33 @@ globalThis.__ttEnterBody = () => {
   const frame = globalThis.__ttFactoryFrameGet();
   __ttSetFactories(frame, __ttFactoriesOf(frame).map(([key]) => [key, true]));
 };
+// The mocks that the code of each factory waits for at the moment, by the factory's key.
+const __ttFactoryWaits = new Map();
+function __ttWaitsForAny(key, keys, seen = new Set()) {
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return (__ttFactoryWaits.get(key) || []).some((next) => keys.includes(next) || __ttWaitsForAny(next, keys, seen));
+}
+const __ttFactoryKeys = () => __ttFactoriesOf(globalThis.__ttFactoryFrameGet()).map(([key]) => key);
+// Record that the running factories wait for `key`; returns the function that ends that.
+function __ttFactoriesWait(key) {
+  const keys = __ttFactoryKeys();
+  for (const one of keys) __ttFactoryWaits.set(one, [...(__ttFactoryWaits.get(one) || []), key]);
+  return () => {
+    for (const one of keys) {
+      const waits = __ttFactoryWaits.get(one) || [];
+      __ttFactoryWaits.set(one, waits.toSpliced(waits.indexOf(key), 1));
+    }
+  };
+}
 // How the running code relates to `key`'s factory: its 'own' code, a module 'body' it loaded, or
-// 'outside'.
+// 'outside'. A factory that already waits for the running one counts its imports as its own: they
+// get the original, which is how vitest ends a ring of factories.
 globalThis.__ttFactoryUse = (key) => {
   const uses = __ttFactoriesOf(globalThis.__ttFactoryFrameGet()).filter(([made]) => made === key);
   if (uses.some(([, body]) => !body)) return 'own';
-  return uses.length ? 'body' : 'outside';
+  if (uses.length) return 'body';
+  return __ttWaitsForAny(key, __ttFactoryKeys()) ? 'own' : 'outside';
 };
 // The imports waiting for a mock. Each ends when its key settles, or when the deadline passes: it
 // is a timer of the runtime's own, so a loop with nothing else left reaches it at once.
@@ -7569,8 +7590,9 @@ async function __ttRegisterFinished(key) {
   globalThis.__ttRegisterMock(__ttMockDir(), key, pending.exports);
 }
 globalThis.__ttMockWait = (key) => new Promise((done) => {
-  const timer = __realTimers.setTimeout(() => done(true), __ttMockWaitLimit());
-  const wake = () => { __realTimers.clearTimeout(timer); done(false); };
+  const over = __ttFactoriesWait(key);
+  const timer = __realTimers.setTimeout(() => { over(); done(true); }, __ttMockWaitLimit());
+  const wake = () => { over(); __realTimers.clearTimeout(timer); done(false); };
   __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), wake]);
   if (__ttAsyncFactories.get(key)?.finished) __ttRegisterFinished(key);
 });
@@ -12209,6 +12231,7 @@ globalThis.__ttResetForNextFile = () => {
   __ttPrepassMocks.clear();
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear();
+  __ttFactoryWaits.clear();
   __ttAsyncFactories.clear();
   __ttFactoryEntered = false; __ttBodyTimeout = undefined;
   __ttResetModuleMockStateForNextFile();
