@@ -62,7 +62,7 @@ fn process_errors_and_unusual_signals_preserve_their_identity() {
     );
     assert_eq!(
         signal_name(&ExitStatus::from_raw(3)).as_deref(),
-        Some("SIG3")
+        Some("SIGQUIT")
     );
     assert!(signal_name(&ExitStatus::from_raw(0)).is_none());
 }

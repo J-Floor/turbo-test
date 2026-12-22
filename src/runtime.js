@@ -2738,6 +2738,7 @@ const __readdir = (p, options) => {
 // implicit parent directories; mkdir `recursive`, rm `recursive` / `force`.
 const __encodingOf = (o) => (typeof o === 'string' ? o : o && o.encoding) || null;
 const __readFile = (p, options) => {
+  if (typeof p === 'number') return __fdReadAll(__fdChecked(p), options);
   const enc = __encodingOf(options);
   const utf8 = enc === 'utf8' || enc === 'utf-8';
   const data = globalThis.__fs_readFile(__fsPath(p), utf8);
@@ -2747,7 +2748,17 @@ const __readFile = (p, options) => {
 };
 // the creation mode of a file written with { mode } (the umask applies, as for open)
 const __writeMode = (options) => __fsFileMode(options !== null && typeof options === 'object' ? options.mode : undefined, 'mode');
+// fs.promises takes a FileHandle where the other forms take its descriptor
+const __fsHandleFd = (p) => {
+  if (p instanceof FileHandle) {
+    if (p.fd < 0) throw __fileClosed('open');
+    return p.fd;
+  }
+  if (typeof p === 'number') __fsPathArg(p);
+  return p;
+};
 const __writeFile = (p, data, append, options) => {
+  if (typeof p === 'number') { __fdWriteAll(__fdChecked(p), ArrayBuffer.isView(data) ? data : String(data), options); return; }
   if (__writeNeedsFd(options)) return __writeThroughFd(p, data, append, options);
   return globalThis.__fs_writeFile(__fsPath(p), ArrayBuffer.isView(data) ? data : String(data), append, __writeMode(options));
 };
@@ -2896,9 +2907,9 @@ const __fs = {
   symlinkSync: (target, p) => globalThis.__fs_symlinkSync(__fsPathValue(target), __fsPath(p)),
   promises: {
     symlink: (target, p) => { try { __fs.symlinkSync(target, p); return Promise.resolve(); } catch (e) { return Promise.reject(e); } },
-    readFile: __promised(__readFile),
-    writeFile: __promised((p, data, options) => __writeFile(p, data, false, options)),
-    appendFile: __promised((p, data, options) => __writeFile(p, data, true, options)),
+    readFile: __promised((p, options) => __readFile(__fsHandleFd(p), options)),
+    writeFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, false, options)),
+    appendFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, true, options)),
     mkdir: __promised(__mkdir),
     mkdtemp: __promised((prefix, options) => __tempOperation(prefix, options, false)()),
     copyFile: __promised(__copyFileSync),
@@ -4694,24 +4705,27 @@ Object.defineProperty(__buffer, 'constants', {
   }),
   enumerable: true,
 });
-// fs.constants: the values that are the same on every platform turbo-test ships for (no O_CREAT
-// etc., which differ between Linux and macOS)
+// fs.constants: the values that are the same everywhere, then the host's own (O_CREAT and others
+// differ between Linux, macOS and Windows; Rust injects them)
+const __platformConstants = globalThis.__ttPlatformConstants || { fs: {}, signals: {} };
 const __fsConstants = {
   F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
-  S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFLNK: 0o120000,
-  COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
+  S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFLNK: 0o120000, S_IFCHR: 0o020000, S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFSOCK: 0o140000,
+  S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100, S_IRWXG: 0o070, S_IRGRP: 0o040, S_IWGRP: 0o020, S_IXGRP: 0o010, S_IRWXO: 0o007, S_IROTH: 0o004, S_IWOTH: 0o002, S_IXOTH: 0o001,
+  UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2, UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3, UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
+  UV_FS_O_FILEMAP: 0, UV_FS_COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4,
+  COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4, ...__platformConstants.fs,
 };
 __fs.constants = __fsConstants;
 __fs.promises.constants = __fsConstants;
-// os.constants: libuv's priorities everywhere; POSIX signal / errno numbers that Linux and macOS
-// share (left empty on Windows, whose numbering differs)
+// os.constants: libuv's priorities everywhere; the host's signals; the errno numbers that Linux and
+// macOS share (left empty on Windows, whose numbering differs)
 __os.constants = {
   priority: { PRIORITY_LOW: 19, PRIORITY_BELOW_NORMAL: 10, PRIORITY_NORMAL: 0, PRIORITY_ABOVE_NORMAL: -7, PRIORITY_HIGH: -14, PRIORITY_HIGHEST: -20 },
-  signals: {},
+  signals: __platformConstants.signals,
   errno: {},
 };
 if ((globalThis.__ttPlatform || 'darwin') !== 'win32') {
-  __os.constants.signals = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
   const names = ['EPERM', 'ENOENT', 'ESRCH', 'EINTR', 'EIO', 'ENXIO', 'E2BIG', 'ENOEXEC', 'EBADF', 'ECHILD', null, 'ENOMEM', 'EACCES', 'EFAULT', 'ENOTBLK', 'EBUSY', 'EEXIST', 'EXDEV', 'ENODEV', 'ENOTDIR', 'EISDIR', 'EINVAL', 'ENFILE', 'EMFILE', 'ENOTTY', 'ETXTBSY', 'EFBIG', 'ENOSPC', 'ESPIPE', 'EROFS', 'EMLINK', 'EPIPE', 'EDOM', 'ERANGE'];
   names.forEach((n, i) => { if (n) __os.constants.errno[n] = i + 1; });
 }

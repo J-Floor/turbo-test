@@ -12577,7 +12577,8 @@ fn framework_prelude(scope: &mut v8::PinScope) {
     // isMusl() reads glibcVersionRuntime: truthy => gnu, falsy => musl.
     let glibc_runtime = GLIBC_RUNTIME;
     let prelude = format!(
-        "globalThis.__ttPlatform={node_platform:?};globalThis.__ttArch={node_arch:?};globalThis.__ttOsType={os_type:?};globalThis.__ttGlibc={glibc_runtime:?};"
+        "globalThis.__ttPlatform={node_platform:?};globalThis.__ttArch={node_arch:?};globalThis.__ttOsType={os_type:?};globalThis.__ttGlibc={glibc_runtime:?};globalThis.__ttPlatformConstants={};",
+        crate::platform_constants::json()
     );
     let pcode = v8::String::new(scope, &prelude).unwrap();
     v8::Script::compile(scope, pcode, None)
@@ -13765,7 +13766,7 @@ fn fs_exists_sync(
 /// The Node error code and description of an OS error (`EEXIST`, "file already exists"), as
 /// libuv names them; None for an error that is not one of these.
 pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static str)> {
-    const NAMES: [(i32, &str, &str); 12] = [
+    const NAMES: [(i32, &str, &str); 25] = [
         (2, "ENOENT", "no such file or directory"),
         (13, "EACCES", "permission denied"),
         (17, "EEXIST", "file already exists"),
@@ -13778,6 +13779,19 @@ pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static s
         (libc::EBADF, "EBADF", "bad file descriptor"),
         (libc::EINVAL, "EINVAL", "invalid argument"),
         (libc::EFBIG, "EFBIG", "file too large"),
+        (libc::ELOOP, "ELOOP", "too many symbolic links encountered"),
+        (libc::EAGAIN, "EAGAIN", "resource temporarily unavailable"),
+        (libc::EBUSY, "EBUSY", "resource busy or locked"),
+        (libc::EIO, "EIO", "i/o error"),
+        (libc::EMFILE, "EMFILE", "too many open files"),
+        (libc::ENFILE, "ENFILE", "file table overflow"),
+        (libc::EMLINK, "EMLINK", "too many links"),
+        (libc::ENOSPC, "ENOSPC", "no space left on device"),
+        (libc::ENXIO, "ENXIO", "no such device or address"),
+        (libc::EPIPE, "EPIPE", "broken pipe"),
+        (libc::EROFS, "EROFS", "read-only file system"),
+        (libc::ESPIPE, "ESPIPE", "invalid seek"),
+        (libc::EXDEV, "EXDEV", "cross-device link not permitted"),
     ];
     // ENOTEMPTY's number differs by OS (66 on macOS, 39 on Linux)
     if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
