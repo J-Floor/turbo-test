@@ -6913,11 +6913,37 @@ async function __ttRegisterFinished(key) {
   await __ttSettlePendingMock(pending);
   globalThis.__ttRegisterMock(__ttMockDir(), key, pending.exports);
 }
+// The original modules being loaded right now, each as the factories whose code loads it.
+const __ttLoads = [];
+let __ttFlushing = false; // the hoisted factories are being started
+// Deadlines that passed while other code had the thread: loading a module runs the loop from
+// inside, so a wait can come to its end there before the factory it waits for has had its turn.
+let __ttHeldDeadlines = [];
+function __ttDeadlineHeld(keys) {
+  const load = __ttLoads.at(-1);
+  if (load) return !load.some((key) => keys.includes(key));
+  return __ttFlushing;
+}
+function __ttReleaseDeadlines() {
+  if (__ttFlushing || __ttLoads.length) return;
+  const held = __ttHeldDeadlines;
+  __ttHeldDeadlines = [];
+  for (const start of held) start();
+}
+function __ttLoadOriginal(dir, spec) {
+  __ttLoads.push(__ttFactoryKeys());
+  try { return globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec))); }
+  finally { __ttLoads.pop(); __ttReleaseDeadlines(); }
+}
 globalThis.__ttMockWait = (key) => new Promise((done) => {
+  const keys = __ttFactoryKeys();
   const over = __ttFactoriesWait(key);
-  const timer = __realTimers.setTimeout(() => { over(); done(true); }, __ttMockWaitLimit());
-  const wake = () => { over(); __realTimers.clearTimeout(timer); done(false); };
-  __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), wake]);
+  let timer, ended = false;
+  const start = () => { if (!ended) timer = __realTimers.setTimeout(expire, __ttMockWaitLimit()); };
+  const end = (expired) => { ended = true; over(); __realTimers.clearTimeout(timer); done(expired); };
+  const expire = () => { if (__ttDeadlineHeld(keys)) __ttHeldDeadlines.push(start); else end(true); };
+  start();
+  __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), () => end(false)]);
   if (__ttAsyncFactories.get(key)?.finished) __ttRegisterFinished(key);
 });
 globalThis.__ttMockSettled = (key) => {
@@ -6943,7 +6969,7 @@ function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, imp
 function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   // vitest passes `importOriginal` (a fn returning the real module, as a Promise) as the
   // factory's first arg — `vi.mock('x', async (importOriginal) => ({...await importOriginal(), y}))`.
-  const importOriginal = () => Promise.resolve(globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec))));
+  const importOriginal = () => Promise.resolve(__ttLoadOriginal(dir, spec));
   const making = __ttMakingOf(dir, spec, vitest);
   // ours, outside the try: an error here is the runtime's, not the factory's
   const leave = __ttEnterFactory(making);
@@ -6994,7 +7020,11 @@ function __ttPrepassRun(entry) {
   // (a call that throws leaves its module to the file's own call, as before)
   try { entry.run(); } catch (e) {}
 }
-globalThis.__ttPrepassFlush = () => { for (const e of __ttPrepassQueue.splice(0)) __ttPrepassRun(e); };
+globalThis.__ttPrepassFlush = () => {
+  __ttFlushing = true;
+  try { for (const e of __ttPrepassQueue.splice(0)) __ttPrepassRun(e); }
+  finally { __ttFlushing = false; __ttReleaseDeadlines(); }
+};
 function __ttMockApply(spec, factory, vitest, isDoMock, key, dir) {
   // jest automock (turbo-test#184): record this spec as explicitly handled so the automock
   // bypass does NOT re-mock it on require. Resolution may fail (non-existent spec from a
@@ -7551,7 +7581,7 @@ globalThis.vi = {
     return v;
   },
   // a vite id with a query (?raw, ?url) rejects when it fails, as vitest does
-  importActual: (p) => { try { return Promise.resolve(globalThis.__ttToESM(globalThis.__ttImportActual(globalThis.__ttDir || globalThis.__ttEntryDir, String(p)))); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
+  importActual: (p) => { try { return Promise.resolve(__ttLoadOriginal(__ttMockDir(), p)); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
   importMock: __viImportMock,
   unstubAllEnvs: () => {
     const m = globalThis.__stubbedEnvs;
@@ -11556,6 +11586,7 @@ globalThis.__ttResetForNextFile = () => {
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear();
   __ttFactoryWaits.clear();
+  __ttLoads.length = 0; __ttHeldDeadlines = []; __ttFlushing = false;
   __ttAsyncFactories.clear();
   __ttFactoryEntered = false; __ttBodyTimeout = undefined;
   __ttResetModuleMockStateForNextFile();
