@@ -3225,6 +3225,9 @@ fn load_setup_bundle_error(scope: &mut v8::PinScope, target: &Path) -> Option<St
             if instantiate_guarded(tc, module) {
                 let ev = evaluate_guarded(tc, module);
                 tc.perform_microtask_checkpoint();
+                if let Some(unsettled) = await_evaluation(tc, ev, target) {
+                    return Some(unsettled);
+                }
                 let caught = caught_message(tc, "unknown");
                 let exc = match module.get_status() {
                     v8::ModuleStatus::Errored => Some(module.get_exception()),
@@ -7665,7 +7668,8 @@ fn compile_cjs_module<'s>(
             // uses when native is disabled), so a file that only the native path mangled now
             // loads; a genuinely-broken source still fails (esbuild can't compile it either).
             let native_err = tc.exception().map(|e| v8::Global::new(tc, e));
-            let fb = esbuild_fallback_script(tc, abs, module, prefer_metadata);
+            let fb = compile_async_wrapper(tc, abs, module)
+                .or_else(|| esbuild_fallback_script(tc, abs, module, prefer_metadata));
             if fb.is_none() {
                 debug_cjs_compile_failure(tc, abs);
                 return (None, native_err);
@@ -7673,6 +7677,21 @@ fn compile_cjs_module<'s>(
             (fb, None)
         }
     }
+}
+
+/// The wrapper of a module with a top-level `await`, which only an async function may hold:
+/// `None` when the module does not compile that way either.
+fn compile_async_wrapper<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+    module: &ModuleSource,
+) -> Option<v8::Global<v8::Script>> {
+    let wrapped = module.wrapped.replacen("(function", "(async function", 1);
+    let code = v8::String::new(scope, &wrapped)?;
+    let origin = cjs_script_origin(scope, abs);
+    let script = v8::Script::compile(scope, code, origin.as_ref())?;
+    remember_coverage_script(abs, script.script_id(), &wrapped, 1, Default::default());
+    Some(v8::Global::new(scope, script))
 }
 
 /// Name temporary setup/prepass scripts without changing the entry module's location offset.
@@ -7802,7 +7821,10 @@ fn call_cjs_body<'s>(
     let undef = v8::undefined(scope).into();
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let tc = &mut tc.init();
-    let r = wrapper.call(tc, undef, args);
+    let mut r = wrapper.call(tc, undef, args);
+    if wrapper.is_async_function() {
+        r = r.filter(|body| settle_required_module(tc, *body, abs));
+    }
     if r.is_none() && tc.has_caught() && loader_debug() {
         let stk = tc
             .stack_trace()
@@ -14119,14 +14141,17 @@ fn load_and_drive_entry(
         let tc = &mut tc.init();
         let ev = evaluate_guarded(tc, module);
         tc.perform_microtask_checkpoint();
+        let unsettled = await_evaluation(tc, ev, entry_abs);
         let caught = caught_message(tc, "unknown");
         let exc = match module.get_status() {
             v8::ModuleStatus::Errored => Some(module.get_exception()),
             _ => tc.exception(),
         };
         note_load_error(tc, exc);
-        evaluate_error(caught, ev.is_some(), module.get_status(), || {
-            module.get_exception().to_rust_string_lossy(tc)
+        unsettled.or_else(|| {
+            evaluate_error(caught, ev.is_some(), module.get_status(), || {
+                module.get_exception().to_rust_string_lossy(tc)
+            })
         })
     };
     if let Some(e) = ev_err {
@@ -15040,6 +15065,83 @@ fn run_event_loop(
         break;
     }
     finalize_promise_state(scope, promise)
+}
+
+fn ignore_rejection(_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {}
+
+/// Run the event loop until the promise of a module's top-level `await` settles. Vitest puts no
+/// time limit on collection, so `testTimeout` does not end the wait: only a backstop of a hundred
+/// times it does, where Vitest would hang (none for a `testTimeout` of 0, Vitest's "no limit").
+/// The error says why a promise is still pending.
+fn run_until_settled(scope: &mut v8::PinScope, promise: v8::Local<v8::Promise>) -> String {
+    // the loader reports a rejection itself: it is not an unhandled one
+    if let Some(handled) = v8::Function::builder(ignore_rejection).build(scope) {
+        let _ = promise.catch(scope, handled);
+    }
+    let millis = eval_string(scope, "String(globalThis.__TT_DEFAULT_TIMEOUT ?? 5000)")
+        .and_then(|value| value.parse::<f64>().ok())
+        .map_or(5000, |value| match value.min(36_000.0) as u64 {
+            0 => 36_000,
+            millis => millis,
+        })
+        .saturating_mul(100);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    let global = scope.get_current_context().global(scope);
+    loop {
+        drain_microtasks(scope, global);
+        if promise.state() != v8::PromiseState::Pending {
+            return String::new();
+        }
+        if std::time::Instant::now() >= deadline {
+            return format!("did not settle within {millis}ms");
+        }
+        if !step_macrotask(scope, global, promise) {
+            return "can never settle: nothing is left that could".into();
+        }
+    }
+}
+
+fn unsettled_await_error(path: &Path, why: &str) -> String {
+    format!(
+        "Test timed out: the top-level await of {} {why}",
+        path.display()
+    )
+}
+
+/// Wait for a required module's async body; `false` with its error thrown when it failed.
+fn settle_required_module(
+    scope: &mut v8::PinScope,
+    body: v8::Local<v8::Value>,
+    abs: &Path,
+) -> bool {
+    // an async function returned it
+    let promise = body.cast::<v8::Promise>();
+    let why = run_until_settled(scope, promise);
+    match promise.state() {
+        v8::PromiseState::Fulfilled => return true,
+        v8::PromiseState::Rejected => {
+            let reason = promise.result(scope);
+            scope.throw_exception(reason);
+        }
+        v8::PromiseState::Pending => throw(scope, &unsettled_await_error(abs, &why)),
+    }
+    false
+}
+
+/// Wait for an ES module graph's evaluation; the error when it never settled (a rejection is in
+/// the module's status).
+fn await_evaluation(
+    scope: &mut v8::PinScope,
+    evaluation: Option<v8::Local<v8::Value>>,
+    path: &Path,
+) -> Option<String> {
+    let promise = v8::Local::<v8::Promise>::try_from(evaluation?).ok()?;
+    // a graph without a top-level await has already settled
+    if promise.state() != v8::PromiseState::Pending {
+        return None;
+    }
+    let why = run_until_settled(scope, promise);
+    (promise.state() == v8::PromiseState::Pending).then(|| unsettled_await_error(path, &why))
 }
 
 /// Drain `process.nextTick` plus Promise microtasks to a fixpoint. Each pass runs a batch of
