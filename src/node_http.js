@@ -71,7 +71,7 @@ function __httpSocketClosed(connection, error) {
   });
 }
 function __httpRegister(connection) {
-  const Socket = connection.socket.encrypted ? __HttpsSocket : __HttpSocket;
+  const Socket = connection.socket.encrypted && !connection.server ? __HttpsSocket : __HttpSocket;
   connection.socket = new Socket(connection, connection.socket);
   connection.dispatch = __httpCapture((event) => __httpConnectionEvent(connection, event));
   __httpConnections.set(connection.id, connection);
@@ -248,12 +248,24 @@ function __httpUpgradedClosed(connection, data) {
 }
 function __httpConnectionEvent(connection, event) {
   if (connection.upgraded) { __httpUpgradedEvent(connection, event); return; }
-  if (event.kind === 'continue') { connection.outgoing.emit('continue'); return; }
+  const side = __httpSideEvents.get(event.kind);
+  if (side) { side(connection, event); return; }
   if (event.kind === 'secureConnect') { Object.assign(connection.socket, event.socket, { encrypted: true, connecting: false }); connection.socket.emit('connect'); connection.socket.emit('secureConnect'); return; }
   if (event.kind === 'headers' || event.kind === 'data') __httpRequestActivity(connection);
   if (event.kind === 'headers') __httpHeaders(connection, event);
   else __httpBodyEvent(connection, event);
 }
+function __httpSecured(connection, tls) {
+  const { protocol, ...agreed } = tls;
+  Object.assign(connection.socket, agreed, { getProtocol: () => protocol });
+  connection.secured = true;
+  connection.server.emit('secureConnection', connection.socket);
+}
+// The events that carry no part of a message.
+const __httpSideEvents = new Map([
+  ['continue', (connection) => connection.outgoing.emit('continue')],
+  ['secureConnection', (connection, event) => __httpSecured(connection, event.tls)],
+]);
 function __httpBodyEvent(connection, event) {
   if (event.kind === 'data') connection.incoming.push(Buffer.from(event.data, 'base64'));
   else if (event.kind === 'end') __httpEnd(connection);
@@ -293,7 +305,7 @@ function __httpAddHeader(headers, key, value) {
   headers[key] = headers[key] === undefined ? value : headers[key] + ', ' + value;
 }
 function __httpHeaders(connection, event) {
-  const Incoming = connection.socket.encrypted ? __HttpsIncoming : __HttpIncoming;
+  const Incoming = connection.socket.encrypted && !connection.server ? __HttpsIncoming : __HttpIncoming;
   const incoming = new Incoming(connection, event);
   connection.incoming = incoming;
   if (event.upgrade) __httpUpgradeHeaders(connection, incoming, event.body);
@@ -332,7 +344,11 @@ function __httpClosed(connection, data) {
   __httpIncomingClosed(connection.incoming, error);
   __httpOutgoingClosed(connection, error);
   __httpSocketClosed(connection, error);
-  if (connection.server && !connection.incoming && error) connection.server.emit('clientError', error, { destroy() {} });
+  if (connection.server && !connection.incoming && error) __httpClientError(connection, error);
+}
+function __httpClientError({ server, socket, secured }, error) {
+  if (socket.encrypted && !secured) server.emit('tlsClientError', error, socket);
+  else server.emit('clientError', error, { destroy() {} });
 }
 // A peer that closed before any response: Node's "socket hang up", not the parser's report.
 function __httpNoAnswer(connection, error) {
@@ -691,7 +707,7 @@ class __HttpServer extends __EventEmitter {
     if (this.listening) throw __streamError('ERR_SERVER_ALREADY_LISTEN', 'Server is already listening');
     const options = __httpListenOptions(args);
     try {
-      const address = __httpNative('listen', options); this._id = address.id;
+      const address = __httpNative('listen', { ...options, ...this._listenExtra() }); this._id = address.id;
       this._address = { port: address.port, address: address.address, family: address.family }; this.listening = true;
       this._accept = __httpCapture((event) => __httpAccepted(this, event));
       __httpServers.set(this._id, this); __httpEnsurePoll();
@@ -699,6 +715,7 @@ class __HttpServer extends __EventEmitter {
     } catch (error) { __httpLater(() => this.emit('error', error)); }
     return this;
   }
+  _listenExtra() { return {}; }
   address() { return this._address; }
   setTimeout(delay, callback) {
     this.timeout = delay;

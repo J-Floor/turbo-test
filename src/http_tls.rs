@@ -1,7 +1,11 @@
 //! Node HTTPS uses rustls and the existing incremental HTTP decoder.
 //! DNS and the TLS handshake stay off the isolate thread. Plain HTTP does no TLS work.
 use super::{fail, io_error, Result};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    SupportedProtocolVersion,
+};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -16,6 +20,87 @@ type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 pub(super) enum Socket {
     Plain(TcpStream),
     Secure(Box<TlsStream>),
+    Accepted(
+        Box<StreamOwned<ServerConnection, TcpStream>>,
+        Arc<Listening>,
+    ),
+}
+/// A server's TLS settings. `checks` judges a client certificate the handshake let through.
+pub(super) struct Listening {
+    config: Arc<ServerConfig>,
+    checks: Option<Arc<dyn ClientCertVerifier>>,
+}
+impl Socket {
+    /// A server's TLS over an accepted connection; the handshake is driven by `handshake`.
+    pub fn accepted(listening: Arc<Listening>, tcp: TcpStream) -> Result<Self> {
+        tcp.set_nonblocking(true).map_err(io_error)?;
+        let session = ServerConnection::new(Arc::clone(&listening.config)).map_err(config_error)?;
+        let stream = Box::new(StreamOwned::new(session, tcp));
+        Ok(Self::Accepted(stream, listening))
+    }
+    /// What the handshake of an accepted connection agreed on, or None while it goes on.
+    pub fn handshake(&mut self) -> Result<Option<Value>> {
+        let Self::Accepted(tls, listening) = self else {
+            return Ok(Some(Value::Null));
+        };
+        if tls.conn.is_handshaking() {
+            if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
+                handshake_error(error)?;
+            }
+        }
+        let done = !tls.conn.is_handshaking();
+        Ok(done.then(|| agreed(&tls.conn, listening.checks.as_deref())))
+    }
+    /// TLS records still waiting for the peer to read: written here, not yet sent.
+    pub fn unsent(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Secure(tls) => tls.conn.wants_write(),
+            Self::Accepted(tls, _) => tls.conn.wants_write(),
+        }
+    }
+    /// Announce the end of a server's data, so that the peer does not see a truncation.
+    pub fn close_notify(&mut self) {
+        if let Self::Accepted(tls, _) = self {
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    }
+}
+/// Why the client's certificate does not count, as Node's `authorizationError` names it.
+fn refusal(session: &ServerConnection, checks: &dyn ClientCertVerifier) -> Option<&'static str> {
+    let Some((leaf, rest)) = session.peer_certificates().and_then(<[_]>::split_first) else {
+        return Some("UNABLE_TO_GET_ISSUER_CERT");
+    };
+    match checks.verify_client_cert(leaf, rest, rustls::pki_types::UnixTime::now()) {
+        Ok(_) => None,
+        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+            if self_issued(leaf) =>
+        {
+            Some("DEPTH_ZERO_SELF_SIGNED_CERT")
+        }
+        Err(rustls::Error::InvalidCertificate(error)) => Some(certificate_code(&error)),
+        Err(_) => Some("ERR_TLS_HANDSHAKE_FAILED"),
+    }
+}
+fn self_issued(certificate: &[u8]) -> bool {
+    x509_parser::parse_x509_certificate(certificate)
+        .is_ok_and(|(_, parsed)| parsed.issuer() == parsed.subject())
+}
+fn agreed(session: &ServerConnection, checks: Option<&dyn ClientCertVerifier>) -> Value {
+    let refused = checks.and_then(|checks| refusal(session, checks));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let protocol = match session.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "TLSv1.3",
+    };
+    serde_json::json!({
+        "alpnProtocol": session.alpn_protocol().map(text),
+        "servername": session.server_name(),
+        "protocol": protocol,
+        "authorized": checks.is_some() && refused.is_none(),
+        "authorizationError": refused,
+    })
 }
 impl From<TcpStream> for Socket {
     fn from(value: TcpStream) -> Self {
@@ -28,6 +113,7 @@ impl Deref for Socket {
         match self {
             Self::Plain(tcp) => tcp,
             Self::Secure(tls) => &tls.sock,
+            Self::Accepted(tls, _) => &tls.sock,
         }
     }
 }
@@ -36,6 +122,11 @@ impl Read for Socket {
         match self {
             Self::Plain(tcp) => tcp.read(bytes),
             Self::Secure(tls) => tls.read(bytes),
+            // a client that closes without close_notify has still closed
+            Self::Accepted(tls, _) => match tls.read(bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+                result => result,
+            },
         }
     }
 }
@@ -44,12 +135,14 @@ impl Write for Socket {
         match self {
             Self::Plain(tcp) => tcp.write(bytes),
             Self::Secure(tls) => tls.write(bytes),
+            Self::Accepted(tls, _) => tls.write(bytes),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Plain(tcp) => tcp.flush(),
             Self::Secure(tls) => tls.flush(),
+            Self::Accepted(tls, _) => tls.flush(),
         }
     }
 }
@@ -288,13 +381,224 @@ fn trust(args: &Value) -> Result<RootCertStore> {
     }
     Ok(roots)
 }
+fn config_error(error: impl std::fmt::Display) -> super::Failure {
+    fail("ERR_TLS_CONFIG", &error.to_string())
+}
+/// The position of a `minVersion` / `maxVersion` name among Node's four.
+fn version_rank(value: &Value, fallback: usize) -> Result<usize> {
+    let Some(name) = value.as_str() else {
+        return Ok(fallback);
+    };
+    ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"]
+        .iter()
+        .position(|known| *known == name)
+        .ok_or_else(|| {
+            fail(
+                "ERR_TLS_INVALID_PROTOCOL_VERSION",
+                &format!("{name:?} is not a valid TLS protocol version"),
+            )
+        })
+}
+/// TLS 1.2 and 1.3, cut to the asked range; older versions do not exist here.
+fn versions(args: &Value) -> Result<Vec<&'static SupportedProtocolVersion>> {
+    let minimum = version_rank(&args["minVersion"], 2)?;
+    let maximum = version_rank(&args["maxVersion"], 3)?;
+    let allowed: Vec<_> = [(2, &rustls::version::TLS12), (3, &rustls::version::TLS13)]
+        .into_iter()
+        .filter(|(rank, _)| (minimum..=maximum).contains(rank))
+        .map(|(_, version)| version)
+        .collect();
+    if allowed.is_empty() {
+        return Err(fail(
+            "ERR_TLS_PROTOCOL_VERSION_CONFLICT",
+            "Only TLSv1.2 and TLSv1.3 are supported",
+        ));
+    }
+    Ok(allowed)
+}
+type Certificates = Vec<rustls::pki_types::CertificateDer<'static>>;
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+fn certificates(value: &Value) -> Result<Certificates> {
+    let pem = strings(value).collect::<Vec<_>>().join("\n");
+    rustls_pemfile::certs(&mut pem.as_bytes())
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(io_error)
+}
+fn private_key(value: &Value) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    let pem = strings(value).next().unwrap_or("");
+    rustls_pemfile::private_key(&mut pem.as_bytes())
+        .map_err(io_error)?
+        .ok_or_else(|| fail("ERR_OSSL_UNSUPPORTED", "No PEM private key"))
+}
+fn certified(args: &Value) -> Result<Arc<rustls::sign::CertifiedKey>> {
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::sign::CertifiedKey::from_der(
+        certificates(&args["cert"])?,
+        private_key(&args["key"])?,
+        &provider,
+    )
+    .map(Arc::new)
+    .map_err(key_error)
+}
+fn key_error(error: rustls::Error) -> super::Failure {
+    match error {
+        rustls::Error::InconsistentKeys(_) => {
+            fail("ERR_OSSL_X509_KEY_VALUES_MISMATCH", "key values mismatch")
+        }
+        other => config_error(other),
+    }
+}
+/// What `createServer` can tell about its certificate before it listens.
+pub(super) fn check_identity(args: &Value) -> Result<()> {
+    certified(args).map(drop)
+}
+/// The default certificate and the ones `server.addContext` names.
+#[derive(Debug)]
+struct ByName {
+    default: Arc<rustls::sign::CertifiedKey>,
+    names: Vec<(String, Arc<rustls::sign::CertifiedKey>)>,
+}
+fn matches_name(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(domain) => name.split_once('.').is_some_and(|(_, rest)| rest == domain),
+        None => pattern.eq_ignore_ascii_case(name),
+    }
+}
+impl rustls::server::ResolvesServerCert for ByName {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let name = hello.server_name().unwrap_or("");
+        // the context added last wins, as in Node
+        let named = self.names.iter().rev().find(|(p, _)| matches_name(p, name));
+        Some(Arc::clone(named.map_or(&self.default, |(_, key)| key)))
+    }
+}
+fn by_name(args: &Value) -> Result<Arc<ByName>> {
+    let names = args["contexts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|context| {
+            let name = context["name"].as_str().unwrap_or("").to_owned();
+            Ok((name, certified(context)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ByName {
+        default: certified(args)?,
+        names,
+    }))
+}
+/// `requestCert`: ask for a client certificate from the `ca` roots (the public ones without it).
+fn client_checks(
+    args: &Value,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
+    if args["requestCert"] != true {
+        return Ok(None);
+    }
+    rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(trust(args)?),
+        Arc::clone(provider),
+    )
+    .build()
+    .map(Some)
+    .map_err(config_error)
+}
+/// `rejectUnauthorized: false`: any certificate the client proves to own completes the
+/// handshake, as in Node; `refusal` judges it afterwards.
+#[derive(Debug)]
+struct AnyClient(Arc<dyn ClientCertVerifier>);
+impl ClientCertVerifier for AnyClient {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+fn handshake_verifier(
+    args: &Value,
+    checks: Option<&Arc<dyn ClientCertVerifier>>,
+) -> Arc<dyn ClientCertVerifier> {
+    match checks {
+        None => rustls::server::WebPkiClientVerifier::no_client_auth(),
+        Some(checks) if args["rejectUnauthorized"] == false => {
+            Arc::new(AnyClient(Arc::clone(checks)))
+        }
+        Some(checks) => Arc::clone(checks),
+    }
+}
+pub(super) fn server_config(args: &Value) -> Result<Arc<Listening>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let checks = client_checks(args, &provider)?;
+    let verifier = handshake_verifier(args, checks.as_ref());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions(args)?)
+        .map_err(config_error)?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(by_name(args)?);
+    config.alpn_protocols = strings(&args["alpn"])
+        .map(|name| name.as_bytes().to_vec())
+        .collect();
+    Ok(Arc::new(Listening {
+        config: Arc::new(config),
+        checks,
+    }))
+}
+/// The client's own certificate, when it has one.
+fn identified(
+    builder: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+    args: &Value,
+) -> Result<ClientConfig> {
+    if args.get("cert").is_none() {
+        return Ok(builder.with_no_client_auth());
+    }
+    builder
+        .with_client_auth_cert(certificates(&args["cert"])?, private_key(&args["key"])?)
+        .map_err(config_error)
+}
 fn config(args: &Value) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fail("ERR_TLS_CONFIG", &e.to_string()))?
-        .with_root_certificates(trust(args)?)
-        .with_no_client_auth();
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&versions(args)?)
+        .map_err(config_error)?
+        .with_root_certificates(trust(args)?);
+    let mut config = identified(builder, args)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config.enable_sni = args["servername"] != "";
     if args["rejectUnauthorized"] == false {
@@ -411,6 +715,29 @@ mod tests {
         }
         assert!(handshake_error(std::io::ErrorKind::TimedOut.into()).is_ok());
         assert!(handshake_error(std::io::ErrorKind::WouldBlock.into()).is_ok());
+    }
+    #[test]
+    fn server_settings_outside_what_exists_are_refused() {
+        assert_eq!(
+            versions(&json!({"minVersion":"SSLv3"})).unwrap_err().code,
+            "ERR_TLS_INVALID_PROTOCOL_VERSION"
+        );
+        assert_eq!(
+            versions(&json!({"maxVersion":"TLSv1.1"})).unwrap_err().code,
+            "ERR_TLS_PROTOCOL_VERSION_CONFLICT"
+        );
+        let other = rustls::Error::General("unusable".into());
+        assert_eq!(key_error(other).code, "ERR_TLS_CONFIG");
+        assert!(matches_name("*.example.test", "a.example.test"));
+        assert!(!matches_name("*.example.test", "example.test"));
+    }
+    #[test]
+    fn a_plain_socket_has_no_handshake_to_wait_for() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut socket = Socket::from(tcp);
+        assert_eq!(socket.handshake().unwrap(), Some(Value::Null));
+        assert!(!socket.unsent());
     }
     #[test]
     fn cancelled_control_cannot_start_a_new_connection() {
