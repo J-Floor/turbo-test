@@ -275,10 +275,16 @@ fn worker_count_flags_and_unknown_flag_warning() {
     assert_eq!(jobs(&["--jobs", "0"], &[]), 1, "at least one worker");
     assert_eq!(jobs(&["--jobs", "lots"], &[]), 2);
 
+    // an option nothing knows is an error (as vitest's), and nothing runs
     let r = tt(&p, &["--frobnicate", "-Z", "a.test.ts"]);
-    assert_eq!(r.code, Some(0), "{}", r.all());
-    assert!(r.stderr.contains("turbo-test: ignoring unsupported flag '--frobnicate'\nturbo-test: ignoring unsupported flag '-Z'\n"), "{}", r.all());
-    assert!(r.stdout.contains("1 files | 1 passed"), "{}", r.all());
+    assert_eq!(r.code, Some(1), "{}", r.all());
+    assert_eq!(
+        r.stderr,
+        "turbo-test: Unknown option `--frobnicate`\n",
+        "{}",
+        r.all()
+    );
+    assert!(!r.stdout.contains("passed"), "{}", r.all());
 }
 
 #[test]
