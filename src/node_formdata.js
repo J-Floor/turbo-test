@@ -49,6 +49,7 @@ if (typeof globalThis.FormData === 'undefined') {
   globalThis.FormData = class FormData {
     #entries = [];
     constructor(form = undefined) {
+      __fetchMarkUncloneable(this);
       if (form !== undefined) appendForm(this, form);
     }
     append(name, value) {

@@ -38,6 +38,7 @@ function __zlibSizes(options) {
   throw __zlibOutOfRange('options.maxOutputLength', `>= 1 and <= ${max}`, maxOutputLength);
 }
 function __zlibWriteError(stream, error) {
+  if (error.code === 'ERR_TRAILING_JUNK_AFTER_STREAM_END') return __zlibError(TypeError, error.code, error.message);
   if (error.code !== 'ERR_BUFFER_TOO_LARGE') return error;
   return __zlibError(RangeError, error.code, `Cannot create a Buffer larger than ${stream._maxOutputLength} bytes`);
 }

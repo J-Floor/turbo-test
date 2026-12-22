@@ -102,7 +102,7 @@ function __newRequestState(input, init) {
 globalThis.Request = class Request {
   constructor(input, init = undefined) {
     const state = __newRequestState(input, init);
-    __fetchState.set(this, state);
+    __fetchOwn(this, state);
   }
   get method() { return __fetchState.get(this).method; }
   get url() { return __fetchState.get(this).url; }
@@ -113,7 +113,7 @@ globalThis.Request = class Request {
   get destination() { return ''; }
   clone() {
     const state = __fetchState.get(this), copy = Object.create(globalThis.Request.prototype);
-    __fetchState.set(copy, { ...state, ...__cloneBodyFields(this), headers: new globalThis.Headers(state.headers), signal: __followSignal(state.signal) });
+    __fetchOwn(copy, { ...state, ...__cloneBodyFields(this), headers: new globalThis.Headers(state.headers), signal: __followSignal(state.signal) });
     return copy;
   }
 };
@@ -138,7 +138,7 @@ function __responseHeaders(init, type) {
 // A response made without running the constructor's checks: Response.error(), redirect(), clone().
 function __responseFrom(fields) {
   const response = Object.create(globalThis.Response.prototype);
-  __fetchState.set(response, { body: null, stream: undefined, used: false, cloning: false, status: 200, statusText: '', url: '', type: 'default', redirected: false, ...fields });
+  __fetchOwn(response, { body: null, stream: undefined, used: false, cloning: false, status: 200, statusText: '', url: '', type: 'default', redirected: false, ...fields });
   return response;
 }
 // What fetch learned about a response: where it came from, and that its headers are read-only.
@@ -153,7 +153,7 @@ globalThis.Response = class Response {
     if (body != null && __nullBodyStatus(status)) throw new TypeError('Response constructor: Invalid response status code ' + status);
     const { body: raw, type } = __extractBody(body);
     const headers = __responseHeaders(init, type);
-    __fetchState.set(this, { body: raw, stream: undefined, used: false, cloning: false, status, url: '', type: 'default', redirected: false,
+    __fetchOwn(this, { body: raw, stream: undefined, used: false, cloning: false, status, url: '', type: 'default', redirected: false,
       statusText: __responseStatusText(init), headers });
   }
   get status() { return __fetchState.get(this).status; }

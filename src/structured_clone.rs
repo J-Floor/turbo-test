@@ -24,8 +24,21 @@ fn is_uncloneable(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bo
     object.has_private(scope, key).unwrap_or(false)
 }
 
-/// native __ttMarkUncloneable(object): the structured clone of `object` (or of anything holding
-/// it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it.
+/// Throws for a marked object, with the message it was marked with.
+fn throw_uncloneable<'s>(scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s, v8::Object>) {
+    let key = uncloneable_key(scope);
+    let message = object
+        .get_private(scope, key)
+        .and_then(|message| v8::Local::<v8::String>::try_from(message).ok());
+    match message {
+        Some(message) => throw_data_clone_error(scope, message),
+        None => throw_message(scope, "Cannot clone object of unsupported type."),
+    }
+}
+
+/// native __ttMarkUncloneable(object, message?): the structured clone of `object` (or of anything
+/// holding it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it, with
+/// `message` in place of the usual text.
 pub fn native_mark_uncloneable(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -35,8 +48,7 @@ pub fn native_mark_uncloneable(
         return;
     };
     let key = uncloneable_key(scope);
-    let on = v8::Boolean::new(scope, true);
-    object.set_private(scope, key, on.into());
+    object.set_private(scope, key, args.get(1));
     MARKED.store(true, Ordering::Relaxed);
 }
 
@@ -74,7 +86,7 @@ impl v8::ValueSerializerImpl for Serializer {
         serializer: &dyn ValueSerializerHelper,
     ) -> Option<bool> {
         if is_uncloneable(scope, object) {
-            throw_message(scope, "Cannot clone object of unsupported type.");
+            throw_uncloneable(scope, object);
             return None;
         }
         self.1.write(scope, object, serializer)

@@ -126,8 +126,8 @@ test('TextDecoderStream flush reports a truncated sequence when fatal', async ()
   expect(await read).toBeInstanceOf(TypeError);
 });
 
-test('every non-BYOB Node 22 class is exported from the start', () => {
-  const names = ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream', 'CompressionStream', 'DecompressionStream'];
+test('every Node 22 class is exported from the start', () => {
+  const names = ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamBYOBRequest', 'ReadableByteStreamController', 'ReadableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream', 'CompressionStream', 'DecompressionStream'];
   for (const name of names) {
     expect(typeof web[name]).toBe('function');
     expect(web[name]).toBe(globalThis[name]);

@@ -29,6 +29,3 @@ __addMissing(__perfHooks, {
 // require.cache is declared further down
 if (!('_cache' in __module)) Object.defineProperty(__module, '_cache', { get: () => __requireCache, enumerable: true, configurable: true });
 __addUnsupported(__module, 'module', '_debug _findPath _initPaths _load _nodeModulePaths _preloadModules _resolveFilename _resolveLookupPaths getSourceMapsSupport setSourceMapsSupport stripTypeScriptTypes');
-// node:stream/web's classes without an implementation, where the module is there
-const __webStreams = globalThis.__nodeBuiltins['stream/web'];
-if (__webStreams) __addUnsupported(__webStreams, 'stream/web', 'ReadableByteStreamController ReadableStreamBYOBReader ReadableStreamBYOBRequest');

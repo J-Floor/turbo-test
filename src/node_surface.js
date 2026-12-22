@@ -71,10 +71,18 @@ function __destroyStream(stream, error) {
   const finished = __finishedDone(stream, __finishedState(stream, {}));
   stream.destroy(error || (finished ? undefined : __abortError()));
 }
+// How a stream of any kind fails from the outside; undefined for what is no stream.
+function __streamFailure(stream) {
+  if (__isNodeStream(stream)) return (error) => stream.destroy(error);
+  const readable = __webReadableOf(stream), writable = __webWritableOf(stream);
+  if (readable !== undefined) return (error) => readable.controller.kind.error(readable.controller, error);
+  return writable === undefined ? undefined : (error) => __webWritableErrorIfNeeded(writable.controller, error);
+}
 function __addAbortSignal(signal, stream) {
-  if (!signal || !('aborted' in signal)) throw __argTypeError('signal', 'an instance of AbortSignal', signal);
-  if (!__isNodeStream(stream)) throw __argTypeError('stream', 'an instance of ReadableStream, WritableStream, or Stream', stream);
-  const abort = () => stream.destroy(__abortError(signal));
+  if (!__webIsObject(signal) || !('aborted' in signal)) throw __webTypeError('signal', 'an instance of AbortSignal', signal);
+  const fail = __streamFailure(stream);
+  if (fail === undefined) throw __webTypeError('stream', 'an instance of ReadableStream, WritableStream, or Stream', stream);
+  const abort = () => fail(__abortError(signal));
   if (signal.aborted) { abort(); return stream; }
   signal.addEventListener('abort', abort, { once: true });
   __finished(stream, () => signal.removeEventListener('abort', abort));
@@ -85,10 +93,10 @@ __addMissing(__stream, {
   addAbortSignal: __addAbortSignal,
   destroy: __destroyStream,
   isDestroyed: (stream) => (__isNodeStream(stream) ? Boolean(stream.destroyed) : null),
-  isDisturbed: (stream) => Boolean(stream && (stream.readableDidRead || stream.readableAborted)),
-  isErrored: (stream) => Boolean(stream && stream.errored),
-  isReadable: __isStreamReadable,
-  isWritable: __isStreamWritable,
+  isDisturbed: (stream) => Boolean(stream && (__webReadableOf(stream)?.disturbed || stream.readableDidRead || stream.readableAborted)),
+  isErrored: (stream) => Boolean(stream && (stream.errored || (__webReadableOf(stream) ?? __webWritableOf(stream))?.state === 'errored')),
+  isReadable: (stream) => (__webReadableOf(stream) === undefined ? __isStreamReadable(stream) : __webReadableOf(stream).state === 'readable'),
+  isWritable: (stream) => (__webWritableOf(stream) === undefined ? __isStreamWritable(stream) : __webWritableOf(stream).state === 'writable'),
   _isArrayBufferView: (value) => ArrayBuffer.isView(value),
   _isUint8Array: (value) => value instanceof Uint8Array,
   _uint8ArrayToBuffer: (value) => Buffer.from(value.buffer, value.byteOffset, value.byteLength),

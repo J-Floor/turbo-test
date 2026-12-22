@@ -48,12 +48,13 @@ const __fetchOpen = new Map();
 function __fetchFailOpen() { for (const fail of [...__fetchOpen.keys()]) fail(new TypeError('terminated')); }
 function __fetchBodyStream(incoming, signal) {
   let fail;
-  const stream = new ReadableStream({
+  const stream = new __WebReadableStream({
+    type: 'bytes',
     start(controller) {
       fail = (error) => { __fetchOpen.delete(fail); controller.error(error); incoming.destroy(); };
       __fetchOpen.set(fail, signal);
       incoming.on('data', (chunk) => { controller.enqueue(new Uint8Array(chunk)); if (controller.desiredSize <= 0) incoming.pause(); });
-      incoming.on('end', () => { __fetchOpen.delete(fail); controller.close(); });
+      incoming.on('end', () => { __fetchOpen.delete(fail); __webEndStream(controller); });
       incoming.on('error', (error) => fail(new TypeError('terminated', { cause: error })));
     },
     pull() { incoming.resume(); },
