@@ -449,6 +449,74 @@ pub fn native_spawn_sync(
     }
 }
 
+/// The process identity that depends on the host, installed per run (not in the snapshot).
+/// As in a Vitest worker, argv[0] and argv0 are Node's absolute path and argv[1] is the absolute
+/// path of the program that runs the tests: this binary.
+pub(crate) fn identity_js() -> String {
+    let node = node_executable().unwrap_or_else(|| "node".into());
+    let program = std::env::current_exe()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    format!(
+        "{{ const p = globalThis.process; p.argv0 = {node}; p.argv.splice(0, p.argv.length, {node}, {program}); }}{version}",
+        node = json!(node),
+        program = json!(program),
+        version = version_js(reported_node_version()),
+    )
+}
+
+fn version_js(version: Option<&str>) -> String {
+    version.map_or_else(String::new, |version| {
+        format!(
+            "globalThis.process.version = {tag}; globalThis.process.versions.node = {number};",
+            tag = json!(format!("v{version}")),
+            number = json!(version),
+        )
+    })
+}
+
+/// The version of `TURBO_NODE_EXECUTABLE`, asked once per run; None keeps the built-in one.
+fn reported_node_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let features = std::env::var("TURBO_NODE_FEATURES").ok();
+            node_version_of(
+                std::env::var_os("TURBO_NODE_EXECUTABLE"),
+                features.as_deref(),
+            )
+        })
+        .as_deref()
+}
+
+/// A version is reported only for a major whose behaviour the run already claims: 24 (the
+/// built-in version), or up to `--node-features`. A newer Node would make libraries take paths
+/// for APIs this runtime does not have.
+fn node_version_of(
+    override_path: Option<std::ffi::OsString>,
+    features: Option<&str>,
+) -> Option<String> {
+    let path = executable_path(std::path::PathBuf::from(override_path?))?;
+    let version = node_version_flag(&path)?;
+    claims_major(&version, features).then_some(version)
+}
+
+fn node_version_flag(path: &str) -> Option<String> {
+    let output = Command::new(path).arg("--version").output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(text.trim().strip_prefix('v')?.to_string())
+}
+
+fn claims_major(version: &str, features: Option<&str>) -> bool {
+    let claimed = if features == Some("26") { 26 } else { 24 };
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok());
+    major.is_some_and(|major: u32| (24..=claimed).contains(&major))
+}
+
 pub fn node_executable() -> Option<String> {
     node_executable_from(
         std::env::var_os("TURBO_NODE_EXECUTABLE"),

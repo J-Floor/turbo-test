@@ -381,3 +381,29 @@ fn this_process_reads_its_own_file_size_limit() {
     );
     assert_eq!(file_size_limited(), limit.rlim_cur != libc::RLIM_INFINITY);
 }
+
+fn fake_node(name: &str, output: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("tt-fake-node-{name}-{}", std::process::id()));
+    std::fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.into_os_string()
+}
+
+#[test]
+fn reported_version_is_the_override_node_only_for_a_claimed_major() {
+    for (name, output, features, expected) in [
+        ("lts", "v24.7.1", None, Some("24.7.1")),
+        ("older", "v22.12.0", None, None),
+        ("newer", "v26.1.0", None, None),
+        ("opted", "v26.1.0", Some("26"), Some("26.1.0")),
+        ("garbage", "node", None, None),
+    ] {
+        let node = fake_node(name, output);
+        let version = node_version_of(Some(node.clone()), features);
+        std::fs::remove_file(node).unwrap();
+        assert_eq!(version.as_deref(), expected, "{name}");
+    }
+    assert_eq!(node_version_of(None, None), None);
+    assert_eq!(node_version_of(Some("/no/such/node".into()), None), None);
+}

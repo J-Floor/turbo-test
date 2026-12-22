@@ -76,7 +76,11 @@ globalThis.process = {
   release: { name: 'node' },
   // napi: the Node-API version the native host implements (src/napi_host.rs NAPI_VERSION)
   versions: { node: '24.0.0', v8: '12.0.0', modules: '127', napi: '10' },
-  argv: ['node', 'turbo-test'],
+  // argv, argv0 and the reported version are completed per run (process_compat::identity_js)
+  argv: ['node'],
+  argv0: 'node',
+  execArgv: [],
+  title: 'node',
   get execPath() { return globalThis.__ttNodeExecutable; },
   cwd: () => globalThis.__ttProcessCwd || globalThis.__cwd || '/',
   chdir: (directory) => __processChdir(directory),
