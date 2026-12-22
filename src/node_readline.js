@@ -46,7 +46,9 @@ class __ReadlineInterface extends __EventEmitter {
     if (!text) return;
     if (text[0] === '\n' && this._halfEnding()) text = text.slice(1);
     this._returnAt = text.endsWith('\r') ? Date.now() : 0;
-    const lines = (this._partial + text).split(__readlineEnding);
+    // only the new text can hold an ending: a long line in many chunks is searched once
+    const lines = text.split(__readlineEnding);
+    lines[0] = this._partial + lines[0];
     this._partial = lines.pop();
     for (const line of lines) this._line(line);
   }

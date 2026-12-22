@@ -58,6 +58,10 @@ test('closing a FileHandle waits for its stream, and never lets it write elsewhe
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'late-')), a = path.join(dir, 'a'), b = path.join(dir, 'b'), handle = await fs.open(a, 'w'), stream = handle.createWriteStream(); stream.write('hello');
   const closing = handle.close(), other = await fs.open(b, 'w'); await closing; await turn(); await turn(); await other.close(); assert.equal(await fs.readFile(a, 'utf8'), 'hello'); assert.equal(await fs.readFile(b, 'utf8'), ''); assert.equal(handle.fd, -1); await handle.close(); await fs.rm(dir, { recursive: true });
 });
+test('a long line in many chunks takes linear time', async () => {
+  const input = new PassThrough(), rl = readline.createInterface({ input }), piece = 'x'.repeat(1024); let length = 0; rl.on('line', (l) => { length = l.length; });
+  for (let i = 0; i < 32768; i++) if (!input.write(piece)) await new Promise((r) => input.once('drain', r)); input.end('\n'); await closed(rl); assert.equal(length, 32768 * 1024);
+});
 test('a signal ends a file stream', async () => {
   const real = require('node:fs'), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'stop-')), file = path.join(dir, 'a');
   for (const make of [() => real.createWriteStream(file, { signal: stop.signal }), () => real.createReadStream(file, { signal: stop.signal })]) { var stop = new AbortController(); const stream = make(), failed = new Promise((r) => stream.once('error', r)); stream.once('open', () => stop.abort()); assert.equal((await failed).name, 'AbortError'); }

@@ -30,6 +30,6 @@ fn readline_and_file_handle_streams_match_node() {
     );
     let run = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
     let report = json_report(&run);
-    assert_eq!(report["numPassedTests"], 13, "{}", run.all());
+    assert_eq!(report["numPassedTests"], 14, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());
 }
