@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{turbo_test, Project};
+use common::{repo_root, turbo_test, Project};
 
 /// A project with `vi`, `test` and friends as globals, with and without esbuild.
 fn project(name: &str, esbuild: bool) -> Project {
@@ -15,9 +15,24 @@ fn project(name: &str, esbuild: bool) -> Project {
     p
 }
 
+/// Run with the config read from its text, then as the project's own Vite host evaluates it
+/// (`TURBO_VITE_HOST=1`), with the repo's installed Vitest beside the fixture's packages.
 fn assert_passes(p: &Project) {
-    let r = turbo_test(&p.dir, &["--jobs", "1", "--no-isolate"], &[]);
-    assert_eq!(r.code, Some(0), "{}", r.all());
+    assert_passes_with(p, &[]);
+    std::fs::create_dir_all(p.path("node_modules")).unwrap();
+    for entry in std::fs::read_dir(repo_root().join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        let link = p.path("node_modules").join(entry.file_name());
+        if !link.exists() {
+            std::os::unix::fs::symlink(entry.path(), link).unwrap();
+        }
+    }
+    assert_passes_with(p, &[("TURBO_VITE_HOST", "1")]);
+}
+
+fn assert_passes_with(p: &Project, env: &[(&str, &str)]) {
+    let r = turbo_test(&p.dir, &["--jobs", "1", "--no-isolate"], env);
+    assert_eq!(r.code, Some(0), "{env:?}\n{}", r.all());
 }
 
 const GRAPH_TEST: &str = r#"import { leaf } from './leaf';
@@ -143,6 +158,28 @@ test('importActual runs the real module again after a reset', async () => {
 });
 "#,
         );
+        assert_passes(&p);
+    }
+}
+
+/// An `import()` of a module that is still running waits for its body; a reset in between must
+/// not leave it unsettled, in this file or in the next one of the reused isolate.
+#[test]
+fn an_import_of_a_running_module_settles_across_a_reset() {
+    for esbuild in [false, true] {
+        let p = project("reset-running", esbuild);
+        p.file(
+            "self.ts",
+            "const g = globalThis as any;\nexport const v = 1;\ng.again = import('./self');\ng.vi.resetModules();\n",
+        );
+        let test = r#"test('the import of the running module settles', async () => {
+  const first: any = await import('./self');
+  const again: any = await (globalThis as any).again;
+  expect([first.v, again.v]).toEqual([1, 1]);
+});
+"#;
+        p.file("a.test.ts", test);
+        p.file("z.test.ts", test);
         assert_passes(&p);
     }
 }
