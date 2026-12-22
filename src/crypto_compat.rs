@@ -1,5 +1,5 @@
 //! Native digest and keyed hashes for the owned crypto compatibility APIs.
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
 /// `__ttSha256(view)`: hash precisely the bytes of the supplied view, returning a fresh buffer.
 /// Input normalization and algorithm validation belong to the public JS APIs.
@@ -42,17 +42,91 @@ pub fn native_sha1<'s>(
     rv.set(v8::ArrayBuffer::with_backing_store(scope, &store).into());
 }
 
+/// A digest of Node's `getHashes()`: its HMAC block length and function.
+struct Algorithm {
+    name: &'static str,
+    block: usize,
+    digest: fn(&[u8]) -> Vec<u8>,
+}
+
+fn md5_digest(data: &[u8]) -> Vec<u8> {
+    md5::Md5::digest(data).to_vec()
+}
+
+fn sha1_digest(data: &[u8]) -> Vec<u8> {
+    <sha1::Sha1 as sha1::Digest>::digest(data).to_vec()
+}
+
+fn sha2_digest<D: Digest>(data: &[u8]) -> Vec<u8> {
+    D::digest(data).to_vec()
+}
+
+/// OpenSSL's MD5-SHA1: both digests, one after the other.
+fn md5_sha1_digest(data: &[u8]) -> Vec<u8> {
+    [md5_digest(data), sha1_digest(data)].concat()
+}
+
+const ALGORITHMS: [Algorithm; 9] = [
+    Algorithm {
+        name: "md5",
+        block: 64,
+        digest: md5_digest,
+    },
+    Algorithm {
+        name: "sha1",
+        block: 64,
+        digest: sha1_digest,
+    },
+    Algorithm {
+        name: "sha224",
+        block: 64,
+        digest: sha2_digest::<Sha224>,
+    },
+    Algorithm {
+        name: "sha256",
+        block: 64,
+        digest: sha2_digest::<Sha256>,
+    },
+    Algorithm {
+        name: "sha384",
+        block: 128,
+        digest: sha2_digest::<Sha384>,
+    },
+    Algorithm {
+        name: "sha512",
+        block: 128,
+        digest: sha2_digest::<Sha512>,
+    },
+    Algorithm {
+        name: "sha512-224",
+        block: 128,
+        digest: sha2_digest::<Sha512_224>,
+    },
+    Algorithm {
+        name: "sha512-256",
+        block: 128,
+        digest: sha2_digest::<Sha512_256>,
+    },
+    Algorithm {
+        name: "md5-sha1",
+        block: 64,
+        digest: md5_sha1_digest,
+    },
+];
+
+fn find_algorithm(name: &str) -> Result<&'static Algorithm, String> {
+    ALGORITHMS
+        .iter()
+        .find(|algorithm| algorithm.name == name)
+        .ok_or_else(|| "Unsupported keyed hash algorithm".into())
+}
+
 fn keyed_digest(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    match algorithm {
-        "md5" => Ok(md5::Md5::digest(data).to_vec()),
-        "sha1" => Ok(<sha1::Sha1 as sha1::Digest>::digest(data).to_vec()),
-        "sha256" => Ok(Sha256::digest(data).to_vec()),
-        _ => Err("Unsupported keyed hash algorithm".into()),
-    }
+    Ok((find_algorithm(algorithm)?.digest)(data))
 }
 
 fn normalized_hmac_key(algorithm: &str, key: &[u8]) -> Result<Vec<u8>, String> {
-    if key.len() > 64 {
+    if key.len() > find_algorithm(algorithm)?.block {
         keyed_digest(algorithm, key)
     } else {
         Ok(key.to_vec())
@@ -60,9 +134,10 @@ fn normalized_hmac_key(algorithm: &str, key: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn hmac_digest(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let block = find_algorithm(algorithm)?.block;
     let key = normalized_hmac_key(algorithm, key)?;
-    let mut inner = vec![0x36; 64];
-    let mut outer = vec![0x5c; 64];
+    let mut inner = vec![0x36; block];
+    let mut outer = vec![0x5c; block];
     for (index, byte) in key.iter().enumerate() {
         inner[index] ^= byte;
         outer[index] ^= byte;
@@ -148,13 +223,13 @@ fn keyed_operation(
     let name = args.get(0).to_rust_string_lossy(scope);
     let key = keyed_input(args, 1)?;
     let data = keyed_input(args, 2)?;
-    match name.as_str() {
-        "hash-md5" => keyed_digest("md5", &data),
-        "hmac-md5" | "hmac-sha1" | "hmac-sha256" => {
-            hmac_digest(name.trim_start_matches("hmac-"), &key, &data)
-        }
-        "pbkdf2-md5" | "pbkdf2-sha1" | "pbkdf2-sha256" => pbkdf2_digest(
-            name.trim_start_matches("pbkdf2-"),
+    // an operation on a digest is `<operation>-<digest>`; a name without a dash is its own kind
+    let (kind, algorithm) = name.split_once('-').unwrap_or((&name, ""));
+    match kind {
+        "hash" => keyed_digest(algorithm, &data),
+        "hmac" => hmac_digest(algorithm, &key, &data),
+        "pbkdf2" => pbkdf2_digest(
+            algorithm,
             &key,
             &data,
             args.get(3).uint32_value(scope).unwrap_or(0),

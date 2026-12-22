@@ -2935,29 +2935,32 @@ function __hashOutput(bytes, encoding) {
   if (enc === 'utf16le') return __hashUtf16Output(bytes);
   return globalThis.Buffer.from(bytes).toString(enc);
 }
-const __nodeHashAlgorithms = {
-  md5: (bytes) => globalThis.__ttCryptoHashes('hash-md5', new Uint8Array(), bytes, 0, 0),
-  sha1: (bytes) => globalThis.__ttSha1(bytes),
-  sha256: (bytes) => globalThis.__ttSha256(bytes),
-};
-function __createHash(algorithm) {
-  if (typeof algorithm !== 'string') throw Object.assign(new TypeError('The algorithm argument must be a string'), { code: 'ERR_INVALID_ARG_TYPE' });
-  const name = algorithm.toLowerCase();
-  const hash = Object.hasOwn(__nodeHashAlgorithms, name) ? __nodeHashAlgorithms[name] : null;
-  if (!hash) throw new Error(`Digest method not supported: ${algorithm}`);
-  const chunks = [];
+function __hashFinalized() { throw __hashError('Digest already called', 'ERR_CRYPTO_HASH_FINALIZED'); }
+function __hashDigest(name, bytes) {
+  if (name === 'sha1') return globalThis.__ttSha1(bytes);
+  if (name === 'sha256') return globalThis.__ttSha256(bytes);
+  return globalThis.__ttCryptoHashes('hash-' + name, new Uint8Array(), bytes, 0, 0);
+}
+function __hashObject(name, chunks) {
   let finalized = false;
-  const check = () => { if (finalized) throw __hashError('Digest already called', 'ERR_CRYPTO_HASH_FINALIZED'); };
+  const check = () => { if (finalized) __hashFinalized(); };
   return {
     update(data, encoding) { check(); chunks.push(__hashBytes(data, encoding)); return this; },
+    copy() { check(); return __hashObject(name, chunks.slice()); },
     digest(encoding) {
       check();
-      const output = new Uint8Array(hash(globalThis.Buffer.concat(chunks)));
+      const output = new Uint8Array(__hashDigest(name, globalThis.Buffer.concat(chunks)));
       finalized = true;
       chunks.length = 0;
       return __hashOutput(output, encoding);
     },
   };
+}
+function __createHash(algorithm) {
+  if (typeof algorithm !== 'string') throw Object.assign(new TypeError('The algorithm argument must be a string'), { code: 'ERR_INVALID_ARG_TYPE' });
+  const name = __cryptoHashFind(algorithm);
+  if (!name) throw new Error(`Digest method not supported: ${algorithm}`);
+  return __hashObject(name, []);
 }
 // WebCrypto SubtleCrypto uses the native keyed-hash, AES-GCM and entropy backends.
 const __subtleKeyMaterial = new WeakMap();
@@ -2971,9 +2974,10 @@ function __subtleBytes(data) {
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
   throw new TypeError('The data argument must be an ArrayBuffer or ArrayBufferView');
 }
-// WebCrypto's HMAC permits SHA-1/256/384/512; the embedded backend only exposes SHA-1 and
-// SHA-256 digests, so the remaining two surface as NotSupportedError per WebCrypto.
-const __subtleHmacHashes = { 'SHA-1': 'sha1', 'SHA-256': 'sha256' };
+// WebCrypto's HMAC and digest hashes, by the native digest's name.
+const __subtleHmacHashes = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' };
+// an HMAC key's default length: the hash's block size
+const __subtleHmacBlockBits = { sha1: 512, sha256: 512, sha384: 1024, sha512: 1024 };
 function __subtleHmacHash(algorithm) {
   const hash = algorithm && algorithm.hash;
   const name = (typeof hash === 'string' ? hash : hash && hash.name || '').toUpperCase();
@@ -2987,7 +2991,7 @@ function __subtleSecret(algorithm, extractable, usages, material) {
   return key;
 }
 function __subtleHmacKey(bytes, hash, extractable, usages, length = bytes.length * 8) {
-  const algorithm = { name: 'HMAC', hash: { name: hash === 'sha1' ? 'SHA-1' : 'SHA-256' }, length };
+  const algorithm = { name: 'HMAC', hash: { name: hash.replace('sha', 'SHA-') }, length };
   return __subtleSecret(algorithm, extractable, usages, { bytes, hash });
 }
 function __subtleAesKey(bytes, extractable, usages) {
@@ -3003,7 +3007,7 @@ function __subtleGenerationUsages(usages, supported) {
 }
 function __subtleGenerateHmac(algorithm, extractable, usages) {
   const hash = __subtleHmacHash(algorithm);
-  const length = algorithm.length === undefined ? 512 : Number(algorithm.length);
+  const length = algorithm.length === undefined ? __subtleHmacBlockBits[hash] : Number(algorithm.length);
   if (!Number.isInteger(length) || length < 0 || length > 0xffffffff) throw new TypeError('Invalid HMAC key length');
   if (length === 0) throw new DOMException('HMAC key length cannot be zero', 'OperationError');
   const keys = __subtleGenerationUsages(usages, ['sign', 'verify']);
@@ -3052,8 +3056,8 @@ const __subtleCrypto = {
   async digest(algorithm, data) {
     const name = __subtleAlgoName(algorithm);
     const bytes = __subtleBytes(data);
-    if (name === 'SHA-256') return __subtleCryptoBufferOf(globalThis.__ttSha256(bytes));
-    if (name === 'SHA-1') return __subtleCryptoBufferOf(globalThis.__ttSha1(bytes));
+    const hash = __subtleHmacHashes[name];
+    if (hash) return __subtleCryptoBufferOf(__hashDigest(hash, bytes));
     throw new DOMException(`Unrecognized algorithm name: ${name}`, 'NotSupportedError');
   },
   async importKey(format, keyData, algorithm, extractable, usages) {

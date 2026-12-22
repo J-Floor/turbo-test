@@ -22,11 +22,11 @@ fn node_contracts_and_nested_json() {
     p.file("contracts.test.cjs", r#"
 const crypto = require('node:crypto');
 test('supported crypto names work and arrays are fresh', () => {
- expect(crypto.getHashes()).toEqual(['md5','sha1','sha256']);
+ expect(crypto.getHashes()).toEqual(expect.arrayContaining(['md5','sha1','sha256','sha512','RSA-SHA512']));
  for (const hash of crypto.getHashes()) expect(crypto.createHash(hash).update('test').digest('hex')).toMatch(/^[a-f0-9]+$/);
  expect(crypto.getCiphers()).toEqual(['aes-256-gcm']);
  expect(crypto.getCurves()).toEqual(['prime256v1']);
- const names = crypto.getHashes(); names.pop(); expect(crypto.getHashes()).toHaveLength(3);
+ const names = crypto.getHashes(); names.pop(); expect(crypto.getHashes()).toHaveLength(names.length + 1);
 });
 test.each(['node:http','node:https'])('%s Agent retains options', name => {
  const {Agent} = require(name);

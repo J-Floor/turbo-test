@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn keyed_algorithms_and_kdf_bounds_reject_unsupported_requests() {
-    assert!(keyed_digest("sha512", b"message").is_err());
+    assert!(keyed_digest("sha3-256", b"message").is_err());
     assert!(pbkdf2_digest("sha1", b"password", b"salt", 0, 20).is_err());
     assert!(pbkdf2_digest("sha1", b"password", b"salt", 1, 0).is_err());
     assert!(pbkdf2_digest("sha1", b"password", b"salt", 1, 1_048_577).is_err());
@@ -47,7 +47,7 @@ fn pbkdf2_sha256_vectors_and_digest_specific_work_bounds() {
     assert!(validate_pbkdf2(1, 32, 0).is_err());
     assert!(pbkdf2_digest("sha256", b"p", b"s", 1, 1_048_577).is_err());
     assert!(pbkdf2_digest("sha256", b"p", b"s", 500_001, 33).is_err());
-    assert!(pbkdf2_digest("sha512", b"p", b"s", 1, 32).is_err());
+    assert!(pbkdf2_digest("sha3-256", b"p", b"s", 1, 32).is_err());
 }
 
 #[test]
@@ -88,4 +88,22 @@ fn md5_digest_hmac_and_kdf_vectors() {
     assert_eq!(actual, "042407b552be345ad6eee2cf2f7ed01dd9662d8f");
     assert!(validate_pbkdf2(500_000, 32, 16).is_ok());
     assert!(pbkdf2_digest("md5", b"p", b"s", 500_001, 17).is_err());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// RFC 4231 case 6: a key longer than SHA-512's 128-byte block is hashed first.
+#[test]
+fn hmac_sha2_uses_each_digest_block_length() {
+    let data = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    for (name, expected) in [
+        ("sha224", "95e9a0db962095adaebe9b2d6f0dbce2d499f112f2d2b7273fa6870e"),
+        ("sha256", "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
+        ("sha384", "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"),
+        ("sha512", "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"),
+    ] {
+        assert_eq!(hex(&hmac_digest(name, &[0xaa; 131], data).unwrap()), expected, "{name}");
+    }
 }
