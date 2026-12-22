@@ -120,6 +120,17 @@ function __reportUncaught(e, callback) {
   __ttReportUnhandledException(e, callback);
   try { globalThis.console.error('uncaught', (e && e.message) || e); } catch {}
 }
+// Node reports what an event listener throws as an uncaught exception on the next tick; the
+// other listeners still run.
+const __throwLater = (error) => __realJobs.nextTick(() => { throw error; });
+function __runListener(listener, target, event) {
+  try { (listener.handleEvent || listener).call(target, event); } catch (error) { __throwLater(error); }
+}
+// one native event of a transport's batch: what its listeners throw is reported, and the
+// events after it are still delivered
+function __deliverHostEvent(fn, ...args) {
+  try { __hostCallback(fn, ...args); } catch (error) { __reportUncaught(error); }
+}
 // the native host (napi_fatal_exception, an exception left by an async native callback)
 // reports through the same path
 globalThis.__reportUncaught = __reportUncaught;
@@ -1519,10 +1530,10 @@ globalThis.__STATUS_TEXT = globalThis.__STATUS_TEXT || {
 if (typeof globalThis.AbortController === 'undefined') {
   globalThis.AbortSignal = class AbortSignal {
     constructor() { this.aborted = false; this.reason = undefined; this.onabort = null; this._listeners = []; }
-    addEventListener(type, fn) { if (type === 'abort') this._listeners.push(fn); }
+    addEventListener(type, fn) { if (type === 'abort' && fn) this._listeners.push(fn); }
     removeEventListener(type, fn) { this._listeners = this._listeners.filter((f) => f !== fn); }
     dispatchEvent(ev) { if (ev && ev.type === 'abort') this._fire(); return true; }
-    _fire() { const ev = { type: 'abort', target: this }; if (typeof this.onabort === 'function') this.onabort(ev); this._listeners.slice().forEach((f) => { try { f(ev); } catch (e) {} }); }
+    _fire() { const ev = { type: 'abort', target: this }; if (typeof this.onabort === 'function') __runListener(this.onabort, this, ev); this._listeners.slice().forEach((f) => __runListener(f, this, ev)); }
     throwIfAborted() { if (this.aborted) throw this.reason; }
     static abort(reason) { const s = new globalThis.AbortSignal(); s.aborted = true; s.reason = reason || new DOMException('Aborted', 'AbortError'); return s; }
     static timeout(delay) {
@@ -2369,7 +2380,7 @@ const __hostEventTarget = () => class EventTarget {
   removeEventListener(type, fn) { const a = this.__listeners[type]; if (a) this.__listeners[type] = a.filter((x) => x !== fn); }
   dispatchEvent(ev) {
     ev.target = ev.target || this; ev.currentTarget = this;
-    (this.__listeners[ev.type] || []).slice().forEach((fn) => { try { (fn.handleEvent || fn).call(this, ev); } catch {} });
+    (this.__listeners[ev.type] || []).slice().forEach((fn) => __runListener(fn, this, ev));
     return !ev.defaultPrevented;
   }
 };
@@ -11576,6 +11587,37 @@ globalThis.__ttResetForNextFile = () => {
   // every later file (asserts then see the wrong/old spy). Per-file restore is the test's job.
 };
 
+// What a DOM listener throws reaches the window as an `error` event (turbo-dom reports it, as a
+// browser does), and Vitest fails the run with it unless the test itself listens for `error` on
+// the window, as React does around what it runs. Jest only logs it.
+const __isUnhandledWindowError = (event, listeners) => !globalThis.__ttJestProject && event.error != null && listeners === 0;
+function __catchWindowErrors(w) {
+  if (typeof w.addEventListener !== 'function') return;
+  const add = w.addEventListener, remove = w.removeEventListener;
+  let listeners = 0;
+  add.call(w, 'error', (event) => {
+    if (!__isUnhandledWindowError(event, listeners)) return;
+    event.preventDefault();
+    __reportUncaught(event.error);
+  });
+  const counted = {
+    addEventListener(type, ...rest) { if (type === 'error') listeners++; return add.call(this ?? w, type, ...rest); },
+    removeEventListener(type, ...rest) { if (type === 'error' && listeners) listeners--; return remove.call(this ?? w, type, ...rest); },
+  };
+  for (const name of Object.keys(counted)) Object.defineProperty(w, name, { value: counted[name], writable: true, configurable: true, enumerable: false });
+}
+// turbo-dom drops what a MutationObserver callback throws: report it, as a browser does
+function __reportObserverErrors(w) {
+  const Native = w.MutationObserver;
+  if (typeof Native !== 'function' || typeof w.reportError !== 'function') return;
+  const guard = (callback) => (typeof callback !== 'function' ? callback : function (...args) {
+    try { return callback.apply(this, args); } catch (error) { w.reportError(error); }
+  });
+  const Reporting = new Proxy(Native, { construct: (target, [callback], newTarget) => Reflect.construct(target, [guard(callback)], newTarget) });
+  Object.defineProperty(Native.prototype, 'constructor', { value: Reporting, writable: true, configurable: true });
+  Object.defineProperty(w, 'MutationObserver', { value: Reporting, writable: true, configurable: true, enumerable: false });
+}
+
 // The embedder's window members (turbo-test#208): turbo-dom leaves dialogs, window management,
 // printing and `open` to its embedder: Chrome's results without a user (jsdom has them too, as
 // no-ops returning undefined); postMessage queues a `message` event. Own, non-enumerable
@@ -11584,6 +11626,8 @@ globalThis.__ttResetForNextFile = () => {
 globalThis.__ttInstallWindowMembers = () => {
   const w = globalThis.window;
   if (!w || typeof w !== 'object' && typeof w !== 'function') return;
+  __catchWindowErrors(w);
+  __reportObserverErrors(w);
   const def = (name, fn) => {
     if (typeof w[name] === 'function') return;
     Object.defineProperty(fn, 'name', { value: name });
