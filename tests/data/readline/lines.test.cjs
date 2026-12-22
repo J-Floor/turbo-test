@@ -4,6 +4,8 @@ const readline = require('node:readline'), promises = require('node:readline/pro
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');
 const { PassThrough, Readable } = require('node:stream'), { spawn } = require('node:child_process'), { promisify } = require('node:util');
 const turn = () => new Promise((r) => setImmediate(r));
+// Node 26's read() gives one chunk, older versions all of them
+const drained = (stream) => { let text = ''; for (let c; (c = stream.read()) !== null;) text += c; return text; };
 const closed = (e) => new Promise((r) => e.once('close', r));
 test('lines, over chunks of any cut', async () => {
   const input = new PassThrough(), rl = readline.createInterface({ input }), lines = []; rl.on('line', (l) => lines.push(l));
@@ -27,7 +29,7 @@ test('an input that fails', async () => {
 test('questions', async () => {
   const input = new PassThrough(), output = new PassThrough(), rl = readline.createInterface({ input, output, prompt: '$ ' }), lines = []; rl.on('line', (l) => lines.push(l));
   const answer = new Promise((r) => rl.question('name? ', r)); input.write('ann\nother\n'); assert.equal(await answer, 'ann'); assert.deepEqual(lines, ['other']);
-  rl.prompt(); assert.equal(rl.getPrompt(), '$ '); const again = promisify(rl.question).call(rl, 'age? '); input.write('7\n'); assert.equal(await again, '7'); assert.equal(output.read().toString(), 'name? $ age? '); rl.close();
+  rl.prompt(); assert.equal(rl.getPrompt(), '$ '); const again = promisify(rl.question).call(rl, 'age? '); input.write('7\n'); assert.equal(await again, '7'); assert.equal(drained(output), 'name? $ age? '); rl.close();
   assert.throws(() => rl.question('x', () => {}), { code: 'ERR_USE_AFTER_CLOSE' }); assert.throws(() => rl.pause(), { code: 'ERR_USE_AFTER_CLOSE', message: 'readline was closed' });
 });
 test('questions with promises and signals', async () => {
