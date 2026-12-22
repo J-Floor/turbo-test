@@ -134,25 +134,41 @@ const __ecdhFormats = {
   hybrid: (point) => Buffer.concat([Buffer.from([6 + (point[point.length - 1] & 1)]), point.subarray(1)]),
 };
 function __ecdhPoint(point, format) {
-  const name = format ?? 'uncompressed';
+  const name = format || 'uncompressed';
   if (!Object.hasOwn(__ecdhFormats, name)) throw Object.assign(new TypeError('Invalid ECDH format: ' + name), { code: 'ERR_CRYPTO_ECDH_INVALID_FORMAT' });
   return __ecdhFormats[name](point);
 }
 function __ecdhKeep(ecdh, privateDer) {
   const state = __ecdhState.get(ecdh);
   state.privateDer = Buffer.from(privateDer);
-  state.point = __ecPoint(__EC_CURVES[state.name], Buffer.from(globalThis.__ttEc('derive', state.privateDer)));
+  state.own = __ecPoint(__EC_CURVES[state.name], Buffer.from(globalThis.__ttEc('derive', state.privateDer)));
+  state.point = state.own;
 }
-function __ecdhInvalidPrivate() { __ecdhFail('ERR_CRYPTO_INVALID_KEYTYPE', 'Private key is not valid for specified curve.'); }
+function __ecdhInvalidPrivate() {
+  throw Object.assign(new RangeError('Private key is not valid for specified curve.'), { code: 'ERR_CRYPTO_INVALID_KEYTYPE' });
+}
 // another party's point as an SPKI; a hybrid point is the uncompressed one whose tag (06, 07)
 // carries y's parity
-function __ecdhPeer(name, bytes) {
+function __ecdhSpki(name, bytes, code, message) {
   const point = Buffer.from(bytes);
   if ([6, 7].includes(point[0]) && (point[0] & 1) === (point[point.length - 1] & 1)) point[0] = 4;
-  try { return globalThis.__ttEc('point', Buffer.from(name), point); }
-  catch { return __ecdhFail('ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve'); }
+  try { return Buffer.from(globalThis.__ttEc('point', Buffer.from(name), point)); }
+  catch { return __ecdhFail(code, message); }
+}
+function __ecdhPeer(name, bytes) {
+  return __ecdhSpki(name, bytes, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve');
+}
+function __ecdhInput(value, encoding) { return __keyBufferSource(typeof value === 'string' ? Buffer.from(value, encoding) : value); }
+// the uncompressed point that `value` encodes
+function __ecdhConverted(name, value, encoding) {
+  const spki = __ecdhSpki(name, __ecdhInput(value, encoding), 'ERR_CRYPTO_OPERATION_FAILED', 'Failed to convert Buffer to EC_POINT');
+  return __ecPoint(__EC_CURVES[name], spki);
 }
 class ECDH {
+  static convertKey(key, curve, inputEncoding, outputEncoding, format) {
+    if (typeof curve !== 'string') throw __keyArgType('curve', 'of type string', curve);
+    return __ecdhEncode(__ecdhPoint(__ecdhConverted(__ecName(curve), key, inputEncoding), format), outputEncoding);
+  }
   constructor(curve) {
     if (typeof curve !== 'string') throw __keyArgType('curve', 'of type string', curve);
     __ecdhState.set(this, { name: __ecName(curve) });
@@ -174,7 +190,7 @@ class ECDH {
     return __ecdhEncode(scalar.subarray(scalar.findIndex((byte) => byte !== 0)), encoding);
   }
   setPrivateKey(key, encoding) {
-    const given = Buffer.from(__keyBufferSource(typeof key === 'string' ? Buffer.from(key, encoding) : key));
+    const given = Buffer.from(__ecdhInput(key, encoding));
     const bytes = given.subarray(Math.max(0, given.findIndex((byte) => byte !== 0)));
     const { name } = __ecdhState.get(this);
     if (bytes.length > __EC_CURVES[name].size) __ecdhInvalidPrivate();
@@ -182,12 +198,20 @@ class ECDH {
     try { privateDer = globalThis.__ttEc('scalar', Buffer.from(name), bytes); }
     catch { __ecdhInvalidPrivate(); }
     __ecdhKeep(this, privateDer);
+    return this;
+  }
+  // deprecated in Node: it leaves the private key, which then no longer fits
+  setPublicKey(key, encoding) {
+    const state = __ecdhState.get(this);
+    state.point = __ecdhConverted(state.name, key, encoding);
+    return this;
   }
   computeSecret(other, inputEncoding, outputEncoding) {
-    const { name, privateDer } = __ecdhState.get(this);
-    if (!privateDer) __ecdhFail('ERR_CRYPTO_INVALID_KEYPAIR', 'Invalid key pair');
-    const bytes = __keyBufferSource(typeof other === 'string' ? Buffer.from(other, inputEncoding) : other);
-    return __ecdhEncode(globalThis.__ttEc('ecdh', privateDer, __ecdhPeer(name, bytes)), outputEncoding);
+    const { name, privateDer, own, point } = __ecdhState.get(this);
+    const peer = __ecdhPeer(name, __ecdhInput(other, inputEncoding));
+    if (!privateDer) __ecdhFail('ERR_CRYPTO_OPERATION_FAILED', 'Failed to compute ECDH key');
+    if (!own.equals(point)) __ecdhFail('ERR_CRYPTO_INVALID_KEYPAIR', 'Invalid key pair');
+    return __ecdhEncode(globalThis.__ttEc('ecdh', privateDer, peer), outputEncoding);
   }
 }
 function __createECDH(curve) { return new ECDH(curve); }

@@ -1,3 +1,6 @@
+const test = globalThis.it ?? require('node:test').test;
+// for what turbo-test refuses and Node offers
+const limit = globalThis.it ?? test.skip;
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { Buffer } = require('node:buffer');
@@ -84,7 +87,7 @@ test('createECDH reads and writes what Node does', () => {
   }
   const ecdh = crypto.createECDH('secp384r1');
   assert.throws(() => ecdh.getPublicKey(), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
-  assert.throws(() => ecdh.computeSecret(Buffer.alloc(97)), { code: 'ERR_CRYPTO_INVALID_KEYPAIR' });
+  assert.throws(() => ecdh.computeSecret(Buffer.from(NODE.secp384r1.ecdh.peer, 'base64')), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
   ecdh.generateKeys();
   assert.throws(() => ecdh.computeSecret(Buffer.alloc(97)), { code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY' });
   assert.throws(() => ecdh.setPrivateKey(Buffer.alloc(48)), { code: 'ERR_CRYPTO_INVALID_KEYTYPE' });
@@ -118,7 +121,7 @@ test('KeyObjects and CryptoKeys of every curve convert', async () => {
   }
 });
 
-test('a curve that is not offered is named', () => {
+limit('a curve that is not offered is named', () => {
   const node = NODE.secp256k1;
   const named = /secp256k1/;
   for (const form of [node.pkcs8, node.sec1, node.spki, { key: node.jwk, format: 'jwk' }]) {
@@ -142,4 +145,19 @@ test('computeSecret takes a hybrid point only with its parity, and no compact on
     const compact = Buffer.concat([Buffer.from([5]), point.subarray(1, 1 + SIZES[curve])]);
     for (const bad of [wrong, compact]) assert.throws(() => mine.computeSecret(bad), { code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY' });
   }
+});
+
+test('ECDH converts points and takes a public key of its own', () => {
+  for (const curve of CURVES) {
+    const { public: point, compressed, hybrid } = NODE[curve].ecdh;
+    const convert = (key, format) => crypto.ECDH.convertKey(key, curve, 'base64', 'base64', format);
+    assert.deepEqual([convert(point, 'compressed'), convert(point, 'hybrid'), convert(compressed), convert(hybrid, '')], [compressed, hybrid, point, point]);
+    const ecdh = crypto.createECDH(curve);
+    ecdh.setPrivateKey(NODE[curve].ecdh.private, 'base64');
+    ecdh.setPublicKey(NODE[curve].ecdh.peer, 'base64');
+    assert.equal(convert(ecdh.getPublicKey('base64')), convert(NODE[curve].ecdh.peer));
+    assert.throws(() => ecdh.computeSecret(point, 'base64'), { code: 'ERR_CRYPTO_INVALID_KEYPAIR' });
+  }
+  assert.throws(() => crypto.ECDH.convertKey(Buffer.alloc(4), 'prime256v1'), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
+  assert.throws(() => crypto.ECDH.convertKey(Buffer.alloc(4), 'nope'), { code: 'ERR_CRYPTO_INVALID_CURVE' });
 });
