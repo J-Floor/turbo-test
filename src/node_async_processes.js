@@ -59,7 +59,7 @@ function __asyncChildControl(child, name, args = {}) {
 }
 function __asyncChildWrite(child, name, args, callback) {
   const serial = ++__asyncChildSerial;
-  child._callbacks.set(serial, { kind: name, callback: __asyncChildCapture(callback) });
+  child._callbacks.set(serial, { fd: args.fd ?? 0, kind: name, callback: __asyncChildCapture(callback) });
   try { return Boolean(__asyncChildNative(name, { id: child._id, serial, ...args })); }
   catch (error) { __asyncChildLater(() => __asyncChildComplete(child, serial, error)); return false; }
 }
@@ -68,10 +68,20 @@ function __asyncChildComplete(child, serial, error) {
   if (!entry) return;
   child._callbacks.delete(serial); entry.callback(error);
 }
-function __asyncChildAbortInput(child, error) {
+// The writes one pipe still had to make fail when it is destroyed.
+function __asyncChildAbortInput(child, fd, error) {
   for (const [serial, entry] of child._callbacks) {
-    if (entry.kind === 'write' || entry.kind === 'end') __asyncChildComplete(child, serial, error || __streamError('ERR_STREAM_DESTROYED', 'Child stdin destroyed'));
+    if (entry.fd === fd && (entry.kind === 'write' || entry.kind === 'end')) __asyncChildComplete(child, serial, error || __streamError('ERR_STREAM_DESTROYED', 'Child input destroyed'));
   }
+}
+// The native side takes 1 MiB at once.
+function __asyncChildWriteAll(child, fd, bytes, callback) {
+  const part = bytes.subarray(0, 524288);
+  const next = (error) => {
+    if (error || part.length === bytes.length) callback(error);
+    else __asyncChildWriteAll(child, fd, bytes.subarray(part.length), callback);
+  };
+  __asyncChildWrite(child, 'write', { fd, data: part.toString('base64') }, next);
 }
 function __asyncChildReadable(child, fd) {
   return new __Readable({
@@ -81,16 +91,31 @@ function __asyncChildReadable(child, fd) {
 }
 function __asyncChildWritable(child) {
   return new __Writable({
-    write(chunk, encoding, callback) { __asyncChildWrite(child, 'write', { data: Buffer.from(chunk).toString('base64') }, callback); },
+    write(chunk, encoding, callback) { __asyncChildWriteAll(child, 0, Buffer.from(chunk), callback); },
     final(callback) { __asyncChildWrite(child, 'end', {}, callback); },
-    destroy(error, callback) { __asyncChildControl(child, 'closeInput'); __asyncChildAbortInput(child, error); callback(error); },
+    destroy(error, callback) { __asyncChildControl(child, 'closeInput'); __asyncChildAbortInput(child, 0, error); callback(error); },
   });
 }
+// A pipe beyond stderr goes both ways. The child's end may be closed at any time.
+function __asyncChildDuplex(child, fd) {
+  const pipe = new __Duplex({
+    read() { __asyncChildControl(child, 'resume', { fd }); },
+    write(chunk, encoding, callback) { __asyncChildWriteAll(child, fd, Buffer.from(chunk), callback); },
+    final(callback) { __asyncChildWrite(child, 'end', { fd }, () => callback()); },
+    destroy(error, callback) {
+      __asyncChildControl(child, 'closeOutput', { fd });
+      try { __asyncChildControl(child, 'closeInput', { fd }); } catch (failure) { if (failure.code !== 'EPIPE') throw failure; }
+      __asyncChildAbortInput(child, fd, error);
+      callback(error);
+    },
+  });
+  pipe.once('end', () => { if (!pipe.writableEnded) pipe.end(); });
+  return pipe;
+}
+const __asyncChildEnd = (child, fd) => (fd > 2 ? __asyncChildDuplex(child, fd) : fd ? __asyncChildReadable(child, fd) : __asyncChildWritable(child));
 function __asyncChildStreams(child, modes) {
-  child.stdin = modes[0] === 'pipe' ? __asyncChildWritable(child) : null;
-  child.stdout = modes[1] === 'pipe' ? __asyncChildReadable(child, 1) : null;
-  child.stderr = modes[2] === 'pipe' ? __asyncChildReadable(child, 2) : null;
-  child.stdio = [child.stdin, child.stdout, child.stderr];
+  child.stdio = modes.map((mode, fd) => (mode === 'pipe' ? __asyncChildEnd(child, fd) : null));
+  [child.stdin, child.stdout, child.stderr] = child.stdio;
 }
 function __asyncChildSpawnError(child, data) {
   const error = __asyncChildError(data);
@@ -105,7 +130,9 @@ function __asyncChildData(child, event) {
 function __asyncChildExit(child, event) {
   child.exitCode = event.code; child.signalCode = event.signal;
   child.emit('exit', event.code, event.signal);
-  for (const stream of [child.stdout, child.stderr]) if (stream && !stream.destroyed) stream.resume();
+  child._unfollow?.();
+  // what nobody reads must not hold up 'close'
+  for (const stream of child.stdio.slice(1)) if (stream && !stream.destroyed) stream.resume();
 }
 function __asyncChildClose(child, event) {
   __asyncChildren.delete(child._id);
@@ -151,17 +178,27 @@ class __AsyncChildProcess extends __EventEmitter {
     this._callbacks = new Map(); this._refed = true;
     this._dispatch = __asyncChildCapture((event) => __asyncChildEvents[event.kind](this, event));
     __asyncChildStreams(this, request.stdio);
-    if (request.ipc) { __asyncChildIpc(this); this.stdio.push(null); }
+    if (request.ipc) __asyncChildIpc(this);
     __asyncChildren.set(this._id, this); __asyncChildEnsurePoll();
   }
   kill(signal) {
+    const number = __processSignal(signal);
     if (this.exitCode !== null || this.signalCode !== null) return false;
-    const sent = Boolean(__asyncChildControl(this, 'kill', { signal: __processSignal(signal) }));
+    const sent = Boolean(__asyncChildControl(this, 'kill', { signal: number }));
     if (sent) this.killed = true;
     return sent;
   }
   ref() { __asyncChildReference(this, true); }
   unref() { __asyncChildReference(this, false); }
+}
+// Node's abortChildProcess: the signal kills the child, which reports an AbortError.
+function __asyncChildFollow(child, signal, killSignal) {
+  if (!signal) return child;
+  const abort = () => { if (child.kill(killSignal)) child.emit('error', __eventsAbortError(signal)); };
+  if (signal.aborted) { __asyncChildLater(abort); return child; }
+  signal.addEventListener('abort', abort, { once: true });
+  child._unfollow = () => signal.removeEventListener('abort', abort);
+  return child;
 }
 function __asyncChildReference(child, enabled) {
   if (child._refed === enabled) return;
@@ -197,28 +234,23 @@ function __asyncChildValidateMessage(message) {
 function __asyncChildValidateHandle(args) {
   if (args.length > 2 && args[1] != null && typeof args[1] !== 'function') throw __asyncChildUnsupported('IPC handle transfer');
 }
-function __asyncChildMode(mode, fd) {
-  if (mode === undefined || mode === null) return 'pipe';
-  if (mode === fd) return 'inherit';
-  if (!['pipe', 'ignore', 'inherit'].includes(mode)) throw __asyncChildUnsupported('stdio ' + mode);
-  return mode;
+function __asyncChildStdio(options) {
+  const modes = __processStdioModes(options.stdio), channel = modes.indexOf('ipc');
+  if (modes.lastIndexOf('ipc') !== channel) throw Object.assign(new Error('Child process can have only one IPC pipe'), { code: 'ERR_IPC_ONE_PIPE' });
+  if (channel >= 0 && channel < 3) throw __asyncChildUnsupported('IPC on a standard stream');
+  return modes;
 }
-function __asyncChildDefaultMode(options, ipc) { return ipc && !options.silent ? 'inherit' : 'pipe'; }
-function __asyncChildStdio(options, ipc) {
-  const modes = options.stdio === undefined ? __asyncChildDefaultMode(options, ipc) : options.stdio;
-  if (typeof modes === 'string') return [0, 1, 2].map((fd) => __asyncChildMode(modes, fd));
-  return __asyncChildArrayStdio(modes);
-}
-function __asyncChildArrayStdio(modes) {
-  if (!Array.isArray(modes) || modes.length > 4) throw __asyncChildUnsupported('stdio configuration');
-  if (modes[3] !== undefined && modes[3] !== 'ipc') throw __asyncChildUnsupported('extra stdio descriptors');
-  return [0, 1, 2].map((index) => __asyncChildMode(modes[index], index));
+// fork's own channel, unless `stdio` places it.
+function __asyncChildForkStdio(options) {
+  const base = options.silent ? 'pipe' : 'inherit', modes = options.stdio ?? [base, base, base, 'ipc'];
+  if (typeof modes === 'string') return [modes, modes, modes, 'ipc'];
+  if (!modes.includes('ipc')) throw Object.assign(new Error("Forked processes must have an IPC channel, missing value 'ipc' in options.stdio"), { code: 'ERR_CHILD_PROCESS_IPC_REQUIRED' });
+  return modes;
 }
 function __asyncChildOptions(options) {
   if (options == null) options = {};
   if (typeof options !== 'object' || Array.isArray(options)) throw __processType('options must be an object');
   const result = __processOptions({ ...options, stdio: 'pipe' });
-  if (result.signal !== undefined) throw __asyncChildUnsupported('AbortSignal');
   if (result.serialization !== undefined && result.serialization !== 'json') throw __asyncChildUnsupported('advanced IPC serialization');
   return result;
 }
@@ -232,24 +264,24 @@ function __asyncChildNormalize(file, args, options) {
   if (args && !Array.isArray(args) && typeof args === 'object') { options = args; args = []; }
   const original = options || {};
   options = __asyncChildOptions(options);
+  __validateAbortSignal(original.signal, 'options.signal');
   return { file, args: __asyncChildArguments(args || []), options, original };
 }
 function __spawnAsync(file, args, options) {
   const normalized = __asyncChildNormalize(file, args, options);
-  const ipc = Array.isArray(normalized.original.stdio) && normalized.original.stdio[3] === 'ipc';
   const request = __processRequest(normalized.file, normalized.args, normalized.options);
-  request.ipc = ipc; request.stdio = __asyncChildStdio(normalized.original, ipc);
+  request.stdio = __asyncChildStdio(normalized.original); request.ipc = request.stdio.includes('ipc');
   request.detached = normalized.options.detached === true;
-  return new __AsyncChildProcess(__asyncChildNative('spawn', request), request);
+  return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
 }
 function __forkAsync(module, args, options) {
   const normalized = __asyncChildNormalize(module, args, options);
   const executable = normalized.options.execPath || process.execPath;
   const execArgs = __asyncChildArguments(normalized.options.execArgv || []);
   const request = __processRequest(__processString(executable, 'execPath'), [...execArgs, normalized.file, ...normalized.args], { ...normalized.options, shell: false });
-  request.ipc = true; request.stdio = __asyncChildStdio(normalized.original, true);
+  request.ipc = true; request.stdio = __asyncChildStdio({ stdio: __asyncChildForkStdio(normalized.original) });
   request.detached = normalized.options.detached === true;
-  return new __AsyncChildProcess(__asyncChildNative('spawn', request), request);
+  return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
 }
 __childProcess.spawn = __spawnAsync;
 __childProcess.fork = __forkAsync;

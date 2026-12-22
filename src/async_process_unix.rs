@@ -1,9 +1,10 @@
+use crate::child_stdio::{self, Extra};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStdin, Command, ExitStatus};
@@ -28,6 +29,9 @@ fn failure(code: &'static str, message: impl Into<String>) -> Failure {
     }
 }
 fn io_failure(error: std::io::Error) -> Failure {
+    if let Some((code, _)) = crate::runner::errno_name(&error) {
+        return failure(code, error.to_string());
+    }
     let code = match error.kind() {
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
@@ -150,11 +154,7 @@ fn read_output(id: u64, output: &mut Output, events: &mut Vec<Value>) -> bool {
 }
 fn reserve_ipc_fd(fd: i32) -> std::io::Result<OwnedFd> {
     // stdio may be closed in the host; reserve outside 0..=3 before Command remaps it.
-    let reserved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 4) };
-    if reserved < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(reserved) })
+    child_stdio::reserve(fd, 4)
 }
 fn inherit_ipc_fd(fd: i32) -> std::io::Result<()> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
@@ -196,13 +196,15 @@ fn exited_unreaped(pid: u32) -> std::io::Result<Option<ExitStatus>> {
     Ok(Some(ExitStatus::from_raw(raw)))
 }
 
-fn prepare_ipc(command: &mut Command, enabled: bool) -> Result<Option<UnixStream>> {
+/// The channel's descriptor gets a number of at least `above`, clear of the ones `stdio` names.
+fn prepare_ipc(command: &mut Command, enabled: bool, above: i32) -> Result<Option<UnixStream>> {
     if !enabled {
         return Ok(None);
     }
     let (parent_original, child_original) = UnixStream::pair().map_err(io_failure)?;
     let parent = UnixStream::from(reserve_ipc_fd(parent_original.as_raw_fd()).map_err(io_failure)?);
-    let child = reserve_ipc_fd(child_original.as_raw_fd()).map_err(io_failure)?;
+    let child =
+        child_stdio::reserve(child_original.as_raw_fd(), above.max(4)).map_err(io_failure)?;
     drop((parent_original, child_original));
     parent.set_nonblocking(true).map_err(io_failure)?;
     command
@@ -234,11 +236,48 @@ fn collect_outputs(child: &mut Child) -> Result<Vec<Output>> {
     }
     Ok(outputs)
 }
+/// The parent's end of a pipe beyond stderr, as far as it writes; `outputs` reads it.
+struct ExtraInput {
+    fd: i32,
+    pipe: UnixStream,
+    writes: VecDeque<Pending>,
+    end: Option<u64>,
+}
+impl ExtraInput {
+    /// False once the pipe takes no more bytes.
+    fn write(&mut self, id: u64, events: &mut Vec<Value>) -> bool {
+        if let Err(error) = drain_queue(id, &mut self.writes, &mut self.pipe, "written", events) {
+            self.abort(id, &io_failure(error), events);
+            return false;
+        }
+        if !self.writes.is_empty() {
+            return true;
+        }
+        let Some(serial) = self.end.take() else {
+            return true;
+        };
+        // (the child may have closed its end)
+        let _ = self.pipe.shutdown(std::net::Shutdown::Write);
+        events.push(event(id, "inputEnd", json!({"serial":serial})));
+        false
+    }
+    fn abort(&mut self, id: u64, error: &Failure, events: &mut Vec<Value>) {
+        let writes = self.writes.drain(..).map(|item| item.serial);
+        for serial in writes.chain(self.end.take()) {
+            events.push(event(
+                id,
+                "writeError",
+                json!({"serial":serial,"error":error_value(error)}),
+            ));
+        }
+    }
+}
 struct Process {
     id: u64,
     child: Child,
     input: Option<ChildStdin>,
     outputs: Vec<Output>,
+    extras: Vec<ExtraInput>,
     channel: Option<UnixStream>,
     writes: VecDeque<Pending>,
     messages: VecDeque<Pending>,
@@ -265,6 +304,7 @@ impl Process {
             child,
             input: None,
             outputs: Vec::new(),
+            extras: Vec::new(),
             channel,
             writes: VecDeque::new(),
             messages: VecDeque::new(),
@@ -294,10 +334,28 @@ impl Process {
         }
         Ok(process)
     }
+    /// Read and write the pipes beyond stderr.
+    fn attach(&mut self, extras: Vec<Extra>) -> Result<()> {
+        for Extra { fd, pipe } in extras {
+            self.outputs.push(Output {
+                fd: fd as u8,
+                pipe: Box::new(pipe.try_clone().map_err(io_failure)?),
+                paused: false,
+            });
+            self.extras.push(ExtraInput {
+                fd,
+                pipe,
+                writes: VecDeque::new(),
+                end: None,
+            });
+        }
+        Ok(())
+    }
     fn poll(&mut self, events: &mut Vec<Value>) -> bool {
         self.check_timeout(events);
         self.write_input(events);
         let id = self.id;
+        self.extras.retain_mut(|extra| extra.write(id, events));
         self.outputs
             .retain_mut(|pipe| read_output(id, pipe, events));
         self.write_ipc(events);
@@ -547,6 +605,11 @@ impl Process {
         }
     }
     fn control(&mut self, name: &str, args: &Value) -> Result<Value> {
+        if let Some(fd) = args["fd"].as_i64().filter(|fd| *fd >= 3) {
+            if matches!(name, "write" | "end" | "closeInput") {
+                return self.extra_control(name, fd as i32, args);
+            }
+        }
         match name {
             "ref" => {
                 self.refed = args["enabled"].as_bool().unwrap_or(true);
@@ -566,6 +629,19 @@ impl Process {
             "pause" | "resume" | "closeOutput" => self.output_control(name, args),
             _ => self.channel_control(name, args),
         }
+    }
+    fn extra_control(&mut self, name: &str, fd: i32, args: &Value) -> Result<Value> {
+        let maximum = self.maximum;
+        let at = self.extras.iter().position(|extra| extra.fd == fd);
+        let Some(at) = at else {
+            return Err(failure("EPIPE", "Child pipe is closed"));
+        };
+        match name {
+            "write" => return enqueue(&mut self.extras[at].writes, pending(args)?, maximum),
+            "end" => self.extras[at].end = Some(args["serial"].as_u64().unwrap_or(0)),
+            _ => drop(self.extras.remove(at)),
+        }
+        Ok(Value::Null)
     }
     fn output_control(&mut self, name: &str, args: &Value) -> Result<Value> {
         let fd = args["fd"].as_u64().unwrap_or(1) as u8;
@@ -640,6 +716,8 @@ impl Process {
                 result.push(descriptor(input.as_raw_fd(), true));
             }
         }
+        let writing = self.extras.iter().filter(|extra| !extra.writes.is_empty());
+        result.extend(writing.map(|extra| descriptor(extra.pipe.as_raw_fd(), true)));
         if let Some(channel) = &self.channel {
             result.push(descriptor(channel.as_raw_fd(), !self.messages.is_empty()));
         }
@@ -696,9 +774,12 @@ impl Table {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut command = crate::process_compat::command(args);
-        let channel = prepare_ipc(&mut command, args["ipc"].as_bool().unwrap_or(false))?;
+        let above = child_stdio::count(args);
+        let ipc = args["ipc"].as_bool().unwrap_or(false);
+        let channel = prepare_ipc(&mut command, ipc, above)?;
+        let prepared = child_stdio::prepare(&mut command, args).map_err(io_failure)?;
         match command.spawn() {
-            Ok(child) => self.register(id, child, channel, args),
+            Ok(child) => self.register(id, child, channel, (args, prepared.extras)),
             Err(error) => {
                 let code = -error.raw_os_error().unwrap_or(1);
                 self.pending.push(event(
@@ -717,10 +798,11 @@ impl Table {
         id: u64,
         child: Child,
         channel: Option<UnixStream>,
-        args: &Value,
+        (args, extras): (&Value, Vec<Extra>),
     ) -> Result<Value> {
         let pid = child.id();
-        let process = Process::new(id, child, channel, args)?;
+        let mut process = Process::new(id, child, channel, args)?;
+        process.attach(extras)?;
         self.children.insert(id, process);
         self.pending.push(event(id, "spawn", json!({})));
         Ok(json!({"id":id,"pid":pid}))

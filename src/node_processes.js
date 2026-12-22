@@ -49,10 +49,10 @@ function __processEnvironment(value) {
 }
 function __processSignal(signal) {
   if (signal === undefined) return 15;
-  const names = { SIGTERM: 15, SIGKILL: 9, SIGINT: 2 };
-  if (names[signal]) return names[signal];
-  if (signal === 15 || signal === 9 || signal === 2) return signal;
-  throw Object.assign(new TypeError('Unsupported killSignal: ' + signal), { code: 'ERR_UNKNOWN_SIGNAL' });
+  const { signals } = __os.constants;
+  if (typeof signal === 'string' && Object.hasOwn(signals, signal.toUpperCase())) return signals[signal.toUpperCase()];
+  if (signal === 0 || Object.values(signals).includes(signal)) return signal;
+  throw Object.assign(new TypeError('Unknown signal: ' + signal), { code: 'ERR_UNKNOWN_SIGNAL' });
 }
 function __processUnsupported(operation) {
   throw new Error('turbo-test: child_process.' + operation + ' is not supported; use a synchronous process API');
@@ -60,18 +60,40 @@ function __processUnsupported(operation) {
 function __processShellOption(shell) {
   if (shell !== undefined && typeof shell !== 'boolean' && typeof shell !== 'string') throw __processType('shell must be a boolean or string');
 }
-// A descriptor number at its own index (0, 1, 2) is the parent's stream, i.e. inherit.
-function __processStdioMode(mode, stdio, fd) {
-  if (mode == null) return 'pipe';
-  if (mode === fd) return 'inherit';
-  if (mode !== 'pipe' && mode !== 'ignore' && mode !== 'inherit') __processUnsupported('stdio ' + stdio);
-  return mode;
+const __stdioModes = new Set(['pipe', 'ignore', 'inherit', 'ipc']);
+const __processInvalidStdio = (mode) => Object.assign(new TypeError(`The argument 'stdio' is invalid. Received ${__util.inspect(mode)}`), { code: 'ERR_INVALID_ARG_VALUE' });
+// The parent's descriptor behind a mode: a number, or a stream that has one.
+function __stdioDescriptor(mode) {
+  const fd = mode !== null && typeof mode === 'object' ? mode.fd : mode;
+  if (!Number.isInteger(fd) || fd < 0) return undefined;
+  try { __fdOp('fstat', fd); } catch { throw Object.assign(new Error('spawn EBADF'), { code: 'EBADF', errno: -9, syscall: 'spawn' }); }
+  return fd;
 }
-// One mode for each of stdin, stdout and stderr; a single string applies to all three.
+// What the child gets at index `fd`: a mode's name, or a descriptor of the parent. One of 0, 1, 2
+// at its own index is the parent's stream, i.e. inherit.
+function __processStdioMode(mode, fd) {
+  if (mode == null) return fd < 3 ? 'pipe' : 'ignore';
+  if (mode === 'overlapped') return 'pipe';
+  if (__stdioModes.has(mode)) return mode;
+  return __processStdioFrom(mode, fd);
+}
+function __processStdioFrom(mode, fd) {
+  const from = __stdioDescriptor(mode);
+  if (from === undefined) throw __processInvalidStdio(mode);
+  return from === fd && fd < 3 ? 'inherit' : from;
+}
+// One mode for each descriptor, at least stdin, stdout and stderr; a single string applies to those.
+function __processStdioModes(stdio) {
+  const modes = Array.isArray(stdio) ? [...stdio] : [stdio, stdio, stdio];
+  while (modes.length < 3) modes.push(undefined);
+  return modes.map(__processStdioMode);
+}
+// spawnSync collects stdout and stderr only.
 function __processStdio(stdio) {
-  const modes = Array.isArray(stdio) ? stdio : [stdio, stdio, stdio];
-  if (modes.length > 3) __processUnsupported('stdio ' + stdio);
-  return [0, 1, 2].map((fd) => __processStdioMode(modes[fd], stdio, fd));
+  const modes = __processStdioModes(stdio);
+  if (modes.includes('ipc')) throw Object.assign(new Error('IPC cannot be used with synchronous forks'), { code: 'ERR_IPC_SYNC_FORK' });
+  if (modes.includes('pipe', 3)) __processUnsupported('spawnSync with a pipe beyond stderr');
+  return modes;
 }
 function __processExecOptions(options) {
   __processStdio(options.stdio);
@@ -114,10 +136,14 @@ function __processDecode(bytes, encoding) {
   const buffer = Buffer.from(bytes, 'base64');
   return encoding ? __hashOutput(buffer, encoding) : buffer;
 }
-function __processResult(result, file, args, encoding) {
-  result.stdout = __processDecode(result.stdout, encoding);
-  result.stderr = __processDecode(result.stderr, encoding);
-  result.output = result.pid === 0 ? null : [null, result.stdout, result.stderr];
+// As in Node, only a piped descriptor has a result.
+function __processCollected(bytes, mode, encoding) {
+  return mode === 'pipe' ? __processDecode(bytes, encoding) : null;
+}
+function __processResult(result, { file, args, stdio }, encoding) {
+  result.stdout = __processCollected(result.stdout, stdio[1], encoding);
+  result.stderr = __processCollected(result.stderr, stdio[2], encoding);
+  result.output = result.pid === 0 ? null : [null, result.stdout, result.stderr, ...stdio.slice(3).map(() => null)];
   if (result.error) {
     const details = result.error;
     result.error = Object.assign(new Error('spawnSync ' + file + ' ' + details.code), details, { syscall: 'spawnSync ' + file, path: file, spawnargs: args });
@@ -134,7 +160,7 @@ function __spawnSync(file, args = [], options = {}) {
   const request = __processRequest(file, args, options);
   const input = __processInput(options.input, encoding);
   const result = JSON.parse(globalThis.__ttSpawnSync(JSON.stringify(request), input));
-  return __processResult(result, file, args, encoding);
+  return __processResult(result, { file, args, stdio: request.stdio }, encoding);
 }
 function __processChecked(result, command) {
   if (!result.error && result.status === 0) return result.stdout;

@@ -38,7 +38,23 @@ fn stdio_mode(request: &Value, fd: usize) -> &str {
     }
 }
 
+/// A mode that is a number is a descriptor of this process.
+#[cfg(unix)]
+fn given(request: &Value, fd: usize) -> Option<Stdio> {
+    request["stdio"][fd]
+        .as_i64()
+        .and_then(crate::child_stdio::standard)
+}
+#[cfg(not(unix))]
+fn given(_request: &Value, _fd: usize) -> Option<Stdio> {
+    None
+}
+
 fn stdio(request: &Value, fd: usize) -> Stdio {
+    given(request, fd).unwrap_or_else(|| standard_stdio(request, fd))
+}
+
+fn standard_stdio(request: &Value, fd: usize) -> Stdio {
     match stdio_mode(request, fd) {
         "ignore" => Stdio::null(),
         "inherit" => Stdio::inherit(),
@@ -295,11 +311,8 @@ fn join_reader(reader: Reader) -> std::io::Result<Vec<u8>> {
 #[cfg(unix)]
 pub(crate) fn signal_name(status: &ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt;
-    status.signal().map(|signal| match signal {
-        9 => "SIGKILL".to_owned(),
-        15 => "SIGTERM".to_owned(),
-        2 => "SIGINT".to_owned(),
-        other => format!("SIG{other}"),
+    status.signal().map(|signal| {
+        crate::platform_constants::signal_name(signal).unwrap_or_else(|| format!("SIG{signal}"))
     })
 }
 #[cfg(not(unix))]
@@ -324,12 +337,23 @@ pub fn spawn(request: &Value, input: Vec<u8>) -> std::io::Result<Value> {
     spawn_with_cancel(request, input, || false)
 }
 
+#[cfg(unix)]
+fn spawn_command(request: &Value) -> std::io::Result<Child> {
+    let mut command = command(request);
+    let _prepared = crate::child_stdio::prepare(&mut command, request)?;
+    command.spawn()
+}
+#[cfg(not(unix))]
+fn spawn_command(request: &Value) -> std::io::Result<Child> {
+    command(request).spawn()
+}
+
 fn spawn_with_cancel(
     request: &Value,
     input: Vec<u8>,
     cancelled: impl Fn() -> bool,
 ) -> std::io::Result<Value> {
-    let child = match command(request).spawn() {
+    let child = match spawn_command(request) {
         Ok(child) => child,
         Err(error) => return Ok(spawn_error(&error)),
     };

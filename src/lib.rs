@@ -85,6 +85,9 @@ pub mod zstd_stream;
 
 pub mod message_port;
 
+#[cfg(unix)]
+mod child_stdio;
+mod platform_constants;
 pub mod plugin_reporters;
 pub mod process_compat;
 pub mod process_usage;
