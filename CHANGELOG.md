@@ -22,6 +22,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   limit exceeded` or `Child process queue limit exceeded`: reading stops until the test has taken
   what arrived, so the child waits instead of losing messages. The limit applies to one message.
 - A test file can have more than 32 live child processes, as in Node.
+- `node:sqlite` binds the numbered parameters `?1`, `?2` from an object, as `{ 1: value }`.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

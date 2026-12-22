@@ -343,16 +343,17 @@ fn parameter_name<'a>(statement: &'a Statement<'_>, index: usize) -> Option<&'a 
         .filter(|name| !name.starts_with('?'))
 }
 
-/// Node's "bare" names: each named parameter without its prefix character.
+/// Node's "bare" names: each parameter without its prefix character, so that the key `1` binds
+/// `?1`. Only a plain `?` has no name.
 fn bare_names(statement: &Statement<'_>) -> Result<HashMap<String, usize>, Fault> {
     let mut names = HashMap::new();
     for index in 1..=statement.parameter_count() {
-        let Some(full) = parameter_name(statement, index) else {
+        let Some(full) = statement.parameter_name(index) else {
             continue;
         };
         let bare: String = full.chars().skip(1).collect();
         if let Some(earlier) = names.insert(bare.clone(), index) {
-            let first = parameter_name(statement, earlier).unwrap_or("");
+            let first = statement.parameter_name(earlier).unwrap_or("");
             return Err(Fault::state(format!(
                 "Cannot create bare named parameter '{bare}' because of conflicting names '{first}' and '{full}'."
             )));
