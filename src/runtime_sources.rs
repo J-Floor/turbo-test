@@ -152,6 +152,34 @@ pub(crate) fn shared_runtime_source() -> String {
                 include_str!("node_web_streams.js"),
             ),
             (
+                "/* __TT_WEB_STREAM_CORE__ */",
+                include_str!("node_web_stream_core.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_READABLE__ */",
+                include_str!("node_web_readable.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_READABLE_BYTES__ */",
+                include_str!("node_web_readable_bytes.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_READABLE_OPS__ */",
+                include_str!("node_web_readable_ops.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_WRITABLE__ */",
+                include_str!("node_web_writable.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_TRANSFORM__ */",
+                include_str!("node_web_transform.js"),
+            ),
+            (
+                "/* __TT_WEB_STREAM_ADAPTERS__ */",
+                include_str!("node_web_stream_adapters.js"),
+            ),
+            (
                 "/* __TT_NODE_CONSUMERS__ */",
                 include_str!("node_stream_consumers.js"),
             ),

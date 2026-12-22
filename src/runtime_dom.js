@@ -200,12 +200,6 @@ if (typeof globalThis.DOMMatrix === 'undefined') {
   globalThis.WebKitCSSMatrix = DOMMatrix;
   globalThis.SVGMatrix = DOMMatrix;
 }
-// Web Streams. This used to be a stub whose reader always resolved `{ done: true }` — the globals
-// existed (so `class X extends TransformStream` loaded) but any code that actually CONSUMED a
-// stream (fetch body / SSE parsing) silently saw an empty stream. This is a working implementation:
-// chunk queue + pull backpressure, reader/writer locking, cancel/abort propagation, tee, async
-// iteration, pipeTo/pipeThrough. Not spec-exhaustive (no BYOB readers, no queuing strategy `size`).
-// A host that already provides native streams (napi/Node) still wins via the guard.
 if (typeof globalThis.DOMPoint === 'undefined') {
   class DOMPoint {
     constructor(x, y, z, w) { this.x = x || 0; this.y = y || 0; this.z = z || 0; this.w = w == null ? 1 : w; }

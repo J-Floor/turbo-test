@@ -1,0 +1,52 @@
+//! Web streams as the WHATWG standard has them, and `toWeb` / `fromWeb` between them and
+//! node:stream, with Node as the control on the same file and in every way a project is loaded.
+#![cfg(unix)]
+mod common;
+use common::{json_report, repo_root, turbo_test, Project};
+
+const TESTS: u64 = 26;
+
+/// The fixture, with the repo's installed packages: the Vite host loads vitest from the project.
+fn project() -> Project {
+    let p = Project::new("web-streams");
+    p.file("package.json", r#"{"name":"web-streams"}"#);
+    p.file(
+        "streams.test.cjs",
+        include_str!("data/web-streams/streams.test.cjs"),
+    );
+    std::os::unix::fs::symlink(repo_root().join("node_modules"), p.path("node_modules")).unwrap();
+    p
+}
+
+fn passes(args: &[&str], env: &[(&str, &str)]) {
+    let p = project();
+    let args = [&["--jobs", "1", "--globals", "--reporter", "json"], args].concat();
+    let run = turbo_test(&p.dir, &args, env);
+    let report = json_report(&run);
+    assert_eq!(report["numPassedTests"], TESTS, "{}", run.all());
+    assert_eq!(report["numFailedTests"], 0, "{}", run.all());
+}
+
+#[test]
+fn node_passes_the_fixture() {
+    let p = project();
+    let node = std::process::Command::new("node")
+        .args(["--test", "streams.test.cjs"])
+        .current_dir(&p.dir)
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&node.stdout);
+    assert!(node.status.success(), "{output}");
+}
+
+#[test]
+fn streams_and_adapters_match_node_in_every_mode() {
+    passes(&[], &[]);
+    passes(&[], &[("TURBO_VITE_HOST", "1")]);
+    passes(&[], &[("TURBO_VITE_MODULES", "1")]);
+}
+
+#[test]
+fn streams_and_adapters_match_node_in_jsdom() {
+    passes(&["--environment=jsdom"], &[]);
+}

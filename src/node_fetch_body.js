@@ -3,8 +3,8 @@
 // implies; the readers (text, json, arrayBuffer, blob, bytes, formData) are shared by both classes.
 //
 // The state lives in a WeakMap so that nothing internal shows up as a property: the public `body`
-// is a ReadableStream built on first access, and bodyUsed follows that stream being read or
-// cancelled, or a reader taking the body.
+// is a byte stream built on first access, and bodyUsed follows that stream being read or cancelled,
+// or a reader taking the body.
 const __fetchState = new WeakMap();
 const __isBodyStream = (body) => body != null && typeof body === 'object' && typeof body.getReader === 'function';
 const __textType = 'text/plain;charset=UTF-8';
@@ -63,11 +63,12 @@ async function __formBodyBytes(form) {
 }
 function __formBodyStream(form) {
   let chunks;
-  return new globalThis.ReadableStream({
+  return new __WebReadableStream({
+    type: 'bytes',
     async pull(controller) {
       chunks = chunks || await __formChunks(form);
       controller.enqueue(chunks.shift());
-      if (!chunks.length) controller.close();
+      if (!chunks.length) __webEndStream(controller);
     },
   });
 }
@@ -104,10 +105,18 @@ async function __consumeBodyBytes(body) {
 function __bodyStreamOf(body) {
   if (__isBodyStream(body)) return body;
   if (body instanceof __FormBody) return __formBodyStream(body);
-  return new globalThis.ReadableStream({ async pull(controller) { controller.enqueue(await __consumeBodyBytes(body)); controller.close(); } });
+  return new __WebReadableStream({
+    type: 'bytes',
+    async pull(controller) {
+      const bytes = await __consumeBodyBytes(body);
+      if (bytes.length) controller.enqueue(bytes);
+      __webEndStream(controller);
+    },
+  });
 }
-// Marks the body used on its first read or cancel, however the stream is consumed; the reader
-// a clone's tee takes is left alone.
+// A stream of this runtime knows that it was read or cancelled, however that happened (a pipe and a
+// loop included). One of a polyfill does not: its first read or cancel marks the body used, and the
+// reader a clone's tee takes is left alone.
 function __trackBodyStream(state, stream) {
   const getReader = stream.getReader.bind(stream);
   stream.getReader = (...args) => {
@@ -126,7 +135,7 @@ function __trackBodyStream(state, stream) {
 // A body taken before its stream was asked for shows up as a locked, disturbed stream.
 function __openBodyStream(state) {
   const stream = __bodyStreamOf(state.body);
-  if (!state.used) return __trackBodyStream(state, stream);
+  if (!state.used) return __webReadableOf(stream) === undefined ? __trackBodyStream(state, stream) : stream;
   if (!stream.locked) stream.getReader();
   return stream;
 }
@@ -136,7 +145,8 @@ function __ownerBody(owner) {
   if (state.stream === undefined) state.stream = __openBodyStream(state);
   return state.stream;
 }
-const __ownerUnusable = (state) => state.used || (state.stream != null && state.stream.locked);
+const __ownerUsed = (state) => state.used || Boolean(__webReadableOf(state.stream ?? state.body)?.disturbed);
+const __ownerUnusable = (state) => __ownerUsed(state) || (state.stream != null && state.stream.locked);
 function __ownerTake(owner) {
   const state = __fetchState.get(owner);
   if (state.body == null) return null;
@@ -154,7 +164,7 @@ function __ownerCloneBody(owner) {
   if (!__isBodyStream(source)) return __copyBody(state.body);
   state.cloning = true;
   try {
-    const [kept, copy] = globalThis.ReadableStream.prototype.tee.call(source);
+    const [kept, copy] = source.tee();
     state.body = kept; state.stream = undefined;
     return copy;
   } finally { state.cloning = false; }
@@ -228,5 +238,5 @@ function __installBodyReaders(Owner) {
   const define = (name, descriptor) => Object.defineProperty(Owner.prototype, name, { enumerable: true, configurable: true, ...descriptor });
   for (const [name, method] of Object.entries(__bodyReaders)) define(name, { value: method, writable: true });
   define('body', { get() { return __ownerBody(this); } });
-  define('bodyUsed', { get() { return __fetchState.get(this).used; } });
+  define('bodyUsed', { get() { return __ownerUsed(__fetchState.get(this)); } });
 }

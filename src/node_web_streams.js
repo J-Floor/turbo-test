@@ -25,7 +25,7 @@ const __wsStrategyInit = (init) => {
   return +init.highWaterMark;
 };
 if (typeof globalThis.CountQueuingStrategy === 'undefined') {
-  const size = function size() { return 1; };
+  const { size } = { size() { return 1; } };
   class CountQueuingStrategy {
     #highWaterMark;
     constructor(init) { this.#highWaterMark = __wsStrategyInit(init); }
@@ -36,7 +36,7 @@ if (typeof globalThis.CountQueuingStrategy === 'undefined') {
   globalThis.CountQueuingStrategy = __wsFinish('CountQueuingStrategy', CountQueuingStrategy, ['highWaterMark', 'size']);
 }
 if (typeof globalThis.ByteLengthQueuingStrategy === 'undefined') {
-  const size = function size(chunk) { return chunk.byteLength; };
+  const { size } = { size(chunk) { return chunk.byteLength; } };
   class ByteLengthQueuingStrategy {
     #highWaterMark;
     constructor(init) { this.#highWaterMark = __wsStrategyInit(init); }
