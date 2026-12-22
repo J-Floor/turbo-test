@@ -1,5 +1,6 @@
-//! X.509 parsing over real DER; signature and trust-chain verification are separate capabilities.
-use x509_parser::prelude::{FromDer, X509Certificate, X509Name};
+//! X.509 parsing over real DER. It accepts or refuses a certificate; what the names and extensions
+//! say, and the checks, are read from the same DER in `src/node_x509_*.js`.
+use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::time::ASN1Time;
 
 struct Certificate {
@@ -8,20 +9,15 @@ struct Certificate {
     serial: String,
     valid_from: String,
     valid_to: String,
-    subject: String,
-    issuer: String,
 }
 
-fn name(value: &X509Name<'_>) -> Result<String, String> {
-    value
-        .iter_rdn()
-        .map(|rdn| {
-            X509Name::new(vec![rdn.clone()], &[])
-                .to_string_with_registry(x509_parser::objects::oid_registry())
-                .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|parts| parts.join("\n"))
+/// The serial number as OpenSSL writes it: whole bytes, but one digit for zero.
+fn serial(certificate: &X509Certificate<'_>) -> String {
+    let digits = certificate.serial.to_str_radix(16).to_uppercase();
+    if digits == "0" || digits.len() % 2 == 0 {
+        return digits;
+    }
+    format!("0{digits}")
 }
 
 fn date(value: ASN1Time) -> String {
@@ -43,19 +39,12 @@ fn date(value: ASN1Time) -> String {
 fn parse(bytes: &[u8]) -> Result<Certificate, String> {
     let (_, certificate) = X509Certificate::from_der(bytes)
         .map_err(|error| format!("Invalid X.509 certificate: {error}"))?;
-    let serial = certificate.serial.to_str_radix(16).to_uppercase();
     Ok(Certificate {
         raw: certificate.as_raw().to_vec(),
         spki: certificate.public_key().raw.to_vec(),
-        serial: if serial.len() % 2 == 0 {
-            serial
-        } else {
-            format!("0{serial}")
-        },
+        serial: serial(&certificate),
         valid_from: date(certificate.validity().not_before),
         valid_to: date(certificate.validity().not_after),
-        subject: name(certificate.subject())?,
-        issuer: name(certificate.issuer())?,
     })
 }
 
@@ -84,8 +73,6 @@ fn output(scope: &mut v8::PinScope, certificate: Certificate, rv: &mut v8::Retur
         ("serialNumber", certificate.serial),
         ("validFrom", certificate.valid_from),
         ("validTo", certificate.valid_to),
-        ("subject", certificate.subject),
-        ("issuer", certificate.issuer),
     ] {
         string_field(scope, object, key, &value);
     }
@@ -102,7 +89,8 @@ fn throw(scope: &mut v8::PinScope, message: &str) {
     scope.throw_exception(error);
 }
 
-/// Parse exactly the supplied byte view, returning owned certificate facts and SPKI bytes.
+/// Parses exactly the supplied byte view, and returns the certificate's own bytes, its SPKI, serial
+/// number and dates.
 pub fn native_x509(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,

@@ -5,6 +5,8 @@
 /* __TT_NODE_WEBCRYPTO_OKP__ */
 /* __TT_NODE_WEBCRYPTO_RSA_EC__ */
 /* __TT_NODE_AES__ */
+/* __TT_NODE_X509_FACTS__ */
+/* __TT_NODE_X509_CHECKS__ */
 /* __TT_NODE_X509__ */
 /* __TT_NODE_CRYPTO_KDF__ */
 __crypto.constants = {

@@ -1,5 +1,5 @@
 // CryptoKey, the registry behind KeyObject, and the WebCrypto operations every key shares. The
-// Ed25519 / X25519, ECDSA and RSA operations are the backend's (src/node_webcrypto_okp.js,
+// Ed25519 / X25519, ECDSA, ECDH and RSA operations are the backend's (src/node_webcrypto_okp.js,
 // src/node_webcrypto_rsa_ec.js), reached on first use.
 const __cryptoKeyToken = {};
 const __cryptoKeys = new WeakSet();
@@ -42,7 +42,7 @@ function __subtleOkp() {
   if (!__subtleOkpBackend) throw new DOMException('Ed25519/X25519 backend unavailable', 'NotSupportedError');
   return __subtleOkpBackend;
 }
-const __subtleRsaEcNames = ['ECDSA', 'RSASSA-PKCS1-V1_5', 'RSA-PSS', 'RSA-OAEP'];
+const __subtleRsaEcNames = ['ECDSA', 'ECDH', 'RSASSA-PKCS1-V1_5', 'RSA-PSS', 'RSA-OAEP'];
 let __subtleRsaEcBackend;
 function __subtleRsaEc() {
   if (!__subtleRsaEcBackend) __runtimeEnsureBackend();
@@ -54,9 +54,9 @@ function __subtleBackendOf(name) {
   if (__subtleOkpNames.includes(name)) return __subtleOkp();
   return __subtleRsaEcNames.includes(name) ? __subtleRsaEc() : undefined;
 }
-// the backend that signs under `name`: X25519 and RSA-OAEP are no signature algorithms
+// the backend that signs under `name`: not every asymmetric algorithm is a signature algorithm
 function __subtleSignerOf(name) {
-  if (name === 'X25519' || name === 'RSA-OAEP') throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+  if (['X25519', 'ECDH', 'RSA-OAEP'].includes(name)) throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
   return __subtleBackendOf(name);
 }
 function __subtleHmacMaterial(algorithm, key, usage) {
@@ -76,6 +76,7 @@ function __subtleSecretImport(name, bytes, algorithm, extractable, usages) {
 function __subtleKeyBits(algorithm, key, length, usage) {
   const name = __subtleAlgoName(algorithm);
   if (name === 'X25519') return __subtleOkp().bits(algorithm, key, length, usage);
+  if (name === 'ECDH') return __subtleRsaEc().bits(algorithm, key, length, usage);
   return __subtlePbkdf2Bits(algorithm, key, length, usage);
 }
 // the length deriveKey asks of the derivation, by the key it is to make (Node's getKeyLength)

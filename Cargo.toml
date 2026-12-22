@@ -115,6 +115,8 @@ glob = "0.3.3"
 # Same native TLS backend as turbo-surf's rustls path; no browser impersonation.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+# rustls's own certificate checks (already in the graph), to tell its refusals apart
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 webpki-roots = "1"
 # Rust mock backend engine for `convex-test` (`globalThis.__ttConvexCall`).
 convex-test-core = { git = "https://github.com/J-Floor/convex-test", rev = "f6d4e7c6e14b38acba6e5d5aedd5f6b7d8065712" }

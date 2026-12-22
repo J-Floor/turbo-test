@@ -3923,6 +3923,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pemfile",
+ "rustls-webpki",
  "serde_json",
  "sha1 0.10.7",
  "sha1 0.11.0",

@@ -17,4 +17,7 @@ fn serial_hex_is_byte_padded_for_odd_digit_serials() {
     let parsed = parse(&der).unwrap();
     assert!(parsed.serial.starts_with("01"));
     assert_eq!(parsed.serial.len() % 2, 0);
+    let end = offset + usize::from(der[offset - 1]);
+    der[offset..end].fill(0);
+    assert_eq!(parse(&der).unwrap().serial, "0");
 }

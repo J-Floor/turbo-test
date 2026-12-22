@@ -1,10 +1,11 @@
-// WebCrypto ECDSA (P-256, P-384, P-521) and RSA (RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP), following
+// WebCrypto ECDSA and ECDH (P-256, P-384, P-521) and RSA (RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP), following
 // Node 22's usage, format and error rules. Keys are held as PKCS#8 / SPKI. The usage and JWK
 // checks are those of node_webcrypto_okp.js, the curves those of node_keys_ec.js.
 const __webSignUsages = { use: 'sig', private: ['sign'], public: ['verify'] };
 const __webJwkAlgs = (prefix) => ({ 'SHA-1': prefix + '1', 'SHA-256': prefix + '256', 'SHA-384': prefix + '384', 'SHA-512': prefix + '512' });
 const __WEB_RSA_EC = {
-  ECDSA: { name: 'ECDSA', family: 'ec', ...__webSignUsages },
+  ECDSA: { name: 'ECDSA', family: 'ec', jwk: { 'P-256': 'ES256', 'P-384': 'ES384', 'P-521': 'ES512' }, ...__webSignUsages },
+  ECDH: { name: 'ECDH', family: 'ec', use: 'enc', private: ['deriveKey', 'deriveBits'], public: [] },
   'RSASSA-PKCS1-V1_5': { name: 'RSASSA-PKCS1-v1_5', family: 'rsa', jwk: __webJwkAlgs('RS'), ...__webSignUsages },
   'RSA-PSS': { name: 'RSA-PSS', family: 'rsa', jwk: __webJwkAlgs('PS'), ...__webSignUsages },
   'RSA-OAEP': {
@@ -106,9 +107,8 @@ function __webEcJwkBytes(curve, value) {
   if (bytes.length !== curve.size) __webOkpFail('Invalid keyData');
   return bytes;
 }
-const __webEcJwkAlgs = { 'P-256': 'ES256', 'P-384': 'ES384', 'P-521': 'ES512' };
 function __webEcJwkDer(spec, kind, jwk, type) {
-  if (jwk.alg !== undefined && jwk.alg !== __webEcJwkAlgs[kind.curve]) __webOkpFail('JWK "alg" does not match the requested algorithm');
+  if (spec.jwk && jwk.alg !== undefined && jwk.alg !== spec.jwk[kind.curve]) __webOkpFail('JWK "alg" does not match the requested algorithm');
   if (jwk.crv !== kind.curve) __webOkpFail('JWK "crv" does not match the requested algorithm');
   const curve = __webCurve(kind.curve);
   const point = Buffer.concat([Buffer.from([4]), __webEcJwkBytes(curve, jwk.x), __webEcJwkBytes(curve, jwk.y)]);
@@ -229,9 +229,15 @@ function __webOaep(operation, usage, algorithm, key, data) {
   const message = 'The operation failed for an operation-specific reason';
   return __subtleCryptoBufferOf(__webNative('OperationError', message, () => globalThis.__ttWebCrypto(operation, __webHashes[material.hash], material.der, input, label)));
 }
+function __webEcdhBits(algorithm, key, length, usage) {
+  const mine = __webAgreementBase(key, usage, (material) => material.name, 'ECDH');
+  const theirs = __webAgreementPublic(algorithm, (material) => material.name, 'ECDH');
+  if (mine.curve !== theirs.curve) __webOkpFail('Named curve mismatch', 'InvalidAccessError');
+  return __webOkpTruncate(new Uint8Array(globalThis.__ttEc('ecdh', mine.der, theirs.der)), length);
+}
 __subtleRsaEcBackend = {
   generate: __webRsaEcGenerate, importKey: __webRsaEcImport, exportKey: __webRsaEcExport,
-  sign: __webRsaEcSign, verify: __webRsaEcVerify,
+  sign: __webRsaEcSign, verify: __webRsaEcVerify, bits: __webEcdhBits,
   encrypt: (algorithm, key, data) => __webOaep('oaep-encrypt', 'encrypt', algorithm, key, data),
   decrypt: (algorithm, key, data) => __webOaep('oaep-decrypt', 'decrypt', algorithm, key, data),
 };

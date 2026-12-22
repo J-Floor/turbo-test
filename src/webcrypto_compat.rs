@@ -10,7 +10,7 @@ use rsa::Oaep;
 use sha1_legacy::Sha1;
 use sha2::digest::const_oid::AssociatedOid;
 use sha2::digest::{Digest, DynDigest, FixedOutputReset};
-use sha2::{Sha256, Sha384, Sha512};
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 
 #[derive(Debug, PartialEq)]
 enum Output {
@@ -36,6 +36,7 @@ macro_rules! with_hash {
     ($operation:ident, $request:expr) => {
         match $request.hash {
             "sha1" => $operation::<Sha1>($request),
+            "sha224" => $operation::<Sha224>($request),
             "sha256" => $operation::<Sha256>($request),
             "sha384" => $operation::<Sha384>($request),
             "sha512" => $operation::<Sha512>($request),
