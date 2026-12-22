@@ -4,14 +4,18 @@ function __watchNative(operation, args) {
   if (result.error) throw Object.assign(new Error(result.error.message), result.error);
   return result.value;
 }
+// the open watchers, for process.getActiveResourcesInfo
+const __fsWatchers = new Set();
 class __FSWatcher extends __EventEmitter {
   constructor(path, options) {
     super();
     this._path = path;
     this._encoding = options.encoding || 'utf8';
     if (!['utf8', 'utf-8', 'buffer'].includes(this._encoding)) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', 'Unsupported fs.watch encoding');
-    if (options.persistent === false) throw __fsArgumentError('ERR_TURBO_UNSUPPORTED_FS_WATCH', 'Non-persistent fs.watch is not supported', Error);
     this._id = __watchNative('open', { path, recursive: !!options.recursive });
+    // as for a timer: a test run does not wait for a watcher, so only the flag is kept
+    this._refed = options.persistent !== false;
+    __fsWatchers.add(this);
     this._timer = __realTimers.setInterval(__captureAsyncContext(() => this._poll()), 10);
     const signal = options.signal;
     if (signal) {
@@ -37,10 +41,11 @@ class __FSWatcher extends __EventEmitter {
     __realTimers.clearInterval(this._timer);
     __watchNative('close', { id: this._id });
     this._id = null;
+    __fsWatchers.delete(this);
     __realJobs.queueMicrotask(() => this.emit('close'));
   }
-  ref() { return this; }
-  unref() { throw __fsArgumentError('ERR_TURBO_UNSUPPORTED_FS_WATCH', 'Unref for fs.watch is not supported', Error); }
+  ref() { this._refed = true; return this; }
+  unref() { this._refed = false; return this; }
 }
 function __watchSignal(signal) {
   if (signal === undefined) return;

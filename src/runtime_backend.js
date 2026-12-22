@@ -163,6 +163,11 @@ const __inspector = {
 };
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
+__activeHandles.push(
+  () => Array.from(__asyncChildren.values()).filter((child) => child._refed).map(() => 'ProcessWrap'),
+  () => Array.from(__tcpServers.values()).filter((server) => server._tcpRef).map(() => 'TCPServerWrap'),
+  () => Array.from(__tcpSockets.values()).filter((socket) => socket._tcpRef).map(() => 'TCPSocketWrap'),
+);
 /* __TT_NODE_WORKER_SHARED__ */
 /* __TT_NODE_WORKER_CHILD__ */
 /* __TT_NODE_WORKER__ */

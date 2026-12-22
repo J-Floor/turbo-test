@@ -34,6 +34,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   esbuild.
 - `node:os` reports the real system, user, load and CPUs on Linux; `tmpdir()` and `homedir()` follow
   changes of `process.env`.
+- `process.getActiveResourcesInfo()` names open file watchers, child processes, sockets and servers.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

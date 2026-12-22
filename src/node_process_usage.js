@@ -67,11 +67,13 @@ function __processUmask(mask) {
 const __processUptime = () => __usageNative('__ttUptime', 'uptime')() + __loop.waited / 1000;
 // Node's process.getActiveResourcesInfo (Node 17.3.0 and 16.14.0; in 22, 24 and 26): a 'Timeout' per pending timer, then an 'Immediate' per
 // pending setImmediate (timers of an earlier file are not this run's), fake-clock timers included.
-// Sockets, child processes and the like are not reported, only timers.
+// Before them, a name per open and referenced watcher, child process and net handle; HTTP's
+// connections are not reported.
+const __activeHandles = [() => Array.from(__fsWatchers).filter((watcher) => watcher._refed).map(() => 'FSEventWrap')];
 function __processActiveResourcesInfo() {
   const pending = [...__loop.macro, ...__loop.fmacro].filter((timer) => timer.gen >= __loop.gen);
   const timeouts = pending.filter((timer) => !timer.immediate).map(() => 'Timeout');
-  return [...timeouts, ...pending.filter((timer) => timer.immediate).map(() => 'Immediate')];
+  return [...__activeHandles.flatMap((names) => names()), ...timeouts, ...pending.filter((timer) => timer.immediate).map(() => 'Immediate')];
 }
 for (const [name, fn] of [['getActiveResourcesInfo', __processActiveResourcesInfo], ['uptime', __processUptime], ['memoryUsage', __processMemoryUsage], ['cpuUsage', __processCpuUsage], ['resourceUsage', __processResourceUsage], ['umask', __processUmask]]) {
   Object.defineProperty(fn, 'name', { value: name, configurable: true });
