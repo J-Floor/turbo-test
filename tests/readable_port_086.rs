@@ -20,7 +20,8 @@ fn readable_state_machine_matches_node_26() {
         "readable.test.cjs",
         include_str!("data/compat-086/readable-port.cjs"),
     );
-    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    let args = ["--reporter", "json", "--node-features", "26"];
+    let run = turbo_test(&p.dir, &args, &[]);
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], 15, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());
