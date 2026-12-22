@@ -118,23 +118,33 @@ function __webOkpVerify(_, key, signature, data) {
   const material = __webOkpSigningMaterial(key, 'verify');
   return __okpVerify('ed25519', __subtleBytes(data), material.der, __subtleBytes(signature));
 }
-function __webOkpPublic(algorithm) {
+// both keys of an agreement are of its algorithm; `name` reads one from a key's material
+function __webAgreementPublic(algorithm, name, expected) {
   if (algorithm.public === undefined) throw Object.assign(new TypeError("'public' is required in 'EcdhKeyDeriveParams'"), { code: 'ERR_MISSING_OPTION' });
   const material = __subtleKeyMaterial.get(algorithm.public);
   if (!material) throw new TypeError('algorithm.public must be a CryptoKey');
-  if (material.okp !== 'X25519') __webOkpFail('key algorithm mismatch', 'InvalidAccessError');
+  if (name(material) !== expected) __webOkpFail('key algorithm mismatch', 'InvalidAccessError');
   if (algorithm.public.type !== 'public') __webOkpFail('algorithm.public must be a public key', 'InvalidAccessError');
   return material;
 }
-function __webOkpBase(key, usage) {
+function __webAgreementBase(key, usage, name, expected) {
   const material = __subtleKeyMaterial.get(key);
   if (!material?.usages.has(usage)) __webOkpFail(`baseKey does not have ${usage} usage`, 'InvalidAccessError');
-  if (material.okp !== 'X25519') __webOkpFail('Key algorithm mismatch', 'InvalidAccessError');
+  if (name(material) !== expected) __webOkpFail('Key algorithm mismatch', 'InvalidAccessError');
   return material;
+}
+// a length as WebIDL reads an unsigned long with EnforceRange
+function __webOkpLength(length) {
+  const fail = (code, text) => { throw Object.assign(new TypeError(`Failed to execute 'deriveBits' on 'SubtleCrypto': 3rd argument is ${text}.`), { code }); };
+  const whole = Math.trunc(Number(length));
+  if (!Number.isFinite(whole)) fail('ERR_INVALID_ARG_TYPE', 'not a finite number');
+  if (whole < 0 || whole > 4294967295) fail('ERR_OUT_OF_RANGE', 'outside the expected range of 0 to 4294967295');
+  return whole;
 }
 // the first `length` bits of the shared secret, or all of it
 function __webOkpTruncate(shared, length) {
   if (length === null || length === undefined) return __subtleCryptoBufferOf(shared);
+  length = __webOkpLength(length);
   const bytes = Math.ceil(length / 8);
   if (bytes > shared.length) __webOkpFail('derived bit length is too small', 'OperationError');
   const out = new Uint8Array(shared.subarray(0, bytes));
@@ -142,8 +152,8 @@ function __webOkpTruncate(shared, length) {
   return out.buffer;
 }
 function __webOkpBits(algorithm, key, length, usage) {
-  const mine = __webOkpBase(key, usage);
-  const theirs = __webOkpPublic(algorithm);
+  const mine = __webAgreementBase(key, usage, (material) => material.okp, 'X25519');
+  const theirs = __webAgreementPublic(algorithm, (material) => material.okp, 'X25519');
   const shared = new Uint8Array(globalThis.__ttEc('x-agree', __okpRaw(mine.der), __okpRaw(theirs.der)));
   // a low-order point gives all zeroes, which OpenSSL refuses
   if (shared.every((byte) => byte === 0)) __webOkpFail('The operation failed for an operation-specific reason', 'OperationError');

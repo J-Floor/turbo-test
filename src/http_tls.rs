@@ -1,5 +1,7 @@
 //! Node HTTPS uses rustls and the existing incremental HTTP decoder.
 //! DNS and the TLS handshake stay off the isolate thread. Plain HTTP does no TLS work.
+#[path = "http_tls_verifier.rs"]
+mod verifier;
 use super::{fail, io_error, Result};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
@@ -326,14 +328,15 @@ fn certificate_code(error: &rustls::CertificateError) -> &'static str {
     match error {
         UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
         NotValidForName | NotValidForNameContext { .. } => "ERR_TLS_CERT_ALTNAME_INVALID",
-        _ => certificate_time_code(error),
+        _ => certificate_use_code(error),
     }
 }
-fn certificate_time_code(error: &rustls::CertificateError) -> &'static str {
+fn certificate_use_code(error: &rustls::CertificateError) -> &'static str {
     use rustls::CertificateError::*;
     match error {
         Expired | ExpiredContext { .. } => "CERT_HAS_EXPIRED",
         NotValidYet | NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
+        InvalidPurpose | InvalidPurposeContext { .. } => "INVALID_PURPOSE",
         _ => "ERR_TLS_HANDSHAKE_FAILED",
     }
 }
@@ -380,6 +383,32 @@ fn trust(args: &Value) -> Result<RootCertStore> {
         add_pem(&mut roots, &std::fs::read(file).map_err(io_error)?)?;
     }
     Ok(roots)
+}
+/// The certificates of `trust` that are the caller's own, whole.
+fn named_certificates(args: &Value) -> Result<Certificates> {
+    if args.get("ca").is_some() {
+        return certificates(&args["ca"]);
+    }
+    let Some(file) = args["extraCa"].as_str() else {
+        return Ok(Vec::new());
+    };
+    rustls_pemfile::certs(&mut &*std::fs::read(file).map_err(io_error)?)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(io_error)
+}
+/// The check of the server's certificate against `roots`, which are not empty.
+fn server_certificates(
+    args: &Value,
+    roots: Arc<RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<verifier::ServerCertificates>> {
+    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
+        .build()
+        .map_err(config_error)?;
+    Ok(Arc::new(verifier::ServerCertificates {
+        webpki,
+        trusted: named_certificates(args)?,
+    }))
 }
 fn config_error(error: impl std::fmt::Display) -> super::Failure {
     fail("ERR_TLS_CONFIG", &error.to_string())
@@ -592,20 +621,32 @@ fn identified(
         .with_client_auth_cert(certificates(&args["cert"])?, private_key(&args["key"])?)
         .map_err(config_error)
 }
+/// How `config` checks the server. Without any root it keeps rustls's own check, which refuses all.
+fn check_server(
+    config: &mut ClientConfig,
+    args: &Value,
+    roots: Arc<RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<()> {
+    let mut checks = config.dangerous();
+    if args["rejectUnauthorized"] == false {
+        checks.set_certificate_verifier(Arc::new(NoCertificateVerification(provider)));
+    } else if !roots.is_empty() {
+        checks.set_certificate_verifier(server_certificates(args, roots, provider)?);
+    }
+    Ok(())
+}
 fn config(args: &Value) -> Result<Arc<ClientConfig>> {
+    let roots = Arc::new(trust(args)?);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&versions(args)?)
         .map_err(config_error)?
-        .with_root_certificates(trust(args)?);
+        .with_root_certificates(Arc::clone(&roots));
     let mut config = identified(builder, args)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config.enable_sni = args["servername"] != "";
-    if args["rejectUnauthorized"] == false {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification(provider)));
-    }
+    check_server(&mut config, args, roots, provider)?;
     Ok(Arc::new(config))
 }
 #[derive(Debug)]
@@ -704,6 +745,7 @@ mod tests {
             (NotValidForName, "ERR_TLS_CERT_ALTNAME_INVALID"),
             (Expired, "CERT_HAS_EXPIRED"),
             (NotValidYet, "CERT_NOT_YET_VALID"),
+            (InvalidPurpose, "INVALID_PURPOSE"),
             (BadEncoding, "ERR_TLS_HANDSHAKE_FAILED"),
         ];
         for (error, code) in cases {

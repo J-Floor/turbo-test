@@ -200,6 +200,14 @@ pub(crate) fn backend_runtime_source() -> String {
             ),
             ("/* __TT_NODE_KEYS_EC__ */", include_str!("node_keys_ec.js")),
             ("/* __TT_NODE_AES__ */", include_str!("node_aes.js")),
+            (
+                "/* __TT_NODE_X509_FACTS__ */",
+                include_str!("node_x509_facts.js"),
+            ),
+            (
+                "/* __TT_NODE_X509_CHECKS__ */",
+                include_str!("node_x509_checks.js"),
+            ),
             ("/* __TT_NODE_X509__ */", include_str!("node_x509.js")),
             (
                 "/* __TT_NODE_CRYPTO_KDF__ */",

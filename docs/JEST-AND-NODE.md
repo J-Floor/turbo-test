@@ -171,9 +171,11 @@ Zlib buffer helpers and streams exchange real compressed bytes with Node. Unsupp
 dictionary/tuning options report explicit errors; see `src/node_zlib.js` for accepted
 options and `tests/data/buffer-085/brotli-streams.cjs` for stream controls.
 
-`crypto.X509Certificate` parses DER/PEM certificates and exposes raw bytes, serial,
-validity, subject/issuer and real RSA/P-256 public keys. It does not verify certificate
-signatures or trust chains; `verify()` reports `ERR_X509_UNSUPPORTED_OPERATION`.
+`crypto.X509Certificate` has Node 24's properties and checks: names, `subjectAltName` and
+`infoAccess` with Node's quoting, dates, fingerprints, `checkHost`, `checkEmail`, `checkIP`,
+`checkIssued`, `checkPrivateKey`, `verify` and `toLegacyObject`. `verify()` takes RSA (PKCS#1 v1.5
+and PSS), ECDSA (P-256, P-384, P-521) and Ed25519 signatures and names any other algorithm in its
+error. `issuerCertificate` is always undefined, and `structuredClone` does not copy a certificate.
 
 CommonJS-first decorator metadata preserves partial exports in cyclic TypeScript
 imports. `require('stream')` is a callable Stream constructor with matching named/default
@@ -272,6 +274,10 @@ An explicit `ca` replaces default roots; `NODE_EXTRA_CA_CERTS` augments default
 roots. Agent options and request overrides are supported. Verification stays on by
 default; explicit per-request opt-out is isolated to that request. Prefer a trusted
 local test CA. DNS/connection/handshake work does not run on the guest JS thread.
+
+A self-signed server certificate with `CA:TRUE` is accepted when `ca` (or `NODE_EXTRA_CA_CERTS`)
+contains that same certificate, as in Node; its dates, host name and purpose still count. A CA
+certificate that another CA issued is not accepted as a server certificate, where Node accepts it.
 
 Responses use the existing readable-stream APIs. Requests support headers, bodies,
 Basic URL credentials, timeout notification and explicit destruction. HTTPS itself
