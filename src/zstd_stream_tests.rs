@@ -42,6 +42,24 @@ fn large_input_in_pieces_round_trips() {
 }
 
 #[test]
+fn output_comes_in_pieces() {
+    let data = vec![7; 300_000];
+    let mut input = data.clone();
+    for mode in [ZSTD_COMPRESS, ZSTD_DECOMPRESS] {
+        let id = open(mode, &[], &options(true)).unwrap();
+        let mut out = Vec::new();
+        let mut piece = Some(crate::zlib_stream::write_part(id, input, FINISH, 64).unwrap());
+        while let Some(bytes) = piece {
+            assert!(bytes.len() <= 64);
+            out.extend(bytes);
+            piece = crate::zlib_stream::read_part(id, 64).unwrap();
+        }
+        input = out;
+    }
+    assert!(input == data);
+}
+
+#[test]
 fn strictness_decides_on_later_frames_and_cut_input() {
     let two = [FRAME, FRAME].concat();
     assert_eq!(run(ZSTD_DECOMPRESS, true, &two).unwrap().len(), 200);

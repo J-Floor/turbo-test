@@ -3937,6 +3937,7 @@ dependencies = [
  "x25519-dalek",
  "x509-parser",
  "zeroize",
+ "zlib-rs",
  "zstd-safe",
 ]
 

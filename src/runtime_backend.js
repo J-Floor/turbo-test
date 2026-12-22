@@ -114,40 +114,8 @@ function __gzipBytes(input) {
   if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   throw new TypeError('Expected a string, Buffer, TypedArray, DataView or ArrayBuffer');
 }
-function __gzipLevel(options) {
-  const level = options.level ?? -1;
-  if (typeof level !== 'number') throw new TypeError('level must be a number');
-  if (!Number.isInteger(level) || level < -1 || level > 9) throw new RangeError('level must be between -1 and 9');
-  return level === -1 ? 6 : level;
-}
-function __gzipSync(input, options = {}, decompress = false) {
-  return Buffer.from(globalThis.__ttGzip(__gzipBytes(input), decompress, __gzipLevel(options || {})));
-}
-function __deflateOptions(options) {
-  const value = options || {};
-  for (const name of ['dictionary', 'windowBits', 'memLevel', 'strategy', 'flush', 'finishFlush']) {
-    if (value[name] !== undefined) throw Object.assign(new Error(`turbo-test: zlib option ${name} is unsupported`), {code: 'ERR_TURBO_UNSUPPORTED_ZLIB_OPTION'});
-  }
-  return value;
-}
-function __deflateSync(input, options, decompress = false) {
-  const level = __gzipLevel(__deflateOptions(options));
-  return Buffer.from(globalThis.__ttGzip(__gzipBytes(input), decompress, level, true));
-}
 /* __TT_NODE_ZLIB__ */
-// The streaming classes and one-shot helpers come from node_zlib.js; the established sync
-// gzip / deflate helpers keep their own path.
-// Those check no sizes and no trailing bytes: a call that asks for either takes the stream's path.
-function __zlibSized(name, plain) {
-  const asks = (options) => ['maxOutputLength', 'chunkSize', 'rejectGarbageAfterEnd'].some((key) => options?.[key] !== undefined);
-  return (input, options) => (asks(options) ? __nodeZlib[name](input, options) : plain(input, options));
-}
-const __zlib = Object.assign({}, __nodeZlib, {
-  gzipSync: __zlibSized('gzipSync', (b, opts) => __gzipSync(b, opts)),
-  gunzipSync: __zlibSized('gunzipSync', (b, opts) => __gzipSync(b, opts, true)),
-  deflateSync: __zlibSized('deflateSync', (b, opts) => __deflateSync(b, opts)),
-  inflateSync: __zlibSized('inflateSync', (b, opts) => __deflateSync(b, opts, true)),
-}); __zlib.default = __zlib;
+const __zlib = Object.assign({}, __nodeZlib); __zlib.default = __zlib;
 /* __TT_NODE_ZLIB_CONSTANTS__ */
 /* __TT_NODE_COMPRESSION_STREAMS__ */
 const __tty = { isatty: () => false, ReadStream: __EventEmitter, WriteStream: __EventEmitter }; __tty.default = __tty;

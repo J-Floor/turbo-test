@@ -1069,7 +1069,7 @@ fn native_binary_boundaries_reject_non_views_and_malformed_clone_frames() {
         assert_eq!(
             eval(
                 scope,
-                r#"JSON.stringify([__ttGzip, __ttV8Deserialize].map(fn => { try { fn({}); return false; } catch(e) { return e.message === 'Expected a byte view'; } }))"#
+                r#"JSON.stringify([(bytes) => __ttZlibWrite(1, bytes), __ttV8Deserialize].map(fn => { try { fn({}); return false; } catch(e) { return e.message === 'Expected a byte view'; } }))"#
             ),
             "[true,true]"
         );
@@ -1101,7 +1101,7 @@ fn native_zlib_handles_return_bytes_and_throw_node_errors() {
                     new TextDecoder().decode(__ttZlibWrite(__ttZlibOpen(8, 6), __ttZlibWrite(__ttZlibOpen(9, 6, new Uint32Array([1, 5, 2, 18])), new TextEncoder().encode('brotli'), 4), 4)),
                     fail(() => __ttZlibWrite(__ttZlibOpen(8, 6), new TextEncoder().encode('nope nope nope'), 0)),
                     fail(() => __ttZlibWrite(enc, {}, 0)),
-                    fail(() => __ttZlibWrite(enc, new Uint8Array(1), 0)),
+                    fail(() => __ttZlibWrite(enc, new Uint8Array(1), 4)),
                     fail(() => __ttZlibWrite(bad, new Uint8Array([255, 255, 255, 255]), 0)),
                     fail(() => __ttZlibWrite(__ttZlibOpen(4, 6), new Uint8Array(0), 4))];
                   __ttZlibClose(one);
@@ -1110,7 +1110,7 @@ fn native_zlib_handles_return_bytes_and_throw_node_errors() {
                   return JSON.stringify(seen);
                 })()"#
             ),
-            r#"[true,"native zlib","Error|invalid zlib mode|ERR_INVALID_ARG_VALUE|","Error|Initialization failed|ERR_ZLIB_INITIALIZATION_FAILED|","brotli","Error|Decompression failed|ERR__ERROR_FORMAT_PADDING_2|-15","Error|Expected a byte view||","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|","Error|invalid compressed data|Z_DATA_ERROR|-3","Error|unexpected end of file|Z_BUF_ERROR|-5","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|"]"#
+            r#"[true,"native zlib","Error|invalid zlib mode|ERR_INVALID_ARG_VALUE|","Error|Initialization failed|ERR_ZLIB_INITIALIZATION_FAILED|","brotli","Error|Decompression failed|ERR__ERROR_FORMAT_PADDING_2|-15","Error|Expected a byte view||","Error|buffer error|Z_BUF_ERROR|-5","Error|incorrect header check|Z_DATA_ERROR|-3","Error|unexpected end of file|Z_BUF_ERROR|-5","Error|zlib binding closed|ERR_ZLIB_BINDING_CLOSED|"]"#
         );
     });
 }

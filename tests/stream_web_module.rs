@@ -404,11 +404,11 @@ test('bytes after the end of the stream are rejected as in Node', async () => {
   }
   const zeros = await attempt('gzip', [Buffer.concat([gzipMember, Buffer.alloc(2)])]);
   expect([zeros.constructor, zeros.code, zeros.message]).toEqual([TypeError, 'ERR_TRAILING_JUNK_AFTER_STREAM_END', junk]);
-  const notMember = await attempt('gzip', [gzipMember, Buffer.from('junk')]);
-  expect([notMember.constructor, notMember.code]).toEqual([TypeError, 'Z_DATA_ERROR']);
-  expect(await attempt('gzip', [gzipMember, gzipMember])).toBe(input.toString() + input.toString());
+  for (const [format, after] of [['gzip', Buffer.from('junk')], ['gzip', gzipMember], ['deflate-raw', Buffer.from('junk')]]) {
+    const error = await attempt(format, [deflate[format](input), after]);
+    expect([error.constructor, error.code]).toEqual([TypeError, 'ERR_TRAILING_JUNK_AFTER_STREAM_END']);
+  }
   expect(await attempt('deflate', [zlibMember, Buffer.alloc(0)])).toBe(input.toString());
-  expect(await attempt('deflate-raw', [deflate['deflate-raw'](input), Buffer.from('junk')])).toBe(input.toString());
 });
 "#;
 

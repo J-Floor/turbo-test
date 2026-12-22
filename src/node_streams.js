@@ -1093,11 +1093,16 @@ Object.setPrototypeOf(__Duplex, __Readable);
 __Duplex.prototype = __DuplexMethods.prototype;
 Object.defineProperty(__Duplex.prototype, 'constructor', { value: __Duplex });
 __Duplex.prototype._writev = null;
-function __transformComplete(stream, callback, error, value) {
+// Whether the next write has to wait for the reader: not when this one gave nothing (`before` is
+// the length before it), and not when a _read() is still open, as no other comes until a push.
+function __transformWaits({ ended, reading, length, highWaterMark }, before) {
+  return !ended && !reading && length !== before && length >= highWaterMark;
+}
+function __transformComplete(stream, before, callback, error, value) {
   if (error) return callback(error);
   if (value !== undefined && value !== null) stream.push(value);
-  if (stream._rs.length < stream._rs.highWaterMark) callback();
-  else stream._transformCallback = callback;
+  if (__transformWaits(stream._rs, before)) stream._transformCallback = callback;
+  else callback();
 }
 function __Transform(options = {}) {
   if (!(this instanceof __Transform)) return new __Transform(options);
@@ -1105,8 +1110,9 @@ function __Transform(options = {}) {
   __streamInit(this, options);
   __readableInit(this, options);
   __writableInit(this, options);
-  if (options.transform) this._transform = options.transform;
-  if (options.flush) this._flush = options.flush;
+  // functions only, as in Node: zlib's `flush` option is a number
+  if (typeof options.transform === 'function') this._transform = options.transform;
+  if (typeof options.flush === 'function') this._flush = options.flush;
 }
 Object.setPrototypeOf(__Transform, __Duplex);
 Object.setPrototypeOf(__Transform.prototype, __Duplex.prototype);
@@ -1118,7 +1124,8 @@ Object.assign(__Transform.prototype, {
   },
   _transform(chunk, encoding, callback) { callback(__streamError('ERR_METHOD_NOT_IMPLEMENTED', '_transform() is not implemented')); },
   _write(chunk, encoding, callback) {
-    this._transform(chunk, encoding, (error, value) => __transformComplete(this, callback, error, value));
+    const before = this._rs.length;
+    this._transform(chunk, encoding, (error, value) => __transformComplete(this, before, callback, error, value));
   },
   _final(callback) {
     if (!this._flush) { this.push(null); return callback(); }

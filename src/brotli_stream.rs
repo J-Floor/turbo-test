@@ -11,7 +11,7 @@
 //! that ends inside a stream is Z_BUF_ERROR "unexpected end of file"; bytes after a finished
 //! stream are ignored.
 
-use crate::zlib_stream::{check_room, LibraryCodec, ZlibError, FINISH, NO_FLUSH};
+use crate::zlib_stream::{check_room, space, LibraryCodec, ZlibError, FINISH, NO_FLUSH};
 use brotli::enc::backward_references::BrotliEncoderParams;
 use brotli::enc::encode::{set_parameter, BrotliEncoderParameter};
 use brotli::enc::StandardAlloc;
@@ -43,9 +43,15 @@ pub struct Decoder {
     done: bool,
 }
 
+/// The writer (`None` once finished), and its output that did not fit in the last piece.
+pub struct Encoder {
+    writer: Option<Box<CompressorWriter<Vec<u8>>>>,
+    ready: Vec<u8>,
+    given: usize,
+}
+
 pub enum BrotliCodec {
-    /// `None` once finished.
-    Encode(Option<Box<CompressorWriter<Vec<u8>>>>),
+    Encode(Encoder),
     Decode(Box<Decoder>),
 }
 
@@ -61,7 +67,11 @@ fn encoder(params: &[(u32, u32)]) -> Result<BrotliCodec, ZlibError> {
     p.quality = p.quality.clamp(0, 11);
     p.lgwin = p.lgwin.clamp(10, if p.large_window { 30 } else { 24 });
     let writer = CompressorWriter::with_params(Vec::new(), 4096, &p);
-    Ok(BrotliCodec::Encode(Some(Box::new(writer))))
+    Ok(BrotliCodec::Encode(Encoder {
+        writer: Some(Box::new(writer)),
+        ready: Vec::new(),
+        given: 0,
+    }))
 }
 
 fn decoder(params: &[(u32, u32)]) -> Result<BrotliCodec, ZlibError> {
@@ -97,12 +107,13 @@ fn decode_error(state: &State) -> ZlibError {
 }
 
 impl Decoder {
-    /// Decodes `input` into `out`; true once the stream is complete.
-    fn run(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<bool, ZlibError> {
+    /// Decodes `input` into `out`; false when `out` is full first.
+    fn run(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Result<bool, ZlibError> {
         let mut buffer = vec![0; 16384];
-        let (mut available_in, mut input_offset, mut total) = (input.len(), 0, 0);
-        loop {
-            let (mut available_out, mut output_offset) = (buffer.len(), 0);
+        let mut total = 0;
+        while space(out) > 0 {
+            let (mut available_in, mut input_offset) = (input.len(), 0);
+            let (mut available_out, mut output_offset) = (buffer.len().min(space(out)), 0);
             let result = BrotliDecompressStream(
                 &mut available_in,
                 &mut input_offset,
@@ -113,55 +124,92 @@ impl Decoder {
                 &mut total,
                 &mut self.state,
             );
+            *input = &input[input_offset..];
             out.extend_from_slice(&buffer[..output_offset]);
             check_room(out)?;
             match result {
                 BrotliResult::NeedsMoreOutput => continue,
-                BrotliResult::ResultSuccess => return Ok(true),
-                BrotliResult::NeedsMoreInput => return Ok(false),
+                BrotliResult::ResultSuccess => {
+                    self.done = true;
+                    return Ok(true);
+                }
+                BrotliResult::NeedsMoreInput => return Ok(true),
                 BrotliResult::ResultFailure => return Err(decode_error(&self.state)),
             }
         }
+        Ok(false)
     }
 
-    fn write(&mut self, input: &[u8], finish: bool, out: &mut Vec<u8>) -> Result<(), ZlibError> {
-        if !self.done {
-            self.done = self.run(input, out)?;
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        finish: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
+        if !self.done && !self.run(input, out)? {
+            return Ok(false);
         }
         if finish && !self.done {
             return Err(ZlibError::Truncated);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Compresses `input` and, for a flush, everything pending; Z_FINISH ends the stream.
-fn encode(
-    slot: &mut Option<Box<CompressorWriter<Vec<u8>>>>,
-    input: &[u8],
-    flush: u32,
-    out: &mut Vec<u8>,
-) {
-    let writer = slot.as_mut().expect("a finished Brotli handle is closed");
+/// Compresses `input` and, for a flush, everything pending; Z_FINISH ends the stream, after which
+/// there is no more.
+fn encode(slot: &mut Option<Box<CompressorWriter<Vec<u8>>>>, input: &[u8], flush: u32) -> Vec<u8> {
+    let Some(writer) = slot.as_mut() else {
+        return Vec::new();
+    };
     // A Vec sink takes every byte and the params were checked when the encoder was made.
     writer.write_all(input).expect("Brotli encoding into a Vec");
     if flush == FINISH {
-        out.extend(slot.take().expect("open encoder").into_inner());
-        return;
+        return slot.take().expect("open encoder").into_inner();
     }
     if flush != NO_FLUSH {
         writer.flush().expect("Brotli flush into a Vec");
     }
-    out.append(writer.get_mut());
+    std::mem::take(writer.get_mut())
+}
+
+impl Encoder {
+    /// The encoder takes a write whole: its output is not much larger than its input. Only the
+    /// output is given in pieces.
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        flush: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
+        if self.writer.is_none() && !input.is_empty() {
+            return Err(ZlibError::Library {
+                message: "Compression failed",
+                code: "ERR_BROTLI_COMPRESSION_FAILED".into(),
+                errno: None,
+            });
+        }
+        if self.given == self.ready.len() {
+            self.ready = encode(&mut self.writer, input, flush);
+            self.given = 0;
+            *input = &[];
+        }
+        let end = self.ready.len().min(self.given + space(out));
+        out.extend_from_slice(&self.ready[self.given..end]);
+        self.given = end;
+        Ok(end == self.ready.len())
+    }
 }
 
 impl LibraryCodec for BrotliCodec {
-    fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<(), ZlibError> {
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        flush: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
         match self {
-            BrotliCodec::Encode(slot) => {
-                encode(slot, input, flush, out);
-                Ok(())
-            }
+            BrotliCodec::Encode(encoder) => encoder.write(input, flush, out),
             BrotliCodec::Decode(decoder) => decoder.write(input, flush == FINISH, out),
         }
     }

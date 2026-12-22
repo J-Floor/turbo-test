@@ -11,7 +11,7 @@
 //! only, and no check that it is complete. A `strict` compressor also checks the pledged size
 //! itself, as Node 24 does: zstd ignores it for input given whole.
 
-use crate::zlib_stream::{grow, LibraryCodec, ZlibError, FINISH, NO_FLUSH};
+use crate::zlib_stream::{grow, space, LibraryCodec, ZlibError, FINISH, NO_FLUSH};
 use zstd_safe::zstd_sys::{ZSTD_EndDirective, ZSTD_getErrorCode};
 use zstd_safe::{CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, Strategy};
 
@@ -141,12 +141,18 @@ struct Compressor {
 }
 
 impl Compressor {
-    fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<(), ZlibError> {
-        compress(&mut self.context, input, flush, out)?;
-        self.taken += input.len() as u64;
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        flush: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
+        let before = input.len();
+        let done = compress(&mut self.context, input, flush, out)?;
+        self.taken += (before - input.len()) as u64;
         match self.pledged {
-            Some(pledged) if flush == FINISH && pledged != self.taken => Err(wrong_size()),
-            _ => Ok(()),
+            Some(pledged) if done && flush == FINISH && pledged != self.taken => Err(wrong_size()),
+            _ => Ok(done),
         }
     }
 }
@@ -226,27 +232,41 @@ impl Decoder {
         Ok(())
     }
 
-    fn run(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), ZlibError> {
-        let mut input = InBuffer::around(input);
-        while !self.done {
-            let next = input.src.get(input.pos).copied();
-            if self.ended && !next.is_some_and(|byte| self.goes_on(byte)) {
-                break;
+    /// Whether there is nothing more to decode in `input` for now.
+    fn rests(&mut self, input: &[u8]) -> bool {
+        let next = input.first().copied();
+        self.done || (self.ended && !next.is_some_and(|byte| self.goes_on(byte)))
+    }
+
+    /// False when `out` is full before the input is used up.
+    fn run(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Result<bool, ZlibError> {
+        while !self.rests(input) {
+            if space(out) == 0 {
+                return Ok(false);
             }
-            self.step(&mut input, out)?;
-            if input.pos == input.src.len() && out.len() < out.capacity() {
+            let mut buffer = InBuffer::around(input);
+            self.step(&mut buffer, out)?;
+            *input = &input[buffer.pos..];
+            if input.is_empty() && out.len() < out.capacity() {
                 break;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn write(&mut self, input: &[u8], finish: bool, out: &mut Vec<u8>) -> Result<(), ZlibError> {
-        self.run(input, out)?;
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        finish: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
+        if !self.run(input, out)? {
+            return Ok(false);
+        }
         if finish && self.strict && !self.ended {
             return Err(ZlibError::Truncated);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -258,25 +278,28 @@ fn directive(flush: u32) -> ZSTD_EndDirective {
     }
 }
 
-/// Compresses all of `input`; a flush or the end also drains what zstd holds.
+/// Compresses all of `input`; a flush or the end also drains what zstd holds. False when `out` is
+/// full first.
 fn compress(
     context: &mut CCtx<'static>,
-    input: &[u8],
+    input: &mut &[u8],
     flush: u32,
     out: &mut Vec<u8>,
-) -> Result<(), ZlibError> {
-    let mut input = InBuffer::around(input);
-    loop {
+) -> Result<bool, ZlibError> {
+    while space(out) > 0 {
         grow(out)?;
         let start = out.len();
+        let mut buffer = InBuffer::around(input);
         let mut output = OutBuffer::around_pos(out, start);
         let left = context
-            .compress_stream2(&mut output, &mut input, directive(flush))
+            .compress_stream2(&mut output, &mut buffer, directive(flush))
             .map_err(zstd_error)?;
-        if input.pos == input.src.len() && (flush == NO_FLUSH || left == 0) {
-            return Ok(());
+        *input = &input[buffer.pos..];
+        if input.is_empty() && (flush == NO_FLUSH || left == 0) {
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
 enum ZstdCodec {
@@ -285,7 +308,12 @@ enum ZstdCodec {
 }
 
 impl LibraryCodec for ZstdCodec {
-    fn write(&mut self, input: &[u8], flush: u32, out: &mut Vec<u8>) -> Result<(), ZlibError> {
+    fn write(
+        &mut self,
+        input: &mut &[u8],
+        flush: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ZlibError> {
         match self {
             ZstdCodec::Encode(compressor) => compressor.write(input, flush, out),
             ZstdCodec::Decode(decoder) => decoder.write(input, flush == FINISH, out),
