@@ -4615,7 +4615,8 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v8: each module's closure takes the bundle's helpers as parameters (turbo-test#230)
     // v9: sub-module registration for singleton identity (turbo-test#316)
     // v10: sub-modules registered through __ttRegBundled at definition (turbo-test#316)
-    "native-dep-v10-bundle".hash(&mut h);
+    // v11: modules take `require` as a parameter; a declared `require` is told apart by value
+    "native-dep-v11-bundle".hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)

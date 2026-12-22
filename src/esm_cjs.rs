@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use oxc_allocator::{Allocator, Box as ABox};
+use oxc_allocator::{Allocator, Box as ABox, CloneIn};
 use oxc_ast::ast::*;
 use oxc_ast::{AstBuilder, NONE};
 use oxc_ast_visit::{walk_mut, VisitMut};
@@ -167,6 +167,10 @@ pub(crate) struct ModuleParts {
     /// redeclaration, so the bundler leaves those to the module (turbo-test#230).
     pub lexical_helpers: Vec<&'static str>,
 }
+
+/// The bundle's `require` under a name no module declares: every module closure also takes it as
+/// its `require` parameter (the module wrapper's own, as Node's).
+pub(crate) const BUNDLE_REQUIRE: &str = "__tt_require";
 
 /// The preamble helpers a bundled module's own text calls (its export registration, its
 /// `module.exports`, its lowered imports and `export *`). The bundler hands them to each module's
@@ -419,17 +423,16 @@ impl<'a> EmitState<'a, '_> {
             .expression_call(SPAN, callee, NONE, self.ast.vec(), false)
     }
 
-    /// If `call` is a static `require("literal")` of the module wrapper's own `require`, return the
-    /// specifier string. A `require` that something in scope declares (a browserify table's
-    /// `function (require, module, exports)`, a local `var require`) is that code's, not ours.
-    fn require_spec(&self, call: &CallExpression) -> Option<String> {
+    /// If `call` is a static `require("literal")` (or a `module.require` lowered to
+    /// [`BUNDLE_REQUIRE`]), return the specifier string.
+    fn require_spec(call: &CallExpression) -> Option<String> {
         if call.arguments.len() != 1 {
             return None;
         }
         let Expression::Identifier(callee) = &call.callee else {
             return None;
         };
-        if callee.name != "require" || self.declared_in_scope(callee) {
+        if callee.name != "require" && callee.name != BUNDLE_REQUIRE {
             return None;
         }
         match call.arguments.first() {
@@ -464,25 +467,86 @@ impl<'a> EmitState<'a, '_> {
         true
     }
 
-    /// Rewrite a bundler-resolved `require("./rel")` into the bundled init/require chain.
-    fn rewrite_bundled_require(&mut self, expr: &mut Expression<'a>) -> bool {
-        let (Some(resolve), Expression::CallExpression(call)) = (self.resolve, &*expr) else {
-            return false;
+    /// In a bundle, `module.require(x)` is the bundle's `require(x)`: the bundled modules' `module`
+    /// is the bundle's own (a plain `{ exports }`), so Node's `Module.prototype.require` is not on
+    /// it. By [`BUNDLE_REQUIRE`], so that a `require` in scope cannot capture it.
+    fn module_require_to_require(&mut self, expr: &mut Expression<'a>) {
+        let Expression::CallExpression(call) = expr else {
+            return;
         };
-        let Some(spec) = self.require_spec(call) else {
-            return false;
-        };
-        match resolve(&spec) {
-            SourceRef::BundledEsm { id } => {
-                *expr = self.build_init_exports(&id);
-                true
-            }
-            SourceRef::BundledCjs { id } => {
-                *expr = self.build_require_id(&id);
-                true
-            }
-            SourceRef::External => false,
+        if self.resolve.is_some() && self.is_module_require(&call.callee) {
+            call.callee = self
+                .ast
+                .expression_identifier(SPAN, self.ast.ident(BUNDLE_REQUIRE));
         }
+    }
+
+    /// `callee` is `module.require` of the module wrapper's own `module`.
+    fn is_module_require(&self, callee: &Expression) -> bool {
+        let Expression::StaticMemberExpression(member) = callee else {
+            return false;
+        };
+        let Expression::Identifier(object) = &member.object else {
+            return false;
+        };
+        object.name == "module"
+            && member.property.name == "require"
+            && !self.declared_in_scope(object)
+    }
+
+    /// Rewrite a bundler-resolved `require("./rel")` into the bundled init/require chain. A
+    /// `require` that something in scope declares may still be the module's own (a UMD factory's
+    /// parameter, a bare `var require`) or not (a browserify table's module function), which only
+    /// its value tells: `require === __tt_require ? require_<id>() : require("./rel")`.
+    fn rewrite_bundled_require(&mut self, expr: &mut Expression<'a>) -> bool {
+        let (Some(resolve), Expression::CallExpression(call)) = (self.resolve, &mut *expr) else {
+            return false;
+        };
+        let Some(spec) = Self::require_spec(call) else {
+            return false;
+        };
+        let bundled = match resolve(&spec) {
+            SourceRef::BundledEsm { id } => self.build_init_exports(&id),
+            SourceRef::BundledCjs { id } => self.build_require_id(&id),
+            SourceRef::External => return false,
+        };
+        let callee = self.declared_callee(&mut call.callee);
+        *expr = match callee {
+            Some(callee) => self.unless_own_require(callee, bundled, expr),
+            None => bundled,
+        };
+        true
+    }
+
+    /// A copy of `callee` as it is emitted, when something in scope declares it.
+    fn declared_callee(&mut self, callee: &mut Expression<'a>) -> Option<Expression<'a>> {
+        let Expression::Identifier(id) = callee else {
+            return None;
+        };
+        if !self.declared_in_scope(id) {
+            return None;
+        }
+        self.visit_expression(callee);
+        Some(callee.clone_in(self.ast.allocator))
+    }
+
+    /// `callee === __tt_require ? bundled : <original>`, taking `original` out of its place.
+    fn unless_own_require(
+        &self,
+        callee: Expression<'a>,
+        bundled: Expression<'a>,
+        original: &mut Expression<'a>,
+    ) -> Expression<'a> {
+        let own = self
+            .ast
+            .expression_identifier(SPAN, self.ast.ident(BUNDLE_REQUIRE));
+        let test = self
+            .ast
+            .expression_binary(SPAN, callee, BinaryOperator::StrictEquality, own);
+        let original =
+            std::mem::replace(original, self.ast.expression_boolean_literal(SPAN, false));
+        self.ast
+            .expression_conditional(SPAN, test, bundled, original)
     }
 
     /// `import.meta` → runtime.js `__ttImportMeta(<module path>)` (a CJS script cannot hold
@@ -504,6 +568,7 @@ impl<'a> VisitMut<'a> for EmitState<'a, '_> {
         if self.rewrite_ident_ref(expr) {
             return;
         }
+        self.module_require_to_require(expr);
         if self.rewrite_bundled_require(expr) {
             return;
         }
@@ -1446,7 +1511,7 @@ var __reExport = (target, mod, secondTarget) => (mod = __toESMStar(mod), __copyP
     to_esm_helper!(),
     star_helper!(),
     r#"var __toCommonJS = (mod) => __copyProps(__defProp(__defProp({}, "__esModule", { value: true, configurable: true }), Symbol.for("turbo-test.esm"), { value: true }), mod);
-var __commonJS = (cb) => { var mod; return () => { if (!mod) { mod = { exports: {} }; try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
+var __commonJS = (cb) => { var mod; return () => { if (!mod) { mod = { exports: {} }; try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, require); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
 var __esm = (fn) => { var done, res; return () => (done || (done = 1, res = fn()), res); };
 "#
 );

@@ -948,17 +948,58 @@ fn bundled_require_calls_are_rewritten_only_for_static_bundled_specs() {
 }
 
 #[test]
-fn bundled_require_of_a_local_binding_is_left_alone() {
-    // a function's own `require` parameter (a browserify table's module function) or a local
-    // `var require` is that code's: its calls are not the module's, whatever the specifier
+fn bundled_require_of_a_local_binding_is_told_apart_by_its_value() {
+    // a function's own `require` parameter or a local `var require` is the module's (a UMD factory)
+    // or that code's (a browserify table): only the value tells
     let p = parts(
         "function inner(require, module, exports) { return require(\"./cjs\"); }\n\
-         function other() { var require = (s) => s; return require(\"./cjs\"); }\n\
+         function other() { var require; return require(\"./cjs\"); }\n\
+         function ext(require) { return require(\"bare\"); }\n\
          const top = require(\"./cjs\");",
     );
     let b = &p.body_code;
-    assert_eq!(b.matches("require(\"./cjs\")").count(), 2, "{b}");
+    let guarded = "return require === __tt_require ? require_c() : require(\"./cjs\");";
+    assert_eq!(b.matches(guarded).count(), 2, "{b}");
+    assert!(b.contains("return require(\"bare\");"), "{b}");
     assert!(b.contains("const top = require_c();"), "{b}");
+}
+
+#[test]
+fn bundled_guard_names_a_renamed_top_level_require() {
+    let p = parts("const require = make(); const a = require(\"./cjs\");");
+    let b = &p.body_code;
+    assert!(
+        b.contains("const a = _require === __tt_require ? require_c() : _require(\"./cjs\");"),
+        "{b}"
+    );
+}
+
+#[test]
+fn bundled_module_require_is_the_bundles_require() {
+    let p = parts(
+        "const a = module.require(\"./cjs\"); const b = module.require(\"bare\");\n\
+         function f(module) { return module.require(\"./cjs\"); }\n\
+         function g(require) { return module.require(\"bare\"); }\n\
+         const c = other.module.require(\"./cjs\");",
+    );
+    let b = &p.body_code;
+    assert!(b.contains("const a = require_c();"), "{b}");
+    assert!(b.contains("const b = __tt_require(\"bare\");"), "{b}");
+    assert!(b.contains("return module.require(\"./cjs\");"), "{b}");
+    assert!(b.contains("return __tt_require(\"bare\");"), "{b}");
+    assert!(
+        b.contains("const c = other.module.require(\"./cjs\");"),
+        "{b}"
+    );
+}
+
+#[test]
+fn bundled_require_in_a_nested_function_without_its_own_require_is_rewritten() {
+    let p = parts(
+        "function inner(module, exports) { return function () { return require(\"./cjs\"); }; }",
+    );
+    let b = &p.body_code;
+    assert!(b.contains("return require_c();"), "{b}");
 }
 
 #[test]
