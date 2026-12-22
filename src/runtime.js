@@ -181,6 +181,7 @@ const __loop = {
   epoch0: 0,       // the fake clock's start (epoch ms): performance.timeOrigin, frame boundaries
   realPerf: null,  // the global `performance` property / process.hrtime the fake ones replaced
   realHrtime: null,
+  pacedSince: null, // real time up to which `now` counts while the loop waits on a handle
   advanceId: null, // shouldAdvanceTime's real-clock interval
   tickMode: 'manual', // vi.setTimerTickMode's (sinon's tick mode), its delta and a counter that
   tickDelta: undefined, // ends a 'nextAsync' loop when the mode changes
@@ -225,6 +226,7 @@ function __arm(s) {
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
   if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + Math.max(0, s.delay | 0), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   else {
+    __catchUpClock();
     const due = __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
@@ -273,6 +275,7 @@ function __clearTimer(id) {
 // Internal one-shot timer (test-timeout). Separate queue → invisible to the fake-timer API.
 function __scheduleInternal(cb, delay) {
   const id = __loop.seq++;
+  __catchUpClock();
   __loop.internal.push({ id, due: __loop.now + Math.max(0, delay | 0), cb, gen: __loop.gen });
   return id;
 }
@@ -422,6 +425,19 @@ function __followRealClock(due) {
   __loop.now += Math.max(0, real - __loop.pacedSince);
   __loop.pacedSince = real;
   return due > __loop.now;
+}
+// A timer is set: the work done since the last turn counts for the timers already set, not for this
+// one. Only while the loop waits on a handle is the clock behind by that time.
+function __catchUpClock() {
+  if (__loop.pacedSince === null) return;
+  const real = __loop.realNow();
+  __loop.now += Math.max(0, real - __loop.pacedSince);
+  __loop.pacedSince = __loop.lastWall = real;
+}
+// A test or hook starts: the time before it does not count for its own timeout.
+function __startClockHere() {
+  __catchUpClock();
+  __loop.lastWall = __loop.realNow();
 }
 // The wall time since the last turn; none on a paced turn, where __followRealClock counts it.
 function __wallSinceLastTurn() {
@@ -11212,7 +11228,7 @@ function __hookArm(h, ctx) {
   const ms = __hookTimeout(h.timeout);
   if (!(ms > 0) || ms === Infinity) return undefined;
   return (reject) => {
-    __loop.lastWall = __loop.realNow();
+    __startClockHere();
     const timer = __scheduleInternal(() => {
       const err = new Error(`Hook timed out in ${ms}ms.\nIf this is a long-running hook, pass a timeout value as the last argument or configure it globally with "hookTimeout".`);
       err.stack = String(h.site.stack).replace('STACK_TRACE_ERROR', () => err.message);
@@ -11416,7 +11432,7 @@ function __resetTestSnap(t, label) {
 function __runTestBody(t, ctx, timeoutMs) {
   // Reset real wall-clock anchor before arming this test's timeout so module import / setup time
   // cannot retroactively consume this test's timeout budget in __loop.stepMacro.
-  __loop.lastWall = __loop.realNow();
+  __startClockHere();
   // vitest's withTimeout: no timeout when timeoutMs <= 0 or Infinity (turbo-test#273).
   const arm = (!(timeoutMs > 0) || timeoutMs === Infinity) ? undefined : (reject) => {
     const timer = __scheduleInternal(() => {
