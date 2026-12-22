@@ -91,7 +91,10 @@ pub mod http_compat;
 pub mod vue;
 pub mod x509_compat;
 
+pub(crate) mod network_interfaces;
 pub mod tcp_compat;
+pub(crate) mod udp_compat;
+pub(crate) mod udp_options;
 
 pub(crate) mod ts_cjs_interop;
 pub(crate) mod tsc_worker;

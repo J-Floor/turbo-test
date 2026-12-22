@@ -13221,6 +13221,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttNetworkInterfaces",
+        crate::network_interfaces::native_network_interfaces,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttIsProxy",
         crate::node_compat::native_is_proxy,
     );

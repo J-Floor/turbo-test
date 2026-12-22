@@ -2570,12 +2570,18 @@ globalThis.__ttImportMeta = (filename) => __ttMetaVitest(__ttMetas.get(filename)
 // the runner names the test file once it is loaded: its import.meta, made while loading, gets
 // `vitest` then
 globalThis.__ttMetaOfTestFile = () => { const m = __ttMetas.get(globalThis.__ttFile); if (m) __ttMetaVitest(m, globalThis.__ttFile); };
+// Rust gives [interface, address] pairs in the system's order.
+function __networkInterfaces() {
+  const interfaces = {};
+  for (const [name, address] of JSON.parse(globalThis.__ttNetworkInterfaces())) (interfaces[name] ??= []).push(address);
+  return interfaces;
+}
 const __os = {
   platform: () => globalThis.__ttPlatform || 'darwin', arch: () => globalThis.__ttArch || 'arm64', type: () => globalThis.__ttOsType || 'Darwin', release: () => '23.0.0',
   version: () => 'Darwin Kernel', EOL: '\n', tmpdir: () => globalThis.__ttTmpdir || '/tmp', homedir: () => globalThis.__ttHomedir || '/', hostname: () => 'localhost',
   cpus: () => [{ model: 'cpu', speed: 1, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }],
   totalmem: () => 16 * 1024 * 1024 * 1024, freemem: () => 8 * 1024 * 1024 * 1024, uptime: () => 0,
-  loadavg: () => [0, 0, 0], endianness: () => 'LE', networkInterfaces: () => ({}),
+  loadavg: () => [0, 0, 0], endianness: () => 'LE', networkInterfaces: __networkInterfaces,
   userInfo: () => ({ username: 'user', uid: -1, gid: -1, shell: null, homedir: '/' }), availableParallelism: () => 4,
   constants: { signals: {}, errno: {} },
 };
