@@ -86,9 +86,10 @@ fn large_output_needs_several_decoder_rounds() {
 fn malformed_truncated_and_trailing_input() {
     assert_eq!(
         run(BROTLI_DECODE, &[], b"nope nope nope", 4),
-        Err(ZlibError::Brotli {
-            errno: -15,
-            code: "ERR__ERROR_FORMAT_PADDING_2".into()
+        Err(ZlibError::Library {
+            message: "Decompression failed",
+            code: "ERR__ERROR_FORMAT_PADDING_2".into(),
+            errno: Some(-15)
         })
     );
     let packed = run(BROTLI_ENCODE, &[], TEXT, 64).unwrap();

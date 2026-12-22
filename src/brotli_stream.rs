@@ -11,7 +11,7 @@
 //! that ends inside a stream is Z_BUF_ERROR "unexpected end of file"; bytes after a finished
 //! stream are ignored.
 
-use crate::zlib_stream::{ZlibError, FINISH, NO_FLUSH};
+use crate::zlib_stream::{check_room, ZlibError, FINISH, NO_FLUSH};
 use brotli::enc::backward_references::BrotliEncoderParams;
 use brotli::enc::encode::{set_parameter, BrotliEncoderParameter};
 use brotli::enc::StandardAlloc;
@@ -89,9 +89,10 @@ pub fn open(mode: u32, params: &[(u32, u32)]) -> Result<BrotliCodec, ZlibError> 
 /// Node's code for a libbrotli decoder error: `ERR_` + its name without `BROTLI_DECODER`.
 fn decode_error(state: &State) -> ZlibError {
     let name = format!("{:?}", state.error_code);
-    ZlibError::Brotli {
-        errno: state.error_code as i32,
+    ZlibError::Library {
+        message: "Decompression failed",
         code: format!("ERR_{}", name.trim_start_matches("BROTLI_DECODER")),
+        errno: Some(state.error_code as i32),
     }
 }
 
@@ -113,6 +114,7 @@ impl Decoder {
                 &mut self.state,
             );
             out.extend_from_slice(&buffer[..output_offset]);
+            check_room(out)?;
             match result {
                 BrotliResult::NeedsMoreOutput => continue,
                 BrotliResult::ResultSuccess => return Ok(true),
