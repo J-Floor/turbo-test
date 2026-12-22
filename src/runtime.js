@@ -504,6 +504,8 @@ function __installTimers(set) {
   for (const k of Object.keys(set)) globalThis[k] = set[k];
 }
 __installTimers(__realTimers);
+// for the runner: the real clock, whatever a test does to the globals
+Object.defineProperty(globalThis, '__ttSetImmediate', { value: __realTimers.setImmediate });
 // Fake `process.hrtime` / `performance` (turbo-test#172): sinon's, counting the fake clock's
 // time since install (setSystemTime does not move them).
 function __fakeHrtime(prev) { return __hrtimeOf(__loop.fnow - __loop.fstart, prev); }
@@ -7155,7 +7157,11 @@ function __ttAutomockOf(dir, spec) {
     }
     actual = globalThis.__ttImportActual(dir, String(spec));
   }
-  catch (e) { return [false]; }
+  catch (e) {
+    // left unmocked: nothing is to wait for it
+    if (dir) globalThis.__ttRegisterMock(dir, String(spec), undefined);
+    return [false];
+  }
   // jest passes every mock it generates through its onGenerateMock callbacks, in order (#341);
   // a callback that throws fails the test, as in jest
   if (__ttAutomockGenerator !== __ttAutomockDefaultGen) {
@@ -7166,12 +7172,76 @@ function __ttAutomockOf(dir, spec) {
   if (__ttExternalCjs.has(actual)) __ttMockNames.set(exports, Object.keys(actual));
   return [true, exports];
 }
+// An application's import() made while a mock's factory runs gets the mock, as in vitest. The
+// factory's own imports get the original: vitest tracks them by async context, and so does the
+// frame V8 carries across awaits, as [mock key, whether a module body has started since] (no
+// AsyncLocalStorage: a DOM file does not load the backend that has it).
+function __ttFactoriesOf(frame) { return frame?.ttFactories || []; }
+function __ttSetFactories(frame, factories) { globalThis.__ttFactoryFrameSet({ ...frame, ttFactories: factories }); }
+function __ttMakingOf(dir, spec, vitest) {
+  return vitest && dir ? globalThis.__ttMockMaking(dir, String(spec)) : undefined;
+}
+// Mark the code run from here on as `key`'s factory; returns the function that ends that.
+function __ttEnterFactory(key) {
+  if (!key) return () => {};
+  const previous = globalThis.__ttFactoryFrameGet();
+  __ttSetFactories(previous, [...__ttFactoriesOf(previous), [key, false]]);
+  return () => globalThis.__ttFactoryFrameSet(previous);
+}
+function __ttRunFactory(factory, importOriginal, key) {
+  const leave = __ttEnterFactory(key);
+  try { return factory(importOriginal); } finally { leave(); }
+}
+// A module body starts: what it imports is no longer the factory's own.
+globalThis.__ttEnterBody = () => {
+  const frame = globalThis.__ttFactoryFrameGet();
+  __ttSetFactories(frame, __ttFactoriesOf(frame).map(([key]) => [key, true]));
+};
+// How the running code relates to `key`'s factory: its 'own' code, a module 'body' it loaded, or
+// 'outside'.
+globalThis.__ttFactoryUse = (key) => {
+  const uses = __ttFactoriesOf(globalThis.__ttFactoryFrameGet()).filter(([made]) => made === key);
+  if (uses.some(([, body]) => !body)) return 'own';
+  return uses.length ? 'body' : 'outside';
+};
+// The imports waiting for a mock. Each ends when its key settles, or when the deadline passes: it
+// is a timer of the runtime's own, so a loop with nothing else left reaches it at once. A factory
+// that has finished is only waiting to be registered, which the deadline must not overtake.
+const __ttMockWaiters = new Map();
+const __ttFinishedFactories = new Set();
+function __ttWatchFactory(key, made) {
+  if (key && made instanceof Promise) {
+    __ttFinishedFactories.delete(key);
+    const finished = () => { __ttFinishedFactories.add(key); };
+    made.then(finished, finished);
+  }
+  return made;
+}
+function __ttMockWaitLimit() {
+  const limit = Number(globalThis.__TT_DEFAULT_TIMEOUT ?? 5000);
+  // inside the test's own timeout, so that the test sees the outcome
+  return limit > 0 && limit < Infinity ? limit * 0.9 : 30000;
+}
+globalThis.__ttMockWait = (key) => new Promise((done) => {
+  const expire = () => { if (!__ttFinishedFactories.has(key)) done(true); };
+  const timer = __realTimers.setTimeout(expire, __ttMockWaitLimit());
+  const wake = () => { __realTimers.clearTimeout(timer); done(false); };
+  __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), wake]);
+});
+globalThis.__ttMockSettled = (key) => {
+  const waiting = __ttMockWaiters.get(key) || [];
+  __ttMockWaiters.delete(key);
+  for (const wake of waiting) wake();
+};
 // the factory's mock: [false] when nothing is registered
 function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   // vitest passes `importOriginal` (a fn returning the real module, as a Promise) as the
   // factory's first arg — `vi.mock('x', async (importOriginal) => ({...await importOriginal(), y}))`.
   const importOriginal = () => Promise.resolve(globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec))));
-  try { return [true, typeof factory === 'function' ? factory(importOriginal) : factory]; }
+  const making = __ttMakingOf(dir, spec, vitest);
+  // ours, outside the try: an error here is the runtime's, not the factory's
+  const leave = __ttEnterFactory(making);
+  try { return [true, __ttWatchFactory(making, typeof factory === 'function' ? factory(importOriginal) : factory)]; }
   catch (e) {
     // The entry's mock prepass (__ttMockPrepass) runs factories outside the module's scope; a
     // throw there is not registered — the module's own vi.mock call re-runs it in scope.
@@ -7179,9 +7249,10 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
     // a hoisted call's factory reading a binding not initialised yet runs on first import
     // (turbo-test#205); any other throw registers the error stand-in now
     return [true, !isDoMock && e instanceof ReferenceError && typeof factory === 'function'
-      ? __ttLazyFactoryMock(() => factory(importOriginal), vitest)
+      ? __ttLazyFactoryMock(() => __ttRunFactory(factory, importOriginal, making), vitest)
       : __ttFactoryErrorMock(e, vitest)];
   }
+  finally { leave(); }
 }
 function __ttMockMake(spec, factory, vitest, isDoMock, dir) {
   return factory === undefined ? __ttAutomockOf(dir, spec) : __ttFactoryExports(spec, factory, vitest, isDoMock, dir);
@@ -11548,6 +11619,8 @@ globalThis.__ttResetForNextFile = () => {
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
   __ttDoMockWaits.clear();
+  __ttMockWaiters.clear();
+  __ttFinishedFactories.clear();
   __ttResetModuleMockStateForNextFile();
   globalThis.__hoistedCache = [];
   globalThis.__hoistedIdx = 0;
