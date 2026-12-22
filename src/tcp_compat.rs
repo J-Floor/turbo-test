@@ -9,14 +9,21 @@ use std::time::Duration;
 
 #[derive(Debug)]
 struct Failure {
-    code: &'static str,
+    code: String,
     message: String,
 }
 type Result<T> = std::result::Result<T, Failure>;
 fn fail(code: &'static str, message: impl Into<String>) -> Failure {
     Failure {
-        code,
+        code: code.into(),
         message: message.into(),
+    }
+}
+use crate::http_compat::tls;
+fn tls_error(error: crate::http_compat::Failure) -> Failure {
+    Failure {
+        code: error.code,
+        message: error.message,
     }
 }
 fn io_error(error: std::io::Error) -> Failure {
@@ -109,6 +116,8 @@ fn listening_socket(args: &Value) -> Result<(TcpListener, Value)> {
 }
 struct Listener {
     socket: TcpListener,
+    /// Set for a `tls.Server`.
+    secure: Option<std::sync::Arc<tls::Listening>>,
     referenced: bool,
     path: Option<String>,
 }
@@ -120,7 +129,10 @@ impl Drop for Listener {
     }
 }
 struct Connection {
-    socket: TcpStream,
+    socket: tls::Socket,
+    /// A TLS connection whose handshake is not over; `judge` then fills in `authorized`.
+    handshaking: bool,
+    judge: Option<tls::Judge>,
     connecting: bool,
     read_closed: bool,
     write_closed: bool,
@@ -132,10 +144,13 @@ struct Connection {
     finishing: bool,
 }
 impl Connection {
-    fn new(socket: TcpStream, connecting: bool) -> Result<Self> {
+    fn new(socket: impl Into<tls::Socket>, connecting: bool) -> Result<Self> {
+        let socket = socket.into();
         socket.set_nonblocking(true).map_err(io_error)?;
         Ok(Self {
             socket,
+            handshaking: false,
+            judge: None,
             connecting,
             read_closed: false,
             write_closed: false,
@@ -165,6 +180,36 @@ impl Connection {
             Err(error) => self.connect_failure(error),
         }
     }
+    /// Connected, and through the TLS handshake if there is one.
+    fn ready(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
+        Ok(self.connected(id, events)? && self.secured(id, events)?)
+    }
+    /// True once there is no handshake left to wait for.
+    fn secured(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
+        if !self.handshaking {
+            return Ok(true);
+        }
+        let Some(mut terms) = self.socket.handshake().map_err(tls_error)? else {
+            return Ok(false);
+        };
+        self.judged(&mut terms)?;
+        self.handshaking = false;
+        events.push(json!({"id":id,"kind":"secure","tls":terms}));
+        Ok(true)
+    }
+    /// A client's `authorized`; with `rejectUnauthorized` a refused certificate is an error.
+    fn judged(&self, terms: &mut Value) -> Result<()> {
+        let Some(judge) = &self.judge else {
+            return Ok(());
+        };
+        let refused = judge.refusal(&self.socket);
+        if let Some(code) = refused.filter(|_| judge.required) {
+            return Err(fail(code, "the server certificate was refused"));
+        }
+        terms["authorized"] = refused.is_none().into();
+        terms["authorizationError"] = refused.into();
+        Ok(())
+    }
     fn connect_failure(&self, peer_error: std::io::Error) -> Result<bool> {
         // The handshake can fail between SO_ERROR and getpeername. Preserve the
         // kernel's connection error instead of reporting that peer-state race.
@@ -183,6 +228,9 @@ impl Connection {
                 None => return Ok(()),
             }
         }
+        if !self.sent_on()? {
+            return Ok(());
+        }
         self.output.clear();
         self.sent = 0;
         if self.ack {
@@ -191,8 +239,17 @@ impl Connection {
         }
         self.finish(id, events)
     }
+    /// True once no TLS record is left waiting for the peer to read.
+    fn sent_on(&mut self) -> Result<bool> {
+        if !self.socket.unsent() {
+            return Ok(true);
+        }
+        io_result(self.socket.flush())?;
+        Ok(!self.socket.unsent())
+    }
     fn finish(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
         if self.finishing && !self.write_closed {
+            self.socket.close_notify();
             self.socket.shutdown(Shutdown::Write).map_err(io_error)?;
             self.write_closed = true;
             events.push(json!({"id":id,"kind":"finish"}));
@@ -205,7 +262,7 @@ impl Connection {
         }
         let mut bytes = [0u8; 16384];
         for _ in 0..16 {
-            match io_result(self.socket.read(&mut bytes))? {
+            match io_result(closed_is_end(self.socket.read(&mut bytes)))? {
                 Some(0) => { self.read_closed=true; events.push(json!({"id":id,"kind":"end"})); return Ok(()); }
                 Some(size) => events.push(json!({"id":id,"kind":"data","data":base64::engine::general_purpose::STANDARD.encode(&bytes[..size])})),
                 None => return Ok(()),
@@ -214,12 +271,19 @@ impl Connection {
         Ok(())
     }
     fn poll(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
-        if !self.connected(id, events)? {
+        if !self.ready(id, events)? {
             return Ok(false);
         }
         self.flush(id, events)?;
         self.read(id, events)?;
         Ok(self.read_closed && self.write_closed)
+    }
+}
+/// A TLS peer that closes without close_notify has still ended its data.
+fn closed_is_end(read: std::io::Result<usize>) -> std::io::Result<usize> {
+    match read {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+        read => read,
     }
 }
 fn io_result<T>(result: std::io::Result<T>) -> Result<Option<T>> {
@@ -273,12 +337,17 @@ impl Transport {
             .ok_or_else(|| fail("ERR_SOCKET_CLOSED", "TCP socket is closed"))
     }
     fn listen(&mut self, args: &Value) -> Result<Value> {
+        let secure = match args.get("tls") {
+            Some(options) => Some(tls::server_config(options).map_err(tls_error)?),
+            None => None,
+        };
         let (socket, address) = listening_socket(args)?;
         let id = self.id()?;
         self.listeners.insert(
             id,
             Listener {
                 socket,
+                secure,
                 referenced: true,
                 path: args["path"].as_str().map(str::to_owned),
             },
@@ -290,7 +359,7 @@ impl Transport {
             Some(path) => crate::unix_socket::connect(path).map_err(io_error)?,
             None => connect_socket(socket_address(args)?)?,
         };
-        let connection = Connection::new(socket, true)?;
+        let connection = client_connection(args, socket)?;
         let id = self.id()?;
         self.connections.insert(id, connection);
         Ok(json!({"id":id}))
@@ -327,7 +396,7 @@ impl Transport {
     fn keepalive(&mut self, args: &Value) -> Result<Value> {
         let enabled = flag(args, "enabled")?;
         let delay = u32::try_from(number(args, "delay")?).map_err(|_| invalid())?;
-        let socket = &self.connection(args)?.socket;
+        let socket: &TcpStream = &self.connection(args)?.socket;
         if !crate::unix_socket::is_unix(socket) {
             set_keepalive(socket, enabled, delay)?;
         }
@@ -361,7 +430,10 @@ impl Transport {
     }
     fn accepted(&mut self, server: u64, socket: TcpStream, events: &mut Vec<Value>) -> Result<()> {
         let address = connection_address(&socket)?;
-        let connection = Connection::new(socket, false)?;
+        let connection = match self.listeners[&server].secure.clone() {
+            Some(listening) => accepted_secure(listening, socket)?,
+            None => Connection::new(socket, false)?,
+        };
         let id = self.id()?;
         self.connections.insert(id, connection);
         events.push(json!({"kind":"accept","server":server,"id":id,"address":address}));
@@ -400,6 +472,30 @@ impl Transport {
         self.connections.clear();
         Ok(Value::Null)
     }
+}
+fn client_connection(args: &Value, tcp: TcpStream) -> Result<Connection> {
+    match args.get("tls") {
+        Some(options) => secure_connection(options, args, tcp),
+        None => Connection::new(tcp, true),
+    }
+}
+fn secure_connection(options: &Value, args: &Value, tcp: TcpStream) -> Result<Connection> {
+    let host = args["host"].as_str().unwrap_or("localhost");
+    tcp.set_nonblocking(true).map_err(io_error)?;
+    let (socket, judge) = tls::connecting(options, host, tcp).map_err(tls_error)?;
+    let mut connection = Connection::new(socket, true)?;
+    connection.handshaking = true;
+    connection.judge = Some(judge);
+    Ok(connection)
+}
+fn accepted_secure(
+    listening: std::sync::Arc<tls::Listening>,
+    tcp: TcpStream,
+) -> Result<Connection> {
+    let socket = tls::Socket::accepted(listening, tcp).map_err(tls_error)?;
+    let mut connection = Connection::new(socket, false)?;
+    connection.handshaking = true;
+    Ok(connection)
 }
 fn accept_completed(server: u64, result: Result<()>, events: &mut Vec<Value>) {
     if let Err(error) = result {
@@ -500,7 +596,8 @@ fn interests(connection: &Connection) -> i16 {
     if !connection.read_closed && !connection.paused {
         flags |= libc::POLLIN;
     }
-    if connection.connecting || connection.sent < connection.output.len() {
+    let owed = connection.sent < connection.output.len() || connection.socket.unsent();
+    if connection.connecting || owed {
         flags |= libc::POLLOUT;
     }
     flags
