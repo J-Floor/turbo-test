@@ -45,3 +45,20 @@ fn a_tick_ends_with_its_call() {
         modes::passes_in(&modes::project("fake-clock-ticks", &files), env, 11);
     }
 }
+
+/// (Jest is the reference.)
+#[test]
+fn the_legacy_timers_of_jest_have_no_step() {
+    let p = Project::new("fake-clock-legacy");
+    p.file("package.json", r#"{"name":"fake-clock-legacy"}"#);
+    p.file(
+        "jest.config.js",
+        "module.exports = { testEnvironment: 'node' };\n",
+    );
+    p.file(
+        "legacy.test.js",
+        include_str!("data/fake-clock/legacy.test.js"),
+    );
+    let r = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    assert_eq!(json_report(&r)["numPassedTests"], 2, "{}", r.all());
+}

@@ -193,8 +193,8 @@ __realHrtime.bigint = () => { const [s, n] = __realHrtime(); return BigInt(s) * 
 // One scheduled timer: where it runs (`fake` clock or real), its delay, interval and captured
 // callback. A Node-style handle (Timeout / Immediate, below) keeps it so refresh() can re-arm it.
 // sinon: a timer of 0 ms or an immediate set while the clock ticks is due 1 ms later, so that a chain
-// of them moves one step at each ms of the clock.
-const __fakeDelay = (delay) => Math.max(0, delay | 0) || (__loop.duringTick ? 1 : 0);
+// of them moves one step at each ms of the clock. jest's legacy timers know no such step.
+const __fakeDelay = (delay) => Math.max(0, delay | 0) || (__loop.duringTick && !__jestLegacy ? 1 : 0);
 function __arm(s) {
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
   if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + __fakeDelay(s.delay), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
@@ -7786,6 +7786,10 @@ function __jestInstallFake(cfg) {
   __jestLegacy = legacy;
   __jestFakeJobs(legacy);
 }
+// jest's legacy runOnlyPendingTimers: the timers set by now, and none that they set
+function __jestLegacyPending() {
+  for (const t of __loop.fmacro.slice().sort(__byDue)) if (__loop.fmacro.includes(t)) __fireFake(t);
+}
 // jest's _checkFakeTimers: a warning, not vitest's error
 function __jestCheckFake() {
   if (__loop.fake) return true;
@@ -8033,7 +8037,7 @@ const __jestApi = globalThis.jest = {
   advanceTimersToNextFrame: () => { if (__jestCheckFake()) __loop.toFrame(); },
   runAllTimers: () => { if (__jestCheckFake()) __loop.runAll(); },
   runAllTimersAsync: async () => { if (__jestCheckFake()) await __loop.runAllAsync(); },
-  runOnlyPendingTimers: () => { if (__jestCheckFake()) __loop.runOnlyPending(); },
+  runOnlyPendingTimers: () => { if (__jestCheckFake()) (__jestLegacy ? __jestLegacyPending : __loop.runOnlyPending)(); },
   runOnlyPendingTimersAsync: async () => { if (__jestCheckFake()) await __loop.runOnlyPendingAsync(); },
   runAllTicks: () => { if (__jestCheckFake()) __loop.drainFakeJobs(); },
   // legacy fake timers only (jest's TypeError under the modern ones)

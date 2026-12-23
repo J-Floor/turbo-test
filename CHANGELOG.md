@@ -32,6 +32,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- Jest's legacy fake timers run a chain of zero-delay timers in one advance again, as in Jest.
 - A tick of the fake clock that threw, or that still ran when the test ended, no longer moves the
   zero-delay timers of later tests by 1 ms. Jobs that a timer leaves belong to its tick, as in Vitest.
 - An error thrown by a listener of `fs.watch` is an uncaught exception, as in Node. It was lost, and
