@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { DatabaseSync, backup, constants } = require('node:sqlite');
+const { DatabaseSync, Session, backup, constants } = require('node:sqlite');
 
 const SCHEMA = 'CREATE TABLE fruit (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE box (id INTEGER PRIMARY KEY, size INTEGER)';
 const orchard = (options = {}) => {
@@ -87,6 +87,73 @@ test('aggregate() checks its options in the order of Node', () => {
     [{ start: 1, step, directOnly: 1, inverse: 1 }, 'The "options.directOnly" argument must be a boolean.'],
     [{ start: 1, step, inverse: 1 }, 'The "options.inverse" argument must be a function.'],
   ]) assert.throws(() => db.aggregate('total', options), typeError(message));
+});
+
+test('SQL has the functions of the SQLite in Node', () => {
+  const db = numbers(1, 2, 6);
+  assert.deepEqual(['sqrt(9)', 'pow(2, 3)', 'ceil(1.2)', "geopoly_area('[[0,0],[2,0],[2,1],[0,0]]')"].map((sql) => value(db, sql)), [3, 8, 2, 1]);
+  assert.deepEqual(values(db, 'SELECT median(n) AS v FROM numbers'), [2]);
+});
+
+test('a session records changes, which another database applies', () => {
+  const source = orchard();
+  const target = orchard();
+  const session = source.createSession();
+  const boxes = source.createSession({ table: 'box', db: 'main' });
+  assert.ok(session instanceof Session);
+  source.exec("INSERT INTO fruit VALUES (1, 'apple'), (2, 'plum'); INSERT INTO box VALUES (1, 9)");
+  const changes = session.changeset();
+  assert.equal(changes.constructor, Uint8Array);
+  assert.ok(boxes.changeset().length < changes.length && boxes.patchset().length > 0);
+  assert.equal(target.applyChangeset(changes), true);
+  assert.deepEqual(values(target, 'SELECT name AS v FROM fruit'), ['apple', 'plum']);
+  assert.equal(session.close(), undefined);
+  assert.throws(() => session.close(), stateError('session is not open'));
+  assert.throws(() => session.changeset(), stateError('session is not open'));
+  assert.equal(session[Symbol.dispose](), undefined);
+  assert.equal(orchard().createSession().changeset().length, 0);
+  source.close();
+  assert.throws(() => boxes.changeset(), stateError('database is not open'));
+  source.open();
+  assert.throws(() => boxes.changeset(), stateError('session is not open'));
+  assert.throws(() => new Session(), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
+  assert.throws(() => source.createSession(null), typeError('The "options" argument must be an object.'));
+  assert.throws(() => source.createSession({ table: 1 }), typeError('The "options.table" argument must be a string.'));
+  assert.throws(() => source.createSession({ db: 1 }), typeError('The "options.db" argument must be a string.'));
+});
+
+test('applyChangeset() asks about conflicts and tables', () => {
+  const source = orchard();
+  const session = source.createSession();
+  source.exec("INSERT INTO fruit VALUES (1, 'new'); INSERT INTO box VALUES (1, 9)");
+  const changes = session.changeset();
+  const taken = () => { const db = orchard(); db.exec("INSERT INTO fruit VALUES (1, 'old')"); return db; };
+  assert.equal(taken().applyChangeset(changes), false, 'a conflict ends it');
+  const db = taken();
+  const kinds = [];
+  assert.equal(db.applyChangeset(changes, { onConflict: (kind) => { kinds.push(kind); return constants.SQLITE_CHANGESET_REPLACE; } }), true);
+  assert.deepEqual(kinds, [constants.SQLITE_CHANGESET_CONFLICT]);
+  assert.equal(value(db, '(SELECT name FROM fruit)'), 'new');
+  const only = orchard();
+  const tables = [];
+  assert.equal(only.applyChangeset(changes, { filter: (table) => { tables.push(table); return table === 'box'; } }), true);
+  assert.deepEqual(tables.sort(), ['box', 'fruit']);
+  assert.equal(value(only, '(SELECT count(*) FROM fruit) + 10 * (SELECT count(*) FROM box)'), 10);
+  const misuse = { code: 'ERR_SQLITE_ERROR', errcode: 21, errstr: undefined, message: 'bad parameter or other API misuse' };
+  for (const answer of [undefined, 'x', 1.5, 99]) {
+    assert.throws(() => taken().applyChangeset(changes, { onConflict: () => answer }), ({ code, errcode, errstr, message }) => {
+      assert.deepEqual({ code, errcode, errstr, message }, misuse);
+      return true;
+    });
+  }
+  const own = new Error('own');
+  const fail = () => { throw own; };
+  for (const options of [{ onConflict: fail }, { filter: fail }]) assert.throws(() => taken().applyChangeset(changes, options), (error) => error === own);
+  assert.throws(() => db.applyChangeset(changes, { filter: () => db.close() }), stateError('database cannot be closed while in a callback'));
+  assert.throws(() => db.applyChangeset('x'), typeError('The "changeset" argument must be a Uint8Array.'));
+  assert.throws(() => db.applyChangeset(changes, null), typeError('The "options" argument must be an object.'));
+  assert.throws(() => db.applyChangeset(changes, { onConflict: 1 }), typeError('The "options.onConflict" argument must be a function.'));
+  assert.throws(() => db.applyChangeset(changes, { filter: undefined }), typeError('The "options.filter" argument must be a function.'));
 });
 
 test('serialize() and deserialize() copy a database', () => {
@@ -184,12 +251,13 @@ test('an authorizer cannot use its database', () => {
   const db = orchard();
   const select = db.prepare('SELECT 1 AS v');
   const store = db.createTagStore();
+  const session = db.createSession();
   const refused = stateError('database cannot be accessed from an authorizer callback');
   let checked = 0;
   db.setAuthorizer(() => {
     for (const use of [
-      () => db.exec('SELECT 1'), () => db.prepare('SELECT 1'), () => select.get(), () => select.iterate(), () => db.function('f', () => 1),
-      () => db.setAuthorizer(null), () => db.serialize(), () => store.get`SELECT 1`, () => { db.limits.attach = 1; }, () => db.enableDefensive(true),
+      () => db.exec('SELECT 1'), () => db.prepare('SELECT 1'), () => select.get(), () => select.iterate(), () => db.function('f', () => 1), () => db.createSession(),
+      () => db.setAuthorizer(null), () => db.serialize(), () => store.get`SELECT 1`, () => session.changeset(), () => { db.limits.attach = 1; }, () => db.enableDefensive(true),
     ]) assert.throws(use, refused);
     assert.throws(() => db.close(), stateError('database cannot be closed while in a callback'));
     assert.equal(select.sourceSQL, 'SELECT 1 AS v');

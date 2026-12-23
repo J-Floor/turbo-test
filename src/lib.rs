@@ -62,6 +62,7 @@ pub mod node_compat;
 pub mod node_sqlite;
 pub mod node_sqlite_aggregate;
 pub mod node_sqlite_callbacks;
+pub mod node_sqlite_changes;
 pub mod node_sqlite_copies;
 pub mod node_sqlite_native;
 pub mod node_sqlite_statement;

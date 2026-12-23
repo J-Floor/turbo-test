@@ -24,6 +24,14 @@ The final pin has a [successful build-only receipt](evidence/final-dom-0.8.11-bu
 from the ordinary source-owned release target with two jobs. It retains exact
 archive/SDK/binary hashes; earlier test and coverage receipts keep their own graph.
 
+The SQLite of `node:sqlite` is built with the options of Node's when this is set, as in CI:
+
+```sh
+export LIBSQLITE3_FLAGS="-DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_GEOPOLY"
+```
+
+Without it, `createSession()`, `applyChangeset()` and a few SQL functions are missing.
+
 For feature development, run `npm run plugin-fixtures:install -- --all` after
 `npm ci`; each isolated fixture uses its committed lock. This does not install
 these optional packages into the root manifest. Detailed feature guides list

@@ -130,7 +130,7 @@ webpki-root-certs = "1"
 
 # `cargo tarpaulin` builds with `--cfg tarpaulin` (napi_host's coverage flush before an abort).
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarpaulin)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarpaulin)", "cfg(sqlite_sessions)"] }
 
 [profile.release]
 opt-level = 3

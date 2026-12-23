@@ -68,7 +68,7 @@ impl<T> Table<T> {
         drop(dropped);
     }
 
-    fn drop_where(&self, doomed: impl Fn(&T) -> bool) {
+    pub fn drop_where(&self, doomed: impl Fn(&T) -> bool) {
         let mut entries = self.entries.borrow_mut();
         let dropped: Vec<_> = entries.extract_if(|_, entry| doomed(entry)).collect();
         drop(entries);

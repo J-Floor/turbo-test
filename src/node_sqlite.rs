@@ -1,7 +1,8 @@
 //! The engine behind `node:sqlite` (`DatabaseSync` / `StatementSync`): bundled SQLite through
 //! rusqlite's bindings. `node_sqlite.js` speaks to it with one JSON request per call and gets one
 //! JSON response (`call`); the V8 binding is `node_sqlite_native.rs`, a prepared statement is
-//! `node_sqlite_statement.rs`, a backup `node_sqlite_copies.rs`. All of them live in thread-local tables (one worker thread per V8
+//! `node_sqlite_statement.rs`, a session `node_sqlite_changes.rs`, a backup
+//! `node_sqlite_copies.rs`. All of them live in thread-local tables (one worker thread per V8
 //! isolate) until they are closed or `reset()`.
 //!
 //! SQLite calls JavaScript functions in the middle of a request (`node_sqlite_callbacks.rs`), and
@@ -13,6 +14,7 @@
 //! so that no float is rounded by a JSON parser.
 
 use crate::node_sqlite_callbacks::{self as callbacks, Authorizer};
+use crate::node_sqlite_changes::{self as changes, Session};
 use crate::node_sqlite_copies::{self as copies, Backup};
 use crate::node_sqlite_statement::Statement;
 use crate::node_sqlite_table::Table;
@@ -37,11 +39,12 @@ pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 #[derive(Default)]
 struct Registry {
     backups: Table<Backup>,
+    sessions: Table<Session>,
     statements: Table<Statement>,
     databases: Table<Database>,
 }
 
-/// An open connection. Its statements and backups hold it too, so it closes after the
+/// An open connection. Its statements, sessions and backups hold it too, so it closes after the
 /// last of them.
 pub struct Database {
     connection: Connection,
@@ -111,6 +114,7 @@ thread_local! {
 pub fn reset() {
     REGISTRY.with(|registry| {
         registry.backups.clear();
+        registry.sessions.clear();
         registry.statements.clear();
         registry.databases.clear();
     });
@@ -123,7 +127,7 @@ pub struct Fault {
     pub class: &'static str,
     pub code: &'static str,
     pub message: String,
-    sqlite: Option<(c_int, String)>,
+    pub sqlite: Option<(c_int, Option<String>)>,
 }
 
 impl Fault {
@@ -142,7 +146,7 @@ impl Fault {
 
     pub fn sqlite(code: c_int, message: String) -> Fault {
         Fault {
-            sqlite: Some((code, error_string(code))),
+            sqlite: Some((code, Some(error_string(code)))),
             ..Fault::new("Error", "ERR_SQLITE_ERROR", message)
         }
     }
@@ -151,7 +155,9 @@ impl Fault {
         let mut fault = json!({"type": self.class, "code": self.code, "message": self.message});
         if let Some((errcode, errstr)) = &self.sqlite {
             fault["errcode"] = json!(errcode);
-            fault["errstr"] = json!(errstr);
+            if let Some(errstr) = errstr {
+                fault["errstr"] = json!(errstr);
+            }
         }
         fault
     }
@@ -322,6 +328,9 @@ fn close(request: &Request) -> Result<Json, Fault> {
     let database = outside_callbacks(request, "closed")?;
     REGISTRY.with(|registry| {
         finalize_statements(registry, &database);
+        registry
+            .sessions
+            .drop_where(|session| session.database.id == database.id);
         registry.databases.remove(database.id);
     });
     Ok(Json::Null)
@@ -452,12 +461,42 @@ fn authorize(request: &Request) -> Result<Json, Fault> {
     Ok(Json::Null)
 }
 
+fn create_session(request: &Request) -> Result<Json, Fault> {
+    let session = Session::create(database_of(request)?, request)?;
+    Ok(REGISTRY.with(|registry| {
+        registry.sessions.sweep(Session::is_abandoned);
+        json!(registry.sessions.insert(|_| session))
+    }))
+}
+
+fn session_of(request: &Request) -> Result<Rc<Session>, Fault> {
+    let found = REGISTRY.with(|registry| registry.sessions.get(number(request, "session")));
+    found.ok_or_else(|| Fault::state("session is not open"))
+}
+
+fn session_changes(request: &Request) -> Result<Json, Fault> {
+    session_of(request)?.changes(flag(request, "patchset"))
+}
+
+fn close_session(request: &Request) -> Result<Json, Fault> {
+    if session_of(request)?.is_busy() {
+        return Err(Fault::state("session is currently in use"));
+    }
+    REGISTRY.with(|registry| registry.sessions.remove(number(request, "session")));
+    Ok(Json::Null)
+}
+
 /// The bytes of a `{"blob": …}` cell.
 fn bytes_of(request: &Request, key: &str) -> Result<Vec<u8>, Fault> {
     match to_value(&request[key], 0)? {
         Value::Blob(bytes) => Ok(bytes),
         _ => Err(unbindable(0)),
     }
+}
+
+fn apply_changeset(request: &Request) -> Result<Json, Fault> {
+    let changeset = bytes_of(request, "changeset")?;
+    changes::apply(&*database_of(request)?, &changeset, request)
 }
 
 fn serialize(request: &Request) -> Result<Json, Fault> {
@@ -654,6 +693,10 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("location", location),
     ("extensions", enable_extensions),
     ("load", load_extension),
+    ("session", create_session),
+    ("changes", session_changes),
+    ("endSession", close_session),
+    ("apply", apply_changeset),
     ("serialize", serialize),
     ("deserialize", deserialize),
     ("backup", start_backup),

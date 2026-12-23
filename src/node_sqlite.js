@@ -1,6 +1,6 @@
 // node:sqlite, over the engine in node_sqlite.rs. Every call is one JSON request and one JSON
 // response (`__ttSqlite`); the functions that SQLite is to call, and the object that a new
-// statement belongs to, go beside the request. As in Node, the methods are enumerable,
+// statement or session belongs to, go beside the request. As in Node, the methods are enumerable,
 // and the properties with a getter belong to each object.
 const __sqlite = (() => {
   const OPTION_DEFAULTS = {
@@ -412,6 +412,41 @@ const __sqlite = (() => {
     }
   }
 
+  // `DatabaseSync.createSession()`: records the changes of a table, or of all.
+  class Session {
+    #id;
+    #database;
+
+    constructor(token, database, options) {
+      if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+      this.#database = database;
+      this.#id = nativeCall({ op: 'session', id: usableState(database).id, ...options }, this);
+    }
+    #changes(patchset) {
+      usableState(this.#database);
+      return revive(nativeCall({ op: 'changes', session: this.#id, patchset }));
+    }
+    changeset() {
+      return this.#changes(false);
+    }
+    patchset() {
+      return this.#changes(true);
+    }
+    close() {
+      openState(this.#database);
+      nativeCall({ op: 'endSession', session: this.#id });
+    }
+    [Symbol.dispose]() {
+      try { this.close(); } catch { /* it is closed, or in use */ }
+    }
+  }
+  function sessionOptions(args) {
+    const [options] = args;
+    if (args.length > 0) requireObject(options, 'options');
+    const own = (key, fallback) => (args.length > 0 && Object.hasOwn(options, key) ? requireString(options[key], `options.${key}`) : fallback);
+    return { table: own('table', ''), db: own('db', 'main') };
+  }
+
   // `DatabaseSync.createTagStore()`: statements by the SQL of a template literal, the least used
   // one first. Closing the database finalizes them, so each is known by the opening it is from.
   class SQLTagStore {
@@ -475,6 +510,14 @@ const __sqlite = (() => {
     return maxSize;
   }
 
+  function changesetHandlers(options) {
+    if (options === undefined) return [];
+    requireObject(options, 'options');
+    const { onConflict } = options;
+    if (onConflict !== undefined) requireFunction(onConflict, 'options.onConflict');
+    const filter = Object.hasOwn(options, 'filter') ? requireFunction(options.filter, 'options.filter') : undefined;
+    return [onConflict, filter];
+  }
   function databaseNameOption(options) {
     if (options === undefined) return 'main';
     requireObject(options, 'options');
@@ -540,6 +583,16 @@ const __sqlite = (() => {
       const { flags, callbacks } = aggregateOptions(options);
       nativeCall({ op: 'aggregate', id, name: String(name), ...flags }, undefined, ...callbacks);
     }
+    createSession(...args) {
+      const options = sessionOptions(args);
+      return new Session(CONSTRUCT, this, options);
+    }
+    applyChangeset(...args) {
+      const { id } = usableState(this);
+      const [changeset, options] = args;
+      if (!isBytes(changeset)) argumentType('The "changeset" argument must be a Uint8Array.');
+      return nativeCall({ op: 'apply', id, changeset: encode(changeset) }, undefined, ...changesetHandlers(options));
+    }
     enableLoadExtension(...args) {
       const state = usableState(this);
       const allow = requireBoolean(args[0], 'allow');
@@ -583,7 +636,7 @@ const __sqlite = (() => {
       try { this.close(); } catch { /* it stays as it is */ }
     }
   }
-  showMethods(StatementSync, StatementSyncIterator, SQLTagStore, DatabaseSync);
+  showMethods(StatementSync, StatementSyncIterator, Session, SQLTagStore, DatabaseSync);
 
   const BACKUP_NAMES = { source: 'main', target: 'main' };
   function backupRate(rate) {
@@ -647,7 +700,7 @@ const __sqlite = (() => {
     SQLITE_IGNORE: 2,
   };
   ACTIONS.forEach((action, code) => { constants[`SQLITE_${action}`] = code; });
-  return { DatabaseSync, StatementSync, constants, backup };
+  return { DatabaseSync, StatementSync, Session, constants, backup };
 })();
 // What `require('node:sqlite')` returns: Node prints its ExperimentalWarning on each load,
 // here once per file (a file's loads share one `__loop.gen`).

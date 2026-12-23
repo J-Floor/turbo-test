@@ -38,7 +38,17 @@ fn build_id() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// `cfg(sqlite_sessions)` when the bundled SQLite is built with sessions (docs/BUILDING.md).
+fn sqlite_sessions() {
+    println!("cargo:rerun-if-env-changed=LIBSQLITE3_FLAGS");
+    let flags = std::env::var("LIBSQLITE3_FLAGS").unwrap_or_default();
+    if flags.contains("SQLITE_ENABLE_SESSION") {
+        println!("cargo:rustc-cfg=sqlite_sessions");
+    }
+}
+
 fn main() {
+    sqlite_sessions();
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=vendor");
     println!("cargo:rerun-if-changed=Cargo.lock");

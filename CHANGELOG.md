@@ -35,8 +35,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:sqlite`: `DatabaseSync.function()` defines SQL functions in JavaScript, which can use the same
   database. `StatementSync` has `close()` and `Symbol.dispose`, `prepare()` takes options, and a
   statement stays prepared: its iterator ends when it runs again, and `run()` steps once, as in Node.
-- More of `node:sqlite` in Node 24: `aggregate()` with window functions, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
-  `loadExtension()`, `backup()` and all constants. Sessions and changesets are still missing.
+- The rest of `node:sqlite` in Node 24, with the SQL functions of its SQLite: `aggregate()` with window functions, `createSession()`,
+  `applyChangeset()`, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
+  `loadExtension()`, `backup()` and all constants.
 
 ### Fixed
 
