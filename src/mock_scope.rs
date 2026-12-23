@@ -239,9 +239,10 @@ const BINDER: &str = "globalThis.__ttScopeBind(";
 /// statement [`place_binder`] put in the authored source moved up to where [`bind_at`] would put
 /// it in this code (turbo-test#429). A file that opens with an import gets its binder at the end
 /// of the source, but its transform runs the mocks' setup (a `mock…` const, the `jest.mock`
-/// calls) before the imports, so the binder belongs after the first statement there: then a factory a later import runs (a decorator applied at load) reads the binding.
-/// Its old place is blanked and it is appended to a line's end, so no line or column of the code
-/// moves (source maps, failure locations). `None`: nothing to move.
+/// calls) before the imports, so the binder belongs after the first statement there: then a
+/// factory a later import runs (a decorator applied at load) reads the binding.
+/// Its old place is blanked and it is appended to a line's end as one line, so no line or column
+/// of the code moves (source maps, failure locations). `None`: nothing to move.
 pub fn relocate_binder(code: &str) -> Option<String> {
     use oxc_span::GetSpan;
     if !code.contains(BINDER) {
@@ -271,7 +272,7 @@ pub fn relocate_binder(code: &str) -> Option<String> {
     Some(format!(
         "{};{}{}{blank}{}",
         &code[..at],
-        &code[span.clone()],
+        code[span.clone()].replace('\n', " "),
         &code[at..span.start],
         &code[span.end..]
     ))

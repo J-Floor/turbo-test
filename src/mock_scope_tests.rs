@@ -120,6 +120,15 @@ fn the_transformed_code_gets_its_binder_ahead_of_the_requires() {
         )
     );
     assert_eq!(moved.lines().count(), code.lines().count());
+    // a transform prints a setter over several lines: it moves up as one, and the lines below stay
+    let code = "var a = require(\"./a\");\nlet m = 1;\nglobalThis.__ttScopeBind(\"/p\", {}, { m: (v) => {\n\tm = v;\n} });";
+    assert_eq!(
+        relocate_binder(code).unwrap().lines().collect::<Vec<_>>()[..2],
+        [
+            "var a = require(\"./a\");;globalThis.__ttScopeBind(\"/p\", {}, { m: (v) => { \tm = v; } });",
+            "let m = 1;"
+        ]
+    );
     // a directive prologue stays first; an earlier binder (#401's, `;` in front) moves up too
     let code = format!(
         "'use strict';\nvar __x = 1;\nvar import_s = require(\"./s\");\nconst m = 1;;{bind}\n"
