@@ -2318,7 +2318,12 @@ pub fn main_with_args(raw: Vec<String>) -> i32 {
         return print_meta(&text, code);
     }
     let jobs = default_jobs(std::env::var("TURBO_JOBS").ok().as_deref());
-    run(parse_args(crate::launcher::prepare(raw), jobs))
+    let find_esbuild = || std::env::current_dir().map(|cwd| crate::esbuild_path::choose_for(&cwd));
+    let _ = find_esbuild();
+    let args = crate::launcher::prepare(raw);
+    // (`--root` can have moved to another project)
+    let _ = find_esbuild();
+    run(parse_args(args, jobs))
 }
 
 /// Write `bytes` to a stdio stream without panicking on `WouldBlock` (`EAGAIN` when a parent such

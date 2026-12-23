@@ -107,3 +107,16 @@ fn windows_executes_the_installed_npm_cmd_and_transforms_typescript() {
     );
     assert_eq!(result.stdout, b"42");
 }
+
+#[test]
+fn the_esbuild_of_a_dependency_is_found_from_a_folder_below() {
+    let root = std::env::temp_dir().join(format!("tt-esbuild-hoisted-{}", std::process::id()));
+    let bin = root.join("node_modules/.pnpm/node_modules/.bin");
+    let below = root.join("packages/one/src");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&below).unwrap();
+    assert_eq!(of_a_dependency(&below), None);
+    std::fs::write(bin.join(NAMES[0]), "").unwrap();
+    assert_eq!(of_a_dependency(&below), Some(bin.join(NAMES[0])));
+    std::fs::remove_dir_all(&root).unwrap();
+}

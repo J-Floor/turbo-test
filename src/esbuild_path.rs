@@ -7,7 +7,25 @@ const NAMES: &[&str] = &["esbuild.cmd", "esbuild.exe", "esbuild"];
 const NAMES: &[&str] = &["esbuild"];
 
 pub fn local(root: &Path) -> Option<PathBuf> {
-    let bin = root.join("node_modules/.bin");
+    in_folder(&root.join("node_modules/.bin"))
+}
+
+/// The esbuild that another package of the project brought: pnpm links it in a folder of its own.
+fn of_a_dependency(from: &Path) -> Option<PathBuf> {
+    from.ancestors()
+        .find_map(|root| in_folder(&root.join("node_modules/.pnpm/node_modules/.bin")))
+}
+
+/// A run of the binary without its npm launcher, which names an esbuild, uses the project's.
+pub fn choose_for(cwd: &Path) {
+    if std::env::var_os("TURBO_ESBUILD").is_none() {
+        if let Some(path) = of_a_dependency(cwd) {
+            std::env::set_var("TURBO_ESBUILD", path);
+        }
+    }
+}
+
+fn in_folder(bin: &Path) -> Option<PathBuf> {
     NAMES
         .iter()
         .map(|name| bin.join(name))

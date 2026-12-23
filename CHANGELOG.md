@@ -62,6 +62,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   belongs to the helper, as in Vitest. It was looked for beside the test file.
 - What `vi.doMock` returns ends the mock with `using`, also when a helper module made it.
 - With `isolate: false`, a file's mock no longer stays in the modules that the next file uses.
+- The binary finds the esbuild that a dependency of a pnpm project brought, when it runs without the npm
+  launcher and `TURBO_ESBUILD` is not set. Mocks follow Vitest less closely without one.
 - A `?raw` or `?url` import works for a file with any extension, and no longer runs the file, also
   without esbuild.
 - `request.complete` stays false until the whole body has been read, also for a handler that waits for a
