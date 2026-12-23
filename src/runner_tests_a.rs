@@ -1442,63 +1442,6 @@ fn js_string_literals_decode_their_escapes() {
 
 // ---- shared mock lets -------------------------------------------------------------------------
 
-#[test]
-fn shared_mock_lets_selects_factory_bound_mutables() {
-    let src = r#"let capturedValue;
-let capturedValue;
-let hookValue = 1;
-const capturedQueryFns = [];
-const capturedThingsList: Array<() => void> = [
-];
-const shortArr = [];
-const notAnArrayValue = {};
-let short;
-var notUsedInFactory = 1;
-let shorthandName;
-let neverAssigned1;
-let [destructured] = x;
-vi.mock('./x', () => { capturedValue = 1; capturedQueryFns.push(1); capturedThingsList.push(2); shortArr.push(1); short = 2; notAnArrayValue.a = 1; return { useX: () => hookValue + neverAssigned1, shorthandName }; });
-it('t', () => { hookValue = 2; shorthandName = 3; });
-"#;
-    assert_eq!(
-        shared_mock_lets(src),
-        vec![
-            "capturedValue".to_string(),
-            "hookValue".to_string(),
-            "capturedQueryFns".to_string(),
-            "capturedThingsList".to_string(),
-        ]
-    );
-    assert!(shared_mock_lets("let capturedValue = 1; capturedValue = 2;").is_empty());
-}
-
-#[test]
-fn used_in_shorthand_cases() {
-    assert!(used_in_shorthand("return { foo }", "foo"));
-    assert!(used_in_shorthand("({foo, bar})", "foo"));
-    assert!(used_in_shorthand("{ a,\n  foo\n}", "foo"));
-    assert!(!used_in_shorthand("f(a, foo, b)", "foo"));
-    assert!(!used_in_shorthand("[foo]", "foo"));
-    assert!(!used_in_shorthand("foo", "foo"));
-    assert!(!used_in_shorthand("{ foobar }", "foo"));
-    assert!(!used_in_shorthand("{ afoo }", "foo"));
-    assert!(!used_in_shorthand("{ foo: 1 }", "foo"));
-}
-
-#[test]
-fn assigns_word_cases() {
-    assert!(assigns_word("foo = 1", "foo"));
-    assert!(assigns_word("x; foo\t= 1", "foo"));
-    assert!(assigns_word("foo == 1; foo = 2", "foo"));
-    assert!(!assigns_word("foo == 1", "foo"));
-    assert!(!assigns_word("foo === 1", "foo"));
-    assert!(!assigns_word("foo => 1", "foo"));
-    assert!(!assigns_word("afoo = 1", "foo"));
-    assert!(!assigns_word("foo2 = 1", "foo"));
-    assert!(!assigns_word("foo += 1", "foo"));
-    assert!(!assigns_word("x = foo", "foo"));
-}
-
 /// turbo-test#224: a test keyword in a comment or a string is not a call. Read as one, the
 /// paren balancing ran on from inside the comment and dropped the code after it, so
 /// hoist_mock_setup took a require that code needs for a consumer (payroll-app's setup:
@@ -1553,50 +1496,11 @@ fn strip_test_blocks_drops_callback_bodies() {
 }
 
 #[test]
-fn contains_and_replace_word() {
+fn contains_word_cases() {
     assert!(contains_word("a foo b", "foo"));
     assert!(contains_word("foobar foo", "foo"));
     assert!(!contains_word("foobar afoo", "foo"));
     assert!(!contains_word("", "foo"));
-
-    let r = |t: &str| replace_word(t, "foo", "X");
-    assert_eq!(r("a foo b"), "a X b");
-    assert_eq!(r("foobar foo"), "foobar X");
-    assert_eq!(r("obj.foo"), "obj.foo");
-    assert_eq!(r("[...foo]"), "[...X]");
-    assert_eq!(
-        r("'foo' \"foo\" `foo ${foo}`"),
-        "'foo' \"foo\" `foo ${foo}`"
-    );
-    assert_eq!(r("'a\\'foo' foo"), "'a\\'foo' X");
-    assert_eq!(r("'é' foo"), "'é' X");
-    assert_eq!(r("get foo() { return foo; }"), "get foo() { return X; }");
-    assert_eq!(r("set  foo(v) {}"), "set  foo(v) {}");
-    assert_eq!(r("target foo"), "target X");
-    assert_eq!(r("getfoo"), "getfoo");
-    assert_eq!(r("({ foo: 1 })"), "({ foo: 1 })");
-    assert_eq!(r("é foo"), "é X");
-    assert_eq!(r("x=foo"), "x=X");
-    assert_eq!(r("foo"), "X");
-    assert_eq!(r("'unterminated foo"), "'unterminated foo");
-}
-
-#[test]
-fn rewrite_shared_lets_routes_through_global() {
-    let code = "let capturedValue;\nvar other = 1;\nconst list = [];\nfn(() => { capturedValue = 42; list.push(other); });";
-    let names = vec![
-        "capturedValue".to_string(),
-        "other".to_string(),
-        "list".to_string(),
-    ];
-    assert_eq!(
-        rewrite_shared_lets(code, &names),
-        "globalThis.__ms = globalThis.__ms || {};\nglobalThis.__ms.capturedValue;\nglobalThis.__ms.other = 1;\nglobalThis.__ms.list = [];\nfn(() => { globalThis.__ms.capturedValue = 42; globalThis.__ms.list.push(globalThis.__ms.other); });"
-    );
-    assert_eq!(
-        rewrite_shared_lets("x", &[]),
-        "globalThis.__ms = globalThis.__ms || {};\nx"
-    );
 }
 
 #[test]

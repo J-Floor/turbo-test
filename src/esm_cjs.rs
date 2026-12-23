@@ -2,7 +2,7 @@
 //! transform (`runner.rs::esbuild_transform_cjs`). oxc 0.134 has NO CommonJS module transform
 //! (its `Module::CommonJS` only rewrites TS `import x = require()`), so this hand-writes the
 //! ESM→CJS lowering, targeting esbuild's output CONTRACT so the existing downstream consumers
-//! (`hoist_mock_setup`, `shared_mock_lets`, the loader) keep working:
+//! (`hoist_mock_setup`, the loader) keep working:
 //!
 //!   - imports → `var import_<src> = require("src")` (or `__toESM(require(...))` when the import
 //!     binds a default or namespace), references to named/default locals rewritten to

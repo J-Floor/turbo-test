@@ -3968,10 +3968,7 @@ fn run_project_mock_prepass(
     root: &Path,
     mocks: &[(String, String)],
 ) -> Result<(), String> {
-    let shared = shared_mock_lets(src);
-    let bind_esm_locals = needs_esm_mock_bindings(entry, &shared);
-    let rewritten = if bind_esm_locals { &[][..] } else { &shared };
-    let p = write_entry_prepass(root, src, mocks, rewritten);
+    let p = write_entry_prepass(root, src, mocks);
     {
         let global = scope.get_current_context().global(scope);
         if let Some(key) = v8::String::new(scope, "__pendingMocks") {
@@ -3980,20 +3977,11 @@ fn run_project_mock_prepass(
         }
     }
     if mr_enabled() {
-        run_entry_mocks_mr(scope, entry, src, &p, !bind_esm_locals);
+        run_entry_mocks_mr(scope, entry, src, &p);
         return Ok(());
     }
     run_entry_mocks_bundled(scope, entry, &p);
     Ok(())
-}
-
-// The entry's ESM fallback registers accessors for its real binding. A prepass
-// rewritten to read __ms would bypass those accessors and see an uninitialized slot.
-fn needs_esm_mock_bindings(entry: &Path, shared: &[String]) -> bool {
-    !shared.is_empty()
-        && mr_enabled()
-        && TEST_FILE.with(|file| *file.borrow() == entry)
-        && !mr_entry_transformable(entry)
 }
 
 /// The `vi.mock(...)` / `jest.mock(...)` replay calls of the entry's prepass (one per mock).
@@ -4045,7 +4033,7 @@ fn run_entry_mocks_untransformed(
         ),
     );
     // the factories see the file's top-level bindings through its scope (mock_scope.rs)
-    let bindings = factory_bindings(entry, src, false);
+    let bindings = factory_bindings(entry, src);
     // the factories (and hoisted declarations) get the file's own TS / JSX transform, as
     // vitest transforms the whole file; in the script it becomes, `import.meta` is the
     // entry's and `require` (the JSX runtime's) resolves from it (turbo-test#79 item 1)
@@ -4109,12 +4097,7 @@ fn scope_prepass_code(
 }
 
 /// Write the entry's esbuild mock prepass module (hashed, inside node_modules) and return it.
-fn write_entry_prepass(
-    root: &Path,
-    src: &str,
-    mocks: &[(String, String)],
-    shared: &[String],
-) -> PathBuf {
+fn write_entry_prepass(root: &Path, src: &str, mocks: &[(String, String)]) -> PathBuf {
     // React is imported here too: mock factories commonly reference the test's module-scope
     // `React` (e.g. `React.useEffect` inside a returned component) which isn't in this prepass.
     let mut content = String::from("import { vi } from 'vitest';\nimport React from 'react';\n");
@@ -4125,11 +4108,6 @@ fn write_entry_prepass(
     }
     for (spec, factory) in mocks {
         content.push_str(&format!("vi.mock({:?}, {});\n", spec, factory));
-    }
-    // Route module-`let`s the factories close over through globalThis.__ms so they share the
-    // SAME binding as the entry module (which esbuild_transform_cjs rewrites identically).
-    if !shared.is_empty() {
-        content = rewrite_shared_lets(&content, shared);
     }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4148,13 +4126,7 @@ fn write_entry_prepass(
 }
 
 /// Module-runner entry prepass: the factories run IN THE CURRENT realm.
-fn run_entry_mocks_mr(
-    scope: &mut v8::PinScope,
-    entry: &Path,
-    src: &str,
-    p: &Path,
-    rewritten_shared_lets: bool,
-) {
+fn run_entry_mocks_mr(scope: &mut v8::PinScope, entry: &Path, src: &str, p: &Path) {
     let dir = entry.parent().unwrap_or(Path::new("."));
     // Module-runner: run the mock factories IN THE CURRENT realm (CJS transform + wrapper)
     // so their require('react')/jsx-runtime resolve to the SAME shared react the test uses
@@ -4168,7 +4140,7 @@ fn run_entry_mocks_mr(
     set_mock_prepass(scope, true);
     if let Some(raw) = esbuild_transform_cjs(p, false) {
         // the factories see the file's top-level bindings through its scope (mock_scope.rs)
-        let bindings = factory_bindings(entry, src, rewritten_shared_lets);
+        let bindings = factory_bindings(entry, src);
         let raw = if bindings.is_empty() {
             raw
         } else {
@@ -4772,7 +4744,7 @@ fn parsed_decorator_presence(src: &str, source_type: oxc_span::SourceType) -> Op
 /// Native (oxc) counterpart of `esbuild_transform_cjs` for app files (P2a). Emits the same
 /// esbuild-shaped, runner-friendly CJS via `esm_cjs::emit` (no esbuild subprocess, no
 /// `postprocess_mr_cjs` — native output already has configurable getters + identity `__toESM`),
-/// then applies the SAME vi.mock hoisting + shared-let rewrite as the esbuild path so mocks behave
+/// then applies the SAME vi.mock hoisting as the esbuild path so mocks behave
 /// identically. Content-cached under a distinct key. Returns `None` on any unhandled form → caller
 /// falls back to esbuild.
 fn native_transform_cjs(file: &Path) -> Option<String> {
@@ -4809,20 +4781,16 @@ fn native_transform_cjs(file: &Path) -> Option<String> {
     let emitted = crate::esm_cjs::emit_with(file, &raw, legacy_decorators)?;
     JEST_IMPORT_BEFORE_MOCK_CONST.with(|c| c.set(jest_import_before_const(&raw)));
     JEST_IMPORTS_BEFORE_MOCK_CONST.with(|c| *c.borrow_mut() = jest_imports_before_const(&raw));
-    let mut code = hoist_mock_setup(&await_do_mocks_on_import(emitted));
+    let code = hoist_mock_setup(&await_do_mocks_on_import(emitted));
     JEST_IMPORT_BEFORE_MOCK_CONST.with(|c| c.set(false));
     JEST_IMPORTS_BEFORE_MOCK_CONST.with(|c| c.borrow_mut().clear());
-    let shared = shared_mock_lets(&raw);
-    if !shared.is_empty() {
-        code = rewrite_shared_lets(&code, &shared);
-    }
     write_atomic(&cache, &code);
     Some(code)
 }
 
 /// `native_transform_cjs` for the test file under test locations (location.rs): the same code,
-/// built uncached with the emitter's source map, whose lines follow the mock hoisting and the
-/// shared-`let` prelude so the map stays aligned with the code that runs.
+/// built uncached with the emitter's source map, whose lines follow the mock hoisting, so
+/// the map stays aligned with the code that runs.
 fn native_transform_cjs_located(file: &Path) -> Option<String> {
     let (code, segs, raw) = native_transform_cjs_mapped(file)?;
     crate::location::set_map(file, segs, &raw);
@@ -4851,14 +4819,9 @@ fn native_transform_cjs_mapped(file: &Path) -> Option<(String, crate::location::
     let map = crate::coverage::inline_segments(&emitted)?;
     JEST_IMPORT_BEFORE_MOCK_CONST.with(|c| c.set(jest_import_before_const(&raw)));
     JEST_IMPORTS_BEFORE_MOCK_CONST.with(|c| *c.borrow_mut() = jest_imports_before_const(&raw));
-    let (mut code, mut origins) = hoist_mock_setup_tracked(&await_do_mocks_on_import(emitted));
+    let (code, origins) = hoist_mock_setup_tracked(&await_do_mocks_on_import(emitted));
     JEST_IMPORT_BEFORE_MOCK_CONST.with(|c| c.set(false));
     JEST_IMPORTS_BEFORE_MOCK_CONST.with(|c| c.borrow_mut().clear());
-    let shared = shared_mock_lets(&raw);
-    if !shared.is_empty() {
-        code = rewrite_shared_lets(&code, &shared);
-        origins.insert(0, None);
-    }
     let segs = origins
         .iter()
         .map(|o| o.and_then(|i| map.get(i).cloned()).unwrap_or_default())
@@ -5081,7 +5044,7 @@ fn finalize_esbuild_cjs(code: String, file: &Path, raw: &str) -> String {
     finish_mr_cjs(code, raw)
 }
 
-/// import.meta fill, do-mock await, vi.mock hoisting and shared mock lets on the module-runner CJS.
+/// import.meta fill, do-mock await and vi.mock hoisting on the module-runner CJS.
 fn finish_mr_cjs(code: String, raw: &str) -> String {
     let mut code = await_do_mocks_on_import(fill_import_meta(code, None));
     // vitest-style vi.mock hoisting: move consumer requires below the vi.mock setup so the mock
@@ -5091,14 +5054,6 @@ fn finish_mr_cjs(code: String, raw: &str) -> String {
     code = hoist_mock_setup(&code);
     JEST_IMPORT_BEFORE_MOCK_CONST.with(|c| c.set(false));
     JEST_IMPORTS_BEFORE_MOCK_CONST.with(|c| c.borrow_mut().clear());
-    // Module-`let`s that this file's vi.mock() factory closes over (writes from inside the mock,
-    // read by the test) must be SHARED between the mock-prepass scope and this module's scope.
-    // vitest shares them via one module scope; we can't (the factory runs in the prepass), so
-    // route those lets through a shared global. Same rewrite is applied to the prepass factory.
-    let shared = shared_mock_lets(raw);
-    if !shared.is_empty() {
-        code = rewrite_shared_lets(&code, &shared);
-    }
     code
 }
 
@@ -5960,168 +5915,6 @@ fn extract_require_spec(line: &str) -> Option<String> {
     extract_first_string_literal(&line[p + 8..])
 }
 
-/// Module-level `let`/`var` names a vi.mock() factory in this source references (so they must be
-/// shared between the factory's prepass scope and the module's own scope).
-fn shared_mock_lets(src: &str) -> Vec<String> {
-    let mocks = extract_mocks(src);
-    if mocks.is_empty() {
-        return Vec::new();
-    }
-    let factories: String = mocks
-        .iter()
-        .map(|(_, f)| f.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut out = Vec::new();
-    for line in src.lines() {
-        let Some((rest, is_const)) = decl_rest(line.trim_start()) else {
-            continue;
-        };
-        if let Some(name) = shared_let_name(src, &factories, rest, is_const, &out) {
-            out.push(name);
-        }
-    }
-    out
-}
-
-/// If `t` starts with `let `/`var `/`const `, return (rest, is_const).
-fn decl_rest(t: &str) -> Option<(&str, bool)> {
-    if let Some(r) = t.strip_prefix("let ") {
-        return Some((r, false));
-    }
-    if let Some(r) = t.strip_prefix("var ") {
-        return Some((r, false));
-    }
-    t.strip_prefix("const ").map(|r| (r, true))
-}
-
-/// The declared name of a `let`/`var`/`const` (`rest` after the keyword) when the mock
-/// factories share it with the module (and it isn't already in `seen`).
-fn shared_let_name(
-    src: &str,
-    factories: &str,
-    rest: &str,
-    is_const: bool,
-    seen: &[String],
-) -> Option<String> {
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-        .collect();
-    if name.is_empty() || seen.contains(&name) {
-        return None;
-    }
-    let shareable = if is_const {
-        const_name_shareable(&name, rest, factories)
-    } else {
-        let_name_shareable(&name, src, factories)
-    };
-    // Skip if the name is used in object-literal shorthand (`{ name }`) — word-replacing
-    // it to `globalThis.__ms.name` there is invalid JS (would break the whole file).
-    (shareable && !used_in_shorthand(src, &name)).then_some(name)
-}
-
-/// `const` can't be reassigned → only an ARRAY accumulator (`= []`) the factory
-/// mutates/reads. Arrays (`.push`) are rarely used in object shorthand/keys, so
-/// word-replacing them is safe; objects/values are NOT (`{ x }`, `x:` would break).
-/// `rest` is the text after `const`. `len>=12`: only long unique names; short ones (or mock
-/// fns used in shorthand/strings) risk corrupting other code.
-fn const_name_shareable(name: &str, rest: &str, factories: &str) -> bool {
-    let is_array =
-        rest.contains("= []") || rest.contains("= [\n") || rest.trim_end().ends_with("= [");
-    name.len() >= 12 && is_array && contains_word(factories, name)
-}
-
-/// `let`/`var`: share when the factory REFERENCES the binding and it's assigned somewhere —
-/// either by the factory itself (the capture pattern) or by the test bodies (the factory
-/// closes over a mutable `let` that beforeEach/it reassign). `assigns_word(src)` covers both
-/// directions (src includes the factory); `contains_word(factories)` keeps it to bindings
-/// the factory actually uses.
-fn let_name_shareable(name: &str, src: &str, factories: &str) -> bool {
-    name.len() >= 6 && contains_word(factories, name) && assigns_word(src, name)
-}
-
-/// True if `word` appears as object-literal shorthand (`{ word }`, `{ word, ...}`, `..., word }`):
-/// bounded by `{`/`,` before and `}`/`,` after (whitespace allowed), so it can't be safely
-/// rewritten to `globalThis.__ms.word`.
-fn used_in_shorthand(text: &str, word: &str) -> bool {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while let Some(p) = text[i..].find(word) {
-        let at = i + p;
-        i = at + 1;
-        if !is_whole_word_at(b, at, word.len()) {
-            continue;
-        }
-        let (left, right) = neighbours_past_ws(b, at, at + word.len());
-        if is_shorthand_bracket(left, right) {
-            return true;
-        }
-    }
-    false
-}
-
-/// A word of length `len` at byte offset `at` in `b` is a whole identifier (not glued to any
-/// surrounding identifier chars on either side).
-fn is_whole_word_at(b: &[u8], at: usize, len: usize) -> bool {
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    if at > 0 && ident(b[at - 1]) {
-        return false;
-    }
-    let end = at + len;
-    !(end < b.len() && ident(b[end]))
-}
-
-/// Object-literal shorthand bracketing: `{ word }`, `{ word, …}`, `{…, word }`.
-/// (`,word,` middle is ambiguous with an arg list, so left alone.)
-fn is_shorthand_bracket(left: u8, right: u8) -> bool {
-    (left == b'{' && (right == b'}' || right == b',')) || (left == b',' && right == b'}')
-}
-
-/// The bytes before `at` and from `end` after skipping whitespace (incl newlines); 0 at an edge.
-fn neighbours_past_ws(b: &[u8], at: usize, end: usize) -> (u8, u8) {
-    let ws = |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r';
-    let mut l = at;
-    while l > 0 && ws(b[l - 1]) {
-        l -= 1;
-    }
-    let mut r = end;
-    while r < b.len() && ws(b[r]) {
-        r += 1;
-    }
-    let left = if l > 0 { b[l - 1] } else { 0 };
-    let right = if r < b.len() { b[r] } else { 0 };
-    (left, right)
-}
-
-/// True if `text` assigns `word` (`word =`, not `==`/`===`/`<=`/`>=`/`!=`), as a whole word.
-fn assigns_word(text: &str, word: &str) -> bool {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while let Some(p) = text[i..].find(word) {
-        let at = i + p;
-        i = at + 1;
-        if is_word_assignment(b, at, word.len()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// A bare `word` of length `word_len` found at byte `at` in `b` is being assigned to: it is a
-/// whole identifier and is followed by `[ \t]*=` where the `=` is not the `==`/`=>` punctuator.
-fn is_word_assignment(b: &[u8], at: usize, word_len: usize) -> bool {
-    if !is_whole_word_at(b, at, word_len) {
-        return false;
-    }
-    let mut j = at + word_len;
-    while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-        j += 1;
-    }
-    j < b.len() && b[j] == b'=' && !matches!(b.get(j + 1), Some(b'=') | Some(b'>'))
-}
-
-/// True if `word` appears in `text` bounded by non-identifier chars.
 /// Remove the bodies of test/hook callbacks (`it(...)`, `test(...)`, `describe(...)`,
 /// `beforeEach/All`, `afterEach/All`, and `.only/.skip/.each` variants) from `text`, leaving
 /// only top-level code (imports, declarations, class defs, vi.mock calls). Used to decide which
@@ -6311,145 +6104,6 @@ fn contains_word(text: &str, word: &str) -> bool {
         i = at + 1;
     }
     false
-}
-
-/// Replace every whole-word occurrence of `word` in `text` with `repl`.
-fn replace_word(text: &str, word: &str, repl: &str) -> String {
-    let b = text.as_bytes();
-    let w = word.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(end) = replace_word_skip_span(text, b, i) {
-            out.push_str(&text[i..end]);
-            i = end;
-            continue;
-        }
-        if text[i..].starts_with(word) && is_rewritable_word_at(b, i, w.len()) {
-            out.push_str(repl);
-            i += w.len();
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// A comment or string-literal span at `i` (verbatim passthrough region for `replace_word`).
-/// Skip string-literal interiors: a shared-let name that also appears as a quoted string
-/// (e.g. `searchParams.get(k => k === 'mockRole' ? mockRole : null)`) must NOT have the
-/// STRING rewritten — only the identifier. Template `${...}` expressions are skipped too — a
-/// missed interpolation would surface as a visible ReferenceError, never silent corruption.
-fn replace_word_skip_span(text: &str, b: &[u8], i: usize) -> Option<usize> {
-    let c = b[i];
-    if let Some(end) = comment_run_end(text, b, i, c) {
-        return Some(end);
-    }
-    if c == b'"' || c == b'\'' || c == b'`' {
-        return Some(string_literal_end(text, i));
-    }
-    None
-}
-
-/// If `i` points at a `//` or `/* … */` comment, return the byte just past it. `None` otherwise.
-/// Comments are copied as they are: a quote or backtick in one opens no string, and a name in
-/// one is not a reference (turbo-test#209).
-fn comment_run_end(text: &str, b: &[u8], i: usize, c: u8) -> Option<usize> {
-    if c != b'/' || i + 1 >= b.len() || (b[i + 1] != b'/' && b[i + 1] != b'*') {
-        return None;
-    }
-    if b[i + 1] == b'/' {
-        return Some(text[i..].find('\n').map_or(text.len(), |n| i + n));
-    }
-    Some(
-        text[i + 2..]
-            .find("*/")
-            .map_or(text.len(), |n| i + 2 + n + 2),
-    )
-}
-
-/// End (exclusive) of the string literal opening at `i` (honoring `\` escapes; end of text when
-/// unterminated).
-fn string_literal_end(text: &str, mut i: usize) -> usize {
-    let b = text.as_bytes();
-    let c = b[i];
-    i += 1;
-    while i < text.len() {
-        let d = b[i];
-        if d == b'\\' && i + 1 < text.len() {
-            i += 2;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        if d == c {
-            break;
-        }
-    }
-    i
-}
-
-/// Whether the word at `i` follows `get ` / `set ` (an accessor's name).
-fn is_accessor_name_at(b: &[u8], i: usize) -> bool {
-    let j = skip_hspace_back(b, i);
-    if j < 3 || j >= i {
-        return false; // no whitespace between keyword and name, or too short
-    }
-    let kw = &b[j - 3..j];
-    is_get_or_set_kw(kw) && (j == 3 || !ident_byte(b[j - 4]))
-}
-
-fn skip_hspace_back(b: &[u8], mut j: usize) -> usize {
-    while j > 0 && matches!(b[j - 1], b' ' | b'\t') {
-        j -= 1;
-    }
-    j
-}
-
-fn is_get_or_set_kw(kw: &[u8]) -> bool {
-    kw == b"get" || kw == b"set"
-}
-
-fn ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
-}
-
-/// Whether the word of length `wlen` at `i` is a variable reference `replace_word` rewrites.
-fn is_rewritable_word_at(b: &[u8], i: usize, wlen: usize) -> bool {
-    let before_ok = i == 0 || rewritable_before_ok(b, i);
-    let after = i + wlen;
-    // skip object-literal keys (`word:`) — replacing them yields `globalThis.__ms.word:`.
-    let after_ok = after >= b.len() || (!ident_byte(b[after]) && b[after] != b':');
-    before_ok && after_ok
-}
-
-/// Left-side eligibility for `is_rewritable_word_at` at `i > 0`: not an identifier,
-/// not a property-access `.` (keep `obj.word`), and not the name after `get`/`set`.
-fn rewritable_before_ok(b: &[u8], i: usize) -> bool {
-    // not preceded by an identifier char, nor a property-access `.` (so `obj.word` stays
-    // intact). A spread `...word` (the `.` is part of `...`) IS the variable — rewrite it.
-    let prop_dot = b[i - 1] == b'.' && !(i >= 2 && b[i - 2] == b'.');
-    // accessor name (`get word()` / `set word()`): the NAME is a property key, not a
-    // variable read — rewriting it yields `get globalThis.__ms.word()` (a syntax error).
-    // The getter BODY's `return word` is preceded by `return `, so it still rewrites.
-    !ident_byte(b[i - 1]) && !prop_dot && !is_accessor_name_at(b, i)
-}
-
-/// Route shared mock lets through `globalThis.__ms` so the mock prepass and this module share
-/// one binding. Rewrites refs + turns the `let/var` declaration into a global assignment.
-fn rewrite_shared_lets(code: &str, names: &[String]) -> String {
-    let mut out = code.to_string();
-    for name in names {
-        let g = format!("globalThis.__ms.{name}");
-        out = replace_word(&out, name, &g);
-        // fix the (now `let/var/const globalThis.__ms.X`) declaration back into a plain assignment
-        out = out.replace(&format!("let {g}"), &g);
-        out = out.replace(&format!("var {g}"), &g);
-        out = out.replace(&format!("const {g}"), &g);
-    }
-    format!("globalThis.__ms = globalThis.__ms || {{}};\n{out}")
 }
 
 /// Post-process esbuild CJS output for the module runner:
@@ -8954,9 +8608,8 @@ thread_local! {
     static JEST_EARLY_SETUP: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The test file's top-level bindings its `vi.mock` factories name (mock_scope.rs); the shared
-/// `let`s the module runner already routes through `globalThis.__ms` (`mr`) are left out.
-fn factory_bindings(entry: &Path, src: &str, mr: bool) -> Vec<crate::mock_scope::Binding> {
+/// The test file's top-level bindings its `vi.mock` factories name (mock_scope.rs).
+fn factory_bindings(entry: &Path, src: &str) -> Vec<crate::mock_scope::Binding> {
     let mocks = extract_mocks(src);
     if mocks.is_empty() {
         return Vec::new();
@@ -8966,15 +8619,7 @@ fn factory_bindings(entry: &Path, src: &str, mr: bool) -> Vec<crate::mock_scope:
         .map(|(_, f)| f.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let shared = if mr {
-        shared_mock_lets(src)
-    } else {
-        Vec::new()
-    };
     crate::mock_scope::bindings(entry, src, &factories)
-        .into_iter()
-        .filter(|(n, _)| !shared.contains(n))
-        .collect()
 }
 
 /// `src` of the file `abs` as it loads: the test file gets the binder statement that hands its
@@ -9008,7 +8653,7 @@ fn with_binder(abs: &Path, src: String, mr: bool) -> String {
     {
         return src;
     }
-    let bindings = factory_bindings(abs, &src, mr);
+    let bindings = factory_bindings(abs, &src);
     if bindings.is_empty() {
         return src;
     }

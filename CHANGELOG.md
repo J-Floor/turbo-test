@@ -31,6 +31,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A `let` or an array inside a `vi.mock` factory is a variable of its own in each call. It was
+  one variable for the whole file when its name was six letters or longer.
 - `EventTarget`, `Event`, `AbortSignal`, `MessagePort` and `performance` follow Node's listener
   rules. `once`, `capture`, `passive`, `signal` and `stopImmediatePropagation` were ignored in the
   Node environment, and a listener added twice ran twice. Arguments are checked with Node's

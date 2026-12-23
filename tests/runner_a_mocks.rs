@@ -48,11 +48,10 @@ const { spy } = vi.hoisted(() => ({ spy: vi.fn(() => 'hoisted') }));
 let capturedValue;
 let hookValue = 'initial';
 const capturedCallsList = [];
-vi.mock('./dep', () => {
-  capturedValue = 'captured';
-  capturedCallsList.push('factory');
-  return { dep: spy, other: () => hookValue };
-});
+vi.mock('./dep', () => ({
+  dep: spy,
+  other: () => { capturedValue = 'captured'; capturedCallsList.push('mock'); return hookValue; },
+}));
 const mockedDep = vi.mocked(dep);
 test('vi.hoisted value is the mock', () => {
   expect(dep()).toBe('hoisted');
@@ -60,9 +59,10 @@ test('vi.hoisted value is the mock', () => {
   expect(mockedDep).toBe(spy);
 });
 test('consumers see the mock', () => expect(viaConsumer()).toBe('hoisted'));
-test('factory writes reach the test', () => {
+test('writes of the mock reach the test', () => {
+  other();
   expect(capturedValue).toBe('captured');
-  expect(capturedCallsList).toContain('factory');
+  expect(capturedCallsList).toEqual(['mock']);
 });
 test('test writes reach the factory', () => {
   hookValue = 'changed';
@@ -74,27 +74,56 @@ vi.mock('./late', () => ({ late: () => 'mocked-late' }));
     );
     let r = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(counts(&r), (5, 0), "{}", r.all());
-    // the prepass replays vi.hoisted and routes the shared lets through globalThis.__ms
+    // the prepass replays vi.hoisted
     let pre = prepass_files(&p);
     assert_eq!(pre.len(), 1, "{pre:?}");
     let pre = &pre[0];
     assert!(
-        pre.starts_with("globalThis.__ms = globalThis.__ms || {};\n"),
-        "{pre}"
-    );
-    assert!(
         pre.contains("const { spy } = vi.hoisted(() => ({ spy: vi.fn(() => 'hoisted') }));"),
         "{pre}"
     );
-    assert!(
-        pre.contains("globalThis.__ms.capturedValue = 'captured';"),
-        "{pre}"
+}
+
+/// A variable inside a mock belongs to its call, whatever the test file or another call names so.
+#[test]
+fn a_variable_inside_a_mock_belongs_to_its_call() {
+    let p = Project::new("ma-locals");
+    p.with_esbuild();
+    p.file(
+        "package.json",
+        r#"{ "name": "mock-locals", "type": "module" }"#,
     );
-    assert!(
-        pre.contains("globalThis.__ms.capturedCallsList.push('factory');"),
-        "{pre}"
+    p.file("dep.js", "export const make = () => 'real';\n");
+    p.file(
+        "a.test.js",
+        r#"import { expect, it, vi } from 'vitest';
+import { make } from './dep.js';
+vi.mock('./dep.js', () => ({
+  make: () => {
+    let collected = '';
+    const collectedParts = [];
+    return {
+      add(part) { collected += part; collected = collected.trim(); collectedParts.push(part); },
+      all: () => [collected, collectedParts.length],
+    };
+  },
+}));
+it('keeps the variables of two calls apart', () => {
+  const [a, b] = [make(), make()];
+  a.add('a');
+  b.add('b');
+  expect([a.all(), b.all()]).toEqual([['a', 1], ['b', 1]]);
+});
+it('keeps them apart from a variable of the test', () => {
+  let collected = 'mine';
+  collected = collected + '!';
+  make().add('x');
+  expect(collected).toBe('mine!');
+});
+"#,
     );
-    assert!(pre.contains("() => globalThis.__ms.hookValue"), "{pre}");
+    let r = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    assert_eq!(counts(&r), (2, 0), "{}", r.all());
 }
 
 #[test]
