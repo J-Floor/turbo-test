@@ -26,7 +26,7 @@ const __sqlite = (() => {
     return error;
   }
   function nativeCall(request) {
-    const reply = JSON.parse(globalThis.__ttSqlite(JSON.stringify(request)));
+    const reply = JSON.parse(globalThis.__ttSqlite(__nativeJson(request)));
     if (reply.error) throw makeError(reply.error);
     return reply.ok;
   }

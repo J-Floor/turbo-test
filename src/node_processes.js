@@ -159,7 +159,7 @@ function __spawnSync(file, args = [], options = {}) {
   const request = __processRequest(file, args, options);
   const input = __processInput(options.input, encoding);
   __loop.outside = true;
-  const result = JSON.parse(globalThis.__ttSpawnSync(JSON.stringify(request), input));
+  const result = JSON.parse(globalThis.__ttSpawnSync(__nativeJson(request), input));
   return __processResult(result, request, encoding);
 }
 function __processChecked(result, command) {

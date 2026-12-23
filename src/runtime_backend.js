@@ -175,6 +175,13 @@ const __inspector = {
     disconnect() {}
   },
 };
+// JSON for the native side. JavaScript text can hold half a surrogate pair; UTF-8 cannot, and there
+// Node writes U+FFFD. JSON.stringify gives such a half, and only that, as an escape.
+function __nativeJson(value) {
+  const text = JSON.stringify(value);
+  if (!text.includes('\\ud')) return text;
+  return text.replace(/\\(?:ud[89a-f][0-9a-f]{2}|.)/g, (escape) => (escape.startsWith('\\ud') ? '\\ufffd' : escape));
+}
 /* __TT_NODE_PROCESSES__ */
 /* __TT_NODE_IPC__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */

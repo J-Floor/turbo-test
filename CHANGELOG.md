@@ -43,6 +43,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A failed child process has Node's error: the message with the whole command and what the child wrote
   to stderr, the system's code and number, and the shell's name when a shell was started.
   `os.constants.errno` has all numbers of Linux and macOS.
+- Text with half a surrogate pair reaches SQLite and child processes with U+FFFD in its place, as in
+  Node. The call failed.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`
