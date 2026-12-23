@@ -6,9 +6,35 @@
 //   - happy-dom's ResizeObserver and IntersectionObserver never call back (observe/unobserve/
 //     disconnect do nothing; takeRecords returns []).
 // `turbo-dom` (the runner's own environment name) keeps Chrome's behaviour.
+//
+// A worker that keeps its isolate keeps one window for its files, and what a setup file has defined
+// on it: the profile is applied once, and where another environment follows, only what the runtime
+// itself installed gives way.
+let __ttAppliedProfile;
+const __ttInstalledGlobals = new Map(); // name -> the runtime's own value
+function __ttIsInstalled(g, name) {
+  if (!__ttInstalledGlobals.has(name)) __ttInstalledGlobals.set(name, g[name]);
+  return g[name] === __ttInstalledGlobals.get(name);
+}
+// globals that code looks for before it uses them, and neither environment has them
+const __ttAbsentGlobals = ['Worker', 'SharedWorker'];
+const __ttLayoutObservers = ['ResizeObserver', 'ResizeObserverEntry', 'ResizeObserverSize', 'IntersectionObserver', 'IntersectionObserverEntry'];
+function __ttRemoveInstalled(g, names) {
+  for (const name of names) if (__ttIsInstalled(g, name)) delete g[name];
+}
+function __ttReplaceInstalled(g, name, value) {
+  if (!__ttIsInstalled(g, name)) return;
+  __ttInstalledGlobals.set(name, value);
+  Object.defineProperty(g, name, { value, writable: true, configurable: true });
+  if (g.window && g.window !== g) g.window[name] = value;
+}
 globalThis.__ttApplyEnvProfile = (env) => {
   if (env !== 'jsdom' && env !== 'happy-dom') return;
-  const g = globalThis;
+  if (__ttAppliedProfile !== env) __ttInstallEnvProfile(globalThis, env);
+  else __ttVitestDomUrl(globalThis);
+  __ttAppliedProfile = env;
+};
+function __ttInstallEnvProfile(g, env) {
   if (g.__nodeBuiltins?.util?.TextDecoder) {
     Object.defineProperty(g, 'TextDecoder', { value: g.__nodeBuiltins.util.TextDecoder, writable: true, configurable: true });
   }
@@ -17,7 +43,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
   __ttFollowPageUrl(g);
   __ttDomNavigator(g, env);
   // jsdom has no layout and no observers of it: a library that looks for them takes its other way.
-  if (env === 'jsdom') for (const name of ['ResizeObserver', 'ResizeObserverEntry', 'ResizeObserverSize', 'IntersectionObserver', 'IntersectionObserverEntry']) delete g[name];
+  __ttRemoveInstalled(g, env === 'jsdom' ? __ttAbsentGlobals.concat(__ttLayoutObservers) : __ttAbsentGlobals);
   __ttWindowScrollProps(g);
   __ttPreserveRawViewTransitionName(g);
   // Document.currentScript is null (not undefined) in browsers, jsdom, and happy-dom.
@@ -97,8 +123,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
       takeRecords() { return []; }
     }
     for (const [name, value] of [['ResizeObserver', ResizeObserver], ['IntersectionObserver', IntersectionObserver]]) {
-      Object.defineProperty(g, name, { value, writable: true, configurable: true });
-      if (g.window && g.window !== g) g.window[name] = value;
+      __ttReplaceInstalled(g, name, value);
     }
     // happy-dom's requestAnimationFrame is an immediate (its TIMER.setImmediate), its id a number.
     // Note: Node Immediate has no Symbol.toPrimitive, so extract its numeric _id via __timerId().
@@ -109,7 +134,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
     __ttHappyDomStorageBinding(g);
     __ttHappyDomInlineDisplay(g);
   }
-};
+}
 
 // happy-dom 21's resource events (its HTMLImageElement / HTMLIFrameElement, default settings):
 //   <img>: setting `src` dispatches `error` synchronously when the URL does not parse and `load`
@@ -373,21 +398,24 @@ const __ttNavigatorShared = {
   appCodeName: () => 'Mozilla', appName: () => 'Netscape', product: () => 'Gecko', vendorSub: () => '',
   onLine: () => true, cookieEnabled: () => true, language: () => 'en-US',
 };
+let __ttInstalledNavigator;
+// the DOM's own answers go, once: the prototype has them, and later own ones are a setup file's
+function __ttTakeNavigator(navigator, answers) {
+  if (!__ttInstalledNavigator) for (const name of [...Object.keys(answers), 'maxTouchPoints']) delete navigator[name];
+  __ttInstalledNavigator = navigator;
+}
 function __ttDomNavigator(g, env) {
   const navigator = g.navigator;
-  if (!navigator) return;
+  if (!navigator || navigator !== (__ttInstalledNavigator ?? navigator)) return;
   class Navigator { constructor() { throw new TypeError('Illegal constructor'); } }
   const languages = Object.freeze(['en-US', 'en']);
   const answers = { ...__ttNavigatorShared, languages: () => languages, ...__ttNavigators[env] };
   for (const [name, get] of Object.entries(answers)) {
-    delete navigator[name];
     Object.defineProperty(Navigator.prototype, name, { get: { get() { return get(); } }.get, enumerable: true, configurable: true });
   }
   Object.defineProperty(Navigator.prototype, Symbol.toStringTag, { value: 'Navigator', configurable: true });
-  if (env === 'jsdom') {
-    delete navigator.maxTouchPoints;
-    Navigator.prototype.javaEnabled = function javaEnabled() { return false; };
-  }
+  if (env === 'jsdom') Navigator.prototype.javaEnabled = function javaEnabled() { return false; };
+  __ttTakeNavigator(navigator, answers);
   Object.setPrototypeOf(navigator, Navigator.prototype);
   Object.defineProperty(g, 'Navigator', { value: Navigator, writable: true, configurable: true });
 }

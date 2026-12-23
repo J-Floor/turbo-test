@@ -32,6 +32,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- With `isolate: false` every file keeps what a setup file has defined on the window: a
+  `ResizeObserver`, properties of `navigator`, sizes of elements. It was gone from the second file on.
+- The `jsdom` and `happy-dom` environments have no `Worker` or `SharedWorker`, as in Vitest.
 - Jest's legacy fake timers run a chain of zero-delay timers in one advance again, as in Jest.
 - A tick of the fake clock that threw, or that still ran when the test ended, no longer moves the
   zero-delay timers of later tests by 1 ms. Jobs that a timer leaves belong to its tick, as in Vitest.
