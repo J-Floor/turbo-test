@@ -197,3 +197,18 @@ test('a write that fails comes after everything the other side had sent', async 
   assert.equal(size, 150_000);
   server.close();
 });
+
+test('a half request is answered before its end is told', () => {
+  const server = http.createServer(), told = [];
+  server.on('connection', (socket) => socket.prependListener('end', () => told.push('end')));
+  server.on('connection', (socket) => socket.on('end', () => socket.destroy()));
+  server.on('clientError', (error, socket) => { told.push(error.code, socket.writable); socket.write('refused'); });
+  return serve(server, async (port) => {
+    const client = net.connect(port, '127.0.0.1');
+    let text = '';
+    client.on('data', (chunk) => { text += chunk; });
+    client.end('GET / HTTP/1.1\r\nHos');
+    await once(client, 'close');
+    assert.deepEqual([text, told], ['refused', ['end', 'HPE_INVALID_EOF_STATE', true]]);
+  });
+});

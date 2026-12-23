@@ -228,15 +228,21 @@ function __httpSocketTimeout() {
 }
 // What is wrong with a connection goes to 'clientError', which then owns the socket; without a
 // listener the server answers by itself.
-function __httpSocketError(error) {
-  this.removeListener('error', __httpSocketError);
-  if (!this.listenerCount('error')) this.on('error', __httpNoop);
-  if (this.server.emit('clientError', error, this)) return;
-  if (this.writable && !this._httpMessage?._headerSent) {
+function __httpSocketError(error) { if (!__httpRefuse(this, error)) this.destroy(error); }
+// True when 'clientError' has taken over the socket.
+function __httpRefuse(socket, error) {
+  socket.removeListener('error', __httpSocketError);
+  if (!socket.listenerCount('error')) socket.on('error', __httpNoop);
+  if (socket.server.emit('clientError', error, socket)) return true;
+  if (socket.writable && !socket._httpMessage?._headerSent) {
     const status = __httpBadAnswers[error.code] ?? 400;
-    this.write(`HTTP/1.1 ${status} ${__httpStatusText(status)}\r\nConnection: close\r\n\r\n`, 'latin1');
+    socket.write(`HTTP/1.1 ${status} ${__httpStatusText(status)}\r\nConnection: close\r\n\r\n`, 'latin1');
   }
-  this.destroy(error);
+  return false;
+}
+// Node closes a socket at the end of a turn: the reader of a cut body has what it waited for by then.
+function __httpCutShort(socket, error) {
+  if (!__httpRefuse(socket, error)) __realTimers.setImmediate(() => socket.destroy(error));
 }
 function __httpServerClosed(state) {
   __httpForgetState(state);
@@ -246,9 +252,7 @@ function __httpServerEnd(state) {
   const { socket, server, parser, outgoing } = state;
   const failure = parser.finish();
   const last = outgoing.at(-1) ?? socket._httpMessage;
-  // (a turn later: the reader of the body has what it waited for by then, as Node closes a socket
-  // at the end of a turn)
-  if (failure) __realTimers.setImmediate(() => { if (!socket.destroyed) __httpSocketError.call(socket, failure); });
+  if (failure) __httpCutShort(socket, failure);
   else if (server.httpAllowHalfOpen && last) last._last = true;
   else socket.end();
 }
