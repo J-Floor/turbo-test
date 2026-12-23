@@ -21,8 +21,12 @@ pub(super) struct List<'a> {
 impl<'a> List<'a> {
     pub fn read(der: &'a [u8]) -> Option<Self> {
         let (_, parsed) = CertificateRevocationList::from_der(der).ok()?;
-        let mut entries = parsed.iter_revoked_certificates();
-        if !entries.all(|entry| der::is_integer(entry.raw_serial())) {
+        let mut serials = parsed
+            .iter_revoked_certificates()
+            .map(|one| one.raw_serial());
+        let readable = serials.all(der::is_integer);
+        drop(serials);
+        if !readable {
             return None;
         }
         let issuer = comparable(parsed.issuer());

@@ -105,7 +105,8 @@ pub(super) fn algorithm(der: &[u8]) -> Option<&[u8]> {
 }
 
 fn other_name(one: Element<'_>) -> bool {
-    let Some([kind, value]) = one.parts(0xa0).and_then(|parts| parts.try_into().ok()) else {
+    let parts = one.parts(0xa0);
+    let Some([kind, value]) = parts.as_deref() else {
         return false;
     };
     kind.tag == 6 && is_identifier(kind.body) && value.only(0xa0).is_some()
