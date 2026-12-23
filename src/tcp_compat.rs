@@ -692,10 +692,9 @@ fn wrong_descriptor(kind: &str) -> Failure {
         format!("Unsupported fd type: {kind}"),
     )
 }
+/// Node's sockets take an open pipe, socket or terminal, and no file.
 #[cfg(unix)]
-fn descriptor(args: &Value) -> Result<tls::Socket> {
-    use std::os::fd::FromRawFd;
-    let fd = i32::try_from(number(args, "fd")?).map_err(|_| invalid())?;
+fn check_descriptor(fd: i32) -> Result<()> {
     // SAFETY: stat is plain numbers, filled by the call, which refuses a bad descriptor.
     let mode = unsafe {
         let mut stat: libc::stat = std::mem::zeroed();
@@ -706,9 +705,16 @@ fn descriptor(args: &Value) -> Result<tls::Socket> {
     };
     // SAFETY: isatty takes any descriptor.
     let terminal = || unsafe { libc::isatty(fd) == 1 };
-    if mode != libc::S_IFIFO && mode != libc::S_IFSOCK && !terminal() {
-        return Err(wrong_descriptor("FILE"));
+    if mode == libc::S_IFIFO || mode == libc::S_IFSOCK || terminal() {
+        return Ok(());
     }
+    Err(wrong_descriptor("FILE"))
+}
+#[cfg(unix)]
+fn descriptor(args: &Value) -> Result<tls::Socket> {
+    use std::os::fd::FromRawFd;
+    let fd = i32::try_from(number(args, "fd")?).map_err(|_| invalid())?;
+    check_descriptor(fd)?;
     if crate::stdio_fds::is_stdio(fd.into()) {
         let stdio = crate::stdio_fds::Stdio::open(fd).map_err(io_error)?;
         return Ok(tls::Socket::Stdio(stdio));
