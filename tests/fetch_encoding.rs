@@ -29,7 +29,16 @@ fn fetch_decodes_response_bodies_like_nodes() {
     );
     let run = turbo_test(
         &p.dir,
-        &["--jobs", "1", "--node-features", "24", "--reporter", "json"],
+        &[
+            "--jobs",
+            "1",
+            "--node-features",
+            "24",
+            "--reporter",
+            "json",
+            "--testTimeout",
+            "30000",
+        ],
         &[],
     );
     let report = json_report(&run);

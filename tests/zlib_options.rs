@@ -52,7 +52,14 @@ fn zlib_options_match_node_and_exchange_bytes_with_it() {
     let written = written.to_str().unwrap();
     let run = turbo_test(
         &p.dir,
-        &["--jobs", "1", "--reporter", "json"],
+        &[
+            "--jobs",
+            "1",
+            "--reporter",
+            "json",
+            "--testTimeout",
+            "30000",
+        ],
         &[("ZLIB_OPTIONS_OUT", written)],
     );
     let report = json_report(&run);

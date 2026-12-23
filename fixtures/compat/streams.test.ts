@@ -143,8 +143,9 @@ describe('TransformStream', () => {
     const d = new Doubler();
     const writer = d.writable.getWriter();
     const reader = d.readable.getReader();
-    await writer.write(21);
-    expect((await reader.read()).value).toBe(42);
+    // (the readable side buffers nothing by default, so the write ends with the read)
+    const [, { value }] = await Promise.all([writer.write(21), reader.read()]);
+    expect(value).toBe(42);
   });
 });
 
