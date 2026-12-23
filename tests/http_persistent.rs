@@ -13,7 +13,7 @@ fn a_server_answers_many_requests_on_one_connection() {
 #[test]
 fn an_agent_gives_its_sockets_to_further_requests() {
     let source = include_str!("data/http-persistent/client.test.cjs");
-    modes::matches_node("http-persistent-client", &[("client.test.cjs", source)], 22);
+    modes::matches_node("http-persistent-client", &[("client.test.cjs", source)], 23);
 }
 #[test]
 fn https_keeps_connections_and_takes_the_options_of_tls() {

@@ -256,7 +256,8 @@ test('fetch keeps its connection, and finds a server that came back', async () =
     ({ port } = server.address());
     for (let n = 0; n < 5; n++) assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), String(turn));
     await new Promise((resolve) => server.close(resolve));
-    await pause(20);
+    // fetch must have seen the end of its connection
+    await pause(100);
   }
   // (Node's first connection is not free yet when the second request comes)
   assert.ok(connections.length <= 4, String(connections));
@@ -267,4 +268,18 @@ test('a signal ends a request', () => serve((request, response) => { if (request
   await assert.rejects(waiting, (error) => error.name === 'AbortError' && error.code === 'ABORT_ERR' && error.cause.message === 'enough');
   await assert.rejects(ask(port, { signal: AbortSignal.abort() }), { name: 'AbortError' });
   assert.equal((await ask(port, { path: '/fast', signal: AbortSignal.timeout(5000) })).text, 'done');
+}));
+// Node 26 keeps it.
+const givesUp = (globalThis.__ttNodeFeatures ?? Number(process.versions.node.split('.')[0])) < 26;
+test('fetch up to Node 24 closes a connection that was made while the one before it closed', () => serve((request, response) => response.end(), async ({ port, connections }) => {
+  const send = async (method) => { await (await fetch(`http://127.0.0.1:${port}/`, { method })).arrayBuffer(); };
+  if (!givesUp) return;
+  // the connection of a HEAD request always closes
+  await send('HEAD');
+  await send('POST');
+  await until(() => connections.length === 2 && connections[1].destroyed, 'the end of the second connection');
+  await send('POST');
+  await pause(30);
+  await send('POST');
+  assert.deepEqual([connections.length, connections[2].destroyed], [3, false]);
 }));

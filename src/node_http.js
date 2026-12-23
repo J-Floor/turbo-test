@@ -409,8 +409,18 @@ function __httpKeepOpen(state) {
 
 // What fetch sends its requests through. Unlike http.Agent it never picks a socket the peer has
 // already closed, and it keeps an idle one for as long as Node's fetch does.
+const __kFetchLast = Symbol('last');
 class __FetchAgent extends __Agent {
   constructor() { super({ keepAlive: true, timeout: 4000 }); }
+  // Up to Node 24, fetch gives up its pool for a place when the only open connection there closes:
+  // one that is being made then carries the requests that wait, and closes after them.
+  removeSocket(socket, options) {
+    super.removeSocket(socket, options);
+    if (!socket.destroyed || globalThis.__ttNodeFeatures >= 26) return;
+    const name = this.getName(options), rest = this.sockets[name] ?? [];
+    if (!this.freeSockets[name] && rest.every((other) => other.connecting)) for (const other of rest) other[__kFetchLast] = true;
+  }
+  keepSocketAlive(socket) { return !socket[__kFetchLast] && super.keepSocketAlive(socket); }
   addRequest(request, options) {
     for (const free of Object.values(this.freeSockets)) for (const socket of [...free]) if (__tcpGone(socket)) __agentRetire(this, socket);
     super.addRequest(request, options);
