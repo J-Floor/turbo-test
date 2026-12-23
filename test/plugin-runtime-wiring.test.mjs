@@ -28,6 +28,7 @@ function runtime(options = {}) {
     __ttFile: 'fixture.test.js',
     __ttFileLogs: [['log', 'owner', 'unused', 'text']],
     __ttSnapshotCompatTask: () => options.task,
+    __settleLeftFiles: async () => {},
     __ttInstallJsdomComputedStyle: () => calls.push('style'),
     __interpretOnly: (...args) => calls.push(['only', ...args]),
     __snapFinish: names => ({ names }),

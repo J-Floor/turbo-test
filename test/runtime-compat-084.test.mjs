@@ -21,6 +21,9 @@ vm.runInContext(between('function __unhandledEventError', 'const __events =') + 
 // node:diagnostics_channel moved to its own runtime part (src/node_diagnostics_channel.js, #407).
 const dcSource = readFileSync(new URL('../src/node_diagnostics_channel.js', import.meta.url), 'utf8');
 vm.runInContext(dcSource + '\nglobalThis.dc = __dc;', context);
+vm.runInContext(part('node_web_stream_core.js').match(/^const __fetchMarkUncloneable = .*$/m)[0], context);
+// (this context's streams are Node's: none is the runtime's own)
+vm.runInContext('const __webReadableOf = () => undefined;', context);
 vm.runInContext(between("if (typeof globalThis.FormData", "if (typeof globalThis.structuredClone"), context);
 
 function emitterChecks(Emitter) {

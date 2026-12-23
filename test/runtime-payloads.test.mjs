@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {assembled,read} from './support/runtime-source.mjs';
 import {createRequire} from 'node:module';
 import crypto from 'node:crypto';
-import {constants as bufferLimits} from 'node:buffer';
 import {pathToFileURL} from 'node:url';
-const read=(name)=>fs.readFileSync(new URL('../src/'+name,import.meta.url),'utf8');
 test('shared startup source physically excludes backend payload markers and reset calls',()=>{
  const shared=read('runtime.js');
  for(const token of ['__TT_NODE_KEYS__','__TT_NODE_AES__','__TT_NODE_X509__','__TT_NODE_HTTP__','__TT_NODE_TCP__','__TT_NODE_VM__','__TT_NODE_PROCESSES__','__TT_NODE_ASYNC_PROCESSES__','__TT_NODE_ASYNC_CONTEXT__','__TT_NODE_ASYNC_HOOKS__'])assert.equal(shared.includes(token),false,token);
@@ -19,15 +18,6 @@ test('backend payload owns native capabilities while frontend HMAC remains share
  assert.equal(read('node_crypto_hashes.js').includes('function __cryptoPbkdf2'),false);
 });
 
-function assembled(name) {
- const fragments=new Map([...read('runtime_sources.rs').matchAll(/"(\/\* __TT_[A-Z0-9_]+__ \*\/)",\s*include_str!\("([^"]+)"\)/g)].map(match=>[match[1],read(match[2])]));
- // These controls run in Node's VM; native tests separately check the linked V8 limits.
- fragments.set('/* __TT_NODE_BUFFER_LIMITS__ */',`MAX_LENGTH: ${bufferLimits.MAX_LENGTH}, MAX_STRING_LENGTH: ${bufferLimits.MAX_STRING_LENGTH}`);
- let source=read(name);
- for(const [marker,fragment] of fragments) source=source.replaceAll(marker,()=>fragment);
- assert.equal(source.includes('/* __TT_'),false);
- return source;
-}
 const require=createRequire(import.meta.url);
 const chai=await import(pathToFileURL(process.env.TURBO_CHAI || require.resolve('chai')).href);
 function commonContext() {
@@ -50,7 +40,9 @@ test('shared initialization creates no backend implementations or DOM-only globa
  assert.equal(vm.runInContext("__nodeBuiltins.crypto.createHmac('sha256','key').update('message').digest('hex')",context),crypto.createHmac('sha256','key').update('message').digest('hex'));
  assert.equal(vm.runInContext('Object.values(__nodeBuiltins.crypto).length>0',context),true);
  assert.equal(vm.runInContext("'RSA_PKCS1_PADDING' in __nodeBuiltins.crypto.constants",context),false);
- assert.equal(vm.runInContext('(()=>{const fn=()=>1;return __captureAsyncContext(fn)===fn && __runtimeBackendResets.length===0})()',context),true);
+ assert.equal(vm.runInContext('(()=>{const fn=()=>1;return __captureAsyncContext(fn)===fn})()',context),true);
+ // what the shared part resets is its own: file watchers and the standard streams
+ assert.equal(vm.runInContext('__runtimeBackendResets.some(reset=>/__(resetAsync|http|asyncProcess|worker|tcp|dns)/.test(reset))',context),false);
 });
 test('only the selected payload installs its corresponding capabilities',()=>{
  const node=commonContext();vm.runInContext(assembled('runtime_backend.js'),node,{timeout:3000});
@@ -79,6 +71,8 @@ test('TCP internal resources ignore mutable async_hooks exports',()=>{
  assert.equal(operations.filter(operation=>operation==='listen').length,1);
  assert.equal(operations.filter(operation=>operation==='close').length,1);
 });
+// What the native poll gives: the events of one connection, and whether there are more to fetch.
+const polled=events=>JSON.stringify({value:{events,more:false}});
 function terminalTcpContext(terminal) {
  const context=commonContext();vm.runInContext(assembled('runtime_backend.js'),context,{timeout:3000});
  const owned=new Set();const rejected=[];let polls=0;
@@ -88,10 +82,10 @@ function terminalTcpContext(terminal) {
   if(operation==='connect'){owned.add(7);return JSON.stringify({value:{id:7}});}
   if(operation==='close'){owned.delete(args.id);return JSON.stringify({value:null});}
   if(operation==='poll'){
-   if(polls++===0)return JSON.stringify({value:[{id:7,kind:'connect',address:{localAddress:'127.0.0.1',localPort:12345,localFamily:'IPv4',remoteAddress:'127.0.0.1',remotePort:12346,remoteFamily:'IPv4'}}]});
+   if(polls++===0)return polled([{id:7,kind:'connect',address:{localAddress:'127.0.0.1',localPort:12345,localFamily:'IPv4',remoteAddress:'127.0.0.1',remotePort:12346,remoteFamily:'IPv4'}}]);
    owned.delete(7);
    const tail=terminal==='closed'?[{id:7,kind:'end'},{id:7,kind:'closed'}]:[{id:7,kind:'error',error:{code:'ECONNRESET',message:'original native reset'}}];
-   return JSON.stringify({value:[{id:7,kind:'finish'},{id:7,kind:'data',data:bytes.toString('base64')},...tail]});
+   return polled([{id:7,kind:'finish'},{id:7,kind:'data',data:bytes.toString('base64')},...tail]);
   }
   if(!owned.has(args.id)){rejected.push({operation,id:args.id});return JSON.stringify({error:{code:'ERR_SOCKET_CLOSED',message:'TCP socket is closed'}});}
   return JSON.stringify({value:null});
@@ -165,7 +159,7 @@ test('TCP accepts a socket retired in the same native batch without touching its
   const args=JSON.parse(encoded);
   if(operation==='listen')return JSON.stringify({value:{id:1,address:{address:'127.0.0.1',port:12345,family:'IPv4'}}});
   if(operation==='close'){owned.delete(args.id);return JSON.stringify({value:null});}
-  if(operation==='poll')return JSON.stringify({value:[{kind:'accept',server:1,id:7,address:{localAddress:'127.0.0.1',localPort:12345,localFamily:'IPv4',remoteAddress:'127.0.0.1',remotePort:12346,remoteFamily:'IPv4'}},{kind:'data',id:7,data:Buffer.alloc(65536,127).toString('base64')},{kind:'error',id:7,error:{code:'ECONNRESET',message:'accepted native reset'}}]});
+  if(operation==='poll')return polled([{kind:'accept',server:1,id:7,address:{localAddress:'127.0.0.1',localPort:12345,localFamily:'IPv4',remoteAddress:'127.0.0.1',remotePort:12346,remoteFamily:'IPv4'}},{kind:'data',id:7,data:Buffer.alloc(65536,127).toString('base64')},{kind:'error',id:7,error:{code:'ECONNRESET',message:'accepted native reset'}}]);
   if(!owned.has(args.id)){rejected.push({operation,id:args.id});return JSON.stringify({error:{code:'ERR_SOCKET_CLOSED',message:'TCP socket is closed'}});}
   return JSON.stringify({value:null});
  };
@@ -177,7 +171,8 @@ test('TCP accepts a socket retired in the same native batch without touching its
    socket.on('error',error=>{failure=error;events.push('error');});socket.once('close',hadError=>{events.push('close');finish(hadError);});
   });
   server.listen(0,'127.0.0.1');__ttTcpPump();const hadError=await done;
-  await new Promise(resolve=>server.close(resolve));
+  // the event of close() comes with the next turn of the loop, which the pump is here
+  const closed=new Promise(resolve=>server.close(resolve));__ttTcpPump();await closed;
   return {events,hadError,code:failure.code,message:failure.message};
  })()`,context);
  assert.deepEqual(Array.from(transfer.events),['connection','readable','error','close']);
