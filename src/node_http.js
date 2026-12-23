@@ -204,7 +204,8 @@ function __httpConnection(socket) {
   state.parser = socket.parser = new __HttpParser(true, __httpServerParser(state), server.maxHeaderSize);
   state.listeners = {
     timeout: __httpSocketTimeout, error: __httpSocketError, data: (bytes) => __httpServerData(state, bytes), end: () => __httpServerEnd(state), close: () => __httpServerClosed(state),
-    drain: () => __httpServerDrain(state), resume() { if (this._paused) this.pause(); },
+    drain: () => __httpServerDrain(state), pause() { this._tcpHold?.(true); },
+    resume() { if (this._paused) this.pause(); else this._tcpHold?.(false); },
   };
   for (const [name, listener] of Object.entries(state.listeners)) socket.on(name, listener);
   socket._paused = false;
@@ -262,6 +263,7 @@ function __httpServerData(state, bytes) {
 function __httpServerUpgrade(state, head) {
   const { socket, server, parser } = state, request = parser.incoming;
   for (const [name, listener] of Object.entries(state.listeners)) socket.removeListener(name, listener);
+  socket._tcpHold?.(false);
   __httpForgetState(state);
   const name = request.method === 'CONNECT' ? 'connect' : 'upgrade';
   if (!server.listenerCount(name)) { socket.destroy(); return; }

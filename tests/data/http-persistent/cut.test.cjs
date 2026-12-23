@@ -130,3 +130,25 @@ test('a server that reads slowly gets what a client sent before it cut the reque
     assert.ok(size >= 65_000, `${size} bytes`);
   });
 });
+
+test('a cut waits until a server that has not read yet has what came before it', async () => {
+  for (const wait of [0, 20]) {
+    let done;
+    const over = new Promise((resolve) => { done = resolve; });
+    const server = http.createServer(async (request) => {
+      const told = [];
+      request.on('aborted', () => told.push('aborted'));
+      await pause(wait);
+      const early = [...told];
+      let size = 0;
+      try { for await (const chunk of request) size += chunk.length; } catch (error) { told.push(error.code); }
+      done([size, early, told]);
+    });
+    await serve(server, async (port) => {
+      const request = http.request({ host: '127.0.0.1', port, method: 'PATCH' });
+      request.on('error', () => {});
+      request.write(Buffer.alloc(70_000), () => setImmediate(() => request.destroy()));
+      assert.deepEqual(await over, [70_000, [], ['aborted', 'ECONNRESET']]);
+    });
+  }
+});

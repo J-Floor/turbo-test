@@ -235,7 +235,7 @@ class __TcpSocket extends __Duplex {
     this._tcpId = null; this._tcpRef = true; this._tcpWrite = null; this._tcpFinal = null;
     this._tcpNoDelay = options.noDelay === undefined ? null : Boolean(options.noDelay); this._tcpKeepAlive = null; this._tcpNativeClosed = false; this._tcpTimeout = 0; this._tcpTimeoutId = null; this._tcpTimeoutDue = null;
     this.connecting = false; this.pending = true; this.allowHalfOpen = Boolean(options.allowHalfOpen);
-    this.bytesRead = 0; this._tcpSentBytes = 0; this._tcpPaused = false; this._tcpLingers = false; this.timeout = 0;
+    this.bytesRead = 0; this._tcpSentBytes = 0; this._tcpPaused = false; this._tcpHeld = false; this._tcpLingers = false; this.timeout = 0;
     this.on('end', () => __tcpLater(() => { if (!this.allowHalfOpen && !this.writableEnded) this.end(); }));
     this.on('close', () => { this._tcpClearTimeout(); __tcpOwnedSockets.delete(this); __tcpDestroyResource(this); });
     if (options.signal) __tcpFollow(this, options.signal);
@@ -276,7 +276,9 @@ class __TcpSocket extends __Duplex {
   }
   // Reading stops when the buffer is full (`__tcpData`), and not at pause(): a paused socket still
   // hears that the other side has ended.
-  _read() { this._tcpPause(false); }
+  _read() { if (!this._tcpHeld) this._tcpPause(false); }
+  // An HTTP server does stop it at pause(): what the client does next waits until resume().
+  _tcpHold(held) { this._tcpHeld = held; this._tcpPause(held); }
   _tcpPause(enabled) {
     if (this._tcpPaused === enabled || this._tcpId === null || this._tcpNativeClosed) return;
     this._tcpPaused = enabled;
