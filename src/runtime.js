@@ -7002,7 +7002,7 @@ const __ttMockWaiters = new Map();
 const __ttAsyncFactories = new Map();
 function __ttWatchFactory(key, made) {
   if (key && made instanceof Promise) {
-    const state = { finished: false };
+    const state = { made, finished: false };
     __ttAsyncFactories.set(key, state);
     const finish = async () => {
       if (__ttAsyncFactories.get(key) === state) await __ttRegisterFinished(key, made);
@@ -7096,15 +7096,40 @@ function __ttWaitBelow(dir, spec) {
   return below.length ? Promise.all(below.map((key) => globalThis.__ttMockWait(key))).then(() => false) : null;
 }
 globalThis.__ttMocksBelowWait = (file) => __ttWaitBelow(globalThis.__dirnameOf(file), file);
+// The waits not over yet. One that a factory's code makes ends before the import() that waits for
+// this factory does, so the import() sees what comes of it; first of all one for the factory's own
+// mock, which can only end so.
+const __ttOpenWaits = new Set();
+function __ttWaitShare(keys, key) {
+  if (keys.includes(key)) return 0.6;
+  return keys.length ? 0.8 : 1;
+}
+// The import() of `key` starts to wait: the waits it depends on, from before, get its limit.
+function __ttHurryWaits(key) {
+  const limit = __ttMockWaitLimit();
+  for (const wait of __ttOpenWaits) {
+    if (wait.limit > limit && wait.keys.some((one) => one === key || __ttWaitsForAny(key, [one]))) wait.start();
+  }
+}
 globalThis.__ttMockWait = (key) => new Promise((done) => {
   const keys = __ttFactoryKeys();
   const over = __ttFactoriesWait(key);
-  let timer, ended = false;
-  const start = () => { if (!ended) timer = __realTimers.setTimeout(expire, __ttMockWaitLimit()); };
-  const end = (expired) => { ended = true; over(); __realTimers.clearTimeout(timer); done(expired); };
-  const expire = () => { if (__ttDeadlineHeld(keys)) __ttHeldDeadlines.push(start); else end(true); };
-  start();
+  let timer;
+  const wait = { keys };
+  const end = (expired) => { __ttOpenWaits.delete(wait); over(); __realTimers.clearTimeout(timer); done(expired); };
+  const expire = () => { if (__ttDeadlineHeld(keys)) __ttHeldDeadlines.push(wait.start); else end(true); };
+  wait.start = () => {
+    if (!__ttOpenWaits.has(wait)) return;
+    __realTimers.clearTimeout(timer);
+    wait.limit = __ttMockWaitLimit();
+    timer = __realTimers.setTimeout(expire, wait.limit * __ttWaitShare(keys, key));
+  };
+  __ttOpenWaits.add(wait);
+  wait.start();
   __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), () => end(false)]);
+  if (!keys.length) __ttHurryWaits(key);
+  const state = __ttAsyncFactories.get(key);
+  if (state?.finished) __ttRegisterFinished(key, state.made);
   __ttStartDeferred(key);
 });
 // The wait of a load that is no import(): none while the hoisted factories are being started.
@@ -7430,7 +7455,9 @@ function __ttRegisterAsyncMock(spec, factory, vitest, isDoMock, dir, key, export
   if (isDoMock && __ttAwaitOwnMock(dir, spec, exports, key, vitest)) return;
   __ttQueueMock(spec, exports, vitest, key);
   const making = __ttInPrepass() && exports instanceof Promise && __ttMakingOf(dir, spec, vitest);
-  if (making) globalThis.__pendingMocks.at(-1).early = { spec: String(spec), factory, dir, making, key };
+  if (!making) return;
+  globalThis.__pendingMocks.at(-1).early = { spec: String(spec), factory, dir, making, key };
+  __ttPrepassMocks.add(__ttPrepassKey(spec));
 }
 // __ttMock's registration of the made mock
 function __ttTryRegisterNow(dir, spec, exports, key) {
@@ -11807,7 +11834,7 @@ globalThis.__ttResetForNextFile = () => {
   __ttPrepassMocks.clear();
   __ttDeferredMocks.clear(); __ttNeededMocks.length = 0;
   __ttDoMockWaits.clear();
-  __ttMockWaiters.clear();
+  __ttMockWaiters.clear(); __ttOpenWaits.clear();
   __ttFactoryWaits.clear();
   __ttLoads.length = 0; __ttHeldDeadlines = []; __ttFlushing = false;
   __ttAsyncFactories.clear();

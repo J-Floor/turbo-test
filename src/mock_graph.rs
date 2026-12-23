@@ -65,6 +65,9 @@ pub(super) fn may_wait(abs: &Path) -> bool {
 fn is_loaded(abs: &Path) -> bool {
     REGISTRY.with(|registry| {
         let registry = registry.borrow();
+        if registry.mocks.contains_key(abs) {
+            return registry.real_exports.contains_key(abs); // the original's
+        }
         registry.esm_by_path.contains_key(abs) || registry.cjs_exports.contains_key(abs)
     })
 }
