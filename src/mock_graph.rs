@@ -26,7 +26,7 @@ pub(super) fn native_mocks_below(
     rv.set(v8::Array::new_with_elements(scope, &keys).into());
 }
 
-fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
+pub(super) fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
     let making = MOCKS_IN_MAKING.with(|making| making.borrow().clone());
     let mut found = Vec::new();
     if making.is_empty() {

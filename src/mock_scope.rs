@@ -163,7 +163,7 @@ fn declaration_bindings(decl: &Declaration, add: &mut dyn FnMut(&str, bool)) {
 }
 
 /// Whether `text` mentions `name` as a whole identifier.
-pub fn mentions(text: &str, name: &str) -> bool {
+fn mentions(text: &str, name: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(at, _)| {
         !text[..at].chars().next_back().is_some_and(ident)
@@ -277,18 +277,24 @@ pub fn relocate_binder(code: &str) -> Option<String> {
     ))
 }
 
-/// Whether `factory` (the source of a function) reads or assigns one of `names` in its own body: a
-/// function inside it may run later, or never.
-pub fn uses_at_once(factory: &str, names: &[String]) -> bool {
+/// Whether `factory` (the source of a function) reads or assigns one of `names`; `at_once`: in its
+/// own body, for a function inside it may run later, or never.
+pub fn uses(factory: &str, names: &[String], at_once: bool) -> bool {
     let source = format!("({factory})");
+    let depths = if at_once { 1..=1 } else { 1..=usize::MAX };
     [SourceType::tsx(), SourceType::ts()]
         .into_iter()
-        .find_map(|kind| uses_in(&source, kind, names))
+        .find_map(|kind| uses_in(&source, kind, names, &depths))
         .unwrap_or(false)
 }
 
 /// `None` when `source` does not parse as `kind`.
-fn uses_in(source: &str, kind: SourceType, names: &[String]) -> Option<bool> {
+fn uses_in(
+    source: &str,
+    kind: SourceType,
+    names: &[String],
+    depths: &std::ops::RangeInclusive<usize>,
+) -> Option<bool> {
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, source, kind).parse();
     if !parsed.errors.is_empty() {
@@ -308,7 +314,7 @@ fn uses_in(source: &str, kind: SourceType, names: &[String]) -> Option<bool> {
     let free = semantic.scoping().root_unresolved_references();
     Some(free.iter().any(|(name, references)| {
         names.iter().any(|known| *known == name.to_string())
-            && references.iter().any(|&r| depth(r) == 1)
+            && references.iter().any(|&r| depths.contains(&depth(r)))
     }))
 }
 

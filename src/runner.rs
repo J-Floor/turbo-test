@@ -3816,38 +3816,59 @@ fn apply_hoisted_unmocks(scope: &mut v8::PinScope, src: &str, mocks: &[(String, 
     }
 }
 
-/// Mark each `vi.mock` factory that uses a variable of the file in its own body: the prepass leaves
-/// it for the first import of its module (runtime.js `__ttLateFactory`).
+/// Mark the `vi.mock` factories the prepass leaves for the first import of their module (runtime.js
+/// `__ttLateFactory`): each that uses a variable of the file, for the import comes after the file has
+/// set it. Where the file imports the module statically the factory has to run before: only one that
+/// reads what is not there yet is left to that import, which then fails as in vitest.
 fn mark_late_factories(
     entry: &Path,
     src: &str,
     mocks: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
-    let vars = entry_vars(entry);
-    let late: Vec<String> = factory_bindings(entry, src)
-        .into_iter()
-        .map(|(name, _)| name)
-        // (the prepass has a React of its own)
-        .filter(|name| !vars.contains(name) && name != "React")
-        .collect();
-    if late.is_empty() {
+    let dir = entry.parent().unwrap_or(Path::new("."));
+    let names = late_names(entry, src);
+    if names.is_empty() {
         return mocks;
     }
-    let hoisted = extract_hoisted(src).join("\n");
-    let late: Vec<String> = late
-        .into_iter()
-        .filter(|name| !crate::mock_scope::mentions(&hoisted, name))
+    let vars = entry_vars(entry);
+    let unset: Vec<String> = names
+        .iter()
+        .filter(|n| !vars.contains(n))
+        .cloned()
         .collect();
+    let needed = mock_graph::mocks_below(&entry.to_string_lossy(), dir);
     let of_vitest = extract_mock_calls(src, ["vi.mock(", "vi.mock("]);
+    let is_late = |spec: &str, factory: &str| {
+        let needed = runtime_mock_key(spec, dir).is_some_and(|key| needed.contains(&key));
+        let names = if needed { &unset } else { &names };
+        crate::mock_scope::uses(factory, names, needed)
+    };
     mocks
         .into_iter()
         .map(|mock| {
-            if of_vitest.contains(&mock) && crate::mock_scope::uses_at_once(&mock.1, &late) {
+            if of_vitest.contains(&mock) && is_late(&mock.0, &mock.1) {
                 (mock.0, format!("globalThis.__ttLateFactory({})", mock.1))
             } else {
                 mock
             }
         })
+        .collect()
+}
+
+/// The file's variables its factories name, without those the prepass has too: what `vi.hoisted`
+/// gives, and React.
+fn late_names(entry: &Path, src: &str) -> Vec<String> {
+    let names = factory_bindings(entry, src);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let hoisted = extract_hoisted(src).join("\n");
+    let all: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+    let made = crate::mock_scope::bindings(entry, &hoisted, &all.join(" "));
+    names
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "React" && !made.iter().any(|(known, _)| known == name))
         .collect()
 }
 

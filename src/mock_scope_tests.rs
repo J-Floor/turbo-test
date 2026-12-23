@@ -168,6 +168,12 @@ fn the_binder_goes_after_the_first_import() {
 #[test]
 fn a_use_at_once_is_in_the_factorys_own_body() {
     let names = ["x".to_string()];
+    assert!(uses("() => ({ v: () => x })", &names, false));
+    assert!(!uses(
+        "() => { const x = 1; return () => x; }",
+        &names,
+        false
+    ));
     for (factory, expected) in [
         ("() => ({ v: x })", true),
         (
@@ -183,7 +189,7 @@ fn a_use_at_once_is_in_the_factorys_own_body() {
         ("x", false),
         ("", false),
     ] {
-        assert_eq!(uses_at_once(factory, &names), expected, "{factory}");
+        assert_eq!(uses(factory, &names, true), expected, "{factory}");
     }
 }
 

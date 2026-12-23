@@ -319,3 +319,23 @@ fn a_setup_files_late_mock_is_there_in_every_file_of_a_kept_isolate() {
         );
     }
 }
+
+#[test]
+fn a_factory_reads_what_the_file_has_set() {
+    for (name, declared, factory) in [
+        ("demand-var", "var x = 'x';", "async () => { const y = x; return { v: y }; }"),
+        ("demand-var-sync", "var x = 'x';", "() => ({ v: x })"),
+        ("demand-callback", "const x = 'x';", "() => { gate.runs++; return { v: [1].map(() => x).join() }; }"),
+        ("demand-caught", "const x = 'x';", "() => { const read = () => { try { return x; } catch { return 'early'; } }; return { v: read() }; }"),
+        ("demand-name", "const g2 = vi.hoisted(() => ({ x: 1 }));\nconst x = 'x';", "async () => { gate.runs++; return { v: x }; }"),
+    ] {
+        let test = format!(
+            "{declared}\nvi.mock('./m.js', {factory});\n\
+             test('t', async () => {{\n\
+               expect((await import('./app.js')).v).toBe('x');\n\
+               expect(gate.runs).toBeLessThan(2);\n\
+             }});"
+        );
+        passes(name, &test, &[]);
+    }
+}
