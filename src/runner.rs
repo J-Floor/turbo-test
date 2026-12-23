@@ -17135,22 +17135,32 @@ fn run_patient_loop(
         if guard > max_turns && started.elapsed() >= patience {
             return Err("event loop did not settle (possible infinite timers)".into());
         }
-        drain_microtasks(scope, global);
-        // The task and its microtasks are done: settle the DOM ownership work a long run of
-        // mutating calls on a large tree deferred, so what the task detached is collectable
-        // before the next one (turbo-dom#112).
-        if turbo_dom_browser_env::browser_env::enabled() {
-            turbo_dom_browser_env::browser_env::flush_ownership(scope);
-        }
-        if promise.state() != v8::PromiseState::Pending {
+        if !run_turn(scope, global, promise) {
             break;
         }
-        if step_macrotask(scope, global, promise) {
-            continue;
-        }
-        break;
     }
     finalize_promise_state(scope, promise)
+}
+
+/// One turn of the loop: what the last task left, then the next one. False once the promise has
+/// settled, or nothing is left to run.
+///
+/// The turn has a handle scope of its own. In the loop's, the handles of every turn would stay until
+/// the file ends: hundreds of megabytes in a long file, and each garbage collection reads them all.
+fn run_turn(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    promise: v8::Local<v8::Promise>,
+) -> bool {
+    v8::scope!(let scope, scope);
+    drain_microtasks(scope, global);
+    // The task and its microtasks are done: settle the DOM ownership work a long run of
+    // mutating calls on a large tree deferred, so what the task detached is collectable
+    // before the next one (turbo-dom#112).
+    if turbo_dom_browser_env::browser_env::enabled() {
+        turbo_dom_browser_env::browser_env::flush_ownership(scope);
+    }
+    promise.state() == v8::PromiseState::Pending && step_macrotask(scope, global, promise)
 }
 
 fn ignore_rejection(_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {}
@@ -17174,6 +17184,8 @@ fn run_until_settled(scope: &mut v8::PinScope, promise: v8::Local<v8::Promise>) 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
     let global = scope.get_current_context().global(scope);
     loop {
+        // the handles of one turn, as in run_turn
+        v8::scope!(let scope, scope);
         drain_microtasks(scope, global);
         if promise.state() != v8::PromiseState::Pending {
             return String::new();
@@ -17235,6 +17247,7 @@ fn await_evaluation(
 /// pass neither ran a nextTick nor left one pending.
 fn drain_microtasks(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     loop {
+        v8::scope!(let scope, scope);
         let ran = call_global_bool(scope, global, "__drainNextTicks");
         scope.perform_microtask_checkpoint();
         let pending = call_global_bool(scope, global, "__hasNextTicks");

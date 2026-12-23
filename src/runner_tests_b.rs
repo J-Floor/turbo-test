@@ -648,6 +648,27 @@ fn drive_loop_settles_deferred_dom_ownership_after_each_task() {
 }
 
 #[test]
+fn the_loop_keeps_no_handle_of_a_turn_that_is_over() {
+    with_context(|scope, global| {
+        eval(
+            scope,
+            "globalThis.__seen = []; globalThis.__done = new Promise((resolve) => { globalThis.__finish = resolve; });\
+             const told = () => { const result = {}; __seen.push(new WeakRef(result)); return result; };\
+             globalThis.__stepMacro = () => { if (__seen.length >= 299) __finish(); return told(); }; 1",
+        );
+        let key = v8::String::new(scope, "__done").unwrap();
+        let done = global.get(scope, key.into()).unwrap().cast::<v8::Promise>();
+        run_event_loop(scope, global, done, 1000).unwrap();
+        scope.low_memory_notification();
+        let kept = eval(
+            scope,
+            "String(__seen.length) + ' ' + __seen.filter((ref) => ref.deref()).length",
+        );
+        assert_eq!(kept, "300 0");
+    });
+}
+
+#[test]
 fn call_global_bool_tolerates_missing_and_throwing_hooks() {
     with_context(|scope, global| {
         eval(
