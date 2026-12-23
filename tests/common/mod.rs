@@ -37,6 +37,15 @@ pub struct Project {
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// The project and its caches go with the test; those of a failed test stay, to be looked at.
+impl Drop for Project {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 impl Project {
     /// This build's cache folder under the TURBO_CACHE_DIR the harness gives each run.
     pub fn build_cache(&self) -> PathBuf {
