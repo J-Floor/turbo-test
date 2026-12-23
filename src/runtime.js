@@ -7783,7 +7783,7 @@ globalThis.vi = {
     return v;
   },
   // a vite id with a query (?raw, ?url) rejects when it fails, as vitest does
-  importActual: (p) => { try { return __ttOriginal(__ttMockDir(), p); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
+  importActual: (p) => { try { return __ttOriginal(__ttMockDir(), p); } catch (e) { return Promise.reject(e); } },
   importMock: __viImportMock,
   unstubAllEnvs: () => {
     const m = globalThis.__stubbedEnvs;

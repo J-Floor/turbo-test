@@ -3758,6 +3758,7 @@ fn run_entry_mocks(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String>
     let entry_dir = js_string_literal(&dir.to_string_lossy());
     run_js(scope, &format!("globalThis.__ttEntryDir = {entry_dir};"));
     let mocks = extract_mocks(&src);
+    apply_hoisted_unmocks(scope, &src, &mocks);
     // A file with no vi.mock but with vi.hoisted(...) still needs the prepass: vitest runs
     // every hoisted body BEFORE the file's static-import graph is evaluated, so the body can
     // seed process.env (or any other global) a statically-imported module reads at load time
@@ -3782,6 +3783,20 @@ fn run_entry_mocks(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String>
     };
     keep_running_mocks(scope);
     prepass
+}
+
+/// vitest hoists `vi.unmock` as it does `vi.mock`: a setup file's mock is gone before the file's
+/// imports load. (A module the file mocks too is left to the calls themselves.)
+fn apply_hoisted_unmocks(scope: &mut v8::PinScope, src: &str, mocks: &[(String, String)]) {
+    if !src.contains("vi.unmock(") {
+        return;
+    }
+    for (spec, _) in crate::mock_scope::mock_calls(src, &["vi.unmock"]).unwrap_or_default() {
+        if !mocks.iter().any(|(mocked, _)| *mocked == spec) {
+            let spec = js_string_literal(&spec);
+            run_js(scope, &format!("globalThis.vi.unmock({spec});"));
+        }
+    }
 }
 
 /// Mark each `vi.mock` factory that uses a variable of the file in its own body: the prepass leaves
@@ -7139,14 +7154,22 @@ fn remock_in_place<'s>(
     exports_val: v8::Local<v8::Value>,
     names: &[String],
 ) -> bool {
-    let Some(existing_g) = REGISTRY.with(|r| r.borrow().cjs_exports.get(abs).cloned()) else {
+    // only a mock: the original stays what it is for `importActual`, and the exports of an ES
+    // module cannot be written at all
+    let Some(existing_g) = REGISTRY.with(|r| {
+        let reg = r.borrow();
+        let mocked = reg.mocks.contains_key(abs);
+        mocked.then(|| reg.cjs_exports.get(abs).cloned()).flatten()
+    }) else {
         return false;
     };
     let existing = v8::Local::new(scope, &existing_g);
     let Some((dst, src)) = existing.to_object(scope).zip(exports_val.to_object(scope)) else {
         return false;
     };
-    copy_mock_props(scope, dst, src, names);
+    if !copy_mock_props(scope, dst, src, names) {
+        return false;
+    }
     REGISTRY.with(|r| {
         r.borrow_mut()
             .mocks
@@ -7157,13 +7180,13 @@ fn remock_in_place<'s>(
 }
 
 /// Copy each listed name's value from `src` onto `dst` (a __ttMockNames name the mock lacks is
-/// not copied).
+/// not copied). False when `dst` does not take one: its mock spread the original's getters, say.
 fn copy_mock_props(
     scope: &mut v8::PinScope,
     dst: v8::Local<v8::Object>,
     src: v8::Local<v8::Object>,
     names: &[String],
-) {
+) -> bool {
     for n in names {
         let k = v8_str!(scope, n);
         if !src.has(scope, k.into()).unwrap_or(false) {
@@ -7171,8 +7194,15 @@ fn copy_mock_props(
         }
         if let Some(val) = src.get(scope, k.into()) {
             dst.set(scope, k.into(), val);
+            if !dst
+                .get(scope, k.into())
+                .is_some_and(|now| now.same_value(val))
+            {
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Register a synthetic module for `abs` by running a generated, self-contained factory source
@@ -9380,19 +9410,23 @@ fn require_unresolved(
 
 /// Record the import edge (imported <- importer) for mock-graph invalidation under reuse.
 fn record_import_edge(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, abs: &Path) {
-    if reuse_isolate_enabled() {
-        let importer = args.get(3);
-        if !importer.is_undefined() {
-            let imp = PathBuf::from(importer.to_rust_string_lossy(scope));
-            REGISTRY.with(|r| {
-                r.borrow_mut()
-                    .import_edges
-                    .entry(abs.to_path_buf())
-                    .or_default()
-                    .insert(imp);
-            });
-        }
+    let importer = args.get(3);
+    if !importer.is_undefined() {
+        add_import_edge(abs, Path::new(&importer.to_rust_string_lossy(scope)));
     }
+}
+
+fn add_import_edge(imported: &Path, importer: &Path) {
+    if !reuse_isolate_enabled() {
+        return;
+    }
+    REGISTRY.with(|r| {
+        r.borrow_mut()
+            .import_edges
+            .entry(imported.to_path_buf())
+            .or_default()
+            .insert(importer.to_path_buf());
+    });
 }
 
 /// `native_require` of a module mid-load (circular), an asset / JSON stub or a native addon
@@ -10784,6 +10818,7 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
         throw_with_code(scope, &message, code);
         return None;
     };
+    add_import_edge(&dep, abs);
     load_requested_dependency(scope, &dep, spec)
 }
 

@@ -84,7 +84,7 @@ describe('mocks', () => {
     expect(require('./src/sync').s).toBe('sync-mock');
     expect((await vi.importActual('./src/fresh')).fr).toBe('fresh');
     expect(typeof (await vi.importActual('node:path')).join).toBe('function');
-    expect(await vi.importActual('./src/nope')).toBe(undefined);
+    await expect(vi.importActual('./src/nope')).rejects.toThrow('./src/nope');
   });
   it('doMock, unmock and resetModules', async () => {
     vi.resetModules();
