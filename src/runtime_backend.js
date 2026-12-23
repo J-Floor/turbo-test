@@ -163,6 +163,7 @@ const __inspector = {
   },
 };
 /* __TT_NODE_PROCESSES__ */
+/* __TT_NODE_IPC__ */
 /* __TT_NODE_ASYNC_PROCESSES__ */
 __activeHandles.push(
   () => Array.from(__asyncChildren.values()).filter((child) => child._refed).map(() => 'ProcessWrap'),

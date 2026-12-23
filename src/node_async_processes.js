@@ -11,7 +11,7 @@ function __asyncChildNative(operation, args = {}) {
 function __asyncChildCapture(callback) { return typeof __captureAsyncContext === 'function' ? __captureAsyncContext(callback) : callback; }
 function __asyncChildLater(callback) { __realJobs.queueMicrotask(__asyncChildCapture(callback)); }
 function __asyncChildHasRefed() {
-  for (const child of __asyncChildren.values()) if (child._refed) return true;
+  for (const child of __asyncChildren.values()) if (child._refed || __ipcHolding.has(child.channel)) return true;
   return false;
 }
 function __asyncChildOtherWork() {
@@ -156,8 +156,10 @@ function __asyncChildStreamEvent(child, event) {
   else stream.destroy(__asyncChildError(event.error));
 }
 function __asyncChildMessageEvent(child, event) {
-  if (event.kind === 'disconnect') { child.connected = false; child.emit('disconnect'); }
-  else child.emit(event.kind, event.message);
+  if (event.kind === 'disconnect') { __asyncChildDisconnected(child); child.emit('disconnect'); return; }
+  if (event.encoded === undefined) { child.emit(event.kind, event.message); return; }
+  const message = __ipcDecode(event.encoded);
+  child.emit(__ipcInternal(message) ? 'internalMessage' : 'message', message);
 }
 const __asyncChildEvents = {
   spawn: (child) => child.emit('spawn'),
@@ -180,7 +182,7 @@ class __AsyncChildProcess extends __EventEmitter {
     this._callbacks = new Map(); this._refed = true;
     this._dispatch = __asyncChildCapture((event) => __asyncChildEvents[event.kind](this, event));
     __asyncChildStreams(this, request.stdio);
-    if (request.ipc) __asyncChildIpc(this);
+    if (request.ipc) __asyncChildIpc(this, request.serialization);
     __asyncChildren.set(this._id, this); __asyncChildEnsurePoll();
   }
   kill(signal) {
@@ -211,11 +213,14 @@ function __asyncChildReference(child, enabled) {
 function __asyncChildUnsupported(name) {
   return Object.assign(new Error('turbo-test: asynchronous child_process ' + name + ' is not supported'), { code: 'ERR_ASYNC_PROCESS_UNSUPPORTED' });
 }
-function __asyncChildIpc(child) {
+function __asyncChildDisconnected(child) { child.connected = false; child.channel = null; }
+function __asyncChildIpc(child, serialization) {
+  child.channel = child.connected ? new __IpcControl() : null;
+  child._advanced = serialization === 'advanced';
   child.send = (...args) => __asyncChildSend(child, args);
   child.disconnect = () => {
     if (!child.connected) throw Object.assign(new Error('IPC channel is already disconnected'), { code: 'ERR_IPC_DISCONNECTED' });
-    __asyncChildNative('disconnect', { id: child._id }); child.connected = false;
+    __asyncChildNative('disconnect', { id: child._id }); __asyncChildDisconnected(child);
   };
 }
 function __asyncChildSend(child, args) {
@@ -226,12 +231,14 @@ function __asyncChildSend(child, args) {
     __asyncChildLater(() => callback(Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' })));
     return false;
   }
-  // Reject cycles synchronously and retain a snapshot of the sent JSON value.
-  const snapshot = JSON.parse(JSON.stringify(message));
-  return __asyncChildWrite(child, 'send', { message: snapshot }, callback);
+  // A copy is taken now, and what cannot be sent throws here.
+  const sent = child._advanced ? { encoded: __ipcEncode(message) } : { message: JSON.parse(JSON.stringify(message)) };
+  return __asyncChildWrite(child, 'send', sent, callback);
 }
 function __asyncChildValidateMessage(message) {
-  if (message === undefined || typeof message === 'function' || typeof message === 'symbol') throw __processType('message must be a JSON-serializable value');
+  if (message === undefined) throw __codecError(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+  if (['string', 'object', 'number', 'boolean'].includes(typeof message)) return;
+  throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "message" argument must be one of type string, object, number, or boolean. Received ${__bufferReceived(message)}`);
 }
 function __asyncChildValidateHandle(args) {
   if (args.length > 2 && args[1] != null && typeof args[1] !== 'function') throw __asyncChildUnsupported('IPC handle transfer');
@@ -253,8 +260,12 @@ function __asyncChildOptions(options) {
   if (options == null) options = {};
   if (typeof options !== 'object' || Array.isArray(options)) throw __processType('options must be an object');
   const result = __processOptions({ ...options, stdio: 'pipe' });
-  if (result.serialization !== undefined && result.serialization !== 'json') throw __asyncChildUnsupported('advanced IPC serialization');
+  __asyncChildSerialization(result.serialization);
   return result;
+}
+function __asyncChildSerialization(value) {
+  if (value === undefined || value === 'json' || value === 'advanced') return;
+  throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.serialization' must be one of: undefined, 'json', 'advanced'. Received ${__util.inspect(value)}`);
 }
 function __asyncChildArguments(args) {
   if (!Array.isArray(args)) throw __processType('args must be an array');

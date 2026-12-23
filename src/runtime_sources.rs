@@ -327,6 +327,7 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_PROCESSES__ */",
                 include_str!("node_processes.js"),
             ),
+            ("/* __TT_NODE_IPC__ */", include_str!("node_ipc.js")),
             (
                 "/* __TT_NODE_ASYNC_PROCESSES__ */",
                 include_str!("node_async_processes.js"),

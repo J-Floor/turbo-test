@@ -213,11 +213,41 @@ fn exited_unreaped(pid: u32) -> std::io::Result<Option<ExitStatus>> {
     Ok(Some(ExitStatus::from_raw(raw)))
 }
 
+/// `serialization: 'advanced'`: each message is its length, then V8's bytes (`ipc_codec`). The
+/// other mode has one JSON text a line.
+fn advanced(args: &Value) -> bool {
+    args["serialization"] == "advanced"
+}
+/// The size of the message `bytes` start with, as far as they tell it, and the bytes around it.
+fn frame(advanced: bool, bytes: &[u8]) -> Option<(usize, usize)> {
+    if advanced {
+        let head = bytes.first_chunk::<4>()?;
+        return Some((u32::from_be_bytes(*head) as usize, 4));
+    }
+    let end = bytes.iter().position(|byte| *byte == b'\n')?;
+    Some((end, 1))
+}
+fn encoded(args: &Value) -> Result<Vec<u8>> {
+    let invalid = |message: String| failure("ERR_INVALID_ARG_VALUE", message);
+    let Some(text) = args["encoded"].as_str() else {
+        let mut bytes =
+            serde_json::to_vec(&args["message"]).map_err(|error| invalid(error.to_string()))?;
+        bytes.push(b'\n');
+        return Ok(bytes);
+    };
+    let message = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|error| invalid(error.to_string()))?;
+    let length = u32::try_from(message.len()).map_err(|error| invalid(error.to_string()))?;
+    Ok([&length.to_be_bytes()[..], &message].concat())
+}
+
 /// The channel's descriptor gets a number of at least `above`, clear of the ones `stdio` names.
-fn prepare_ipc(command: &mut Command, enabled: bool, above: i32) -> Result<Option<UnixStream>> {
-    if !enabled {
+fn prepare_ipc(command: &mut Command, args: &Value, above: i32) -> Result<Option<UnixStream>> {
+    if args["ipc"].as_bool() != Some(true) {
         return Ok(None);
     }
+    let mode = if advanced(args) { "advanced" } else { "json" };
     let (parent_original, child_original) = UnixStream::pair().map_err(io_failure)?;
     let parent = UnixStream::from(reserve_ipc_fd(parent_original.as_raw_fd()).map_err(io_failure)?);
     let child =
@@ -226,7 +256,7 @@ fn prepare_ipc(command: &mut Command, enabled: bool, above: i32) -> Result<Optio
     parent.set_nonblocking(true).map_err(io_failure)?;
     command
         .env("NODE_CHANNEL_FD", child.as_raw_fd().to_string())
-        .env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
+        .env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
     // Never overwrite Command's internal error pipe, which may occupy fd 3.
     unsafe {
         command.pre_exec(move || inherit_ipc_fd(child.as_raw_fd()));
@@ -300,6 +330,7 @@ struct Process {
     messages: VecDeque<Pending>,
     ipc_bytes: Vec<u8>,
     ipc_eof: bool,
+    advanced: bool,
     disconnecting: bool,
     input_end: Option<u64>,
     status: Option<ExitStatus>,
@@ -327,6 +358,7 @@ impl Process {
             messages: VecDeque::new(),
             ipc_bytes: Vec::new(),
             ipc_eof: false,
+            advanced: advanced(args),
             disconnecting: false,
             input_end: None,
             status: None,
@@ -493,7 +525,8 @@ impl Process {
     }
     /// A complete message waits for the next poll.
     fn has_message(&self) -> bool {
-        self.ipc_bytes.contains(&b'\n')
+        frame(self.advanced, &self.ipc_bytes)
+            .is_some_and(|(size, around)| self.ipc_bytes.len() >= size + around)
     }
     /// Messages that wait stop the reading: the socket fills, and the child waits in its turn.
     fn read_ipc(&mut self, events: &mut Vec<Value>) {
@@ -548,15 +581,23 @@ impl Process {
     }
     fn parse_messages(&mut self, events: &mut Vec<Value>) {
         for _ in 0..BURST {
-            let Some(end) = self.ipc_bytes.iter().position(|byte| *byte == b'\n') else {
+            let Some((size, around)) = frame(self.advanced, &self.ipc_bytes) else {
                 return;
             };
-            if end > self.maximum {
+            if size > self.maximum {
                 self.channel_error(failure("ENOBUFS", "IPC message limit exceeded"), events);
                 return;
             }
-            let line: Vec<_> = self.ipc_bytes.drain(..=end).collect();
-            match serde_json::from_slice::<Value>(&line) {
+            if self.ipc_bytes.len() < size + around {
+                return;
+            }
+            let message: Vec<_> = self.ipc_bytes.drain(..size + around).collect();
+            if self.advanced {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&message[around..]);
+                events.push(event(self.id, "message", json!({"encoded":encoded})));
+                continue;
+            }
+            match serde_json::from_slice::<Value>(&message) {
                 Ok(message) => self.dispatch_message(message, events),
                 Err(error) => {
                     self.channel_error(failure("ERR_IPC_PROTOCOL", error.to_string()), events);
@@ -710,9 +751,7 @@ impl Process {
         if self.channel.is_none() || self.disconnecting {
             return Err(failure("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
         }
-        let mut bytes = serde_json::to_vec(&args["message"])
-            .map_err(|error| failure("ERR_INVALID_ARG_VALUE", error.to_string()))?;
-        bytes.push(b'\n');
+        let bytes = encoded(args)?;
         // send() cannot wait, so what the child has not read stays here, as in Node
         if bytes.len() > self.maximum {
             return Err(failure("ENOBUFS", "IPC message limit exceeded"));
@@ -804,8 +843,7 @@ impl Table {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut command = crate::process_compat::command(args);
         let above = child_stdio::count(args);
-        let ipc = args["ipc"].as_bool().unwrap_or(false);
-        let channel = prepare_ipc(&mut command, ipc, above)?;
+        let channel = prepare_ipc(&mut command, args, above)?;
         let prepared = child_stdio::prepare(&mut command, args).map_err(io_failure)?;
         match command.spawn() {
             Ok(child) => self.register(id, child, channel, (args, prepared.extras)),

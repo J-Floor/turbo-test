@@ -41,6 +41,7 @@ pub mod highlight;
 pub mod human;
 pub mod idna;
 pub mod import_glob;
+mod ipc_codec;
 pub mod jos_run;
 pub mod key_compat;
 pub mod launcher;

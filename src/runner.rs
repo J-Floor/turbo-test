@@ -13533,6 +13533,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         "__ttV8Deserialize",
         crate::node_compat::native_deserialize,
     );
+    crate::ipc_codec::install(scope, global);
     bind_fn(
         scope,
         global,

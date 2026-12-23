@@ -17,6 +17,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   it would replace the test run.
 - HKDF, AES-CBC and AES-CTR in `crypto.subtle`; the CBC, CTR and ECB modes and 128 and 192 bit GCM keys
   in `createCipheriv`.
+- `fork({ serialization: 'advanced' })`: messages carry `Map`, `BigInt`, `Buffer` and the rest of what V8
+  clones. `child.channel` exists, with `ref()` and `unref()`.
 - `new net.Socket({ fd })` for sockets, pipes and terminals.
 - `node:tty`: `ReadStream` and `WriteStream` read and write a terminal, `isatty` tells one, and raw
   mode, the window size and the color depth work. An addon that opens terminals runs.
