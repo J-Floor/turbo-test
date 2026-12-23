@@ -173,7 +173,8 @@ test('doMock before import() is seen', async () => {
 });
 "#,
     );
-    native_and_esbuild_agree(&p, &["a.test.js"], 3, 3);
+    // (the mocked `m.js` is never loaded, so esbuild is not asked about it)
+    native_and_esbuild_agree(&p, &["a.test.js"], 3, 2);
     // Node / vitest evaluate the specifier at the `import()` call; only the load is deferred.
     // (esbuild's lowering, the TURBO_NATIVE_CJS=0 baseline, evaluates it lazily inside `.then`.)
     p.file(

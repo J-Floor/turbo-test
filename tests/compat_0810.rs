@@ -24,7 +24,7 @@ const crypto = require('node:crypto');
 test('supported crypto names work and arrays are fresh', () => {
  expect(crypto.getHashes()).toEqual(expect.arrayContaining(['md5','sha1','sha256','sha512','RSA-SHA512']));
  for (const hash of crypto.getHashes()) expect(crypto.createHash(hash).update('test').digest('hex')).toMatch(/^[a-f0-9]+$/);
- expect(crypto.getCiphers()).toEqual(['aes-256-gcm']);
+ expect(crypto.getCiphers()).toEqual(['cbc','ctr','ecb','gcm'].flatMap(mode => ['128','192','256'].map(bits => `aes-${bits}-${mode}`)).sort());
  expect(crypto.getCurves()).toEqual(['prime256v1','secp384r1','secp521r1']);
  const names = crypto.getHashes(); names.pop(); expect(crypto.getHashes()).toHaveLength(names.length + 1);
 });
