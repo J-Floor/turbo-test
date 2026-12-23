@@ -3,7 +3,7 @@
 
 mod common;
 mod modes;
-use common::{json_report, turbo_test};
+use common::{json_report, turbo_test, Project};
 
 #[test]
 fn a_chain_of_timers_moves_one_step_each_ms() {

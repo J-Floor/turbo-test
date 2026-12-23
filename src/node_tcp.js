@@ -445,6 +445,14 @@ function __tcpRetirePendingWrite(socket, error, fatal) {
   if (fatal) socket.destroy(error);
   if (socket._tcpWrite) { socket._tcpWrite = null; pending.callback(null); }
 }
+// `listen(server)`: the open socket of another server, taken out of the arguments. From then on its
+// connections come to the server that took it, and the first of the two that closes closes it.
+function __tcpHeldServer(args) {
+  if (!(args[0] instanceof __TcpServer)) return null;
+  const held = args.shift();
+  if (held.listening) return held;
+  throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${__bufferReceived(held)}`);
+}
 class __TcpServer extends __EventEmitter {
   constructor(options = {}, listener) {
     super();
@@ -455,19 +463,20 @@ class __TcpServer extends __EventEmitter {
     if (listener) this.on('connection', listener);
   }
   listen(...args) {
+    const held = __tcpHeldServer(args);
     const { options, callback } = __tcpArguments(args);
     if (this.listening) throw __streamError('ERR_SERVER_ALREADY_LISTEN', 'TCP server is already listening');
     if (callback) this.once('listening', callback);
     __serverFollow(this, options.signal);
     __tcpResource(this, 'TCPSERVERWRAP');
-    try { this._tcpListen(options); } catch (error) { const resource = this._tcpResource, failure = __tcpListenError(error, options); __tcpLater(() => { __tcpDestroyResource(this, resource); this.emit('error', failure); }); }
+    try { this._tcpListen(options, held); } catch (error) { const resource = this._tcpResource, failure = __tcpListenError(error, options); __tcpLater(() => { __tcpDestroyResource(this, resource); this.emit('error', failure); }); }
     return this;
   }
-  _tcpListen(options) {
-    const { signal, ...address } = options;
-    const result = __tcpNative('listen', this._tcpListenOptions(address));
+  _tcpListen({ signal, ...address }, held) {
+    const result = held ? { id: held._tcpId, address: held._tcpAddress } : __tcpNative('listen', this._tcpListenOptions(address));
     this._tcpId = result.id; this._tcpAddress = result.address; this.listening = true; this._tcpClosing = false;
     __tcpServers.set(result.id, this); __tcpReference(this, this._tcpRef);
+    if (held) this._tlsRenew?.();
     __tcpLater(() => { if (this.listening) this.emit('listening'); });
   }
   _tcpListenOptions(options) { return options; }
@@ -484,7 +493,7 @@ class __TcpServer extends __EventEmitter {
   close(callback) {
     if (!this.listening) { if (callback) __tcpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'TCP server is not running'))); return this; }
     if (callback) this.once('close', () => callback());
-    __tcpNative('close', { id: this._tcpId }); __tcpServers.delete(this._tcpId);
+    if (__tcpServers.delete(this._tcpId)) __tcpNative('close', { id: this._tcpId });
     this._tcpId = null; this._tcpAddress = null; this.listening = false; this._tcpClosing = true;
     __tcpPreparePoll(); this._tcpCheckClosed(); return this;
   }
