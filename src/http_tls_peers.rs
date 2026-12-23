@@ -176,13 +176,15 @@ BBytPWXrDhQfJbJSWyW3jmN2UAsMaronEj39jmBV\n\
     fn ca_replaces_the_public_roots_and_what_it_cannot_read_is_skipped() {
         let own = include_str!("../tests/data/https-089/ca.pem");
         assert!(store(&json!({})).unwrap().len() > 100);
+        let broken_first = [BROKEN, own].concat();
+        let broken_second = [own, BROKEN, own].concat();
         for (ca, count) in [
             (json!([]), 0),
             (json!([own]), 1),
             (json!(["not-a-cert", own]), 1),
             // nothing counts from the first certificate on that cannot be read
-            (json!([[BROKEN, own].concat()]), 0),
-            (json!([[own, BROKEN, own].concat()]), 1),
+            (json!([broken_first]), 0),
+            (json!([broken_second]), 1),
             (json!([own.replace("CERTIFICATE", "X509 CERTIFICATE")]), 1),
             (
                 json!(["-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"]),
