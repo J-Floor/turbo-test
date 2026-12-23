@@ -20,7 +20,7 @@ const DOM: &str = r#"
 const assert=require('node:assert/strict');
 test('DOM initializes browser without backend payload or callbacks',async()=>{
  assert.equal(globalThis.__ttRuntimeBackendInstalled,false);assert.equal(globalThis.__ttRuntimeDomInstalled,true);
- for(const key of ['__ttAesGcm','__ttRsa','__ttEc','__ttX509','__ttSpawnSync','__ttAsyncProcess','__ttTcp','__ttHttp','__ttSetPromiseHooks','__ttAsyncFrameGet']) assert.equal(typeof globalThis[key],'undefined',key);
+ for(const key of ['__ttAesGcm','__ttRsa','__ttEc','__ttX509','__ttSpawnSync','__ttAsyncProcess','__ttTcp','__ttSetPromiseHooks','__ttAsyncFrameGet']) assert.equal(typeof globalThis[key],'undefined',key);
  assert.equal(typeof document.createElement,'function');assert.equal(typeof DOMPoint,'function');
  assert.equal(eval('typeof __nodeKeys'),'undefined');assert.equal(eval('typeof __nodeAes'),'undefined');assert.equal(eval('typeof __tcpSockets'),'undefined');
  assert.equal(typeof globalThis.__otherProfileSentinel,'undefined');globalThis.__otherProfileSentinel='DOM';

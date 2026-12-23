@@ -6,18 +6,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 struct Failure {
     code: String,
     message: String,
+    /// The system's number, negative as in Node.
+    errno: Option<i32>,
 }
 type Result<T> = std::result::Result<T, Failure>;
 fn fail(code: &'static str, message: impl Into<String>) -> Failure {
     Failure {
         code: code.into(),
         message: message.into(),
+        errno: None,
     }
 }
 use crate::http_compat::tls;
@@ -25,19 +28,21 @@ fn tls_error(error: crate::http_compat::Failure) -> Failure {
     Failure {
         code: error.code,
         message: error.message,
+        errno: None,
     }
 }
 fn io_error(error: std::io::Error) -> Failure {
     Failure {
-        code: tls::caused_code(&error).unwrap_or_else(|| plain_code(&error).into()),
+        code: tls::caused_code(&error).unwrap_or_else(|| system_code(&error).into()),
         message: error.to_string(),
+        errno: error.raw_os_error().map(|number| -number),
     }
 }
-fn plain_code(error: &std::io::Error) -> &'static str {
-    // a terminal whose last program has gone
-    match error.raw_os_error() {
-        Some(libc::EIO) => "EIO",
-        _ => kind_code(error.kind()),
+fn system_code(error: &std::io::Error) -> &'static str {
+    // EIO: a terminal whose last program has gone
+    match kind_code(error.kind()) {
+        "ERR_TCP_IO" => crate::runner::errno_name(error).map_or("ERR_TCP_IO", |(code, _)| code),
+        known => known,
     }
 }
 fn kind_code(kind: std::io::ErrorKind) -> &'static str {
@@ -46,15 +51,20 @@ fn kind_code(kind: std::io::ErrorKind) -> &'static str {
         NotFound => "ENOENT",
         PermissionDenied => "EACCES",
         AddrInUse => "EADDRINUSE",
+        AddrNotAvailable => "EADDRNOTAVAIL",
+        HostUnreachable => "EHOSTUNREACH",
+        NetworkUnreachable => "ENETUNREACH",
         ConnectionRefused => "ECONNREFUSED",
         ConnectionReset => "ECONNRESET",
         BrokenPipe => "EPIPE",
         TimedOut => "ETIMEDOUT",
+        // a socket path that is too long
+        InvalidInput => "EINVAL",
         _ => "ERR_TCP_IO",
     }
 }
 fn error_value(error: Failure) -> Value {
-    json!({"code":error.code,"message":error.message})
+    json!({"code":error.code,"message":error.message,"errno":error.errno})
 }
 fn invalid() -> Failure {
     fail("ERR_INVALID_ARG_VALUE", "Invalid TCP arguments")
@@ -65,8 +75,28 @@ fn number(args: &Value, key: &str) -> Result<u64> {
 fn flag(args: &Value, key: &str) -> Result<bool> {
     args[key].as_bool().ok_or_else(invalid)
 }
+/// A loopback address; an HTTPS client, whose names were looked up, may leave the machine.
 fn socket_address(args: &Value) -> Result<SocketAddr> {
-    let host = args["host"].as_str().ok_or_else(invalid)?;
+    let ip = loopback_ip(
+        args["host"].as_str().ok_or_else(invalid)?,
+        args["remote"] == true,
+    )?;
+    let port = u16::try_from(number(args, "port")?).map_err(|_| invalid())?;
+    Ok(SocketAddr::new(ip, port))
+}
+/// `localAddress` and `localPort`: where a client's own end is bound.
+fn local_address(args: &Value, remote: SocketAddr) -> Result<Option<SocketAddr>> {
+    let port = args["localPort"].as_u64().unwrap_or(0);
+    let host = match args["localAddress"].as_str() {
+        Some(host) => host,
+        None if port == 0 => return Ok(None),
+        None if remote.is_ipv4() => "127.0.0.1",
+        None => "::1",
+    };
+    let port = u16::try_from(port).map_err(|_| invalid())?;
+    Ok(Some(SocketAddr::new(loopback_ip(host, false)?, port)))
+}
+fn loopback_ip(host: &str, remote: bool) -> Result<IpAddr> {
     let host = if host == "localhost" {
         "127.0.0.1"
     } else {
@@ -78,14 +108,13 @@ fn socket_address(args: &Value) -> Result<SocketAddr> {
             "TCP supports literal loopback addresses and localhost",
         )
     })?;
-    if !ip.is_loopback() {
+    if !remote && !ip.is_loopback() {
         return Err(fail(
             "ERR_TCP_UNSUPPORTED_HOST",
             "TCP supports loopback addresses only",
         ));
     }
-    let port = u16::try_from(number(args, "port")?).map_err(|_| invalid())?;
-    Ok(SocketAddr::new(ip, port))
+    Ok(ip)
 }
 fn address_value(address: SocketAddr) -> Value {
     json!({"address":address.ip().to_string(),"port":address.port(),"family":if address.is_ipv4(){"IPv4"}else{"IPv6"}})
@@ -246,6 +275,13 @@ impl Connection {
     fn opening(&self) -> bool {
         self.connecting || self.handshaking || self.held
     }
+    fn owes(&self) -> bool {
+        self.sent < self.output.len() || self.socket.unsent()
+    }
+    /// A write to report, or an end to send, waits for nothing but the connection to be up.
+    fn due(&self) -> bool {
+        (self.ack || (self.finishing && !self.write_closed)) && !self.opening()
+    }
     /// As libuv, a write is tried at once: true when the kernel took all of it.
     fn write_now(&mut self) -> bool {
         if !self.opening() {
@@ -294,11 +330,13 @@ impl Connection {
         if !self.ready(id, events)? {
             return Ok(false);
         }
-        if let Some(error) = self.failed.take() {
-            return Err(error);
-        }
-        self.flush(id, events)?;
+        // what the peer sent before it refused more is still delivered, ahead of the failure
+        let flushed = match self.failed.take() {
+            Some(error) => Err(error),
+            None => self.flush(id, events),
+        };
         self.read(id, events)?;
+        flushed?;
         Ok(self.read_closed && self.write_closed)
     }
 }
@@ -350,11 +388,38 @@ fn allocate_id(next: &mut u64, handles: usize) -> Result<u64> {
         .ok_or_else(|| fail("EMFILE", "TCP handle ids exhausted"))?;
     Ok(*next)
 }
+/// How long a server reads what a client still sends after the whole answer is out.
+const LINGER: Duration = Duration::from_secs(2);
+/// A connection the guest is done with, read on until the peer closes: closing it with bytes
+/// unread would reset it, and the peer could lose the answer.
+struct Lingering {
+    socket: tls::Socket,
+    deadline: Instant,
+}
+impl Lingering {
+    /// True while there is something to wait for.
+    fn drain(&mut self) -> bool {
+        let mut bytes = [0; 16384];
+        let mut tcp: &TcpStream = &self.socket;
+        for _ in 0..64 {
+            match tcp.read(&mut bytes) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(error) => return retryable(&error) && Instant::now() < self.deadline,
+            }
+        }
+        Instant::now() < self.deadline
+    }
+}
 #[derive(Default)]
 struct Transport {
     next: u64,
     listeners: HashMap<u64, Listener>,
     connections: HashMap<u64, Connection>,
+    /// These hold nothing open: they are read as long as something else keeps the poll going.
+    lingering: Vec<Lingering>,
+    /// The connections that the present round has not come to.
+    round: std::collections::VecDeque<u64>,
     datagrams: crate::udp_compat::Datagrams,
 }
 impl Transport {
@@ -389,11 +454,7 @@ impl Transport {
         Ok(json!({"id":id,"address":address}))
     }
     fn connect(&mut self, args: &Value) -> Result<Value> {
-        let socket = match args["path"].as_str() {
-            Some(path) => crate::unix_socket::connect(path).map_err(io_error)?,
-            None => connect_socket(socket_address(args)?)?,
-        };
-        let connection = client_connection(args, socket)?;
+        let connection = client_connection(args, client_socket(args)?)?;
         let id = self.id()?;
         self.connections.insert(id, connection);
         Ok(json!({"id":id}))
@@ -409,6 +470,11 @@ impl Transport {
     }
     fn send(&mut self, args: &Value) -> Result<Value> {
         let bytes = decoded_write(args)?;
+        self.send_bytes(args, bytes)
+    }
+    /// The bytes go out at once as far as the kernel takes them; the poll sends the rest, and
+    /// reports the write or its failure.
+    fn send_bytes(&mut self, args: &Value, bytes: Vec<u8>) -> Result<Value> {
         let connection = self.connection(args)?;
         if connection.write_closed {
             return Err(fail("EPIPE", "TCP writable side is closed"));
@@ -420,6 +486,15 @@ impl Transport {
         connection.sent = 0;
         connection.ack = true;
         Ok(Value::Bool(connection.write_now()))
+    }
+    /// Whether the peer has closed or sent something nobody asked for: an idle connection that
+    /// can carry no further request.
+    fn spent(&mut self, args: &Value) -> Result<Value> {
+        let Some(connection) = self.connections.get(&number(args, "id")?) else {
+            return Ok(Value::Bool(true));
+        };
+        let quiet = matches!(connection.socket.peek(&mut [0]), Err(error) if retryable(&error));
+        Ok(Value::Bool(connection.read_closed || !quiet))
     }
     /// The guest lets a held connection go on.
     fn proceed(&mut self, args: &Value) -> Result<Value> {
@@ -491,6 +566,9 @@ impl Transport {
                 connection.output.extend(decoded_write(args)?);
             }
             connection.last_write();
+            if args["linger"] == true {
+                self.lingering.extend(lingering(connection));
+            }
         }
         self.datagrams.close(id);
         Ok(Value::Null)
@@ -526,20 +604,38 @@ impl Transport {
         events.push(json!({"kind":"accept","server":server,"id":id,"address":address}));
         Ok(())
     }
-    fn poll(&mut self, _: &Value) -> Result<Value> {
+    /// One step of a round: the new connections, then one connection at a time, up to the first
+    /// that has something to tell. As with Node's callbacks, what the guest does about it comes
+    /// before anything is read from or written to the connections after it.
+    fn poll(&mut self, args: &Value) -> Result<Value> {
         let mut events = Vec::new();
-        for server in self.listeners.keys().copied().collect::<Vec<_>>() {
-            accept_completed(server, self.accept(server, &mut events), &mut events);
+        if args["next"] != true {
+            self.begin_round(&mut events);
         }
-        let ids = self.connections.keys().copied().collect::<Vec<_>>();
-        for id in ids {
+        while events.is_empty() {
+            let Some(id) = self.round.pop_front() else {
+                self.datagrams.poll(&mut events);
+                return Ok(json!({"events":events,"more":false}));
+            };
             self.poll_connection(id, &mut events);
         }
-        self.datagrams.poll(&mut events);
-        Ok(Value::Array(events))
+        Ok(json!({"events":events,"more":true}))
+    }
+    fn begin_round(&mut self, events: &mut Vec<Value>) {
+        // the order in which they were opened, and none that this round accepts
+        let mut ids = self.connections.keys().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        self.round = ids.into();
+        self.lingering.retain_mut(Lingering::drain);
+        for server in self.listeners.keys().copied().collect::<Vec<_>>() {
+            accept_completed(server, self.accept(server, events), events);
+        }
     }
     fn poll_connection(&mut self, id: u64, events: &mut Vec<Value>) {
-        match self.connections.get_mut(&id).unwrap().poll(id, events) {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return;
+        };
+        match connection.poll(id, events) {
             Ok(false) => {}
             Ok(true) => {
                 self.connections.remove(&id);
@@ -562,6 +658,8 @@ impl Transport {
     fn clear(&mut self) -> Result<Value> {
         self.listeners.clear();
         self.connections.clear();
+        self.lingering.clear();
+        self.round.clear();
         self.datagrams.clear();
         Ok(Value::Null)
     }
@@ -595,6 +693,21 @@ fn descriptor(args: &Value) -> Result<TcpStream> {
 #[cfg(not(unix))]
 fn descriptor(_: &Value) -> Result<TcpStream> {
     Err(wrong_descriptor("UNKNOWN"))
+}
+/// Only an answer that is complete is worth waiting for, and only while the peer may still send.
+fn lingering(connection: Connection) -> Option<Lingering> {
+    let ended = connection.write_closed && !connection.read_closed;
+    ended.then(|| Lingering {
+        socket: connection.socket,
+        deadline: Instant::now() + LINGER,
+    })
+}
+fn client_socket(args: &Value) -> Result<TcpStream> {
+    if let Some(path) = args["path"].as_str() {
+        return crate::unix_socket::connect(path).map_err(io_error);
+    }
+    let address = socket_address(args)?;
+    connect_socket(address, local_address(args, address)?)
 }
 fn client_connection(args: &Value, tcp: TcpStream) -> Result<Connection> {
     match args.get("tls") {
@@ -637,6 +750,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("open", Transport::open),
     ("send", Transport::send),
     ("proceed", Transport::proceed),
+    ("spent", Transport::spent),
     ("secure", Transport::secure),
     ("context", |_, args| {
         tls::check_context(args)
@@ -687,7 +801,10 @@ pub fn native_tcp(
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let encoded = args.get(1).to_rust_string_lossy(scope);
-    let value = response(&name, &encoded);
+    let value = match crate::node_compat::bytes(args.get(2)) {
+        Some(bytes) => sent(&encoded, bytes),
+        None => response(&name, &encoded),
+    };
     rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
 }
 /// `__ttDatagram(args, bytes)`: an operation of `udp_compat`, with the bytes that `send` sends.
@@ -717,10 +834,27 @@ pub fn native_datagram_payload(
     let bytes = TRANSPORT.with(|table| table.borrow_mut().datagrams.payload(number));
     crate::node_compat::return_bytes(scope, &mut rv, bytes);
 }
+/// `__ttTcp('send', args, bytes)`: a write whose bytes come as they are.
+fn sent(encoded: &str, bytes: Vec<u8>) -> Value {
+    let result = parsed(encoded)
+        .and_then(|args| TRANSPORT.with(|table| table.borrow_mut().send_bytes(&args, bytes)));
+    answer(result)
+}
+/// TLS belongs to the Node environment, whatever the guest makes of its own checks.
+fn parsed(encoded: &str) -> Result<Value> {
+    let args: Value = serde_json::from_str(encoded).map_err(|_| invalid())?;
+    if args.get("tls").is_some() && !crate::runner::node_https_allowed() {
+        return Err(fail(
+            "ERR_HTTPS_NODE_ENV_ONLY",
+            "HTTPS clients require the Node test environment",
+        ));
+    }
+    Ok(args)
+}
 fn response(name: &str, encoded: &str) -> Value {
-    let result = serde_json::from_str(encoded)
-        .map_err(|_| invalid())
-        .and_then(|args| operation(name, &args));
+    answer(parsed(encoded).and_then(|args| operation(name, &args)))
+}
+fn answer(result: Result<Value>) -> Value {
     match result {
         Ok(value) => json!({"value":value}),
         Err(error) => json!({"error":error_value(error)}),
@@ -759,11 +893,15 @@ fn interests(connection: &Connection) -> i16 {
     if !connection.read_closed && !connection.paused {
         flags |= libc::POLLIN;
     }
-    let owed = connection.sent < connection.output.len() || connection.socket.unsent();
-    if connection.connecting || owed {
+    if connection.connecting || connection.owes() || connection.due() {
         flags |= libc::POLLOUT;
     }
     flags
+}
+/// Rounded up: a part of a millisecond is waited for, not spun through.
+#[cfg(unix)]
+fn wait_millis(timeout: Duration) -> i32 {
+    timeout.as_micros().div_ceil(1000).min(10) as i32
 }
 #[cfg(unix)]
 pub fn wait_for_io(timeout: Duration) {
@@ -777,7 +915,7 @@ pub fn wait_for_io(timeout: Duration) {
         libc::poll(
             descriptors.as_mut_ptr(),
             descriptors.len() as libc::nfds_t,
-            timeout.as_millis().min(10) as i32,
+            wait_millis(timeout),
         );
     }
 }
@@ -838,9 +976,12 @@ fn set_keepalive(_: &TcpStream, _: bool, _: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn connect_socket(address: SocketAddr) -> Result<TcpStream> {
+fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<TcpStream> {
     use std::os::fd::AsRawFd;
     let socket = connecting_socket(address)?;
+    if let Some(local) = local {
+        syscall(raw_bind(socket.as_raw_fd(), local)).map_err(io_error)?;
+    }
     let result = syscall(raw_connect(socket.as_raw_fd(), address));
     complete_connect(socket, result)
 }
@@ -888,6 +1029,12 @@ fn connecting_socket(address: SocketAddr) -> Result<TcpStream> {
     Ok(socket)
 }
 
+#[cfg(unix)]
+fn raw_bind(fd: libc::c_int, address: SocketAddr) -> libc::c_int {
+    with_raw_address(address, |raw, length| unsafe {
+        libc::bind(fd, raw, length)
+    })
+}
 #[cfg(unix)]
 fn raw_connect(fd: libc::c_int, address: SocketAddr) -> libc::c_int {
     with_raw_address(address, |raw, length| unsafe {
@@ -948,7 +1095,13 @@ pub(crate) fn with_raw_address<T>(
     }
 }
 #[cfg(not(unix))]
-fn connect_socket(address: SocketAddr) -> Result<TcpStream> {
+fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<TcpStream> {
+    if local.is_some() {
+        return Err(fail(
+            "ERR_TCP_UNSUPPORTED_OPTION",
+            "TCP localAddress is unsupported on this target",
+        ));
+    }
     TcpStream::connect_timeout(&address, Duration::from_millis(250)).map_err(io_error)
 }
 
@@ -975,19 +1128,67 @@ mod tests {
             .unwrap();
         (server, client, peer)
     }
+    /// All steps of one round, and the batches they gave.
+    fn steps(table: &mut Transport) -> Vec<Vec<Value>> {
+        let mut batches = Vec::new();
+        loop {
+            let step = table.poll(&json!({"next":!batches.is_empty()})).unwrap();
+            batches.push(step["events"].as_array().unwrap().clone());
+            if step["more"] == false {
+                return batches;
+            }
+        }
+    }
+    fn round(table: &mut Transport) -> Vec<Value> {
+        steps(table).concat()
+    }
+    #[test]
+    fn a_connection_closed_in_its_handshake_is_closed_for_the_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut table = Transport::default();
+        let tls = json!({"servername":"localhost"});
+        let id = table
+            .connect(&json!({"host":"127.0.0.1","port":port,"tls":tls}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        round(&mut table);
+        table.close(&args(id)).unwrap();
+        let mut hello = Vec::new();
+        peer.read_to_end(&mut hello).unwrap();
+        assert!(table.connections.is_empty());
+    }
+    #[test]
+    fn a_step_leaves_the_connections_after_it_alone() {
+        let mut table = Transport::default();
+        let (_, first, first_peer) = pair(&mut table, "127.0.0.1");
+        let (_, second, second_peer) = pair(&mut table, "127.0.0.1");
+        write(&mut table, first_peer, b"one");
+        write(&mut table, second_peer, b"two");
+        std::thread::sleep(Duration::from_millis(20));
+        let batches = steps(&mut table);
+        let of = |id: u64| batches.iter().position(|b| !data(b, id).is_empty());
+        assert!(of(first).unwrap() < of(second).unwrap(), "{batches:?}");
+        assert!(batches
+            .iter()
+            .all(|b| b.iter().all(|e| e["id"] == b[0]["id"])));
+        // one that is closed between two steps is passed over
+        write(&mut table, first_peer, b"one");
+        write(&mut table, second_peer, b"two");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(table.poll(&Value::Null).unwrap()["more"], true);
+        table.close(&json!({"id":second})).unwrap();
+        while table.poll(&json!({"next":true})).unwrap()["more"] == true {}
+        assert!(table.round.is_empty());
+    }
     fn until(table: &mut Transport, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut events = Vec::new();
         loop {
-            events.extend(
-                table
-                    .poll(&Value::Null)
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .cloned(),
-            );
+            events.extend(round(table));
             if ready(&events) {
                 return events;
             }
@@ -1056,8 +1257,8 @@ mod tests {
             }
             table.pause(&json!({"id":peer,"enabled":true})).unwrap();
             assert!(write(&mut table, client, &[0, 255, 128, 1]));
-            let events = table.poll(&Value::Null).unwrap();
-            assert_eq!(events, json!([]), "a paused peer reads nothing");
+            let events = round(&mut table);
+            assert!(events.is_empty(), "a paused peer reads nothing");
             table.pause(&json!({"id":peer,"enabled":false})).unwrap();
             let events = until(&mut table, |events| !data(events, peer).is_empty());
             assert_eq!(data(&events, peer), [0, 255, 128, 1]);
@@ -1142,7 +1343,7 @@ mod tests {
         let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reserved.local_addr().unwrap();
         drop(reserved);
-        let socket = connect_socket(address).unwrap();
+        let socket = connect_socket(address, None).unwrap();
         let mut descriptor = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLOUT,
@@ -1234,9 +1435,8 @@ mod tests {
         let mut received = Vec::new();
         let mut acknowledgements = 0;
         while received.len() < bytes.len() {
-            let batch = table.poll(&Value::Null).unwrap();
-            let events = batch.as_array().unwrap();
-            received.extend(data(events, peer));
+            let events = round(&mut table);
+            received.extend(data(&events, peer));
             acknowledgements += events
                 .iter()
                 .filter(|event| event["id"] == client && event["kind"] == "write")
@@ -1366,6 +1566,82 @@ mod tests {
         assert_eq!(decoded_write(&json!({"data":encoded})).unwrap(), limit);
     }
     #[test]
+    fn an_idle_connection_is_spent_once_its_peer_spoke_or_left() {
+        let mut table = Transport::default();
+        let (_, client, peer) = pair(&mut table, "127.0.0.1");
+        assert_eq!(table.spent(&args(client)).unwrap(), json!(false));
+        table.close(&args(peer)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while table.spent(&args(client)).unwrap() == json!(false) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(table.spent(&args(999)).unwrap(), json!(true));
+    }
+    #[test]
+    fn a_finished_answer_survives_a_peer_that_still_sends() {
+        let mut table = Transport::default();
+        let (_, client, peer) = pair(&mut table, "127.0.0.1");
+        write(&mut table, peer, b"answer");
+        table.end(&args(peer)).unwrap();
+        write(&mut table, client, &[7; 65536]);
+        until(&mut table, |events| {
+            events
+                .iter()
+                .any(|e| e["id"] == peer && e["kind"] == "finish")
+        });
+        table.close(&json!({"id":peer,"linger":true})).unwrap();
+        assert_eq!(table.lingering.len(), 1);
+        round(&mut table);
+        write(&mut table, client, b"more");
+        round(&mut table);
+        assert!(table.connections.contains_key(&client));
+        // a peer that neither sends nor closes is let go at the deadline
+        table.lingering[0].deadline = Instant::now();
+        round(&mut table);
+        assert!(table.lingering.is_empty());
+        table.close(&json!({"id":client,"linger":true})).unwrap();
+        assert!(table.lingering.is_empty());
+    }
+    #[test]
+    fn a_client_binds_its_own_end_where_it_is_told() {
+        let mut table = Transport::default();
+        let listening = table.listen(&json!({"host":"127.0.0.1","port":0})).unwrap();
+        let port = &listening["address"]["port"];
+        let connect = |local: Value| {
+            let mut options = json!({"host":"127.0.0.1","port":port});
+            for (key, value) in local.as_object().unwrap() {
+                options[key] = value.clone();
+            }
+            options
+        };
+        table
+            .connect(&connect(json!({"localAddress":"127.0.0.1"})))
+            .unwrap();
+        let taken = table
+            .connect(&connect(json!({"localPort":port})))
+            .unwrap_err();
+        assert_eq!(taken.code, "EADDRINUSE");
+        let foreign = connect(json!({"localAddress":"192.0.2.1"}));
+        assert_eq!(
+            table.connect(&foreign).unwrap_err().code,
+            "ERR_TCP_UNSUPPORTED_HOST"
+        );
+        let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 1));
+        assert_eq!(
+            local_address(&json!({"localPort":5}), v6).unwrap(),
+            Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 5)))
+        );
+        let remote = json!({"host":"192.0.2.1","port":443,"remote":true});
+        assert_eq!(socket_address(&remote).unwrap().port(), 443);
+    }
+    #[test]
+    fn a_wait_shorter_than_a_millisecond_still_waits() {
+        for (micros, millis) in [(0, 0), (1, 1), (1000, 1), (1001, 2), (60_000, 10)] {
+            assert_eq!(wait_millis(Duration::from_micros(micros)), millis);
+        }
+    }
+    #[test]
     fn socket_interests_cover_connect_write_pause_and_eof() {
         let mut table = Transport::default();
         let (_, client, _) = pair(&mut table, "127.0.0.1");
@@ -1380,6 +1656,12 @@ mod tests {
         assert_eq!(interests(connection), libc::POLLOUT);
         connection.sent = 1;
         assert_eq!(interests(connection), 0);
+        connection.ack = true;
+        assert_eq!(interests(connection), libc::POLLOUT);
+        connection.ack = false;
+        connection.finishing = true;
+        assert_eq!(interests(connection), libc::POLLOUT);
+        connection.finishing = false;
         connection.paused = false;
         connection.read_closed = true;
         assert_eq!(interests(connection), 0);
@@ -1473,7 +1755,7 @@ mod tests {
     #[test]
     fn actual_syscall_errors_and_connect_result_ownership_are_preserved() {
         assert_eq!(owned_socket(-1).unwrap_err().code, "ERR_TCP_IO");
-        assert_eq!(cloexec(-1).unwrap_err().code, "ERR_TCP_IO");
+        assert_eq!(cloexec(-1).unwrap_err().code, "EBADF");
         let socket = owned_socket(libc::AF_INET).unwrap();
         assert_eq!(
             socket_option(&socket, libc::SOL_SOCKET, -1, 0)

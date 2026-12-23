@@ -13636,7 +13636,6 @@ fn activate_backend(
 }
 
 fn reset_backend_transports() {
-    crate::http_compat::reset();
     crate::async_process::reset();
     crate::tcp_compat::reset();
     crate::node_sqlite::reset();
@@ -13680,7 +13679,6 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         "__ttSpawnSync",
         crate::process_compat::native_spawn_sync,
     );
-    bind_fn(scope, global, "__ttHttp", crate::http_compat::native_http);
     bind_fn(
         scope,
         global,
@@ -17022,7 +17020,6 @@ fn has_other_io() -> bool {
     let stdin = false;
     stdin
         || crate::fs_watch::has_pending_io()
-        || crate::http_compat::has_pending_io()
         || crate::async_process::has_pending_io()
         || crate::tcp_compat::has_pending_io()
 }
@@ -17030,8 +17027,7 @@ fn has_other_io() -> bool {
 fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (bool, bool) {
     pace_fs_watch_io(scope, global);
     pace_stdin(scope, global);
-    // every environment: a DOM test can hold handles too, and each pace returns at once without
-    pace_http_io(scope, global);
+    // every environment: a DOM test can hold handles too, and each pace returns at once without one
     let progress = (
         pace_async_process_io(scope, global),
         pace_tcp_io(scope, global),
@@ -17096,23 +17092,6 @@ fn pace_fs_watch_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     };
     let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
     crate::loop_idle::during(|| std::thread::sleep(timeout));
-}
-
-/// Pace real HTTP handles against kernel readiness before the virtual timer step. This
-/// prevents a listening test's timeout from elapsing before another process can connect.
-fn pace_http_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
-    if !crate::http_compat::has_pending_io() {
-        return;
-    }
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    let millis = if delay.is_finite() && delay > 0.0 {
-        delay.min(10.0)
-    } else {
-        0.0
-    };
-    call_global_bool(scope, global, "__ttPaced");
-    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
-    crate::loop_idle::during(|| crate::http_compat::wait_for_io(timeout));
 }
 
 /// Child pipes keep virtual time paced only while this context owns active children; an

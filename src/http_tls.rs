@@ -1,5 +1,4 @@
-//! Node HTTPS uses rustls and the existing incremental HTTP decoder.
-//! DNS and the TLS handshake stay off the isolate thread. Plain HTTP does no TLS work.
+//! TLS over the sockets of `tcp_compat`, with rustls: node:tls and, on it, node:https.
 #[path = "http_tls_certificate.rs"]
 mod certificate;
 #[path = "http_tls_chain.rs"]
@@ -20,19 +19,16 @@ use super::{fail, io_error, Result};
 pub(crate) use errors::caused_code;
 use peers::terms;
 pub(crate) use peers::Judge;
+use rustls::crypto::CryptoProvider;
 use rustls::{
     ClientConfig, ClientConnection, ConnectionCommon, ServerConfig, ServerConnection, SideData,
     StreamOwned, SupportedProtocolVersion,
 };
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::ops::Deref;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
-};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use verifier::{AnyServer, Clients};
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
@@ -293,100 +289,6 @@ impl Write for Socket {
         }
     }
 }
-#[derive(Default)]
-struct Control {
-    cancelled: AtomicBool,
-    socket: Mutex<Option<TcpStream>>,
-}
-impl Control {
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Some(socket) = self
-            .socket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
-    }
-    fn check(&self) -> Result<()> {
-        if self.cancelled.load(Ordering::Acquire) {
-            Err(fail("ECONNRESET", "HTTPS request was cancelled"))
-        } else {
-            Ok(())
-        }
-    }
-}
-pub(super) struct Pending {
-    receiver: mpsc::Receiver<Result<Socket>>,
-    control: Option<Arc<Control>>,
-    pub output: Vec<u8>,
-    pub finish: bool,
-    pub pending_ack: bool,
-    pub head: bool,
-    pub no_delay: bool,
-}
-impl Pending {
-    pub fn new(args: &Value) -> Result<Self> {
-        let control = Arc::new(Control::default());
-        let worker_control = Arc::clone(&control);
-        let args = args.clone();
-        let head = args["head"].as_bool().unwrap_or(false);
-        let (sender, receiver) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("turbo-test-https".into())
-            .spawn(move || {
-                let _ = sender.send(connect(&args, &worker_control));
-            })
-            .map_err(io_error)?;
-        Ok(Self {
-            receiver,
-            control: Some(control),
-            output: Vec::new(),
-            finish: false,
-            pending_ack: false,
-            head,
-            no_delay: true,
-        })
-    }
-    pub fn poll(&mut self) -> Option<Result<Socket>> {
-        match self.receiver.try_recv() {
-            Ok(result) => {
-                self.control.take();
-                Some(result)
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(fail(
-                "ERR_TLS_HANDSHAKE_FAILED",
-                "HTTPS handshake worker exited",
-            ))),
-        }
-    }
-}
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if let Some(control) = &self.control {
-            control.cancel();
-        }
-    }
-}
-
-fn endpoint(args: &Value) -> Result<(&str, u16)> {
-    let host = args["host"]
-        .as_str()
-        .ok_or_else(|| fail("ERR_INVALID_ARG_TYPE", "Missing HTTPS hostname"))?;
-    let port = args["port"]
-        .as_u64()
-        .filter(|port| *port <= 65535)
-        .ok_or_else(|| fail("ERR_SOCKET_BAD_PORT", "Invalid HTTPS port"))?;
-    Ok((host, port as u16))
-}
-fn remember_socket(control: &Control, tcp: &TcpStream) -> Result<()> {
-    *control.socket.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(tcp.try_clone().map_err(io_error)?);
-    control.check()
-}
 fn server_name(args: &Value, host: &str) -> Result<rustls::pki_types::ServerName<'static>> {
     let name = args["servername"]
         .as_str()
@@ -401,71 +303,6 @@ fn session(args: &Value, host: &str) -> Result<ClientConnection> {
     let name = server_name(args, host)?;
     ClientConnection::new(config(args)?, name)
         .map_err(|e| fail("ERR_TLS_HANDSHAKE_FAILED", &e.to_string()))
-}
-fn ready_socket(tls: &mut TlsStream) -> Result<()> {
-    tls.sock.set_read_timeout(None).map_err(io_error)?;
-    tls.sock.set_write_timeout(None).map_err(io_error)?;
-    tls.sock.set_nonblocking(true).map_err(io_error)
-}
-fn connect(args: &Value, control: &Control) -> Result<Socket> {
-    let (host, port) = endpoint(args)?;
-    let tcp = connect_tcp(&hosts(args, host), port, control)?;
-    remember_socket(control, &tcp)?;
-    let mut tls = StreamOwned::new(session(args, host)?, tcp);
-    handshake(&mut tls, control)?;
-    ready_socket(&mut tls)?;
-    Ok(Socket::Secure(Box::new(tls)))
-}
-/// The addresses a request's `lookup` found, else the host itself.
-fn hosts<'a>(args: &'a Value, host: &'a str) -> Vec<&'a str> {
-    match args["addresses"].as_array() {
-        Some(found) => found.iter().filter_map(Value::as_str).collect(),
-        None => vec![host],
-    }
-}
-fn socket_addresses(hosts: &[&str], port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let mut addresses = Vec::new();
-    for host in hosts {
-        addresses.extend((host.trim_matches(['[', ']']), port).to_socket_addrs()?);
-    }
-    Ok(addresses)
-}
-fn connect_tcp(hosts: &[&str], port: u16, control: &Control) -> Result<TcpStream> {
-    let addresses = socket_addresses(hosts, port).map_err(|e| fail("ENOTFOUND", &e.to_string()))?;
-    let mut failure = fail("ENOTFOUND", "HTTPS hostname has no addresses");
-    for address in addresses {
-        control.check()?;
-        match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            Ok(tcp) => {
-                tcp.set_nodelay(true).map_err(io_error)?;
-                return Ok(tcp);
-            }
-            Err(error) => failure = io_error(error),
-        }
-    }
-    Err(failure)
-}
-fn handshake_timeouts(tls: &mut TlsStream) -> Result<()> {
-    tls.sock
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(io_error)?;
-    tls.sock
-        .set_write_timeout(Some(Duration::from_millis(100)))
-        .map_err(io_error)
-}
-fn handshake(tls: &mut TlsStream, control: &Control) -> Result<()> {
-    handshake_timeouts(tls)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while tls.conn.is_handshaking() {
-        control.check()?;
-        if Instant::now() >= deadline {
-            return Err(fail("ETIMEDOUT", "TLS handshake timed out"));
-        }
-        if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
-            handshake_error(error)?;
-        }
-    }
-    Ok(())
 }
 fn handshake_error(error: std::io::Error) -> Result<()> {
     if matches!(
@@ -578,10 +415,6 @@ fn key_error(error: rustls::Error) -> super::Failure {
         other => config_error(other),
     }
 }
-/// What `createServer` can tell about its certificate before it listens.
-pub(super) fn check_identity(args: &Value) -> Result<()> {
-    certified(args).map(drop)
-}
 /// What `createSecureContext` can tell about its options: a certificate or a key may be alone.
 pub(crate) fn check_context(args: &Value) -> Result<()> {
     if args.get("cert").is_some() && certificates(&args["cert"])?.is_empty() {
@@ -652,8 +485,27 @@ fn by_name(args: &Value) -> Result<Arc<ByName>> {
         names,
     }))
 }
+/// The crypto of one context: `ciphers`, when given, names the suites that count, in order.
+fn provider(args: &Value) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    if args["ciphers"].is_array() {
+        let known = std::mem::take(&mut provider.cipher_suites);
+        provider.cipher_suites = strings(&args["ciphers"])
+            .filter_map(|name| {
+                known
+                    .iter()
+                    .find(|suite| suite_name(suite) == name)
+                    .copied()
+            })
+            .collect();
+    }
+    Arc::new(provider)
+}
+fn suite_name(suite: &rustls::SupportedCipherSuite) -> String {
+    format!("{:?}", suite.suite())
+}
 pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider(args);
     let clients = peers::clients(args, &provider)?;
     let verifier = match &clients {
         None => rustls::server::WebPkiClientVerifier::no_client_auth(),
@@ -693,7 +545,7 @@ fn server_check(
     Ok(Arc::new(peers::server_certificates(args, provider)?))
 }
 fn config(args: &Value) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider(args);
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&versions(args)?)
         .map_err(config_error)?
@@ -713,23 +565,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn endpoint_validation_does_not_invent_invalid_port_errors() {
-        assert_eq!(
-            endpoint(&json!({"host":"localhost","port":0})).unwrap(),
-            ("localhost", 0)
-        );
-        assert_eq!(
-            endpoint(&json!({"port":443})).unwrap_err().code,
-            "ERR_INVALID_ARG_TYPE"
-        );
-        assert_eq!(
-            endpoint(&json!({"host":"localhost","port":65536}))
-                .unwrap_err()
-                .code,
-            "ERR_SOCKET_BAD_PORT"
-        );
-    }
-    #[test]
     fn certificate_errors_keep_node_codes_without_parsing_display_messages() {
         use rustls::CertificateError::*;
         let cases = [
@@ -745,6 +580,10 @@ mod tests {
         }
         assert!(handshake_error(std::io::ErrorKind::TimedOut.into()).is_ok());
         assert!(handshake_error(std::io::ErrorKind::WouldBlock.into()).is_ok());
+        let other = std::io::Error::other("peer broke the TLS exchange");
+        let error = handshake_error(other).unwrap_err();
+        assert_eq!(error.code, "ERR_TLS_HANDSHAKE_FAILED");
+        assert_eq!(error.message, "peer broke the TLS exchange");
     }
     #[test]
     fn server_settings_outside_what_exists_are_refused() {
@@ -767,6 +606,14 @@ mod tests {
         assert!(!matches_name("q*x*.test", "qab.test"));
     }
     #[test]
+    fn named_ciphers_narrow_the_suites_and_keep_their_order() {
+        let names = ["TLS13_AES_256_GCM_SHA384", "TLS13_AES_128_GCM_SHA256"];
+        let chosen = provider(&json!({"ciphers":[names[0],"UNKNOWN",names[1]]}));
+        let kept: Vec<_> = chosen.cipher_suites.iter().map(suite_name).collect();
+        assert_eq!(kept, names);
+        assert!(provider(&json!({})).cipher_suites.len() > 2);
+    }
+    #[test]
     fn a_plain_socket_has_no_handshake_to_wait_for() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -774,18 +621,4 @@ mod tests {
         assert_eq!(socket.handshake().unwrap(), Some(Value::Null));
         assert!(!socket.unsent());
     }
-    #[test]
-    fn cancelled_control_cannot_start_a_new_connection() {
-        let control = Control::default();
-        control.cancel();
-        assert_eq!(control.check().unwrap_err().code, "ECONNRESET");
-        assert_eq!(
-            connect_tcp(&["localhost"], 0, &control).unwrap_err().code,
-            "ECONNRESET"
-        );
-    }
 }
-
-#[cfg(test)]
-#[path = "http_tls_safety_tests.rs"]
-mod safety_tests;

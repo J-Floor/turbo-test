@@ -1,5 +1,5 @@
-//! node:http accepts keep-alive on both sides (Node 22): the connection still closes after one
-//! message pair, and the server timeout settings are readable.
+//! node:http keeps a connection open for both sides, and the server timeout settings are readable.
+//! The connections themselves are covered by http_persistent.rs.
 #![cfg(unix)]
 mod common;
 use common::{json_report, turbo_test, Project};
@@ -48,11 +48,10 @@ it('serves and requests with keep-alive headers and agent options', async () => 
   const port = await listen(server);
   const agent = new http.Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 1 });
   const first = await get({ port, host: '127.0.0.1', agent, headers: { Connection: 'keep-alive' } });
-  // Asked to keep alive, both sides still close: the documented difference from Node.
-  expect(first).toEqual({ status: 200, body: 'alive', connection: 'close', keepAlive: 'timeout=5' });
+  expect(first).toEqual({ status: 200, body: 'alive', connection: 'keep-alive', keepAlive: 'timeout=5' });
   const second = await get({ port, host: '127.0.0.1', agent });
   expect(second.body).toBe('alive');
-  expect(received).toEqual(['close', 'close']);
+  expect(received).toEqual(['keep-alive', 'keep-alive']);
   agent.destroy();
   await closed(server);
 });

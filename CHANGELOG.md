@@ -23,6 +23,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:tty`: `ReadStream` and `WriteStream` read and write a terminal, `isatty` tells one, and raw
   mode, the window size and the color depth work. An addon that opens terminals runs.
 - `process.report.getReport().sharedObjects`: the libraries of the Node that `process.execPath` names.
+- `node:http` and `node:https` keep connections open and reuse them as in Node: server
+  keep-alive, pipelining and timeouts, Agent pools, and real sockets in requests, upgrades and
+  `clientError`. Before, each connection closed after one request.
+- HTTPS and TLS accept `pfx`, `passphrase` and `ciphers`; HTTPS requests accept
+  `checkServerIdentity`, `lookup`, `socketPath` and `secureContext`.
 
 ### Fixed
 

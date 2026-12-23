@@ -1,28 +1,5 @@
-// HTTPS clients are native and Node-only. The ordinary HTTP path stays unchanged.
-class __HttpsSocket extends __HttpSocket {
-  setTimeout(delay, callback) {
-    // An upgraded connection has no request left: its socket times itself out, as over http.
-    if (this._connection.upgraded) return super.setTimeout(delay, callback);
-    if (callback) this.once('timeout', callback);
-    const request = this._connection.outgoing;
-    if (typeof request?.setTimeout !== 'function') throw __streamError('ERR_HTTP_UNSUPPORTED_TIMEOUT', 'Socket timeouts require a client request');
-    if (!this._timeoutForwarder) { this._timeoutForwarder = () => this.emit('timeout'); request.on('timeout', this._timeoutForwarder); }
-    request.setTimeout(delay); return this;
-  }
-}
-
-class __HttpsIncoming extends __HttpIncoming {
-  setTimeout(delay, callback) {
-    if (callback) this.once('timeout', callback);
-    if (!this._timeoutForwarder) { this._timeoutForwarder = () => this.emit('timeout'); this.socket.on('timeout', this._timeoutForwarder); }
-    this.socket.setTimeout(delay); return this;
-  }
-}
-
-class __HttpsAgentState extends __Agent {
-  constructor(options) { super(options); this.protocol = 'https:'; this.defaultPort = 443; }
-}
-const __HttpsAgent = __agentConstructor(__HttpsAgentState);
+// node:https: the http client and server over tls.connect and tls.Server, after Node v24's
+// lib/https.js (MIT). It needs the Node test environment, as node:tls does.
 function __httpsNodeOnly() {
   if ((globalThis.__ttEnvName || 'node') !== 'node') throw __streamError('ERR_HTTPS_NODE_ENV_ONLY', 'HTTPS clients require the Node test environment');
 }
@@ -30,27 +7,6 @@ function __httpsPem(value, name) {
   if (typeof value === 'string') return value;
   if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
   throw __keyArgType('options.' + name, 'of type string or an instance of Buffer, TypedArray, or DataView', value);
-}
-// one PEM text or a list; an entry of a list of keys can be { pem }
-function __httpsPems(value, name) {
-  const plain = (entry) => (name === 'key' && entry?.pem !== undefined && !entry.passphrase ? entry.pem : entry);
-  return Array.isArray(value) ? value.map((entry) => __httpsPem(plain(entry), name)) : [__httpsPem(value, name)];
-}
-function __httpsValidate(options) {
-  for (const name of ['pfx', 'passphrase', 'secureContext', 'checkServerIdentity', 'socketPath', 'ciphers']) {
-    if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
-  }
-  if (options.rejectUnauthorized !== undefined && typeof options.rejectUnauthorized !== 'boolean') throw new TypeError('rejectUnauthorized must be a boolean');
-  if (options.servername !== undefined && typeof options.servername !== 'string') throw new TypeError('servername must be a string');
-}
-function __httpsParameters(options) {
-  const result = {
-    tls: true, servername: options.servername,
-    rejectUnauthorized: __tlsRejects(options),
-    extraCa: process.env.NODE_EXTRA_CA_CERTS,
-  };
-  Object.assign(result, __httpsTlsOptions(options));
-  return result;
 }
 function __httpsVersion(name) {
   if (['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3'].includes(name)) return name;
@@ -60,64 +16,92 @@ function __httpsVersion(name) {
 const __httpsGiven = (value, name) => Boolean(value) || (name === 'crl' && value === '');
 // The certificate options both ends take, as lists of PEM strings, and the version range.
 function __httpsTlsOptions(options) {
-  const result = {};
-  for (const name of ['ca', 'cert', 'key', 'crl']) {
-    if (__httpsGiven(options[name], name)) result[name] = __httpsPems(options[name], name);
-  }
+  const result = __tlsIdentity(options);
   for (const name of ['minVersion', 'maxVersion']) {
     if (options[name] != null) result[name] = __httpsVersion(options[name]);
   }
-  return options.secureProtocol ? { ...result, ...__tlsMethod(options) } : result;
+  if (options.secureProtocol) Object.assign(result, __tlsMethod(options));
+  return __tlsTakeCiphers(result, options.ciphers);
+}
+
+// ---- the agent ----
+// A check of the server that belongs to one request: its socket serves no other.
+const __kHttpsOwnCheck = Symbol('kPerRequestCheckServerIdentity');
+let __httpsOwnChecks = 0;
+const __HTTPS_NAME = ['ca', 'cert', 'clientCertEngine', 'ciphers', 'key', 'pfx', 'rejectUnauthorized', 'servername', 'minVersion', 'maxVersion', 'secureProtocol', 'crl', 'honorCipherOrder', 'ecdhCurve', 'dhparam',
+  'secureOptions', 'sessionIdContext', 'sigalgs', 'privateKeyIdentifier', 'privateKeyEngine'];
+const __httpsNameParts = {
+  __proto__: null,
+  pfx: ({ pfx, passphrase }) => (Array.isArray(pfx) ? pfx.map((one) => `:${one?.buf || one}:${one?.passphrase || passphrase}`).join('') : pfx || ''),
+  servername: ({ servername, host }) => (servername && servername !== host ? servername : ''),
+  sigalgs: ({ sigalgs }) => (sigalgs ? JSON.stringify(sigalgs) : ''),
+  // these count also when they are off
+  rejectUnauthorized: ({ rejectUnauthorized: value }) => value ?? '',
+  honorCipherOrder: ({ honorCipherOrder: value }) => value ?? '',
+  secureOptions: ({ secureOptions: value }) => value ?? '',
+};
+function __HttpsAgent(options) {
+  if (!(this instanceof __HttpsAgent)) return new __HttpsAgent(options);
+  __Agent.call(this, { ...options, defaultPort: options?.defaultPort ?? 443, protocol: options?.protocol ?? 'https:' });
+  this.maxCachedSessions = this.options.maxCachedSessions ?? 100;
+}
+Object.setPrototypeOf(__HttpsAgent, __Agent);
+Object.setPrototypeOf(__HttpsAgent.prototype, __Agent.prototype);
+Object.defineProperty(__HttpsAgent, 'name', { value: 'Agent' });
+Object.assign(__HttpsAgent.prototype, {
+  createConnection(...args) {
+    const { options } = __tlsConnectArguments(args);
+    const socket = __tlsConnect({ ...options, remote: true });
+    if (options[__kHttpsOwnCheck]) socket[__kHttpsOwnCheck] = true;
+    return socket;
+  },
+  keepSocketAlive(socket) { return !socket[__kHttpsOwnCheck] && __Agent.prototype.keepSocketAlive.call(this, socket); },
+  getName(options = {}) {
+    const parts = __HTTPS_NAME.map((name) => (name in __httpsNameParts ? __httpsNameParts[name](options) : options[name] || ''));
+    const own = options[__kHttpsOwnCheck];
+    return [__Agent.prototype.getName.call(this, options), ...parts].join(':') + (own ? `:${own}` : '');
+  },
+});
+
+// ---- requests ----
+function __httpsAgentChecks({ agent, createConnection }) {
+  if (agent === false) return false;
+  const chosen = agent ?? (typeof createConnection === 'function' ? null : __https.globalAgent);
+  return chosen?.options?.checkServerIdentity !== undefined;
 }
 function __httpsRequest(input, options, callback) {
   __httpsNodeOnly();
-  if (typeof options === 'function') { callback = options; options = undefined; }
-  const normalized = __httpOptions(input, options, 'https:');
-  const agent = normalized.agent === undefined ? __https.globalAgent : normalized.agent;
-  const merged = { ...(agent?.options || {}), ...normalized, agent };
-  __httpsValidate(merged);
-  __httpRequestOptions(merged);
-  merged._tls = __httpsParameters(merged);
-  return new __HttpRequest(merged, callback);
+  const given = __httpArguments(input, options, callback);
+  const target = { __proto__: null, ...given.options, _defaultAgent: __https.globalAgent };
+  const { checkServerIdentity: check } = target;
+  if (check !== undefined && check !== __tlsCheckServerIdentity && !__httpsAgentChecks(target)) target[__kHttpsOwnCheck] = ++__httpsOwnChecks;
+  return new __HttpRequest(target, given.callback);
 }
-function __httpsGet(...args) { const request = __httpsRequest(...args); request.end(); return request; }
-function __httpsServerContext(options) {
-  for (const name of ['pfx', 'passphrase', 'secureContext', 'SNICallback', 'ALPNCallback', 'ciphers']) {
-    if (options[name] !== undefined) throw __streamError('ERR_HTTPS_UNSUPPORTED_OPTION', 'HTTPS option ' + name + ' is not supported');
-  }
-  const context = __httpsTlsOptions(options);
-  context.requestCert = options.requestCert === true;
-  context.rejectUnauthorized = options.rejectUnauthorized !== false;
-  context.alpn = options.ALPNProtocols === undefined ? ['http/1.1'] : __tlsProtocols(options.ALPNProtocols);
-  return context;
+function __httpsGet(input, options, callback) {
+  const request = __httpsRequest(input, options, callback);
+  request.end();
+  return request;
 }
-// A bad or mismatched key throws here, as in Node, not when the server listens.
-function __httpsCheckedContext(options) {
-  const context = __httpsServerContext(options);
-  if (context.cert && context.key) __httpNative('check', context);
-  return context;
-}
-class __HttpsServer extends __HttpServer {
+
+// ---- the server ----
+class __HttpsServerState extends __TlsServerState {
   constructor(options, listener) {
     __httpsNodeOnly();
-    super(options, listener);
-    this._context = __httpsCheckedContext(typeof options === 'object' && options ? options : {});
-    this._contexts = [];
+    const [given, handler] = __httpServerArguments(options, listener);
+    const protocols = given.ALPNProtocols || given.ALPNCallback ? {} : { ALPNProtocols: ['http/1.1'] };
+    super({ noDelay: true, ...protocols, ...given }, __httpConnection);
+    __httpServerOptions(this, given);
+    if (handler) this.on('request', handler);
+    this.on('tlsClientError', (error, socket) => { if (!this.emit('clientError', error, socket)) socket.destroy(error); });
   }
-  _listenExtra() { return { ...this._context, tls: true, contexts: this._contexts }; }
-  addContext(name, context) {
-    const named = __httpsTlsOptions(context);
-    __httpNative('check', named);
-    this._contexts.push({ name: String(name), ...named });
-    this._secure();
-  }
-  setSecureContext(options) {
-    this._context = __httpsCheckedContext(options);
-    this._secure();
-  }
-  _secure() {
-    if (this.listening) __httpNative('secure', { id: this._id, ...this._listenExtra() });
-  }
+  close(callback) { this.closeIdleConnections(); return super.close(callback); }
 }
-Object.assign(__https, { Agent: __HttpsAgent, globalAgent: new __HttpsAgent(), request: __httpsRequest, get: __httpsGet,
+Object.assign(__HttpsServerState.prototype, __httpServerMethods);
+// Node's https.Server is callable without `new`.
+function __HttpsServer(options, listener) { return Reflect.construct(__HttpsServerState, [options, listener], new.target || __HttpsServer); }
+Object.setPrototypeOf(__HttpsServer, __TlsServer);
+__HttpsServer.prototype = __HttpsServerState.prototype;
+Object.defineProperty(__HttpsServer, 'name', { value: 'Server' });
+Object.defineProperty(__HttpsServer.prototype, 'constructor', { value: __HttpsServer, writable: true, configurable: true });
+Object.assign(__https, { Agent: __HttpsAgent, globalAgent: new __HttpsAgent(__agentGlobalOptions), request: __httpsRequest, get: __httpsGet,
   Server: __HttpsServer, createServer: (options, listener) => new __HttpsServer(options, listener) });

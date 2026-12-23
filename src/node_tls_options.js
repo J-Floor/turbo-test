@@ -3,7 +3,7 @@
 // name. Left alone, because nothing depends on them: `minDHSize` and `honorCipherOrder` (there
 // are only ECDHE suites, each a strong one), `sessionTimeout` and `sessionIdContext` (no session
 // is resumed), and `enableTrace`.
-const __TLS_CONTEXT_REFUSED = ['pfx', 'passphrase', 'ciphers', 'sigalgs', 'ticketKeys', 'secureOptions', 'clientCertEngine', 'privateKeyEngine', 'privateKeyIdentifier'];
+const __TLS_CONTEXT_REFUSED = ['sigalgs', 'ticketKeys', 'secureOptions', 'clientCertEngine', 'privateKeyEngine', 'privateKeyIdentifier'];
 const __TLS_CLIENT_REFUSED = ['socket', 'session', 'pskCallback', 'requestOCSP'];
 const __TLS_SERVER_REFUSED = ['SNICallback', 'ALPNCallback', 'pskCallback', 'pskIdentityHint'];
 function __tlsRefuse(options, names) {
@@ -73,7 +73,7 @@ function __tlsProtocols(names) {
   return Array.isArray(names) ? names.map(__tlsProtocolName) : [];
 }
 // The options that are the TCP connection's own. It takes, or refuses, each by itself.
-const __TLS_NET_OPTIONS = ['port', 'host', 'path', 'family', 'hints', 'lookup', 'localAddress', 'localPort', 'autoSelectFamily', 'autoSelectFamilyAttemptTimeout', 'blockList', 'fd'];
+const __TLS_NET_OPTIONS = ['port', 'host', 'path', 'family', 'hints', 'lookup', 'localAddress', 'localPort', 'autoSelectFamily', 'autoSelectFamilyAttemptTimeout', 'blockList', 'fd', 'remote'];
 const __TLS_SOCKET_OPTIONS = ['allowHalfOpen', 'highWaterMark', 'readableHighWaterMark', 'writableHighWaterMark', 'noDelay', 'keepAlive', 'keepAliveInitialDelay', 'signal', 'onread'];
 const __TLS_LISTENER_OPTIONS = ['allowHalfOpen', 'highWaterMark', 'noDelay', 'keepAlive', 'keepAliveInitialDelay', 'pauseOnConnect', 'blockList'];
 const __tlsPick = (options, names) => Object.fromEntries(names.filter((name) => options[name] != null).map((name) => [name, options[name]]));

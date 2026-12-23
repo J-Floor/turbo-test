@@ -73,7 +73,7 @@ function __destroyStream(stream, error) {
 }
 // How a stream of any kind fails from the outside; undefined for what is no stream.
 function __streamFailure(stream) {
-  if (__isNodeStream(stream)) return (error) => stream.destroy(error);
+  if (__isAnyNodeStream(stream)) return (error) => stream.destroy(error);
   const readable = __webReadableOf(stream), writable = __webWritableOf(stream);
   if (readable !== undefined) return (error) => readable.controller.kind.error(readable.controller, error);
   return writable === undefined ? undefined : (error) => __webWritableErrorIfNeeded(writable.controller, error);
@@ -92,7 +92,7 @@ __addMissing(__stream, {
   duplexPair: __duplexPair,
   addAbortSignal: __addAbortSignal,
   destroy: __destroyStream,
-  isDestroyed: (stream) => (__isNodeStream(stream) ? Boolean(stream.destroyed) : null),
+  isDestroyed: (stream) => (__isAnyNodeStream(stream) ? Boolean(stream.destroyed) : null),
   isDisturbed: (stream) => Boolean(stream && (__webReadableOf(stream)?.disturbed || stream.readableDidRead || stream.readableAborted)),
   isErrored: (stream) => Boolean(stream && (stream.errored || (__webReadableOf(stream) ?? __webWritableOf(stream))?.state === 'errored')),
   isReadable: (stream) => (__webReadableOf(stream) === undefined ? __isStreamReadable(stream) : __webReadableOf(stream).state === 'readable'),

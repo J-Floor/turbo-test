@@ -199,19 +199,20 @@ complete database execution environment.
 IPv4-mapped addresses; this does not itself provide socket transport.
 
 The host I/O surface supports synchronous `spawnSync`/`execFileSync`/`execSync` and
-loopback HTTP/1.0–1.1 with content-length or chunked bodies. HTTP uses one request per
-connection, shared message/socket identity, socket close events and native TCP_NODELAY.
-A `keep-alive` request or response header is accepted and sent as `close`. Idle socket
-timeouts (`server.setTimeout`, `socket`, request and response `setTimeout`, all in the
-Node 22 baseline) fire as there; server header, request and keep-alive timeouts are validated but not enforced,
-and an HTTP socket's `setKeepAlive` has no effect.
+loopback HTTP/1.0–1.1 with content-length or chunked bodies. A connection carries many
+requests, as in Node: keep-alive by HTTP version and `Connection` header, pipelined requests
+answered in order, `keepAliveTimeout`, `headersTimeout`, `requestTimeout`,
+`maxRequestsPerSocket`, and `clientError` with a writable socket. All requests of a
+connection share one `net.Socket` (or `tls.TLSSocket`), with its byte counts, timeouts and
+events. An open server or connection does not hold the end of a test file.
 HTTP socket state reflects the real connection. Node mode also has native HTTPS clients
 with certificate verification and streamed responses, and `tls.connect` and
 `tls.createServer` on loopback (see below).
-Standard HTTP/HTTPS Agent instances support Node option defaults, callable/subclass
-construction, basic destination keys and registered socket cleanup. Requests honor
-Agent protocol/default ports. Per-Agent keepalive pools, scheduling queues and custom
-`addRequest`/`createConnection` hooks remain unsupported. `http.Server` has
+HTTP and HTTPS Agents pool connections as in Node 24: `keepAlive`, `maxSockets`,
+`maxTotalSockets`, `maxFreeSockets`, `scheduling`, `timeout`, the `free` event,
+`createConnection`, and a global agent that keeps connections alive. A request sent on a
+connection that the server has closed fails with `ECONNRESET` and `reusedSocket` set; a
+retry is up to the caller. `http.Server` has
 `closeAllConnections()` and `closeIdleConnections()` (Node 18.2); `net` has the
 `get`/`setDefaultAutoSelectFamily` and `…AttemptTimeout` accessors (Node 18.18/19.4/19.8, Node 20+ defaults).
 
@@ -305,8 +306,10 @@ callbacks, abort-signal options and other unlisted file-stream options are not a
 `https.createServer` serves on loopback in the Node environment with `key`, `cert`,
 `ca`, `crl`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`,
 `secureProtocol` and `addContext`; requests take `cert`, `key`, `crl` and the version options.
-Only TLS 1.2 and 1.3 exist. `pfx`, `passphrase`, `ciphers`, `SNICallback`, `ALPNCallback`, custom
-connection or hostname-verification callbacks, proxy tunnels and connection pooling are not added.
+Only TLS 1.2 and 1.3 exist. Requests and servers also take `pfx`, `passphrase` (PKCS#12 and
+encrypted PKCS#8 keys), `ciphers` and `secureContext`; requests take `checkServerIdentity`,
+`lookup` and `socketPath`. `SNICallback`, `ALPNCallback`, TLS sessions, encrypted PKCS#1 keys and
+proxy tunnels are not added.
 
 `tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
 with the same certificate and version options, plus `checkServerIdentity`, `servername`,

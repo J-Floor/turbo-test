@@ -38,8 +38,6 @@ const __mkServer = () => { const s = new __EventEmitter(); s.listen = (..._a) =>
 const __http = { Agent: __Agent, globalAgent: new __Agent(), ClientRequest: __ClientRequest, IncomingMessage: __IncomingMessage, ServerResponse: class extends __EventEmitter { setHeader() {} end() { return this; } write() { return true; } writeHead() { return this; } }, Server: class extends __EventEmitter {}, METHODS: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'], STATUS_CODES: {}, createServer: __mkServer, request: () => new __ClientRequest(), get: () => new __ClientRequest() };
 __http.default = __http;
 const __https = Object.assign({}, __http, { Agent: __Agent, globalAgent: new __Agent() }); __https.default = __https;
-/* __TT_NODE_HTTP__ */
-Object.assign(__http, __nodeHttp);
 // The HTTP transport is asynchronous so a server in the same isolate can make progress.
 // fetch resolves once the headers arrive and streams the body with backpressure; the streams
 // still open when a file's resources are reset fail with a TypeError, as a dropped connection does.
@@ -88,7 +86,7 @@ function __fetchResponse(init, incoming) {
 Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writable: true, value: (url, init) => new Promise((resolve, reject) => {
   const headers = Object.fromEntries(init.headers);
   let fail = null;
-  const request = __http.request(url, { method: init.method || 'GET', headers }, (incoming) => {
+  const request = __http.request(url, { method: init.method || 'GET', headers, agent: __httpFetchAgent() }, (incoming) => {
     try {
       const opened = __fetchResponse(init, incoming);
       fail = opened.fail; resolve(opened.response);
@@ -99,7 +97,6 @@ Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writabl
   if (signal) signal.addEventListener('abort', () => { if (fail) fail(signal.reason); request.destroy(signal.reason); }, { once: true });
   request.end(init.body == null ? undefined : Buffer.from(init.body));
 }) });
-/* __TT_NODE_HTTPS__ */
 /* __TT_NODE_WEBSOCKET__ */
 /* __TT_NODE_BLOCKLIST__ */
 const __net = { isIP: (input) => globalThis.__ttIsIP(input), isIPv4: (input) => globalThis.__ttIsIP(input) === 4, isIPv6: (input) => globalThis.__ttIsIP(input) === 6 }; __net.BlockList = __NodeBlockList; __net.default = __net;
@@ -108,6 +105,9 @@ Object.assign(__net, __nodeTcp);
 /* __TT_NODE_TLS_IDENTITY__ */
 /* __TT_NODE_TLS_OPTIONS__ */
 /* __TT_NODE_TLS__ */
+/* __TT_NODE_HTTP__ */
+Object.assign(__http, __nodeHttp);
+/* __TT_NODE_HTTPS__ */
 function __gzipBytes(input) {
   if (typeof input === 'string') return Buffer.from(input);
   if (input instanceof ArrayBuffer) return new Uint8Array(input);

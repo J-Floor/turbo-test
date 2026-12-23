@@ -9,7 +9,7 @@ function assertProfile(dom) {
  assert.equal(globalThis.__ttRuntimeBackendInstalled,!dom);
  assert.equal(typeof document,dom?'object':'undefined');
  for(const key of ['DOMPoint','DOMMatrix','FileReader','MutationObserver']) assert.equal(typeof globalThis[key],dom?'function':'undefined',key);
- for(const key of ['__ttAesGcm','__ttHttp','__ttTcp','__ttSpawnSync','__ttAsyncProcess','__ttAsyncFrameGet','__ttAsyncFrameSet','__ttVmRun','__ttRsa']) assert.equal(typeof globalThis[key],dom?'undefined':'function',key);
+ for(const key of ['__ttAesGcm','__ttTcp','__ttSpawnSync','__ttAsyncProcess','__ttAsyncFrameGet','__ttAsyncFrameSet','__ttVmRun','__ttRsa']) assert.equal(typeof globalThis[key],dom?'undefined':'function',key);
  assert.equal(process.env.SSR,dom?'':'1');
 }
 "#;

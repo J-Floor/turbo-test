@@ -78,17 +78,24 @@ function __tlsConnectArguments(args) {
   if (second !== null && typeof second === 'object') return { options: { ...second, port: first }, callback };
   return { options: { ...third, port: first, ...(second == null ? {} : { host: second }) }, callback };
 }
+// Where to connect. An HTTPS client may leave the machine, and then has a name to look up.
+function __tlsTarget(options) {
+  const target = { host: 'localhost', ...__tlsPick(options, __TLS_NET_OPTIONS) };
+  if (target.remote && target.host !== 'localhost') target.lookup ??= __dns.lookup;
+  return target;
+}
+const __tlsName = ({ servername, host }) => servername || host || 'localhost';
 function __tlsConnect(...args) {
   const { options, callback } = __tlsConnectArguments(args);
   const context = __tlsClientContext(options);
   const socket = new __TlsSocket(null, options);
   Object.assign(socket._tls, {
-    context, required: __tlsRejects(options), identity: __tlsIdentityCheck(options), host: options.servername || options.host || 'localhost',
+    context, required: __tlsRejects(options), identity: __tlsIdentityCheck(options), host: __tlsName(options),
   });
   socket.servername = options.servername ?? null;
   if (callback) socket.once('secureConnect', callback);
   if (options.timeout) socket.setTimeout(options.timeout);
-  return socket.connect({ host: 'localhost', ...__tlsPick(options, __TLS_NET_OPTIONS) });
+  return socket.connect(__tlsTarget(options));
 }
 function __tlsAccepted(socket, terms) {
   const { server } = socket._tls;

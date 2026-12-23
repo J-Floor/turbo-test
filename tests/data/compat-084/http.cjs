@@ -139,7 +139,7 @@ testCase('HTTP destroyed requests close without reporting a response or leaking 
   finally { await close(destroyed); }
 });
 
-testCase('client request setNoDelay is chainable before sending real HTTP bytes', async () => {
+testCase('client request setNoDelay before sending real HTTP bytes', async () => {
   const server = http.createServer((req, res) => res.end('nodelay'));
   const address = await listen(server);
   try {
@@ -148,9 +148,9 @@ testCase('client request setNoDelay is chainable before sending real HTTP bytes'
         response.resume(); response.on('end', resolve);
       });
       request.on('error', reject);
-      assert.equal(request.setNoDelay(), request);
-      assert.equal(request.setNoDelay(false), request);
-      assert.equal(request.setNoDelay(true), request);
+      assert.equal(request.setNoDelay(), undefined);
+      assert.equal(request.setNoDelay(false), undefined);
+      assert.equal(request.setNoDelay(true), undefined);
       request.end();
     });
   } finally { await close(server); }

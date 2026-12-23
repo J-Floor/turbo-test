@@ -1140,13 +1140,18 @@ Object.assign(__Transform.prototype, {
 class __PassThrough extends __Transform {
   _transform(chunk, encoding, callback) { callback(null, chunk); }
 }
+// An HTTP message being sent is writable without being a Writable; as in Node its end is 'close',
+// since the answer to a request, or its failure, comes after the last write.
 function __finishedState(stream, options) {
+  const message = !stream._rs && !stream._ws && typeof stream.writableFinished === 'boolean';
   return {
+    closes: message,
     readable: options.readable !== false && Boolean(stream._rs),
-    writable: options.writable !== false && Boolean(stream._ws),
+    writable: options.writable !== false && (Boolean(stream._ws) || message),
   };
 }
 function __finishedDone(stream, state) {
+  if (state.closes && !stream.closed) return false;
   return (!state.readable || stream.readableEnded) && (!state.writable || stream.writableFinished);
 }
 function __finished(stream, options, callback) {

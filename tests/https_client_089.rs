@@ -69,8 +69,9 @@ fn tls12_verifies_handshake_signatures_when_certificate_checks_are_opted_out() {
                 const chunks=[];
                 response.on('data', chunk => chunks.push(chunk));
                 response.on('error', reject);
+                const {encrypted}=response.socket;
                 response.on('end', () => resolve({status:response.statusCode,
-                  encrypted:response.socket.encrypted, body:Buffer.concat(chunks).toString()}));
+                  encrypted, body:Buffer.concat(chunks).toString()}));
               }).on('error', reject);
           });
           expect(result).toEqual({status:201, encrypted:true, body:'hello:secure'});
@@ -112,7 +113,7 @@ fn dom_environment_cannot_start_an_https_client() {
         "vitest.config.cjs",
         "module.exports = { test: { environment: 'jsdom' } };",
     );
-    p.file("boundary.test.cjs","test('node only',()=>{expect(()=>require('node:https').get('https://localhost')).toThrow(/Node.*environment/);globalThis.__ttEnvName='node';expect(JSON.parse(globalThis.__ttHttp('connect',JSON.stringify({tls:true,host:'localhost',port:443}))).error.code).toBe('ERR_HTTPS_NODE_ENV_ONLY')});");
+    p.file("boundary.test.cjs","test('node only',()=>{expect(()=>require('node:https').get('https://localhost')).toThrow(/Node.*environment/);globalThis.__ttEnvName='node';expect(JSON.parse(globalThis.__ttTcp('connect',JSON.stringify({tls:{},host:'localhost',port:443}))).error.code).toBe('ERR_HTTPS_NODE_ENV_ONLY')});");
     let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(run.code, Some(0), "{}", run.all());
 }
@@ -175,7 +176,7 @@ fn unsupported_node_tls_options_fail_before_creating_a_connection() {
     );
     p.file("options.test.cjs", r#"const https=require('node:https');
       test('unsupported client credentials fail explicitly',()=>{
-        expect(()=>https.request('https://localhost',{pfx:'not-a-client-bundle'})).toThrow(/pfx.*not supported/);
+        expect(()=>https.request('https://localhost',{sigalgs:'x'})).toThrow(/sigalgs.*not supported/);
         expect(()=>https.get('https://localhost',{ca:[42]})).toThrow(TypeError);
       });"#);
     let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
@@ -191,10 +192,10 @@ fn https_urls_without_a_port_connect_to_443_and_omit_it_from_host() {
     );
     p.file("port.test.cjs", r#"const https=require('node:https');
     test('HTTPS default port',async()=>{
-      const original=globalThis.__ttHttp;let connect;
-      globalThis.__ttHttp=(operation,args)=>{
+      const original=globalThis.__ttTcp;let connect;
+      globalThis.__ttTcp=(operation,args,bytes)=>{
         if(operation==='connect'){connect=JSON.parse(args);return JSON.stringify({error:{code:'PROBE_CONNECT',message:'probe'}});}
-        return original(operation,args);
+        return original(operation,args,bytes);
       };
       try {
         await new Promise(resolve=>{
@@ -203,14 +204,14 @@ fn https_urls_without_a_port_connect_to_443_and_omit_it_from_host() {
           request.on('error',error=>{expect(error.code).toBe('PROBE_CONNECT');resolve();});
           request.end();
         });
-        expect(connect.port).toBe(443);expect(connect.tls).toBe(true);
+        expect(connect.port).toBe(443);expect(typeof connect.tls).toBe('object');
         const http=require('node:http');
         const cases=[
-          [https,'https://[::1]','[::1]',443,'[::1]',true],
-          [https,'https://[::1]:8443','[::1]:8443',8443,'[::1]',true],
+          [https,'https://[::1]','[::1]',443,'::1',true],
+          [https,'https://[::1]:8443','[::1]:8443',8443,'::1',true],
           [https,{hostname:'::1',port:443},'[::1]',443,'::1',true],
-          [http,'http://[::1]','[::1]',80,'[::1]',false],
-          [http,'http://[::1]:8080','[::1]:8080',8080,'[::1]',false],
+          [http,'http://[::1]','[::1]',80,'::1',false],
+          [http,'http://[::1]:8080','[::1]:8080',8080,'::1',false],
         ];
         for(const [client,input,host,port,hostname,tls] of cases){
           await new Promise(resolve=>{
@@ -219,10 +220,10 @@ fn https_urls_without_a_port_connect_to_443_and_omit_it_from_host() {
             request.on('error',error=>{expect(error.code).toBe('PROBE_CONNECT');resolve();});
             request.end();
           });
-          expect(connect.port).toBe(port);expect(connect.tls===true).toBe(tls);
+          expect(connect.port).toBe(port);expect(connect.tls!==undefined).toBe(tls);
           expect(connect.host).toBe(hostname);
         }
-      } finally {globalThis.__ttHttp=original;}
+      } finally {globalThis.__ttTcp=original;}
     });"#);
     let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(run.code, Some(0), "{}", run.all());

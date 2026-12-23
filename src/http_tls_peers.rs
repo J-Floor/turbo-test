@@ -103,7 +103,9 @@ pub(super) fn terms(session: &CommonState) -> Value {
     })
 }
 fn encoded(certificates: &[rustls::pki_types::CertificateDer<'_>]) -> Value {
-    let encoded = certificates.iter().map(|der| super::super::encoded(der));
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let encoded = certificates.iter().map(|der| engine.encode(der));
     encoded.collect::<Vec<_>>().into()
 }
 fn latin1(name: &[u8]) -> String {

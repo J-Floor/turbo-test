@@ -277,7 +277,15 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_HTTP_AGENT__ */",
                 include_str!("node_http_agent.js"),
             ),
-            ("/* __TT_NODE_HTTP__ */", include_str!("node_http.js")),
+            (
+                "/* __TT_NODE_HTTP__ */",
+                concat!(
+                    include_str!("node_http_parser.js"),
+                    include_str!("node_http_message.js"),
+                    include_str!("node_http_client.js"),
+                    include_str!("node_http.js"),
+                ),
+            ),
             ("/* __TT_NODE_HTTPS__ */", include_str!("node_https.js")),
             (
                 "/* __TT_NODE_WEBSOCKET__ */",
@@ -297,7 +305,10 @@ pub(crate) fn backend_runtime_source() -> String {
             ),
             (
                 "/* __TT_NODE_TLS_OPTIONS__ */",
-                include_str!("node_tls_options.js"),
+                concat!(
+                    include_str!("node_tls_options.js"),
+                    include_str!("node_tls_secrets.js")
+                ),
             ),
             ("/* __TT_NODE_TLS__ */", include_str!("node_tls.js")),
             ("/* __TT_NODE_ZLIB__ */", include_str!("node_zlib.js")),
