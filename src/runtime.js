@@ -711,16 +711,23 @@ function __cancelTimer(x) {
   if (waiting) waiting.spec.cleared = true;
   __clearTimer(id);
 }
+const __timerApply = Reflect.apply;
 function __timerFns(fake, handles) {
   const out = (spec, Handle) => (handles ? new Handle(spec) : spec.id);
   const clear = __cancelTimer;
+  // Node calls a callback with its handle as `this`, the fake clock (sinon) without one
+  const start = (Handle, cb, a, ...how) => {
+    if (fake || !handles) return out(__newTimer(() => cb(...a), ...how), Handle);
+    const handle = out(__newTimer(() => __timerApply(cb, handle, a), ...how), Handle);
+    return handle;
+  };
   return {
     // Node makes a real timer's delay below 1 ms (0, NaN, negative) 1 ms, so a setImmediate or a
     // MessageChannel message queued after a setTimeout(fn, 0) runs first (turbo-test#212); that
     // clamp applies with zeroDelayTimers off (above). The fake clock (sinon) keeps 0
-    setTimeout: (cb, d, ...a) => out(__newTimer(() => cb(...a), fake ? d : __nodeDelay(d), null, fake, false, !fake && __clamped(d)), __Timeout),
-    setInterval: (cb, d, ...a) => out(__newTimer(() => cb(...a), fake ? d : __nodeDelay(d), Math.max(1, d | 0), fake, false, !fake && __clamped(d)), __Timeout),
-    setImmediate: (cb, ...a) => out(__newTimer(() => cb(...a), 0, null, fake, true), __Immediate),
+    setTimeout: (cb, d, ...a) => start(__Timeout, cb, a, fake ? d : __nodeDelay(d), null, fake, false, !fake && __clamped(d)),
+    setInterval: (cb, d, ...a) => start(__Timeout, cb, a, fake ? d : __nodeDelay(d), Math.max(1, d | 0), fake, false, !fake && __clamped(d)),
+    setImmediate: (cb, ...a) => start(__Immediate, cb, a, 0, null, fake, true),
     clearTimeout: (x) => clear(x),
     clearInterval: (x) => clear(x),
     clearImmediate: (x) => clear(x),
@@ -4295,6 +4302,13 @@ const __timersPromises = {
     yield: () => __timersPromises.setImmediate(),
   },
 };
+// util.promisify of a timer function: on the clock that the function is on, as in Node and sinon
+const __promisified = Symbol.for('nodejs.util.promisify.custom');
+const __hidePromisified = (timer, value) => Object.defineProperty(timer, __promisified, { value, enumerable: false, configurable: true, writable: true });
+__hidePromisified(__globalTimers.setTimeout, __timersPromises.setTimeout);
+__hidePromisified(__globalTimers.setImmediate, __timersPromises.setImmediate);
+__hidePromisified(__fakeTimers.setTimeout, (delay, value) => new Promise((resolve) => { __fakeTimers.setTimeout(resolve, delay, value); }));
+__hidePromisified(__fakeTimers.setImmediate, (value) => new Promise((resolve) => { __fakeTimers.setImmediate(resolve, value); }));
 const __timers = {
   // node:timers is never faked (vitest fakes the globals only)
   ...__globalTimers,
@@ -6901,7 +6915,8 @@ function __ttNodeNs(m) {
       for (const k of __ttCjsNames.get(m) || Object.keys(m)) ks.add(k);
       return [...ks].sort();
     };
-    const read = (k) => (k === 'default' || k === 'module.exports' ? m : m[k]);
+    // (no `then` but one that is an export: the namespace of a promise is no promise)
+    const read = (k) => (k === 'default' || k === 'module.exports' ? m : k !== 'then' || keys().includes(k) ? m[k] : undefined);
     v = new Proxy(Object.create(null), {
       get: (t, k) => read(k),
       has: (t, k) => k === 'default' || k === 'module.exports' || k in m,
@@ -6960,6 +6975,9 @@ const __ttDepAsIs = (m) => !m || __ttNotObject(m) || __ttStrictMocks.has(m) || _
 // semantics: `default` is the dep's own `.default`, not Node's whole-exports-as-default).
 // Vitest keeps Node's native rule (turbo-test#428).
 const __ttDepJestEsModule = (m) => globalThis.__ttJestProject && m && (m.__esModule || '__esModule' in m);
+// Node's namespace of what a module that Node loaded import()s: the same object as for the static
+// imports in its bundle
+globalThis.__ttNodeImported = (m) => globalThis.__ttToESMDep(m, true);
 globalThis.__ttToESMDep = (m, node) => {
   m = __ttJestMockInterop(m);
   // Node's namespace of a primitive module.exports: the value as default and 'module.exports'
@@ -7728,6 +7746,17 @@ function __ttMockRegister(spec, factory, vitest, isDoMock, dir, key, exports) {
 // clock (vitest's safe timers, so fake timers do not hold it), then for every import() still
 // pending — the loader's import() hook tracks them — and again until none is left.
 const __ttPendingImports = new Set();
+// The import() of a module in a package's bundle (esm_cjs.rs), whose id is `importer`. The load
+// starts in a later job, as in Node: what calls import() goes on first, and an importer that is
+// still running is there when the module asks for it.
+globalThis.__ttImportFrom = (importer, specifier, options) => {
+  try {
+    const name = `${specifier}`, attributes = { __proto__: null, ...options?.with };
+    return Promise.resolve().then(() => globalThis.__ttNativeImport(importer, name, attributes));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+};
 globalThis.__ttTrackImport = (p) => {
   __ttPendingImports.add(p);
   const done = () => { __ttPendingImports.delete(p); };

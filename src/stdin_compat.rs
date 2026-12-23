@@ -106,15 +106,23 @@ mod tests {
 
     #[test]
     fn a_pipe_gives_its_bytes_when_they_arrive_and_then_its_end() {
-        let mut ends = [0; 2];
-        // SAFETY: the array has room for both descriptors, which this test owns and closes.
-        unsafe { assert_eq!(libc::pipe(ends.as_mut_ptr()), 0) };
-        assert_eq!(take(ends[0]), Input::Later);
-        unsafe { assert_eq!(libc::write(ends[1], b"typed".as_ptr().cast(), 5), 5) };
-        assert_eq!(take(ends[0]), Input::Bytes(b"typed".to_vec()));
-        unsafe { libc::close(ends[1]) };
-        assert_eq!(take(ends[0]), Input::Bytes(Vec::new()));
-        unsafe { libc::close(ends[0]) };
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        assert_eq!(take(reader.as_raw_fd()), Input::Later);
+        writer.write_all(b"typed").unwrap();
+        assert_eq!(take(reader.as_raw_fd()), Input::Bytes(b"typed".to_vec()));
+        drop(writer);
+        // (a child that another test is starting has the pipe open until its program runs)
+        let mut end = Input::Later;
+        for _ in 0..1000 {
+            end = take(reader.as_raw_fd());
+            if end != Input::Later {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(end, Input::Bytes(Vec::new()));
     }
 
     #[test]

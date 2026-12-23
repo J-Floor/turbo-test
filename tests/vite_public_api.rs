@@ -265,6 +265,7 @@ fn the_mode_of_the_command_line_reaches_the_config_the_env_files_and_the_tests()
     let test = "import { expect, it } from 'vitest'
 it('has the mode', () => expect(import.meta.env.MODE).toBe('staging'))
 it('has what depends on it', () => {
+  expect(process.env.TURBO_MODE).toBeUndefined()
   if (process.env.WITHOUT_VITE) return
   expect(import.meta.env.VITE_PLACE).toBe('stage')
   if (process.env.TURBO_VITE_MODULES) expect(__MODE__).toBe('staging')

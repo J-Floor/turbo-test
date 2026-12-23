@@ -230,6 +230,22 @@ mod tests {
         assert!(guest_events(&bytes).is_empty());
     }
 
+    /// The last event once the kernel has let go of the folder: a child that another test is starting
+    /// has it open until its program runs.
+    fn event_of_its_own(key: i64) -> Option<Value> {
+        let mut last = None;
+        for _ in 0..1000 {
+            if has_events() {
+                last = read().pop();
+            }
+            if last == Some(json!([key, "rename", ""])) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        last
+    }
+
     #[test]
     fn an_event_is_there_as_soon_as_the_call_that_caused_it_is_back() {
         let folder = std::env::temp_dir().join(format!("inotify-{}", std::process::id()));
@@ -245,8 +261,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&folder).unwrap();
         // about the folder itself: the last part of the path given first, which is empty
-        assert!(has_events());
-        assert_eq!(read().pop(), Some(json!([key, "rename", ""])));
+        assert_eq!(event_of_its_own(key), Some(json!([key, "rename", ""])));
         close(key);
         close(key);
         assert!(!has_pending_io() && !has_events());

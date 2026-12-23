@@ -33,3 +33,17 @@ test('an id is a number or a string', async () => {
   await sleep(15);
   assert.deepStrictEqual(ran, ['kept']);
 });
+test('a callback has its timer as this', async () => {
+  const seen = [];
+  const interval = setInterval(function () { seen.push(this === interval); clearInterval(this); }, 1);
+  await new Promise((resolve) => { const timeout = setTimeout(function (a) { seen.push(this === timeout, a); resolve(); }, 20, 'a'); });
+  await new Promise((resolve) => { const immediate = setImmediate(function () { seen.push(this === immediate); resolve(); }); });
+  assert.deepStrictEqual(seen, [true, true, 'a', true]);
+});
+test('util.promisify of the timers', async () => {
+  const { promisify } = require('node:util');
+  const timers = require('node:timers');
+  assert.strictEqual(await promisify(setTimeout)(1, 'a'), 'a');
+  assert.strictEqual(await promisify(setImmediate)('b'), 'b');
+  assert.strictEqual(await promisify(timers.setTimeout)(1, 'c'), 'c');
+});

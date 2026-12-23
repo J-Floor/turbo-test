@@ -13,8 +13,11 @@ fn validated_response_can_be_returned_without_reserializing() {
     assert_eq!(raw.trim(), r#"{"id":2,"ok":true,"value":"pong"}"#);
 }
 fn fixture() -> std::path::PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("turbo-legacy-transport-{}.cjs", std::process::id()));
+    // (a file for each test: one that another test is writing is empty for a moment)
+    static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let file = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("turbo-legacy-transport-{}-{file}.cjs", std::process::id());
+    let path = std::env::temp_dir().join(name);
     std::fs::write(
         &path,
         "console.log('addon output'); module.exports = { add(a,b) { return a+b; } };",
@@ -55,8 +58,10 @@ fn missing_executable_is_reported() {
 }
 #[test]
 fn malformed_response_and_wrong_id_fail_closed() {
-    let bad_json = "require('fs').writeSync(3,'oops\\n')";
-    let wrong_id = "require('fs').writeSync(3,'{\\\"id\\\":999,\\\"ok\\\":true}\\n')";
+    // (each worker waits for the request: one that has ended before cannot be written to)
+    let bad_json =
+        "const fs=require('fs');fs.readSync(3,Buffer.alloc(9999));fs.writeSync(3,'oops\\n')";
+    let wrong_id = "const fs=require('fs');fs.readSync(3,Buffer.alloc(9999));fs.writeSync(3,'{\\\"id\\\":999,\\\"ok\\\":true}\\n')";
     let error = LegacyAddonTransport::start_with_source("node", Duration::from_secs(2), bad_json)
         .err()
         .unwrap();
@@ -65,7 +70,7 @@ fn malformed_response_and_wrong_id_fail_closed() {
         .err()
         .unwrap();
     assert!(error.contains("unexpected request id"), "{error}");
-    let bad_utf8 = "require('fs').writeSync(3,Buffer.from([255,10]))";
+    let bad_utf8 = "const fs=require('fs');fs.readSync(3,Buffer.alloc(9999));fs.writeSync(3,Buffer.from([255,10]))";
     let error = LegacyAddonTransport::start_with_source("node", Duration::from_secs(2), bad_utf8)
         .err()
         .unwrap();

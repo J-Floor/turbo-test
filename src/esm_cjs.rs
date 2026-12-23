@@ -139,6 +139,8 @@ pub(crate) struct LowerCtx<'r> {
     /// the module's path for `import.meta` (bundler: each bundled module's own); `None` = the CJS
     /// wrapper's `__filename` (app mode)
     pub module_path: Option<String>,
+    /// its registry id (the path, and its query), which its `import()`s name
+    pub module_id: Option<String>,
     /// its URL, for a module that Node loads with a query
     pub module_url: Option<String>,
 }
@@ -161,9 +163,6 @@ pub(crate) struct ModuleParts {
     pub body_code: String,
     /// true if the module used any static ESM import/export (else it's CJS / a plain script).
     pub has_module_syntax: bool,
-    /// true if the body references `__toESM` (a lowered dynamic `import()`). Only the module
-    /// preamble declares it, so a script without module syntax needs `TO_ESM_HELPER` prepended.
-    pub uses_to_esm: bool,
     /// [`BUNDLE_HELPERS`] the module declares at its top level other than with `var` / `function`
     /// (`let`, `const`, `class`, an import): a closure parameter of the same name would be a
     /// redeclaration, so the bundler leaves those to the module (turbo-test#230).
@@ -203,10 +202,9 @@ struct EmitState<'a, 'r> {
     /// bundler mode: resolve a `require("./rel")` specifier to a bundled module to rewrite the call.
     /// `None` in app mode → require() calls are left untouched (runtime resolution).
     resolve: Option<&'r dyn Fn(&str) -> SourceRef>,
-    /// set when the body now calls `__toESM` (see `ModuleParts::uses_to_esm`).
-    uses_to_esm: bool,
     /// `LowerCtx::module_path`
     module_path: Option<String>,
+    module_id: Option<String>,
     module_url: Option<String>,
     /// Root-level bindings that shadow the CJS wrapper's parameters (`exports`, `module`,
     /// `require`, `__filename`, `__dirname`) must be renamed to avoid strict-mode redeclaration
@@ -317,13 +315,6 @@ impl<'a> EmitState<'a, '_> {
         self.ast.expression_call(span, callee, NONE, args, false)
     }
 
-    /// `f(arg)` for a global function name.
-    fn call_global(&self, name: &str, arg: Expression<'a>) -> Expression<'a> {
-        let callee = self.ast.expression_identifier(SPAN, self.ast.ident(name));
-        let args = self.ast.vec1(Argument::from(arg));
-        self.ast.expression_call(SPAN, callee, NONE, args, false)
-    }
-
     /// `object.method(args…)`.
     fn call_method(
         &self,
@@ -341,15 +332,11 @@ impl<'a> EmitState<'a, '_> {
         self.ast.expression_call(SPAN, callee, NONE, args, false)
     }
 
-    /// `(<param>) => body` (no parameter when `param` is `None`).
-    fn arrow(&self, param: Option<&str>, body: Expression<'a>) -> Expression<'a> {
+    /// `() => body`
+    fn arrow(&self, body: Expression<'a>) -> Expression<'a> {
         let ast = self.ast;
-        let items = ast.vec_from_iter(param.map(|name| {
-            let pattern = ast.binding_pattern_binding_identifier(SPAN, ast.ident(name));
-            ast.plain_formal_parameter(SPAN, pattern)
-        }));
         let kind = FormalParameterKind::ArrowFormalParameters;
-        let params = ast.alloc_formal_parameters(SPAN, kind, items, NONE);
+        let params = ast.alloc_formal_parameters(SPAN, kind, ast.vec(), NONE);
         let stmt = ast.statement_expression(SPAN, body);
         let body = ast.alloc_function_body(SPAN, ast.vec(), ast.vec1(stmt));
         ast.expression_arrow_function(SPAN, true, false, NONE, params, NONE, body)
@@ -361,50 +348,45 @@ impl<'a> EmitState<'a, '_> {
             .ast
             .expression_identifier(SPAN, self.ast.ident("Promise"));
         let resolved = self.call_method(promise, "resolve", vec![]);
-        let load = self.arrow(None, module);
+        let load = self.arrow(module);
         self.call_method(resolved, "then", vec![load])
     }
 
-    /// `__toESM(<module.exports>)`, noting that the body now needs the helper.
-    fn wrap_to_esm(&mut self, module_exports: Expression<'a>) -> Expression<'a> {
-        self.uses_to_esm = true;
-        self.call_global("__toESM", module_exports)
+    /// `globalThis.__ttImportFrom(<module id>, x, options)`: the host's `import()`, made by this
+    /// module and not by the bundle that it is a part of. So its specifier, its conditions, a
+    /// top-level await and the namespace are those of an `import()` in any other file.
+    fn lower_dynamic_import(
+        &mut self,
+        source: Expression<'a>,
+        options: Option<Expression<'a>>,
+    ) -> Expression<'a> {
+        if let Some(id) = self.bundled_esm(&source) {
+            let exports = self.build_init_exports(&id);
+            return self.deferred(exports);
+        }
+        let importer = match &self.module_id {
+            Some(id) => self
+                .ast
+                .expression_string_literal(SPAN, self.ast.str(id), None),
+            None => self
+                .ast
+                .expression_identifier(SPAN, self.ast.ident("__filename")),
+        };
+        let global = self
+            .ast
+            .expression_identifier(SPAN, self.ast.ident("globalThis"));
+        let args = [importer, source].into_iter().chain(options).collect();
+        self.call_method(global, "__ttImportFrom", args)
     }
 
-    /// Lower a dynamic `import(x)` like esbuild's `--supported:dynamic-import=false`:
-    /// `Promise.resolve().then(() => __toESM(require(x)))`. The load runs in a later job, so a
-    /// module that throws REJECTS the promise instead of throwing out of `import()` (Node / vitest),
-    /// and a `vi.doMock` registered before the call is seen. The runner's CJS `require` resolves
-    /// relative specifiers like static requires do, and `__toESM` keeps default/named interop so
-    /// `(await import('./m')).default` / `.named` work. A computed specifier is evaluated at the
-    /// call, as in Node (esbuild evaluates it inside the `.then`):
-    /// `((__tt_spec) => Promise.resolve().then(() => __toESM(require(__tt_spec))))(x)`. In bundler
-    /// mode a literal specifier of a bundled module loads that module's lazy init / `require_<id>`.
-    fn lower_dynamic_import(&mut self, source: Expression<'a>) -> Expression<'a> {
-        let Expression::StringLiteral(spec) = &source else {
-            let spec = self
-                .ast
-                .expression_identifier(SPAN, self.ast.ident("__tt_spec"));
-            let require_call = self.call_global("require", spec);
-            let load = self.wrap_to_esm(require_call);
-            let deferred = self.deferred(load);
-            let lower = self.arrow(Some("__tt_spec"), deferred);
-            let lower = self.ast.expression_parenthesized(SPAN, lower);
-            let args = self.ast.vec1(Argument::from(source));
-            return self.ast.expression_call(SPAN, lower, NONE, args, false);
+    fn bundled_esm(&self, source: &Expression<'a>) -> Option<String> {
+        let Expression::StringLiteral(spec) = source else {
+            return None;
         };
-        let module = match self.resolve.map(|resolve| resolve(spec.value.as_str())) {
-            Some(SourceRef::BundledEsm { id }) => self.build_init_exports(&id),
-            Some(SourceRef::BundledCjs { id }) => {
-                let require_call = self.build_require_id(&id);
-                self.wrap_to_esm(require_call)
-            }
-            _ => {
-                let require_call = self.call_global("require", source);
-                self.wrap_to_esm(require_call)
-            }
-        };
-        self.deferred(module)
+        match self.resolve?(spec.value.as_str()) {
+            SourceRef::BundledEsm { id } => Some(id),
+            _ => None,
+        }
     }
 
     /// `init_<id>(), <id>_exports` as a parenthesized sequence — the namespace of a bundled ESM
@@ -585,7 +567,7 @@ impl<'a> VisitMut<'a> for EmitState<'a, '_> {
             return;
         }
         // The host's dynamic module loader handles top-level await and mock registration.
-        // Bundles still lower imports so their embedded modules remain self-contained.
+        // In a bundle the script is not the module's own, so the import names the module.
         if self.resolve.is_none() && matches!(expr, Expression::ImportExpression(_)) {
             walk_mut::walk_expression(self, expr);
             return;
@@ -598,7 +580,10 @@ impl<'a> VisitMut<'a> for EmitState<'a, '_> {
             };
             let mut imp = imp.unbox();
             self.visit_expression(&mut imp.source);
-            *expr = self.lower_dynamic_import(imp.source);
+            if let Some(options) = &mut imp.options {
+                self.visit_expression(options);
+            }
+            *expr = self.lower_dynamic_import(imp.source, imp.options);
             return;
         }
         walk_mut::walk_expression(self, expr);
@@ -693,6 +678,7 @@ fn emit_inner(path: &Path, src: &str, legacy_decorators: bool, with_map: bool) -
         ts_commonjs_no_interop: crate::runner::ts_commonjs_no_interop(path),
         resolve: None,
         module_path: None,
+        module_id: None,
         module_url: None,
     };
     let map_src = if with_map { Some((path, src)) } else { None };
@@ -751,10 +737,9 @@ fn strip_ts_jsx_in_place<'a>(
 /// `assemble` wrapper.
 fn assemble_output(path: &Path, parts: ModuleParts, mappings: Option<&String>) -> String {
     if !parts.has_module_syntax {
-        let helper = if parts.uses_to_esm { TO_ESM_HELPER } else { "" };
-        let mut out = format!("{helper}{}", parts.body_code);
+        let mut out = parts.body_code;
         if let Some(m) = mappings {
-            append_inline_map(&mut out, path, helper.matches('\n').count(), m);
+            append_inline_map(&mut out, path, 0, m);
         }
         return out;
     }
@@ -888,8 +873,8 @@ fn lower<'a>(
         imports: p.imports,
         scoping,
         resolve: ctx.resolve,
-        uses_to_esm: false,
         module_path: ctx.module_path.clone(),
+        module_id: ctx.module_id.clone(),
         module_url: ctx.module_url.clone(),
         wrapper_renames,
     };
@@ -906,14 +891,12 @@ fn lower<'a>(
     // after the body: no source line moves
     body_code.push_str(&name_fixes);
 
-    let uses_to_esm = state.uses_to_esm;
     Some((
         ModuleParts {
             requires,
             exports,
             body_code,
             has_module_syntax,
-            uses_to_esm,
             lexical_helpers,
         },
         mappings,

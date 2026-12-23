@@ -2269,6 +2269,7 @@ fn deferred_imports_are_dropped_with_the_registry_and_leaked_when_forgotten() {
                     resolver: v8::Global::new(scope, resolver),
                     abs: PathBuf::from("/waiting.js"),
                     is_builtin: false,
+                    view: Variant::Ns,
                 })
             });
             reset();

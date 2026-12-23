@@ -824,6 +824,7 @@ fn parts(js: &str) -> ModuleParts {
         exports_obj: "m9_exports".into(),
         resolve: Some(&resolve),
         module_path: None,
+        module_id: None,
         module_url: None,
     };
     transform_to_parts(js, &ctx).expect("transform_to_parts should succeed")
@@ -1006,26 +1007,15 @@ fn bundled_dynamic_imports_load_the_bundled_module_lazily() {
          const d = import(`./cjs`);",
     );
     let b = &p.body_code;
-    assert!(
-        b.contains("const a = Promise.resolve().then(() => __toESM(require_c()));"),
-        "{b}"
-    );
+    let host = |spec: &str| format!("= globalThis.__ttImportFrom(__filename, {spec});");
+    for spec in ["\"./cjs\"", "\"bare\"", "`./cjs`"] {
+        assert!(b.contains(&host(spec)), "{spec} {b}");
+    }
     assert!(
         b.contains("const b = Promise.resolve().then(() => (init_e(), e_exports));"),
         "{b}"
     );
-    assert!(
-        b.contains("const c = Promise.resolve().then(() => __toESM(require(\"bare\")));"),
-        "{b}"
-    );
-    assert!(
-        b.contains("require(__tt_spec))))(`./cjs`);"),
-        "a computed specifier stays a runtime require: {b}"
-    );
-    assert!(p.uses_to_esm);
     assert!(!p.has_module_syntax, "import() alone is not ESM syntax");
-    let p = parts("const b = import(\"./esm\");");
-    assert!(!p.uses_to_esm, "a bundled ESM namespace needs no __toESM");
 }
 
 #[test]
@@ -1046,6 +1036,7 @@ fn transform_to_parts_in_app_mode_keeps_everything_external() {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_id: None,
         module_url: None,
     };
     let p = transform_to_parts(
@@ -1071,6 +1062,7 @@ fn transform_to_parts_bails_on_parse_and_semantic_errors() {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_id: None,
         module_url: None,
     };
     assert!(transform_to_parts("x(", &ctx).is_none(), "parse error");
@@ -1100,6 +1092,7 @@ fn lower_raw(src: &str, stype: SourceType) -> Option<Vec<String>> {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_id: None,
         module_url: None,
     };
     let (parts, _) = lower(AstBuilder::new(&alloc), scoping, &ctx, &mut program, None)?;

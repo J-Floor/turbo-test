@@ -201,6 +201,7 @@ fn module_text(
         resolve: Some(&resolve),
         // the bundle runs in the entry's wrapper: each module names its own path
         module_path: Some(module_ids::file_of(path).to_string_lossy().into_owned()),
+        module_id: Some(path.to_string_lossy().into_owned()),
         module_url: module_ids::node_url(path),
     };
     let parts = esm_cjs::transform_to_parts(js, &ctx)?;

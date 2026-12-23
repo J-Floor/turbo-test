@@ -259,9 +259,16 @@ pub(super) fn keep_attributes<'s>(
 ) {
     if on() {
         let object = import_attributes(scope, attributes, 2);
-        let object = object.map(|object| v8::Global::new(scope, object));
-        ATTRIBUTES.with(|kept| *kept.borrow_mut() = object);
+        set_attributes(scope, object);
     }
+}
+
+pub(super) fn set_attributes(scope: &mut v8::PinScope, object: Option<v8::Local<v8::Object>>) {
+    if !on() {
+        return;
+    }
+    let object = object.map(|object| v8::Global::new(scope, object));
+    ATTRIBUTES.with(|kept| *kept.borrow_mut() = object);
 }
 
 const MODULE_ID: &str = "turbo-test:module-id";

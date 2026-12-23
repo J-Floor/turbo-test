@@ -4109,7 +4109,7 @@ fn import_after_mock(
         return;
     }
     let namespace = async_modules::import(scope, &wait.referrer, &wait.abs)
-        .or_else(|| dynamic_import_namespace(scope, &wait.abs, wait.is_builtin));
+        .or_else(|| dynamic_import_namespace(scope, &wait.abs, wait.is_builtin, Variant::Ns));
     if let Some(namespace) = namespace {
         rv.set(namespace);
     }
@@ -5136,7 +5136,8 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v12: each module has its own `require`, `__filename` and `__dirname`
     // v13: `./m.js?a` is a part of the bundle, `export *` keeps its place among the imports
     // v14: such a module names itself in its requests
-    "native-dep-v14-bundle".hash(&mut h);
+    // v15: an `import()` is the host's (`__ttImportFrom`)
+    "native-dep-v15-bundle".hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)
@@ -11225,25 +11226,21 @@ fn variant_of(spec: &str) -> Option<Variant> {
 }
 
 /// runtime.js's view of the CommonJS exports `exports` for `kind`: vitest's interop namespace
-/// (`__ttToESM`), or Node's (`__ttToESMDep(m, 1)`).
+/// (`__ttToESM`), or Node's (`__ttNodeImported`).
 fn variant_view<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     exports: v8::Local<'s, v8::Value>,
     kind: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let global = scope.get_current_context().global(scope);
-    let (name, args): (&str, Vec<v8::Local<v8::Value>>) = if kind == Variant::Node {
-        (
-            "__ttToESMDep",
-            vec![exports, v8::Boolean::new(scope, true).into()],
-        )
-    } else {
-        ("__ttToESM", vec![exports])
+    let name = match kind {
+        Variant::Node => "__ttNodeImported",
+        Variant::Ns | Variant::Star => "__ttToESM",
     };
     let key = v8::String::new(scope, name)?;
     let f = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
     let undefined = v8::undefined(scope).into();
-    f.call(scope, undefined, &args)
+    f.call(scope, undefined, &[exports])
 }
 
 /// A synthetic module of the CommonJS module `abs` (loaded: its exports registered) for a
@@ -11962,6 +11959,34 @@ fn dynamic_import_callback<'s>(
     module_hooks::keep_attributes(scope, import_attributes);
     let resource_name =
         module_hooks::importer_id(scope, host_defined_options).unwrap_or(resource_name);
+    import_from(scope, resource_name, specifier)
+}
+
+/// `__ttNativeImport(importer, specifier, attributes)`: the `import()` of a module in a package's
+/// bundle (runtime.js `__ttImportFrom`).
+fn native_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue,
+) {
+    let Ok(specifier) = v8::Local::<v8::String>::try_from(args.get(1)) else {
+        return;
+    };
+    if resolver_runtime_flags(scope).is_none() {
+        return;
+    }
+    module_hooks::set_attributes(scope, v8::Local::<v8::Object>::try_from(args.get(2)).ok());
+    if let Some(promise) = import_from(scope, args.get(0), specifier) {
+        rv.set(promise.into());
+    }
+}
+
+/// The `import()` of `specifier` in the module `resource_name`.
+fn import_from<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resource_name: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+) -> Option<v8::Local<'s, v8::Promise>> {
     // vitest awaits a vi.doMock's async factory before an import() of its module resolves
     // (turbo-test#42 item 6): while one is pending (runtime.js __ttImportWait), the import runs
     // once it is registered
@@ -11970,7 +11995,10 @@ fn dynamic_import_callback<'s>(
     } else {
         dynamic_import_after_mock(scope, resource_name, specifier)?
     };
-    track_import(scope, promise);
+    // (vi.dynamicImportSettled knows nothing of what Node loads)
+    if view_for(&resource_name.to_rust_string_lossy(scope)) != Variant::Node {
+        track_import(scope, promise);
+    }
     Some(promise)
 }
 
@@ -12028,7 +12056,9 @@ fn dynamic_import_after_mock<'s>(
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    match do_mock_wait(scope, resource_name, specifier) {
+    let by_node = view_for(&resource_name.to_rust_string_lossy(scope)) == Variant::Node;
+    let wait = (!by_node).then(|| do_mock_wait(scope, resource_name, specifier));
+    match wait.flatten() {
         Some(wait) => {
             let data = v8::Array::new_with_elements(scope, &[resource_name, specifier.into()]);
             let then = v8::Function::builder(import_after_do_mock)
@@ -12153,13 +12183,14 @@ fn resolve_not_found_id(spec: &str, importer: &str, root: &Path) -> String {
     id.join("/")
 }
 
-/// The namespace an import() of `abs` settles with: a mock's exports, vitest's interop
-/// namespace of a CommonJS module, an app ES module's names in source order, else `ns`.
+/// The namespace an import() of `abs` settles with: a mock's exports, the `view` of a CommonJS
+/// module, an app ES module's names in source order, else `ns`.
 fn import_namespace<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     abs: &Path,
     is_builtin: bool,
     ns: v8::Local<'s, v8::Value>,
+    view: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let cjs = cjs_exports_for_ns(abs, is_builtin);
     let app_esm = is_app_esm(abs, is_builtin);
@@ -12168,7 +12199,7 @@ fn import_namespace<'s>(
         _ if mocked.is_some() => mocked?,
         Some(g) => {
             let exports = v8::Local::new(scope, &g);
-            variant_view(scope, exports, Variant::Ns)?
+            variant_view(scope, exports, view)?
         }
         // an app ES module: its names in source order (turbo-test#141)
         None if app_esm => ordered_namespace(scope, abs, ns)?,
@@ -12395,11 +12426,16 @@ fn settle_dynamic_import(
     referrer: &str,
     spec: &str,
 ) -> Option<()> {
-    let ns = prepare_selected_legacy(scope, abs, spec).and_then(|_| match mock_wait(scope, abs) {
-        Some(body) => await_mock(scope, referrer, abs, is_builtin, body),
-        None => await_mocks_below(scope, referrer, abs)
-            .or_else(|| async_modules::import(scope, referrer, abs))
-            .or_else(|| dynamic_import_namespace(scope, abs, is_builtin)),
+    let ns = prepare_selected_legacy(scope, abs, spec).and_then(|_| {
+        if view_for(referrer) == Variant::Node {
+            return import_by_node(scope, (abs, is_builtin), referrer);
+        }
+        match mock_wait(scope, abs) {
+            Some(body) => await_mock(scope, referrer, abs, is_builtin, body),
+            None => await_mocks_below(scope, referrer, abs)
+                .or_else(|| async_modules::import(scope, referrer, abs))
+                .or_else(|| dynamic_import_namespace(scope, abs, is_builtin, Variant::Ns)),
+        }
     });
     match ns {
         Some(ns) => {
@@ -12419,11 +12455,55 @@ fn settle_dynamic_import(
     Some(())
 }
 
-/// Load, instantiate, and evaluate `abs`, returning the import's resolved namespace.
+/// Whether `abs` is mocked, and not what a test has put into `require.cache`.
+fn has_mock_of_its_own(abs: &Path) -> bool {
+    is_mocked(abs) && !CACHE_PUT.with(|put| put.borrow().contains(abs))
+}
+
+/// The `import()` of `abs` in a module that Node loaded, a package outside `server.deps.inline`:
+/// it sees no `vi.mock`, and waits for none.
+fn import_by_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    (abs, is_builtin): (&Path, bool),
+    referrer: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if !is_builtin && has_mock_of_its_own(abs) {
+        return original_namespace(scope, abs);
+    }
+    async_modules::import(scope, referrer, abs)
+        .or_else(|| dynamic_import_namespace(scope, abs, is_builtin, Variant::Node))
+}
+
+/// The namespace of the real module of the mocked `abs`.
+fn original_namespace<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let exports = actual_exports(scope, abs)?;
+    let exports = v8::Local::new(scope, &exports);
+    if detect_kind(abs) == Kind::Cjs {
+        return variant_view(scope, exports, Variant::Node);
+    }
+    Some(exports)
+}
+
+/// What an `import()` in the module `referrer` gives of a CommonJS module: Node's namespace where
+/// Node loaded the module, else vitest's.
+fn view_for(referrer: &str) -> Variant {
+    let importer = Path::new(referrer);
+    if module_ids::loaded_by_node(importer, &file_of(importer)) {
+        return Variant::Node;
+    }
+    Variant::Ns
+}
+
+/// Load, instantiate, and evaluate `abs`, returning the import's resolved namespace (`view` of a
+/// CommonJS module).
 fn dynamic_import_namespace<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     abs: &Path,
     is_builtin: bool,
+    view: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     if !is_builtin {
         import_load_target(scope, abs)?;
@@ -12433,8 +12513,8 @@ fn dynamic_import_namespace<'s>(
     let module = import_module_record(abs)?;
     let module = v8::Local::new(scope, &module);
     match link_for_import(scope, module) {
-        ImportLink::Ready => finish_import(scope, module, abs, is_builtin),
-        ImportLink::Waits => defer_import(scope, module, abs, is_builtin),
+        ImportLink::Ready => finish_import(scope, module, abs, is_builtin, view),
+        ImportLink::Waits => defer_import(scope, module, abs, is_builtin, view),
         ImportLink::Failed => None,
     }
 }
@@ -12586,10 +12666,11 @@ fn finish_import<'s>(
     module: v8::Local<'s, v8::Module>,
     abs: &Path,
     is_builtin: bool,
+    view: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let evaluation = evaluate_guarded(scope, module)?;
     let ns = module.get_module_namespace();
-    let ns = import_namespace(scope, abs, is_builtin, ns)?;
+    let ns = import_namespace(scope, abs, is_builtin, ns, view)?;
     chain_evaluation(scope, evaluation, ns)
 }
 
@@ -12599,6 +12680,7 @@ struct DeferredImport {
     resolver: v8::Global<v8::PromiseResolver>,
     abs: PathBuf,
     is_builtin: bool,
+    view: Variant,
 }
 
 thread_local! {
@@ -12622,6 +12704,7 @@ fn defer_import<'s>(
     module: v8::Local<'s, v8::Module>,
     abs: &Path,
     is_builtin: bool,
+    view: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
@@ -12630,6 +12713,7 @@ fn defer_import<'s>(
         resolver: v8::Global::new(scope, resolver),
         abs: abs.to_path_buf(),
         is_builtin,
+        view,
     };
     DEFERRED_IMPORTS.with(|queue| queue.borrow_mut().push(entry));
     let run = v8::Function::builder(run_deferred_imports).build(scope)?;
@@ -12675,7 +12759,7 @@ fn settle_deferred_import(scope: &mut v8::PinScope, entry: &DeferredImport) -> b
     let module = v8::Local::new(scope, &entry.module);
     let value = match link_for_import(scope, module) {
         ImportLink::Waits => return false,
-        ImportLink::Ready => finish_import(scope, module, &entry.abs, entry.is_builtin),
+        ImportLink::Ready => finish_import(scope, module, &entry.abs, entry.is_builtin, entry.view),
         ImportLink::Failed => None,
     };
     let resolver = v8::Local::new(scope, &entry.resolver);
@@ -13497,6 +13581,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         native_load_benchmark_engine,
     );
     bind_fn(scope, global, "__nativeRequire", native_require);
+    bind_fn(scope, global, "__ttNativeImport", native_import);
     module_hooks::bind(scope, global);
     bind_fn(scope, global, "__ttRegBundled", native_reg_bundled);
     bind_fn(scope, global, "__ttRegisterMock", native_register_mock);
@@ -14243,10 +14328,10 @@ fn install_host_env(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     let key = v8::String::new(scope, "__ttHostEnv").unwrap();
     global.set(scope, key.into(), host.into());
     // `--mode`, without a Vite host
-    if let Ok(mode) = std::env::var("TURBO_MODE") {
+    if let Some(mode) = crate::launcher::MODE.get() {
         run_js(
             scope,
-            &format!("globalThis.process.env.MODE = {};", json_string(&mode)),
+            &format!("globalThis.process.env.MODE = {};", json_string(mode)),
         );
     }
     use std::io::IsTerminal;

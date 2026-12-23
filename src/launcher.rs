@@ -2415,6 +2415,10 @@ pub(crate) fn names_jobs(raw: &[String]) -> bool {
     })
 }
 
+/// `--mode` of a run without a Vite host. Not a variable of the environment: tests, and what they
+/// start, would see it.
+pub(crate) static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// `TURBO_VITE_HOST=1`: resolve the configuration through the project's Vite/Vitest host and
 /// run from it alone (`TURBO_RESOLVED_CONFIG`). An already named resolved config is used as is.
 fn run_vite_host(raw: &[String], cwd: &Path) {
@@ -2424,7 +2428,7 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
     let mode = named_value(&args, &["--mode"]);
     if !host || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some() {
         if let Some(mode) = mode {
-            std::env::set_var("TURBO_MODE", mode);
+            MODE.get_or_init(|| mode);
         }
         return;
     }
