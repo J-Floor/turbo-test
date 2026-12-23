@@ -448,10 +448,18 @@ function __tcpRetirePendingWrite(socket, error, fatal) {
 // `listen(server)`: the open socket of another server, taken out of the arguments. From then on its
 // connections come to the server that took it, and the first of the two that closes closes it.
 function __tcpHeldServer(args) {
-  if (!(args[0] instanceof __TcpServer)) return null;
-  const held = args.shift();
-  if (held.listening) return held;
-  throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${__bufferReceived(held)}`);
+  const [target] = args;
+  if (target === null || typeof target !== 'object') return null;
+  if (target instanceof __TcpServer && target.listening) return args.shift();
+  __tcpCheckTarget(target);
+  return null;
+}
+// An object must say where to listen.
+function __tcpCheckTarget(target) {
+  if ('port' in target || 'fd' in target || (typeof target.path === 'string' && target.path)) return;
+  const fault = 'path' in target ? 'is invalid' : 'must have the property "port" or "path"';
+  const shown = __nodeBuiltins.util.inspect(target);
+  throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' ${fault}. Received ${shown.length > 128 ? `${shown.slice(0, 128)}...` : shown}`);
 }
 class __TcpServer extends __EventEmitter {
   constructor(options = {}, listener) {

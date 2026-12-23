@@ -46,3 +46,10 @@ test('an HTTP server does so too', async () => {
 test('a server that does not listen has no socket to give', () => {
   assert.throws(() => net.createServer().listen(net.createServer()), { code: 'ERR_INVALID_ARG_VALUE' });
 });
+
+test('an object must say where to listen', () => {
+  const refused = (target) => { try { net.createServer().listen(target); } catch ({ code, message }) { return `${code} ${message}`; } return 'none'; };
+  assert.equal(refused({}), `ERR_INVALID_ARG_VALUE The argument 'options' must have the property "port" or "path". Received {}`);
+  assert.equal(refused({ host: 'a' }), `ERR_INVALID_ARG_VALUE The argument 'options' must have the property "port" or "path". Received { host: 'a' }`);
+  for (const path of [null, 5, '']) assert.match(refused({ path }), /^ERR_INVALID_ARG_VALUE The argument 'options' is invalid\. Received \{ path: /);
+});
