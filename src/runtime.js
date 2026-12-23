@@ -1017,10 +1017,12 @@ const __ttEarlyReads = new WeakSet();
 globalThis.__resolvePendingMocks = () => {
   const needed = __ttNeededMocks.splice(0);
   // (one of the test file itself runs at the import: its variables are not there before)
-  for (const key of needed) if (!__ttDeferredMocks.has(key) || __ttDeferredMocks.get(key).setup) __ttStartDeferred(key);
+  for (const key of needed) if (!__ttDeferredMocks.has(key) || __ttDeferredMocks.get(key).setup) __ttStartDeferred(key, true);
   const waiting = (globalThis.__pendingMocks || [])
     .filter((m) => typeof m.exports?.then === 'function' && (!m.early || needed.includes(m.early.making)));
-  return waiting.length ? Promise.all(waiting.map(__ttSettled)) : Promise.resolve();
+  if (!waiting.length) return Promise.resolve();
+  __ttNeededNow = needed;
+  return Promise.all(waiting.map(__ttSettled)).finally(() => { __ttNeededNow = []; });
 };
 const __ttSettled = (m) => (m.early ? __ttAsyncFactories.get(m.early.making)?.done : __ttSettlePendingMock(m));
 const __ttNeededMocks = [];
@@ -7042,21 +7044,30 @@ function __ttDeferMock(mock) {
   __ttDeferredMocks.set(mock.making, mock);
   if (__ttMockWaiters.has(mock.making)) __ttStartDeferred(mock.making);
 }
-// Run the deferred factory of `key`, and those its factory waits for. (not in the prepass: the
-// variables are not there yet, and a waiting factory can wait on)
-function __ttStartDeferred(key, seen = new Set()) {
+// Run the deferred factory of `key`, and those its factory waits for. Not in the prepass, nor before
+// the file runs, unless a static import needs it (`now`): its variables are not there yet, and a
+// waiting factory can wait on.
+function __ttStartDeferred(key, now, seen = new Set()) {
   if (__ttInPrepass() || seen.has(key)) return;
   seen.add(key);
-  const mock = __ttDeferredMocks.get(key);
-  if (mock) { __ttDeferredMocks.delete(key); __ttRunDeferred(mock); }
-  for (const next of __ttFactoryWaits.get(key) || []) __ttStartDeferred(next, seen);
+  __ttRunDeferredOf(key, now);
+  for (const next of __ttFactoryWaits.get(key) || []) __ttStartDeferred(next, now, seen);
 }
-function __ttRunDeferred({ spec, factory, dir, key, making }) {
+function __ttRunDeferredOf(key, now) {
+  const mock = __ttDeferredMocks.get(key);
+  if (!mock || !(now || __ttScopeBound(mock.file))) return;
+  __ttDeferredMocks.delete(key);
+  __ttRunDeferred(mock);
+}
+// Whether the file waits for one of the factories `keys`, before it runs.
+let __ttNeededNow = [];
+const __ttIsNeeded = (keys) => __ttNeededNow.some((key) => keys.includes(key) || __ttWaitsForAny(key, keys));
+function __ttRunDeferred({ spec, factory, dir, key, making, file }) {
   // (as a doMock's: what it throws now is final)
   const [, made] = __ttFactoryExports(spec, factory, true, true, dir);
   if (typeof made?.then !== 'function') return __ttRegisterMockNow(dir, spec, __ttStrictMock(made, key, spec, true), key);
   __ttQueueMock(spec, made, true, key);
-  globalThis.__pendingMocks.at(-1).early = { dir, making, mock: { spec, factory, dir, key, making } };
+  globalThis.__pendingMocks.at(-1).early = { dir, making, mock: { spec, factory, dir, key, making, file } };
 }
 // A kept isolate runs its setup files once, where vitest runs them for every file: the factories
 // they left for later are left for later again in each file.
@@ -7193,7 +7204,7 @@ function __ttHurryWaits(key) {
     if (wait.end > end && wait.keys.some((one) => one === key || __ttWaitsForAny(key, [one]))) wait.start();
   }
 }
-globalThis.__ttMockWait = (key) => new Promise((done) => {
+globalThis.__ttMockWait = (key, now = false) => new Promise((done) => {
   const keys = __ttFactoryKeys();
   const over = __ttFactoriesWait(key);
   let timer;
@@ -7213,10 +7224,10 @@ globalThis.__ttMockWait = (key) => new Promise((done) => {
   if (!keys.length) __ttHurryWaits(key);
   const state = __ttAsyncFactories.get(key);
   if (state?.finished) __ttRegisterFinished(key, state.made);
-  __ttStartDeferred(key);
+  __ttStartDeferred(key, now || __ttIsNeeded(keys));
 });
 // The wait of a load that is no import(): none while the hoisted factories are being started.
-globalThis.__ttMockNow = (key) => (__ttFlushing || __ttInPrepass() ? undefined : globalThis.__ttMockWait(key));
+globalThis.__ttMockNow = (key) => (__ttFlushing || __ttInPrepass() ? undefined : globalThis.__ttMockWait(key, true));
 // What an import() that became a require waits for, if anything.
 function __ttMockReady(dir, spec) {
   if (!__ttDeferredMocks.size && !__ttAsyncFactories.size) return undefined;
@@ -7254,7 +7265,7 @@ const __ttLateFactories = new WeakSet();
 globalThis.__ttLateFactory = (factory) => { __ttLateFactories.add(factory); return factory; };
 function __ttDeferHoisted(spec, factory, dir, making) {
   __ttPrepassMocks.add(__ttPrepassKey(spec)); // the file's own call leaves it alone
-  __ttDeferMock({ spec: String(spec), factory, dir, making, key: __ttMockKey(spec) });
+  __ttDeferMock({ spec: String(spec), factory, dir, making, key: __ttMockKey(spec), file: __ttScopeFile });
   return [false];
 }
 // In the file's own call an async factory can still come before a `let`: once more after the
@@ -7539,7 +7550,7 @@ function __ttRegisterAsyncMock(spec, factory, vitest, isDoMock, dir, key, export
   __ttQueueMock(spec, exports, vitest, key);
   const making = __ttInPrepass() && exports instanceof Promise && __ttMakingOf(dir, spec, vitest);
   if (!making) return;
-  globalThis.__pendingMocks.at(-1).early = { spec: String(spec), factory, dir, making, key };
+  globalThis.__pendingMocks.at(-1).early = { spec: String(spec), factory, dir, making, key, file: __ttScopeFile };
   __ttPrepassMocks.add(__ttPrepassKey(spec));
 }
 // __ttMock's registration of the made mock
@@ -10122,8 +10133,11 @@ const __scopeFor = (file) => {
   if (!sc) { sc = __mkScope(); __scopes.set(file, sc); }
   return sc;
 };
+let __ttScopeFile; // whose factories the prepass runs
+const __ttScopeBound = (file) => !file || !__scopes.has(file) || __scopes.get(file).get.size > 0;
 globalThis.__ttScopeNames = (file, names, vars) => {
   const sc = __scopeFor(file);
+  __ttScopeFile = file;
   sc.names = new Set(names); sc.get.clear(); sc.set.clear();
   sc.early = new Map(vars.map((name) => [name, undefined]));
 };
@@ -11935,7 +11949,7 @@ globalThis.__ttResetForNextFile = () => {
   // mock-prepass scratch (turbo-test specific) — must be empty before the next file hoists.
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
-  __ttDeferredMocks.clear(); __ttNeededMocks.length = 0;
+  __ttDeferredMocks.clear(); __ttNeededMocks.length = 0; __ttNeededNow = []; __ttScopeFile = undefined;
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear(); __ttOpenWaits.clear();
   __ttFactoryWaits.clear();

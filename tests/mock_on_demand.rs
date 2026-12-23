@@ -383,3 +383,33 @@ fn a_slow_factory_has_the_time_of_the_test() {
         ],
     );
 }
+
+/// The factory that asks for the original starts before the file runs, the one it waits for cannot.
+#[test]
+fn a_waiting_factory_does_not_start_one_that_reads_a_variable_too_early() {
+    for (name, ask) in [
+        (
+            "demand-chain-original",
+            "async (original) => ({ v: 'm' + (await original()).low })",
+        ),
+        (
+            "demand-chain-import",
+            "async () => ({ v: 'm' + (await import('./mid.js')).low })",
+        ),
+    ] {
+        let test = format!(
+            "const x = 'x';\nvi.mock('./m.js', {ask});\n\
+             vi.mock('./low.js', async () => {{ await new Promise((r) => setTimeout(r, 5, x)); return {{ low: x }}; }});\n\
+             test('t', async () => {{ expect((await import('./m.js')).v).toBe('mx'); }});"
+        );
+        passes(
+            name,
+            &test,
+            &[
+                ("m.js", "export { low } from './mid.js';\n"),
+                ("mid.js", "export { low } from './low.js';\n"),
+                ("low.js", "export const low = 'low';\n"),
+            ],
+        );
+    }
+}
