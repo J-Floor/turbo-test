@@ -286,8 +286,10 @@ const __viteRunner = (() => {
     return node.promise;
   }
 
+  // Node's builtins are one module under both spellings, `fs` and `node:fs`.
+  const mockName = (value) => toPath(value).replace(/^node:/, '');
   function mockKey(reply) {
-    return reply.externalize ? toPath(reply.externalize) : reply.id;
+    return reply.externalize ? mockName(reply.externalize) : reply.id;
   }
 
   function manualMockFile(targetPath) {
@@ -376,7 +378,7 @@ const __viteRunner = (() => {
 
   function resolveMockKey(raw, importer) {
     const resolved = resolveId(String(raw), importer);
-    return resolved.id ? toPath(resolved.id) : String(raw);
+    return mockName(resolved.id || raw);
   }
 
   function mock(raw, factoryOrOptions) {

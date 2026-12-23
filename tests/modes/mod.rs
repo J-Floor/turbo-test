@@ -40,6 +40,7 @@ pub fn passes_in(p: &Project, env: &[(&str, &str)], tests: u64) {
     assert_eq!(report["numFailedTests"], 0, "{env:?} {}", run.all());
 }
 
+#[allow(dead_code)] // some targets have no control in Node
 /// `file` is the first of `files`; it has `tests` tests, and passes in Node and in every mode.
 pub fn matches_node(name: &str, files: &[(&str, &str)], tests: u64) {
     node_passes(&project(name, files), files[0].0);
