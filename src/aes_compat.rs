@@ -120,7 +120,7 @@ where
     C: BlockEncrypt + BlockDecrypt + BlockCipher<BlockSize = consts::U16> + KeyInit,
 {
     let cipher = C::new_from_slice(key).map_err(|_| "Invalid AES key length".to_owned())?;
-    if mode != "ctr" && data.len() % 16 != 0 {
+    if mode != "ctr" && !data.len().is_multiple_of(16) {
         return Err("AES needs whole blocks".into());
     }
     match mode {
@@ -137,7 +137,8 @@ where
 fn blocks_of<C: BlockCipher<BlockSize = consts::U16>>(
     data: &mut [u8],
 ) -> impl Iterator<Item = &mut Block<C>> {
-    data.chunks_exact_mut(16).map(Block::<C>::from_mut_slice)
+    let blocks = data.as_chunks_mut::<16>().0.iter_mut();
+    blocks.map(|block| Block::<C>::from_mut_slice(block))
 }
 
 fn xor(data: &mut [u8], mask: &[u8]) {
