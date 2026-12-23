@@ -338,7 +338,7 @@ fn unevaluated_modules(scope: &mut v8::PinScope) -> Vec<PathBuf> {
 /// and so is every module in `stale` (unevaluated_modules).
 fn reset_app_registry(stale: &[PathBuf], flipped: bool) {
     clear_deferred_imports(false);
-    REGISTRY.with(|r| {
+    let test_mocked = REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         let setup_mocks = SETUP_MOCKS.with(|s| s.borrow().clone());
         // vitest isolate:false caches the WHOLE module graph (app + node_modules) across files
@@ -384,7 +384,12 @@ fn reset_app_registry(stale: &[PathBuf], flipped: bool) {
         reg.propagated_cjs_errors.clear();
         reg.lazy_stub_ns.clear();
         reg.legacy_esm.clear();
+        test_mocked
     });
+    // a kept module that imports one of them is bound to the mock: it loads again too
+    for mocked in &test_mocked {
+        invalidate_importers(mocked);
+    }
 }
 
 /// Parsed `resolve.alias`/`test.alias` (from launcher's TURBO_ALIAS), as oxc alias entries. Cached

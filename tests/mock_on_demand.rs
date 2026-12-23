@@ -413,3 +413,37 @@ fn a_waiting_factory_does_not_start_one_that_reads_a_variable_too_early() {
         );
     }
 }
+
+/// Vitest keeps a module that a kept isolate has loaded, so the file with the mock may see either.
+#[test]
+fn a_files_mock_does_not_stay_in_a_module_that_the_next_file_uses() {
+    let late =
+        "import { vi } from 'vitest';\nconst x = 'setup';\nvi.mock('./m.js', () => ({ v: x }));\n";
+    for (name, setup, value) in [
+        ("demand-next-plain", "export {};\n", "m"),
+        ("demand-next-setup", late, "setup"),
+    ] {
+        let without = format!(
+            "import {{ expect, test }} from 'vitest';\nimport {{ v }} from './app.js';\n\
+             test('t', () => {{ expect(v).toBe('{value}'); }});\n"
+        );
+        let with = format!(
+            "import {{ expect, test, vi }} from 'vitest';\nimport {{ v }} from './app.js';\n\
+             vi.mock('./m.js', () => ({{ v: 'file' }}));\n\
+             test('t', () => {{ expect(['{value}', 'file']).toContain(v); }});\n"
+        );
+        passes_with_config(
+            name,
+            "isolate: false, fileParallelism: false, setupFiles: ['./setup.js']",
+            &[
+                ("setup.js", setup),
+                ("a.test.js", &without),
+                ("b.test.js", &with),
+                ("c.test.js", &without),
+                ("d.test.js", &with),
+                ("e.test.js", &without),
+            ],
+            5,
+        );
+    }
+}
