@@ -23,7 +23,7 @@ function __cryptoCheckCallback(callback) {
   if (typeof callback !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __cryptoComplete(callback, values) {
-  (globalThis.__ttRealNextTick || __realJobs.nextTick)(() => callback(...values));
+  __fsLater(callback, values); // from the event loop, as the result of Node's pool
 }
 Object.assign(__crypto, __nodeKeys, __nodeAes, __nodeX509, { pbkdf2Sync: __cryptoPbkdf2, pbkdf2: __cryptoPbkdf2Async, hkdfSync: __cryptoHkdfSync, hkdf: __cryptoHkdfAsync, scryptSync: __cryptoScryptSync, scrypt: __cryptoScryptAsync });
 __utilPromisifyArgs.set(__generateKeyPair, ['publicKey', 'privateKey']);

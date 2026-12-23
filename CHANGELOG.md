@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `crypto.subtle` and the callback forms of `scrypt`, `pbkdf2`, `hkdf` and `generateKeyPair` give timers
+  and sockets their turn before the result is there. A chain of them held up the event loop.
 - An import of a stylesheet with `?inline` gives its text; it gave an empty object. `import()` of a
   stylesheet loads it as an asset.
 - `atob` takes large input, which overflowed the stack, and refuses what Node refuses.

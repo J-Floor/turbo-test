@@ -2663,6 +2663,15 @@ const __subtleCrypto = {
     return __subtleAesOperation(true, algorithm, key, data);
   },
 };
+// Node does these in its pool, so timers and sockets have their turn before a result is there. An
+// argument that is wrong rejects at once.
+for (const name of ['digest', 'sign', 'verify', 'encrypt', 'decrypt', 'deriveBits', 'deriveKey', 'generateKey']) {
+  const run = __subtleCrypto[name];
+  __subtleCrypto[name] = { async [name](...args) {
+    const result = await run.apply(this, args);
+    return new Promise((resolve) => __settleLater(() => resolve(result)));
+  } }[name];
+}
 for (const name of ['wrapKey', 'unwrapKey']) {
   __subtleCrypto[name] = async () => { throw new DOMException(`${name} is not supported`, 'NotSupportedError'); };
 }

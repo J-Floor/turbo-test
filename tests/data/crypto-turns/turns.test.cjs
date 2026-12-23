@@ -1,0 +1,50 @@
+const test = globalThis.it ?? require('node:test').test;
+const assert = require('node:assert');
+const crypto = require('node:crypto');
+const { promisify } = require('node:util');
+
+const { subtle } = crypto.webcrypto;
+const bytes = new Uint8Array(32);
+const iv = bytes.slice(0, 12);
+
+// Runs `call` until the event loop has had a turn: a call that never gives it one is run to the end.
+async function givesTurns(call) {
+  let turned = false;
+  setImmediate(() => { turned = true; });
+  for (let i = 0; i < 200 && !turned; i++) await call();
+  return turned;
+}
+
+test('results of crypto.subtle come from the event loop', async () => {
+  const hmac = await subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+  const aes = await subtle.importKey('raw', bytes, 'AES-GCM', true, ['encrypt', 'decrypt']);
+  const password = await subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveBits']);
+  const sealed = await subtle.encrypt({ name: 'AES-GCM', iv }, aes, bytes);
+  const signature = await subtle.sign('HMAC', hmac, bytes);
+  const calls = {
+    digest: () => subtle.digest('SHA-256', bytes),
+    sign: () => subtle.sign('HMAC', hmac, bytes),
+    verify: () => subtle.verify('HMAC', hmac, signature, bytes),
+    encrypt: () => subtle.encrypt({ name: 'AES-GCM', iv }, aes, bytes),
+    decrypt: () => subtle.decrypt({ name: 'AES-GCM', iv }, aes, sealed),
+    deriveBits: () => subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: bytes, iterations: 1 }, password, 128),
+    generateKey: () => subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']),
+  };
+  for (const [name, call] of Object.entries(calls)) assert.ok(await givesTurns(call), name);
+  assert.strictEqual(await calls.verify(), true);
+  assert.deepStrictEqual(new Uint8Array(await calls.decrypt()), bytes);
+});
+
+test('the callback forms call back from the event loop', async () => {
+  const calls = {
+    scrypt: () => promisify(crypto.scrypt)('a', 'b', 16, { N: 2 }),
+    pbkdf2: () => promisify(crypto.pbkdf2)('a', 'b', 1, 16, 'sha1'),
+    hkdf: () => promisify(crypto.hkdf)('sha256', 'a', 'b', 'c', 16),
+    generateKeyPair: () => promisify(crypto.generateKeyPair)('ed25519'),
+  };
+  for (const [name, call] of Object.entries(calls)) assert.ok(await givesTurns(call), name);
+});
+
+test('a call that cannot be done rejects', async () => {
+  await assert.rejects(subtle.digest('NOPE', bytes), { name: 'NotSupportedError' });
+});
