@@ -7891,6 +7891,26 @@ globalThis.vi = {
   },
 };
 
+// A path given to these belongs to the module that makes the call, which can be a helper of the test
+// file: vitest finds it in the stack too. The frames of the runtime itself have no file.
+function __ttCallerDir() {
+  const { prepareStackTrace, stackTraceLimit } = Error;
+  let files;
+  try {
+    Error.stackTraceLimit = 20;
+    Error.prepareStackTrace = (error, sites) => sites.map((site) => site.getFileName());
+    files = new Error().stack;
+  } finally { Object.assign(Error, { prepareStackTrace, stackTraceLimit }); }
+  const file = Array.isArray(files) && files.find((name) => name && __nodeBuiltins.path.isAbsolute(name));
+  return file ? __nodeBuiltins.path.dirname(file) : undefined;
+}
+const __ttFromCaller = (call) => (...args) => {
+  const before = globalThis.__ttDir;
+  globalThis.__ttDir = __ttCallerDir() ?? before;
+  try { return call(...args); } finally { globalThis.__ttDir = before; }
+};
+for (const name of ['importActual', 'importMock', 'doMock', 'doUnmock']) globalThis.vi[name] = __ttFromCaller(globalThis.vi[name]);
+
 // ---- legacy decorator + emitDecoratorMetadata helpers ----
 // The oxc decorator-metadata transform emits `babelHelpers.decorate / decorateParam /
 // decorateMetadata(...)` (External helper mode). Provide them with standard tslib semantics so

@@ -52,6 +52,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.
 - A connection that fails before it is secure raises no `error` on the server's socket, only the server's
   `tlsClientError`.
+- A relative path of `vi.importActual`, `vi.importMock`, `vi.doMock` and `vi.doUnmock` in a helper module
+  belongs to the helper, as in Vitest. It was looked for beside the test file.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`
