@@ -16771,7 +16771,7 @@ fn drive_tests(
     global: v8::Local<v8::Object>,
     entry_abs: &Path,
 ) -> Result<TestReport, String> {
-    let report = drive_tests_bounded(scope, global, entry_abs, 2_000_000);
+    let report = drive_tests_bounded(scope, global, entry_abs, (2_000_000, FILE_PATIENCE));
     // a run the heap guard stopped (its isolate is terminated) or that errored writes no cache
     if report.is_err() || crate::heap_guard::tripped() {
         drop_pending_code_caches();
@@ -17277,14 +17277,14 @@ fn drive_tests_bounded(
     scope: &mut v8::PinScope,
     global: v8::Local<v8::Object>,
     entry_abs: &Path,
-    max_turns: u32,
+    (max_turns, patience): (u32, std::time::Duration),
 ) -> Result<TestReport, String> {
     set_test_file_globals(scope, entry_abs);
     let promise = invoke_tt_run_promise(scope)?;
     // run() returns a Promise<summary>. Drive the event loop with Node ordering:
     // drain process.nextTick + Promise microtasks to a fixpoint, then run ONE macrotask
     // (timer), and repeat. Between every macrotask the micro/nextTick queues fully drain.
-    run_event_loop(scope, global, promise, max_turns)?;
+    run_patient_loop(scope, global, promise, (max_turns, patience))?;
     let summary = v8::Local::<v8::Object>::try_from(promise.result(scope))
         .map_err(|_| "summary not object")?;
 

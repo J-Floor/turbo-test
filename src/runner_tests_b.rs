@@ -552,7 +552,13 @@ fn drive_loop_gives_up_after_its_turn_budget() {
             scope,
             "globalThis.__stepMacro = () => true; globalThis.__tt.run = () => new Promise(() => {}); 1",
         );
-        drive_tests_bounded(scope, global, Path::new("/t.test.js"), 5).unwrap_err()
+        drive_tests_bounded(
+            scope,
+            global,
+            Path::new("/t.test.js"),
+            (5, std::time::Duration::ZERO),
+        )
+        .unwrap_err()
     });
     assert_eq!(err, "event loop did not settle (possible infinite timers)");
 }
@@ -587,7 +593,12 @@ fn drive_loop_settles_deferred_dom_ownership_after_each_task() {
             v8::Weak::new(inner, v8::Local::<v8::Object>::try_from(gone).unwrap())
         };
         // The task removes #gone (one call, deferred on a 1500-node tree) and never settles.
-        let _ = drive_tests_bounded(scope, global, Path::new("/t.test.js"), 5);
+        let _ = drive_tests_bounded(
+            scope,
+            global,
+            Path::new("/t.test.js"),
+            (5, std::time::Duration::ZERO),
+        );
         for _ in 0..3 {
             scope.low_memory_notification();
         }
