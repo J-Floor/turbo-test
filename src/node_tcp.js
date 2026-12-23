@@ -274,14 +274,14 @@ class __TcpSocket extends __Duplex {
     const handlers = { connect: __tcpConnected, data: __tcpData, end: __tcpEnd, write: __tcpWritten, finish: __tcpFinished, closed: __tcpClosed, error: __tcpErrored, secure: __tcpSecured };
     handlers[event.kind](this, event);
   }
+  // Reading stops when the buffer is full (`__tcpData`), and not at pause(): a paused socket still
+  // hears that the other side has ended.
   _read() { this._tcpPause(false); }
   _tcpPause(enabled) {
     if (this._tcpPaused === enabled || this._tcpId === null || this._tcpNativeClosed) return;
     this._tcpPaused = enabled;
     __tcpNative('pause', { id: this._tcpId, enabled });
   }
-  pause() { this._tcpPause(true); return super.pause(); }
-  resume() { this._tcpPause(false); return super.resume(); }
   _write(chunk, encoding, callback) {
     this._tcpWrite = { bytes: __tcpBytes(chunk, encoding), callback, sent: false };
     if (!this.connecting) this._tcpSend();

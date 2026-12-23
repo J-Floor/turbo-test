@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A paused socket hears that the other side has ended, so a socket whose pipe is gone closes. Its
+  server's `close()` never came back.
 - A `data` listener no longer takes the chunks from an async iterator or a `readable` listener of the
   same stream. `readableFlowing` starts as `null`, and a `data` listener does not wake a paused stream.
 - Timers and handles have their turn while V8 collects garbage: the marking of a large heap held up
