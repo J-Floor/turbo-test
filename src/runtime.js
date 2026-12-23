@@ -6039,8 +6039,11 @@ globalThis.expect.hasAssertions = function hasAssertions() {
 // fails the test when it is done. As vitest's, a proxy over one chai Assertion (`expect(null)`)
 // whose matchers run on fn's value as the assertion's `object`.
 const __pollUnsupported = ['matchSnapshot', 'toMatchSnapshot', 'toMatchInlineSnapshot', 'toThrowErrorMatchingSnapshot', 'toThrowErrorMatchingInlineSnapshot', 'throws', 'Throw', 'throw', 'toThrow', 'toThrowError'];
+// vitest's raceWith: the outcome of `promise`, or `ok: false` once `other` is done
+const __raceWith = (promise, other) => Promise.race([promise.then((value) => ({ ok: true, value })), other.then((value) => ({ ok: false, value }))]);
 globalThis.expect.poll = function poll(fn, options = {}) {
-  const { interval = 50, timeout = 1000, message } = options;
+  const defaults = __ttConfig.expect?.poll ?? {};
+  const { interval = defaults.interval ?? 50, timeout = defaults.timeout ?? 1000, message } = options;
   const {test,assertion}=__v5PollContext(this,message);
   fn = fn.bind(assertion);
   const __pollRejectKey = (key) => {
@@ -6058,37 +6061,38 @@ globalThis.expect.poll = function poll(fn, options = {}) {
         if (err && typeof err === 'object' && STACK_TRACE_ERROR.stack !== undefined) err.stack = STACK_TRACE_ERROR.stack.replace(STACK_TRACE_ERROR.message, () => err.message);
         return err;
       };
-      const onPollFail = (err, last) => {
-        if (!last) return false;
-        if (err && typeof err === 'object' && err.cause == null) err.cause = new Error('Matcher did not succeed in time.');
-        throw withStack(err);
+      // the steps are vitest's own: a test that moves a clock right after the poll counts on them
+      const attempt = async (deadline, signal) => {
+        const value = await __raceWith(Promise.resolve().then(() => fn({ signal })), deadline);
+        if (!value.ok) return { late: "expect.poll() function didn't resolve in time." };
+        __cu.flag(assertion, 'object', value.value);
+        const passed = await __raceWith(Promise.resolve().then(() => matcher.apply(assertion, args)), deadline);
+        return passed.ok ? passed : { late: "expect.poll() assertion didn't resolve in time." };
       };
       const run = async () => {
-        let timedOut = false, previousError;
+        await null; // vitest's onStart
         const controller = new AbortController();
-        const deadline = new Promise((resolve,reject) => {
-          controller.signal.addEventListener('abort',()=>reject(controller.signal.reason),{once:true});
-        });
-        deadline.catch(__noop);
-        const timer = __scheduleInternal(() => { timedOut = true; controller.abort(new Error("expect.poll() function didn't resolve in time.")); }, timeout);
+        let timer;
+        const deadline = new Promise((resolve) => { timer = __scheduleInternal(() => { controller.abort(); resolve(); }, timeout); });
+        let lastError;
         try {
           while (true) {
-            const last = timedOut;
             try {
-              const obj = await Promise.race([Promise.resolve(fn({signal:controller.signal})),deadline]);
-              __cu.flag(assertion, 'object', obj);
-              return await Promise.race([Promise.resolve(matcher.call(assertion, ...args)),deadline]);
+              const result = await attempt(deadline, controller.signal);
+              if (result.ok) return result.value;
+              lastError ??= new Error(result.late);
+              break;
             } catch (err) {
-              const failure=timedOut && previousError?previousError:err;
-              previousError=err;
-              onPollFail(failure, last || timedOut);
-              await new Promise((resolve) => __scheduleInternal(resolve, interval));
+              lastError = err;
+              if (!(await __raceWith(new Promise((resolve) => { __scheduleInternal(resolve, interval); }), deadline)).ok) break;
               if (__loop.fake) __loop.advance(interval);
             }
           }
         } finally {
           __clearInternal(timer);
         }
+        lastError.cause ??= new Error('Matcher did not succeed in time.');
+        throw withStack(lastError);
       };
       let awaited = false;
       let result;

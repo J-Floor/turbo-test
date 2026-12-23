@@ -72,6 +72,8 @@ function serialiseProject(project, files) {
     clearMocks: test.clearMocks,
     mockReset: test.mockReset,
     fakeTimers: test.fakeTimers,
+    expect: { poll: test.expect?.poll, requireAssertions: test.expect?.requireAssertions },
+    provide: test.provide ?? {},
     sequence: { shuffle: test.sequence?.shuffle, concurrent: test.sequence?.concurrent, hooks: test.sequence?.hooks, setupFiles: test.sequence?.setupFiles },
     maxConcurrency: test.maxConcurrency,
     retry: test.retry,

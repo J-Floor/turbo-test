@@ -2460,7 +2460,7 @@ fn resolved_runtime_config_literal(project: &crate::resolved_config::Project) ->
         format!("name:{}", json_string(&project.name)),
         format!("root:{}", json_string(&project.root.to_string_lossy())),
     ];
-    for key in ["fakeTimers", "provide"] {
+    for key in ["fakeTimers", "expect", "provide"] {
         if let Some(value) = raw.get(key).filter(|v| v.is_object()) {
             parts.push(format!("{key}: {value}"));
         }
