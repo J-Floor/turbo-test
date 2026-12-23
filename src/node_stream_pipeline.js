@@ -108,10 +108,11 @@ function __pipelineIterable(value) {
 // The value of a promise as the one chunk of a stream, which has then ended, read or not.
 function __pipelineLater(promise) {
   const stream = new __Readable({ objectMode: true, read() {} });
+  // a push can run the next step at once, and what that throws is the stream's error
   promise.then((value) => {
     if (value !== null && value !== undefined) stream.push(value);
     stream.push(null);
-  }, (error) => __destroyStream(stream, error));
+  }).catch((error) => __destroyStream(stream, error));
   return stream;
 }
 const __pipelineIsSource = (value) => __isAnyIterable(value) || __pipelineReads(value) || __isWebTransform(value);

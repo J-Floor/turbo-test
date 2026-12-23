@@ -14,7 +14,7 @@ const FIXTURES: [(&str, &str, u64); 2] = [
     (
         "pipeline.test.cjs",
         include_str!("data/web-streams/pipeline.test.cjs"),
-        23,
+        24,
     ),
 ];
 

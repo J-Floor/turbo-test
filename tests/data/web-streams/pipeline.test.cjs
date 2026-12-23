@@ -373,6 +373,14 @@ test('the sink is destroyed before a source that comes from an iterator', async 
   }
 });
 
+test('a source from a Blob or a promise reports what the next step throws', async () => {
+  // an ArrayBuffer is no chunk of a Node stream
+  for (const source of [new Blob(['ab']), Promise.resolve(new ArrayBuffer(2))]) {
+    const [error] = await outcome((seen) => [source, lasts['a Node stream'](false, seen)]);
+    assert.deepStrictEqual([error.name, error.code], ['TypeError', 'ERR_INVALID_ARG_TYPE']);
+  }
+});
+
 test('Readable.from() tells its iterator the error and keeps a string whole', async () => {
   const heard = [];
   const iterator = { i: 0, next() { return { value: this.i++, done: false }; }, throw(error) { heard.push(error); return { done: false }; }, return() { heard.push('return'); return {}; }, [Symbol.iterator]() { return this; } };

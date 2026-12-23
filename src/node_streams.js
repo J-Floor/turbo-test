@@ -1221,7 +1221,8 @@ function __finishedWatch(stream, options, callback) {
     stream.off('end', check); stream.off('finish', check);
     stream.off('error', error); stream.off('close', close);
   };
-  __streamDefer(() => __finishedInitial(stream, state, check, error, close));
+  // only what the stream has reported by now counts here: the listeners hear the rest
+  if (stream.closed || stream._errorEmitted || __finishedDone(stream, state)) __streamTick(() => __finishedInitial(stream, state, check, error, close));
   return cleanup;
 }
 function __finishedInitial(stream, state, check, error, close) {
