@@ -113,9 +113,9 @@ mod socket_reset;
 mod stdin_compat;
 #[cfg(unix)]
 mod stdio_fds;
+pub mod tcp_compat;
 #[cfg(unix)]
 mod tty_compat;
-pub mod tcp_compat;
 pub(crate) mod udp_compat;
 pub(crate) mod udp_options;
 
