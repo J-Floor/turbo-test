@@ -191,8 +191,8 @@ pub(super) fn refusal(
     chain
         .iter()
         .enumerate()
-        .filter_map(|(at, certificate)| judged(certificate, chain[root.min(at + 1)], lists, now))
-        .last()
+        .rev()
+        .find_map(|(at, certificate)| judged(certificate, chain[root.min(at + 1)], lists, now))
 }
 fn judged(
     certificate: &Certificate<'_>,

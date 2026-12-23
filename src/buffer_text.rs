@@ -101,8 +101,10 @@ fn ascii<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Option<v8::Local
 
 fn utf16<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Option<v8::Local<'s, v8::String>> {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
 }
@@ -157,7 +159,7 @@ fn digits(scope: &mut v8::PinScope, text: v8::Local<v8::String>) -> Vec<u8> {
 fn write_hex(text: &[u8], out: &mut [u8]) -> usize {
     let digit = |byte: u8| (byte as char).to_digit(16);
     let mut written = 0;
-    for (pair, to) in text.chunks_exact(2).zip(out) {
+    for (pair, to) in text.as_chunks::<2>().0.iter().zip(out) {
         let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else {
             break;
         };
@@ -204,7 +206,7 @@ fn write_utf16(scope: &mut v8::PinScope, text: v8::Local<v8::String>, out: &mut 
     // A Buffer can start at an odd address, so V8 cannot write its units there itself.
     let mut units = vec![0u16; text.length().min(out.len() / 2)];
     text.write_v2(scope, 0, &mut units, WriteFlags::empty());
-    for (unit, to) in units.iter().zip(out.chunks_exact_mut(2)) {
+    for (unit, to) in units.iter().zip(out.as_chunks_mut::<2>().0) {
         to.copy_from_slice(&unit.to_le_bytes());
     }
     units.len() * 2

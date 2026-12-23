@@ -14,7 +14,7 @@ struct Certificate {
 /// The serial number as OpenSSL writes it: whole bytes, but one digit for zero.
 fn serial(certificate: &X509Certificate<'_>) -> String {
     let digits = certificate.serial.to_str_radix(16).to_uppercase();
-    if digits == "0" || digits.len() % 2 == 0 {
+    if digits == "0" || digits.len().is_multiple_of(2) {
         return digits;
     }
     format!("0{digits}")
