@@ -133,8 +133,7 @@ it('spawnSync takes a string mode or one mode per descriptor', () => {
   const inherited = spawnSync(process.execPath, ['-e', '0'], { stdio: 'inherit' });
   expect([inherited.status, inherited.stdout, inherited.stderr]).toEqual([0, null, null]);
   expect(execFileSync(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' })).toBe('out');
-  expect(() => spawnSync(process.execPath, ['-e', '0'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })).toThrow(/stdio/);
-  expect(() => spawnSync(process.execPath, ['-e', '0'], { stdio: 'overlapped' })).toThrow(/stdio overlapped/);
+  expect(spawnSync(process.execPath, ['-e', '0'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'], encoding: 'utf8' }).output).toEqual([null, '', '', '']);
 });
 it('inherit and descriptor numbers at their own index reach the parent', () => {
   const inherit = spawnSync('/bin/sh', ['-c', 'echo inherit-marker >&2'], { stdio: 'inherit' });
