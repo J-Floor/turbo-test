@@ -47,6 +47,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - The clock of a test file that starts processes or reads file times keeps the system's time: its waits
   are no longer skipped. A skipped wait put `Date.now()` ahead of the times of new files and processes.
 - `performance.timeOrigin` is the start of the process, not of the run.
+- `fs.readdir` takes `encoding: 'buffer'` and other encodings.
 - A loop that awaits `fs.promises` operations no longer keeps timers, sockets and watchers waiting.
 - A test can replace a stream in `child.stdio`: the pipe that was there still gets the data.
 - A process that a child left in the background lives on after the child has ended.

@@ -2144,7 +2144,7 @@ const __readdirEntry = (name, type, dir, base, opts) => {
   const value = opts.withFileTypes ? new Dirent(name, type, dir) : full.slice(base.length + (base.endsWith('/') ? 0 : 1));
   return { full, value };
 };
-const __readdir = (p, options) => {
+const __readdirText = (p, options) => {
   const base = __fsPath(p);
   const opts = typeof options === 'object' && options !== null ? options : {};
   const read = (dir) => globalThis.__fs_readdir(dir);
@@ -2158,6 +2158,21 @@ const __readdir = (p, options) => {
     }
   }
   return out;
+};
+// `encoding: 'buffer'` (or any other): the names as bytes, or as those bytes in the encoding.
+function __readdirNamed(name, encoding) {
+  const bytes = Buffer.from(name);
+  return encoding === 'buffer' ? bytes : bytes.toString(encoding);
+}
+const __readdir = (p, options) => {
+  const found = __readdirText(p, options);
+  const encoding = __encodingOf(options);
+  if (!encoding || encoding === 'utf8' || encoding === 'utf-8') return found;
+  return found.map((entry) => {
+    if (typeof entry === 'string') return __readdirNamed(entry, encoding);
+    entry.name = __readdirNamed(entry.name, encoding);
+    return entry;
+  });
 };
 // readFileSync / writeFileSync / appendFileSync / mkdirSync / rmSync / rmdirSync / unlinkSync
 // with Node's errors and options (turbo-test#86): a string with an encoding, else a Buffer; no
