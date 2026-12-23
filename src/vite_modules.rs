@@ -3,7 +3,7 @@
 //! compilation of modules wrapped exactly as Vitest's evaluator wraps them.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::vite_host::{CachedFetch, CachedViteError, InlinedModule};
@@ -302,6 +302,7 @@ fn vite_compile_handle(
         crate::jos_run::record_vite_module(&module, script.script_id());
     }
     record_location_map(&module.filename, module.map_bytes.as_deref());
+    note_for_frames(&module);
     if let Some(function) = script.run(scope) {
         rv.set(function);
     }
@@ -380,6 +381,30 @@ fn record_location_map(filename: &str, map: Option<&[u8]>) {
     };
     if let Ok(original) = std::fs::read_to_string(path) {
         crate::location::set_map(path, segments, &original);
+    }
+}
+
+thread_local! {
+    /// The modules this thread ran, by the name their stack frames have.
+    static RAN: RefCell<HashMap<PathBuf, Arc<InlinedModule>>> = RefCell::new(HashMap::new());
+}
+
+/// A failure's frames in `module` map back to its source. Only a frame asks for the map: a run
+/// that passes neither sends nor parses one.
+fn note_for_frames(module: &Arc<InlinedModule>) {
+    if !crate::location::frames_enabled() {
+        return;
+    }
+    let path = PathBuf::from(&module.filename);
+    crate::location::set_module_map_lazy(&path, ran_module_segments, 0);
+    RAN.with(|ran| ran.borrow_mut().insert(path, Arc::clone(module)));
+}
+
+fn ran_module_segments(path: &Path) -> Option<crate::location::Segments> {
+    let module = RAN.with(|ran| ran.borrow().get(path).cloned())?;
+    match &module.map_bytes {
+        Some(map) => map_segments(map),
+        None => map_segments(&crate::vite_host::module_map(&module)?),
     }
 }
 

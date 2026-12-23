@@ -2275,6 +2275,8 @@ fn check_option(args: &[&str], i: &mut usize) -> Result<(), String> {
     };
     let next_is_value = args.get(*i + 1).is_some_and(|n| !n.starts_with('-'));
     match flag_arity(key) {
+        // (only this mode keeps modules)
+        None if key == "--clearCache" && crate::vite_modules::enabled() => Ok(()),
         None => Err(unknown_option_message(key)),
         Some(Arity::None) if inline.is_some() => {
             Err(refused_value_message(key, inline.unwrap_or_default()))
@@ -2419,6 +2421,13 @@ fn run_vite_host(raw: &[String], cwd: &Path) {
     let config = named_config(&canonical_argv(raw)).map(|c| absolute_in(cwd, Path::new(&c)));
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
+    if canonical_argv(raw).iter().any(|arg| arg == "--clearCache") {
+        let cleared = crate::vite_host::clear_cache(cwd, config.as_deref(), &out);
+        if let Err(error) = &cleared {
+            eprintln!("turbo-test: {error}");
+        }
+        std::process::exit(i32::from(cleared.is_err()));
+    }
     let resolved = if crate::vite_modules::enabled() {
         crate::vite_host::serve(cwd, config.as_deref(), &out, 1)
     } else {

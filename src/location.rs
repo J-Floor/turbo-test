@@ -225,6 +225,10 @@ pub fn resolve_frame(script: &str, line: usize, column: usize) -> Option<(u32, u
     let entry = ENTRY.with(|e| {
         let e = e.borrow();
         let e = e.as_ref().filter(|e| e.path.as_os_str() == script)?;
+        // (the Vite module runner keeps the test file's map with those of the other modules)
+        if e.map.is_none() && !e.identity {
+            return None;
+        }
         Some(match &e.map {
             Some(map) => mapped(map, e.line_offset),
             None => {

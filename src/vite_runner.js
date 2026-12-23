@@ -138,9 +138,29 @@ const __viteRunner = (() => {
   });
   const META_RESOLVE = () => { throw new Error('[module runner] "import.meta.resolve" is not supported.'); };
 
+  // The config's `define`, as Vitest's worker sets it before each file: JSON values as globals, and a
+  // script for those that are code. The script leaves the names under `import.meta.` in metaDefines.
+  function applyDefines({ values, script }) {
+    try { (0, eval)(`(() => {${script}\n})()`); } catch (error) {
+      throw new Error(`Failed to load custom "defines": ${error.message}`);
+    }
+    Object.assign(globalThis, values);
+  }
+  function addMetaDefines(meta) {
+    for (const [key, value] of Object.entries(globalThis.__vitest_worker__?.metaDefines ?? {})) {
+      const path = key.split('.');
+      const name = path.pop();
+      let target = meta;
+      for (const part of path) target = target[part] ||= {};
+      target[name] = value;
+    }
+  }
+
   function importMeta(file) {
     const url = globalThis.__pathToFileURL(file).href;
-    return { url, filename: file, dirname: globalThis.__dirnameOf(file), env: SHARED_ENV_PROXY, resolve: META_RESOLVE };
+    const meta = { url, filename: file, dirname: globalThis.__dirnameOf(file), env: SHARED_ENV_PROXY, resolve: META_RESOLVE };
+    addMetaDefines(meta);
+    return meta;
   }
 
   // module-evaluator.js _createCJSGlobals
@@ -449,7 +469,7 @@ const __viteRunner = (() => {
     vi.resetModules = () => { resetModules(); return vi; };
   }
 
-  function prepareRunner(project, env, entry) {
+  function prepareRunner(project, env, entry, defines) {
     state.project = project;
     state.env = env;
     state.entry = entry;
@@ -459,25 +479,26 @@ const __viteRunner = (() => {
     // (its worker state's import.meta.env proxy over process.env).
     const worker = globalThis.__vitest_worker__ || (globalThis.__vitest_worker__ = {});
     worker.metaEnv = SHARED_ENV_PROXY;
+    if (defines) applyDefines(defines);
   }
 
   // Run one test file: its setup files, then the file itself, each through the module runner.
-  async function runFile(entry, project, env, setupFiles) {
-    prepareRunner(project, env, entry);
+  async function runFile(entry, project, env, setupFiles, defines) {
+    prepareRunner(project, env, entry, defines);
     for (const file of setupFiles) await runImport(file, undefined, []);
     await runImport(entry, undefined, []);
   }
 
   // Reused isolate: setup files run once per worker; each test file runs against the kept cache.
-  async function runSetup(project, env, setupFiles) {
-    prepareRunner(project, env, '');
+  async function runSetup(project, env, setupFiles, defines) {
+    prepareRunner(project, env, '', defines);
     for (const file of setupFiles) await runImport(file, undefined, []);
     setupMocks = new Map(mocks);
   }
 
-  async function runEntry(entry, project, env) {
+  async function runEntry(entry, project, env, defines) {
     resetMocks();
-    prepareRunner(project, env, entry);
+    prepareRunner(project, env, entry, defines);
     await runImport(entry, undefined, []);
   }
 

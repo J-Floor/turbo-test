@@ -20,6 +20,7 @@ pub(crate) mod convex_bridge;
 pub mod coverage;
 pub mod coverage_branch;
 pub mod crypto_compat;
+mod data_module;
 pub mod dns_compat;
 #[cfg(feature = "dom-raster")]
 mod dom_raster;

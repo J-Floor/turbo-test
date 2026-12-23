@@ -6,14 +6,15 @@
 // Usage: node vite-config-host.mjs <root> [--config <file>] [vitest CLI filters...]
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
-import { cacheKeyListener } from "./vite-module-cache.mjs";
+import { dirname, resolve } from "node:path";
+import { cacheKeyListener, clearModuleCache, hasOwnPlugins } from "./vite-module-cache.mjs";
 import { missingApi, moduleFetcher, transformMap } from "./vite-module-fetch.mjs";
 
 const [root, ...rest] = process.argv.slice(2);
 if (!root) throw new Error("vite-config-host: missing <root>");
 const cwd = resolve(root);
 const require = createRequire(resolve(cwd, "package.json"));
+const vitestFolder = dirname(require.resolve("vitest/node")).replaceAll("\\", "/");
 const vitestNode = await import(pathToFileURL(require.resolve("vitest/node")).href);
 
 const serve = rest.includes("--serve");
@@ -24,7 +25,9 @@ const hold = rest.includes("--hold");
 // In serve and hold mode every protocol line carries this prefix; anything else Vite or Vitest prints on
 // stdout is passed through by the runner to stderr.
 const PROTOCOL = "\u0001jos ";
-const args = rest.filter((arg) => !["--serve", "--worker", "--hold"].includes(arg));
+// Remove the caches of transformed modules, Vitest's and turbo-test's, and run nothing.
+const clear = rest.includes("--clear");
+const args = rest.filter((arg) => !["--serve", "--worker", "--hold", "--clear"].includes(arg));
 const configIndex = args.indexOf("--config");
 const configFile = configIndex >= 0 ? args[configIndex + 1] : undefined;
 const filters = args.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
@@ -46,8 +49,14 @@ const serialiseTag = (tag) =>
     : tag;
 const serialiseTags = (tags) => (Array.isArray(tags) ? tags.map(serialiseTag) : tags);
 
+// The variables of `.env` files and of the option `env`, as process.env holds them in a worker
+const FLAGS = ["DEV", "PROD", "SSR"];
+const serialiseEnv = (env) =>
+  Object.fromEntries(Object.entries(env ?? {}).map(([key, value]) => [key, FLAGS.includes(key) ? (value ? "1" : "") : value]));
+
 function serialiseProject(project, files) {
   const test = project.config;
+  const worker = project.serializedConfig ?? test;
   const vite = project.vite.config;
   // Plugins add conditions per environment (`configEnvironment`), which the top-level options lack.
   const client = vite.environments?.client?.resolve ?? vite.resolve;
@@ -66,7 +75,8 @@ function serialiseProject(project, files) {
     testTimeout: test.testTimeout,
     hookTimeout: test.hookTimeout,
     teardownTimeout: test.teardownTimeout,
-    env: test.env,
+    env: serialiseEnv(worker.env),
+    defines: { values: worker.defines ?? {}, script: worker.serializedDefines ?? "" },
     unstubEnvs: test.unstubEnvs,
     unstubGlobals: test.unstubGlobals,
     restoreMocks: test.restoreMocks,
@@ -104,6 +114,8 @@ function serialiseProject(project, files) {
     mode: vite.mode,
     envPrefix: vite.envPrefix,
     plugins: vite.plugins.map((plugin) => plugin.name),
+    configFile: vite.configFile,
+    ownPlugins: hasOwnPlugins(project),
     files: files.map((spec) => spec.moduleId ?? spec.filepath ?? spec[1] ?? spec),
   };
 }
@@ -131,6 +143,9 @@ const unsupported = serve ? missingApi(vitest.projects, versions) : undefined;
 try {
   if (unsupported) {
     process.stdout.write(PROTOCOL + JSON.stringify({ unsupported }) + "\n");
+  } else if (clear) {
+    await (vitest.clearCache ?? vitest.experimental_clearCache)?.call(vitest);
+    clearModuleCache(vitest.projects);
   } else if (workerOnly) {
     process.stdout.write(PROTOCOL + JSON.stringify({ ready: true }) + "\n");
     await serveTransforms(vitest);
@@ -159,7 +174,7 @@ try {
   await Promise.race([vitest.close(), new Promise((done) => setTimeout(done, limit).unref())]);
 }
 // A handle the config left open does not keep the process, and exit handlers run.
-if (serve || hold) process.exit();
+if (serve || hold || clear) process.exit();
 
 // Transform service for the native module runner: one JSON request per stdin line, one JSON reply
 // per stdout line, in order. `fetch` gives what a Vitest worker gets for a module, with the source
@@ -168,7 +183,7 @@ if (serve || hold) process.exit();
 async function serveTransforms(vitest) {
   const { createInterface } = await import("node:readline");
   const byName = new Map(vitest.projects.map((project) => [project.name, project]));
-  const fetchers = new Map(vitest.projects.map((project) => [project, moduleFetcher(project)]));
+  const fetchers = new Map(vitest.projects.map((project) => [project, moduleFetcher(project, vitestFolder)]));
   const environmentOf = (message) => {
     const project = byName.get(message.project);
     if (!project) throw new Error(`unknown project ${JSON.stringify(message.project)}`);
@@ -204,6 +219,12 @@ async function serveTransforms(vitest) {
       }
       sentModules.add(modKey);
       return { id: result.id, file: result.file, url: result.url, code: result.code, coverageMap };
+    },
+    // the map of a module that a failure's stack goes through
+    async map(message) {
+      const { project, environment } = environmentOf(message);
+      const result = await fetchers.get(project)(environment, message.url);
+      return { map: "code" in result ? await transformMap(environment, result) : null };
     },
     // Every coverage.include file under the coverage roots, transformed as Vitest's
     // createUncoveredFileTransformer does (first project whose root holds it, `client` for

@@ -81,7 +81,12 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - The source of an `export * from` runs at its place among the imports. It ran after all of them.
 - `TURBO_VITE_MODULES=1` works with every Vitest 5 and with Vitest 4, not only with 5.1: it uses the public
   API of Vite. A project whose Vite or Vitest is too old is told which versions it needs. With Vitest's
-  option `fsModuleCache`, transformed modules are kept in `node_modules/.turbo-test-modules`.
+  option `fsModuleCache`, transformed modules are kept in `node_modules/.turbo-test-modules`;
+  `--clearCache` removes them.
+- With `TURBO_VITE_MODULES=1`, the constants of `define` and the `VITE_` variables of `.env` files reach
+  the modules, projects whose plugins have other options no longer share their output, and
+  `server.deps.inline: true` and the dependency optimizer work.
+- `import('data:text/javascript,...')` loads the module in the URL.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.
 - `node:http` publishes its events in `node:diagnostics_channel`.

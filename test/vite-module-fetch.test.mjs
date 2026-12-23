@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createVitest } from 'vitest/node';
-import { cacheKeyListener } from '../scripts/vite-module-cache.mjs';
+import { cacheKeyListener, clearModuleCache, moduleCache } from '../scripts/vite-module-cache.mjs';
 import { externalRules, missingApi, moduleFetcher, transformMap } from '../scripts/vite-module-fetch.mjs';
 
 const FILES = {
@@ -142,11 +143,12 @@ test('a setup file is never left to Node', () =>
   ));
 
 const fetcher = (project) => {
-  const fetch = moduleFetcher(project);
+  const fetch = moduleFetcher(project, vitestFolder);
   const environment = project.vite.environments.ssr;
   return async (url, importer) => ({ reply: await fetch(environment, full(url), importer && full(importer)), environment });
 };
 let shared;
+const vitestFolder = path.dirname(fileURLToPath(import.meta.resolve('vitest/node')));
 const fetched = async (url, importer) => {
   shared ??= fetcher((await projectWith({ fsModuleCache: false })).project);
   return shared(url, importer);
@@ -235,8 +237,71 @@ test('a module is transformed again after a change of the file, an import or the
   };
   assert.deepEqual(await again('/src/typed.ts', () => write('src/typed.ts', 'export const size = 3\n')), ['typed.ts']);
   assert.deepEqual(await again('/src/uses.js', () => fs.renameSync(path.join(root, 'src/size.ts'), path.join(root, 'src/size.js'))), ['uses.js']);
-  assert.deepEqual(await again('/src/typed.ts', () => write('package-lock.json', '2')), ['typed.ts']);
-  assert.equal(fs.readdirSync(path.join(root, 'node_modules/.turbo-test-modules')).length, 1);
+  const installed = () => write('node_modules/.package-lock.json', '2');
+  assert.deepEqual(await again('/src/typed.ts', installed), ['typed.ts']);
+  const patched = () => fs.mkdirSync(path.join(root, 'patches'));
+  assert.deepEqual(await again('/src/typed.ts', patched), ['typed.ts']);
+});
+
+test('an import outside the root that has moved is found again', async () => {
+  const beside = (name) => path.join(root, 'packages', name);
+  for (const folder of ['app/node_modules', 'shared/size']) fs.mkdirSync(beside(folder), { recursive: true });
+  fs.writeFileSync(beside('app/index.js'), "import '../shared/size'\n");
+  fs.writeFileSync(beside('shared/size.ts'), '');
+  const inApp = { url: '/index.js', options: { root: beside('app') } };
+  await run(inApp);
+  assert.deepEqual((await run(inApp)).transforms, []);
+  write('node_modules/.package-lock.json', 'other plugins');
+  assert.deepEqual((await run(inApp)).transforms, ['index.js'], 'the workspace is installed as one');
+  fs.renameSync(beside('shared/size.ts'), beside('shared/size/index.ts'));
+  assert.match((await run(inApp)).reply.code, /shared\/size\/index\.ts/);
+});
+
+const cacheRoot = () => path.join(root, 'node_modules/.turbo-test-modules');
+const entries = () =>
+  fs.readdirSync(cacheRoot(), { recursive: true }).map((name) => path.join(cacheRoot(), name)).filter((file) => /[0-9a-f]{40}$/.test(file) && fs.statSync(file).isFile());
+
+test('a damaged entry is transformed again', async () => {
+  await run();
+  const whole = entries().map((file) => [file, fs.readFileSync(file, 'utf8')]);
+  const damages = [(text) => text.slice(0, -9), (text) => text.slice(0, 9), () => '', () => '{"code":"1"}\n'];
+  for (const damage of damages) {
+    for (const [file, text] of whole) fs.writeFileSync(file, damage(text));
+    const { transforms, map } = await run();
+    assert.deepEqual([transforms, JSON.parse(map).version], [['typed.ts'], 3]);
+  }
+});
+
+test('the folder is tagged as a cache, loses old entries and goes with --clearCache', async () => {
+  await run();
+  const tag = path.join(cacheRoot(), 'CACHEDIR.TAG');
+  assert.match(fs.readFileSync(tag, 'utf8'), /^Signature: 8a477f597d28d172789f06886806bc55\n/);
+  const [old, young] = entries();
+  const longAgo = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(old, longAgo, longAgo);
+  await run();
+  assert.equal(fs.existsSync(old), true, 'it looks once a day');
+  fs.utimesSync(tag, longAgo, longAgo);
+  await run({ url: '/src/plain.js' });
+  assert.deepEqual([fs.existsSync(old), fs.existsSync(young)], [false, true]);
+  clearModuleCache([{ config: { root } }]);
+  assert.equal(fs.existsSync(cacheRoot()), false);
+});
+
+test('the option is read where Vitest 4 has it', async () => {
+  const { project } = await projectWith({ fsModuleCache: false });
+  const { fsModuleCache, ...config } = project.config;
+  const own = path.join(root, 'own-cache');
+  const kept = { vite: project.vite, config: { ...config, experimental: { fsModuleCache: true, fsModuleCachePath: own } } };
+  assert.ok(moduleCache(kept));
+  assert.deepEqual(fs.readdirSync(own), ['.turbo-test-modules']);
+  assert.equal(moduleCache({ vite: project.vite, config }), undefined);
+});
+
+test('Vitest itself is never inlined', async () => {
+  const { project } = await projectWith({ server: { deps: { inline: true } } });
+  const { reply } = await fetcher(project)('vitest', '<root>/src/plain.js');
+  assert.deepEqual(reply, { externalize: path.join(vitestFolder, 'index.js'), type: 'module' });
 });
 
 test('what a plugin adds to the key of the Vitest cache counts here too', async () => {

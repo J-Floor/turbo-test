@@ -2001,11 +2001,11 @@ const __ttMetaResolve = (specifier, parent) => {
   throw __ttMetaMissing(spec, from);
 };
 globalThis.__ttFillImportMeta = (m, filename, nodeUrl) => {
-  const url = nodeUrl || globalThis.__pathToFileURL(filename).href;
-  const dirname = globalThis.__dirnameOf(filename);
-  if (!nodeUrl || nodeUrl.startsWith('file:')) {
+  const inUrl = filename.startsWith('data:'); // the module is its URL, there is no file
+  const url = inUrl ? filename : nodeUrl || globalThis.__pathToFileURL(filename).href;
+  if (url.startsWith('file:')) {
     m.filename = filename;
-    m.dirname = dirname;
+    m.dirname = globalThis.__dirnameOf(filename);
   }
   m.url = url;
   m.env = globalThis.__ttImportMetaEnv;

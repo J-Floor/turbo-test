@@ -1020,6 +1020,9 @@ fn detect_kind(path: &Path) -> Kind {
 }
 
 fn detect_kind_uncached(path: &Path) -> Kind {
+    if crate::data_module::url(path).is_some() {
+        return Kind::Esm;
+    }
     match path.extension().and_then(|e| e.to_str()) {
         Some("cjs") => Kind::Cjs,
         Some("mjs" | "mts" | "ts" | "tsx" | "jsx") => Kind::Esm,
@@ -1072,6 +1075,9 @@ fn explicitly_mapped(spec: &str) -> bool {
 
 /// Resolve with the importer's module kind (`esm`) selecting ESM vs CJS export conditions.
 pub fn resolve_spec_as(spec: &str, from_dir: &Path, esm: bool) -> Option<PathBuf> {
+    if let Some(module) = crate::data_module::name(spec) {
+        return Some(module);
+    }
     let result = resolve_spec_recorded(spec, from_dir, esm);
     if let Some(path) = &result {
         crate::run_history::capture(path);
@@ -10748,6 +10754,9 @@ fn spyable_app_module(id: &Path, raw: String) -> String {
 }
 
 fn graph_transformed_source(scope: &mut v8::PinScope, abs: &Path) -> Option<String> {
+    if let Some(source) = crate::data_module::source(abs) {
+        return Some(source);
+    }
     let Some(raw) = read_transformed(abs, false, false) else {
         // a TypeScript / JSX module oxc does not transform: vite's error (turbo-test#113)
         if let Some(e) = vite_error_value(scope, abs) {
@@ -11033,6 +11042,9 @@ fn record_jos_script(abs: &Path, id: i32, code: &str, prefix: usize) {
 /// interop rewrite, and the ESM `__dirname` / `__filename` injection. Each pass leaves the source
 /// unchanged when it does not apply.
 fn graph_source_rewrites(scope: &mut v8::PinScope, id: &Path, dir: &Path, raw: String) -> String {
+    if crate::data_module::url(id).is_some() {
+        return raw; // Node's own module in Vitest too
+    }
     let abs = &*file_of(id);
     if jest_esm_mocks::native_mode() {
         return inject_dirname_esm(abs, &raw).unwrap_or(raw);
@@ -11694,7 +11706,7 @@ fn load_resolved_dependency<'s>(
     if let Some(module) = loaded_module(scope, abs) {
         return Some(module);
     }
-    let by_runner = mr_enabled() && !is_node_module(abs);
+    let by_runner = mr_enabled() && !is_node_module(abs) && crate::data_module::url(abs).is_none();
     if by_runner && esbuild_transform_cjs(&file_of(abs), false).is_some() {
         load_cjs(scope, abs, true);
     } else {
@@ -11911,7 +11923,9 @@ extern "C" fn import_meta_callback(
     // every module is registered by path when it is compiled (load_esm), before its code can
     // reach import.meta, and runtime.js defines __ttFillImportMeta
     if let (Some(p), Some(fill)) = (path, fill) {
-        let file = v8::String::new(scope, &file_of(&p).to_string_lossy()).unwrap();
+        let file = crate::data_module::url(&p)
+            .unwrap_or_else(|| file_of(&p).to_string_lossy().into_owned());
+        let file = v8::String::new(scope, &file).unwrap();
         let undefined = v8::undefined(scope).into();
         let url = node_url(&p).and_then(|url| v8::String::new(scope, &url));
         let url = url.map_or(undefined, Into::into);
@@ -12193,7 +12207,8 @@ fn legacy_esm_loaded(abs: &Path) -> bool {
 
 /// import()'s load of a non-builtin target (CJS under the module runner, else the ESM graph).
 fn import_load_target(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
-    if jest_esm_mocks::native_mode() && matches!(detect_kind(abs), Kind::Esm) {
+    let native = jest_esm_mocks::native_mode() && matches!(detect_kind(abs), Kind::Esm);
+    if native || crate::data_module::url(abs).is_some() {
         load_graph(scope, abs).map(|_| ())
     } else {
         import_load_regular(scope, abs)
@@ -16130,11 +16145,12 @@ fn run_vite_file(
         .map(|f| f.to_string_lossy().into_owned())
         .collect();
     let call = format!(
-        "globalThis.__viteRunner.runFile({}, {}, {}, {})",
+        "globalThis.__viteRunner.runFile({}, {}, {}, {}, {})",
         json_string(&entry_abs.to_string_lossy()),
         json_string(&project.name),
         json_string(vite_environment),
-        serde_json::to_string(&setup).unwrap()
+        serde_json::to_string(&setup).unwrap(),
+        project.raw["defines"]
     );
     let t_setup = crate::perf_profile::start();
     eval_vite_promise(scope, global, &call)?;
@@ -16161,10 +16177,11 @@ fn run_vite_reused_file(
             .map(|f| f.to_string_lossy().into_owned())
             .collect();
         let setup_call = format!(
-            "globalThis.__viteRunner.runSetup({}, {}, {})",
+            "globalThis.__viteRunner.runSetup({}, {}, {}, {})",
             json_string(&project.name),
             json_string(vite_environment),
-            serde_json::to_string(&setup).unwrap()
+            serde_json::to_string(&setup).unwrap(),
+            project.raw["defines"]
         );
         let t_setup = crate::perf_profile::start();
         let setup_err = eval_vite_promise(scope, global, &setup_call).err();
@@ -16180,10 +16197,11 @@ fn run_vite_reused_file(
         return Err(e);
     }
     let entry_call = format!(
-        "globalThis.__viteRunner.runEntry({}, {}, {})",
+        "globalThis.__viteRunner.runEntry({}, {}, {}, {})",
         json_string(&entry_abs.to_string_lossy()),
         json_string(&project.name),
         json_string(vite_environment),
+        project.raw["defines"],
     );
     let t_entry = crate::perf_profile::start();
     eval_vite_promise(scope, global, &entry_call)?;

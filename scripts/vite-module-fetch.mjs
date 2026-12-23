@@ -171,11 +171,14 @@ async function kept(environment, cache, node, url) {
   return entry && { id: node.id, file: node.file, url: node.url, code: entry.code, mapText: entry.mapText };
 }
 
+// Vitest is what runs the tests, whatever the rules say.
+const isVitest = (file, folder) => file.startsWith(`${folder}/`) || file.includes("/node_modules/vitest/dist/");
+
 /**
  * What the modules of a project become: `{ externalize, type }` for one that Node loads itself, else
- * `{ id, file, url, code }`.
+ * `{ id, file, url, code }`. `vitestFolder` holds the files of Vitest itself.
  */
-export function moduleFetcher(project) {
+export function moduleFetcher(project, vitestFolder) {
   const isExternal = externalRules(project.config, project.vite.config.cacheDir);
   const cache = moduleCache(project);
   return async (environment, requested, importer) => {
@@ -184,7 +187,7 @@ export function moduleFetcher(project) {
     const url = await resolved(environment, requested, importer);
     const node = await environment.moduleGraph.ensureEntryFromUrl(unwrapId(url));
     const file = withoutFs(node.id);
-    if (isExternal(file)) return { externalize: file, type: "module" };
+    if (isVitest(file, vitestFolder) || isExternal(file)) return { externalize: file, type: "module" };
     return (await kept(environment, cache, node, url)) ?? transformed(environment, cache, node, url, importer);
   };
 }

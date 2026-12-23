@@ -2,11 +2,33 @@
 // `fsModuleCache`. Vitest has no public way to its own cache, so this one is beside it, with the same
 // rules: a plugin that reads other files for a module says so with `defineCacheKeyGenerator`.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const FORMAT = "1"; // of the files
-const LOCK_FILES = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+const FORMAT = "2"; // of the files
+const FOLDER = ".turbo-test-modules";
+// What is installed, then what should be: a package manager writes the first ones when it is done.
+const LOCK_FILES = [
+  "node_modules/.package-lock.json",
+  "node_modules/.yarn-state.yml",
+  "node_modules/.yarn-integrity",
+  "node_modules/.pnpm/lock.yaml",
+  ".pnp.cjs",
+  ".pnp.js",
+  ".rush/temp/shrinkwrap-deps.json",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+];
+const PATCHES = ["patches", ".yarn/patches"];
+const DAY = 24 * 60 * 60 * 1000;
+const TAG = `Signature: 8a477f597d28d172789f06886806bc55
+# This file is a cache directory tag created by turbo-test.
+# For information about cache directory tags see https://bford.info/cachedir/
+`;
 
 const digest = (...parts) => parts.reduce((hash, part) => hash.update(part).update("\0"), createHash("sha1")).digest("hex");
 
@@ -20,21 +42,61 @@ function attempt(run) {
 }
 const read = (file) => attempt(() => readFileSync(file, "utf8"));
 
-// It changes with the versions of the plugins, which no one can ask a plugin for.
-function lockFile(folder) {
-  const found = LOCK_FILES.map((name) => join(folder, name)).find((file) => existsSync(file));
-  const parent = dirname(folder);
-  return found || parent === folder ? found : lockFile(parent);
+const nearest = (folder, names) => {
+  if (names.some((name) => existsSync(join(folder, name)))) return folder;
+  return dirname(folder) === folder ? undefined : nearest(dirname(folder), names);
+};
+// The folder that was installed: a package of a workspace has a node_modules of its own, but no lock file.
+const installFolder = (root) => nearest(root, LOCK_FILES) ?? nearest(root, ["node_modules"]);
+
+// It changes with the versions of the plugins, which no one can ask a plugin for, and with patches.
+function installState(folder) {
+  const patched = PATCHES.map((name) => attempt(() => statSync(join(folder, name)).mtimeMs) ?? "");
+  return digest(...LOCK_FILES.map((name) => read(join(folder, name)) ?? ""), ...patched.map(String));
 }
 
-// One folder for each state of the dependencies; those of earlier states go.
-function folderFor(config, lock) {
-  const parent = join(config.fsModuleCachePath || join(dirname(lock), "node_modules"), ".turbo-test-modules");
-  const name = digest(readFileSync(lock));
-  mkdirSync(join(parent, name), { recursive: true });
-  for (const other of readdirSync(parent)) if (other !== name) rmSync(join(parent, other), { recursive: true, force: true });
-  return join(parent, name);
+const option = ({ config }, name) => config[name] ?? config.experimental?.[name]; // Vitest 4 has them in `experimental`
+
+function cacheFolder(project, installed) {
+  return join(option(project, "fsModuleCachePath") || join(installed, "node_modules"), FOLDER);
 }
+
+const age = (path) => Date.now() - statSync(path).mtimeMs;
+
+// Once a day, what is two weeks old goes. It may be in use: then it is written again.
+function sweep(parent) {
+  const tag = join(parent, "CACHEDIR.TAG");
+  if (existsSync(tag) && age(tag) < DAY) return;
+  writeFileSync(tag, TAG);
+  for (const state of readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
+    const folder = join(parent, state.name);
+    for (const name of readdirSync(folder)) if (age(join(folder, name)) > 14 * DAY) rmSync(join(folder, name), { force: true });
+    if (age(folder) > 14 * DAY) attempt(() => rmdirSync(folder)); // when it is empty
+  }
+}
+
+// One folder for each state of the dependencies
+function folderFor(project, installed) {
+  const parent = cacheFolder(project, installed);
+  const folder = join(parent, installState(installed));
+  mkdirSync(folder, { recursive: true });
+  attempt(() => sweep(parent));
+  return folder;
+}
+
+/** What `--clearCache` removes. */
+export function clearModuleCache(projects) {
+  for (const project of projects) {
+    const installed = installFolder(project.config.root);
+    if (installed) rmSync(cacheFolder(project, installed), { recursive: true, force: true });
+  }
+}
+
+/** Has the project plugins besides those of its config file? */
+export const hasOwnPlugins = ({ vite }) =>
+  [vite.config.inlineConfig?.plugins ?? []]
+    .flat(Infinity)
+    .some((plugin) => plugin && !plugin.name?.startsWith("vitest:") && plugin.name !== "vitest" && plugin !== cacheKeyListener);
 
 const listened = new WeakSet(); // plugins
 const generators = new WeakMap(); // of the keys of a project
@@ -49,11 +111,8 @@ function listenTo(plugin) {
       own.push(generator);
       define(generator);
     };
-    return configure({
-      ...context,
-      defineCacheKeyGenerator: heard(context.defineCacheKeyGenerator),
-      experimental_defineCacheKeyGenerator: heard(context.experimental_defineCacheKeyGenerator),
-    });
+    const names = ["defineCacheKeyGenerator", "experimental_defineCacheKeyGenerator"].filter((name) => context[name]);
+    return configure({ ...context, ...Object.fromEntries(names.map((name) => [name, heard(context[name])])) });
   };
   const heard = typeof hook === "function" ? listening : { ...hook, handler: listening };
   if (Reflect.set(plugin, "configureVitest", heard)) listened.add(plugin);
@@ -73,7 +132,7 @@ export const cacheKeyListener = {
 };
 
 const isHeard = (plugin) => !plugin.configureVitest || listened.has(plugin);
-const isPartOfKey = (plugin) => plugin.api?.vitest?.ignoreFsModuleCache !== true;
+const isPartOfKey = ({ api }) => (api?.vitest?.ignoreFsModuleCache ?? api?.vitest?.experimental?.ignoreFsModuleCache) !== true;
 
 // What the transforms of an environment depend on, besides the module
 function settingsOf(environment, project) {
@@ -83,6 +142,8 @@ function settingsOf(environment, project) {
     ...{ root, base, mode, consumer, resolve, define, esbuild, oxc },
     plugins: plugins.filter(isPartOfKey).map((plugin) => plugin.name),
     configFiles: configFileDependencies.map((file) => digest(read(file) ?? "")),
+    // two projects can give the same plugin other options
+    project: hasOwnPlugins(project) ? project.name : undefined,
     css: project.config.css,
     nodeEnv: process.env.NODE_ENV,
   };
@@ -103,19 +164,26 @@ function needsAnalysis(environment, { url, file }) {
 
 // The code names its imports as they resolved.
 async function isCurrent(environment, { imports }) {
-  const same = async ([url, id]) => (await environment.moduleGraph.ensureEntryFromUrl(url).catch(() => null))?.id === id;
+  const same = async ([url, id]) => {
+    const node = await environment.moduleGraph.ensureEntryFromUrl(url).catch(() => null);
+    // Vite takes a path outside the root as it is, also when the file has gone
+    return node?.id === id && !(url.startsWith("/@fs/") && node.file && !existsSync(node.file));
+  };
   return (await Promise.all(imports.map(same))).every(Boolean);
 }
 
 // A file of two lines: the module, and its source map, which few runs need
 function parseEntry(text) {
   const end = text.indexOf("\n");
-  return { ...JSON.parse(text.slice(0, end)), mapText: text.slice(end + 1) };
+  const entry = { ...JSON.parse(text.slice(0, end)), mapText: text.slice(end + 1) };
+  if (entry.length !== entry.mapText.length) throw new Error("a part is missing");
+  return entry;
 }
 
 function writeEntry(path, entry, map) {
   const own = `${path}.${process.pid}`; // other hosts write the same module
-  writeFileSync(own, `${JSON.stringify(entry)}\n${map ? JSON.stringify(map) : ""}`);
+  const mapText = map ? JSON.stringify(map) : "";
+  writeFileSync(own, `${JSON.stringify({ ...entry, length: mapText.length })}\n${mapText}`);
   renameSync(own, path);
 }
 
@@ -138,12 +206,12 @@ function keysOf(project) {
   };
 }
 
-const isKept = ({ config, vite }) => config.fsModuleCache === true && vite.config.plugins.every(isHeard);
+const isKept = (project) => option(project, "fsModuleCache") === true && project.vite.config.plugins.every(isHeard);
 
 /** `{ get, set }` for the modules of a project, or undefined when they must not be kept. */
 export function moduleCache(project) {
-  const lock = isKept(project) ? lockFile(project.config.root) : undefined;
-  const folder = lock && attempt(() => folderFor(project.config, lock));
+  const installed = isKept(project) ? installFolder(project.config.root) : undefined;
+  const folder = installed && attempt(() => folderFor(project, installed));
   if (!folder) return undefined;
   const keyOf = keysOf(project);
   const asked = new Map(); // module -> the URL of its first request

@@ -64,6 +64,20 @@ pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<Pat
     Ok(resolved)
 }
 
+/// `--clearCache`: remove the project's caches of transformed modules.
+pub fn clear_cache(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let script = write_host(out_dir)?;
+    let status = host_command(root, config, &script, "--clear").status();
+    let _ = std::fs::remove_dir_all(out_dir);
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("the Vite config host failed ({status})")),
+        Err(e) => Err(format!("cannot start the Vite host ({}): {e}", node())),
+    }
+}
+
 /// The host that resolved the configuration. It lives until [`shutdown`], as Vitest's own process
 /// does: a config may clean up in `process.on('exit')` what its tests use.
 static HELD: Mutex<Option<Service>> = Mutex::new(None);
@@ -226,6 +240,8 @@ fn build_project_aliases(first_json: &str) {
     let Some(projects) = json.get("projects").and_then(Value::as_array) else {
         return;
     };
+    // What the options of a plugin are, only the plugin knows. Projects have the same plugins when
+    // these come from the same config file, and never when they have some of their own.
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
     for p in projects {
@@ -242,6 +258,8 @@ fn build_project_aliases(first_json: &str) {
             "envPrefix": p.get("envPrefix"),
             "plugins": p.get("plugins"),
             "env": p.get("env"),
+            "configFile": p.get("configFile"),
+            "own": (p["ownPlugins"] == true).then_some(name),
         }))
         .unwrap_or_default();
         if let Some(canon) = seen.get(&sig) {
@@ -502,6 +520,8 @@ pub struct CachedResolve {
 
 pub struct InlinedModule {
     pub handle: usize,
+    /// Whose module it is: the project and the Vite environment.
+    pub owner: (String, String),
     pub id: String,
     pub file: String,
     pub filename: String,
@@ -710,6 +730,7 @@ fn canonical_fetch_importer<'a>(url: &str, importer: &'a str) -> &'a str {
 
 fn build_inlined_module(
     handle: usize,
+    owner: (String, String),
     id: String,
     file: String,
     code: &str,
@@ -741,6 +762,7 @@ fn build_inlined_module(
     };
     Arc::new(InlinedModule {
         handle,
+        owner,
         id,
         file,
         filename,
@@ -949,7 +971,14 @@ fn fetch_module_rpc(eff_project: String, env: &str, url: &str, importer: &str) -
             } else {
                 let mut list = modules_list().write().unwrap();
                 let h = list.len();
-                let module = build_inlined_module(h, id.clone(), file.clone(), code, cov_map);
+                let module = build_inlined_module(
+                    h,
+                    (mod_key.0.clone(), mod_key.1.clone()),
+                    id.clone(),
+                    file.clone(),
+                    code,
+                    cov_map,
+                );
                 list.push(module);
                 by_id.insert(mod_key, h);
                 h
@@ -962,6 +991,15 @@ fn fetch_module_rpc(eff_project: String, env: &str, url: &str, importer: &str) -
         file,
         url: mod_url,
     })
+}
+
+/// The source map of a module's transform, as JSON.
+pub fn module_map(module: &InlinedModule) -> Option<Vec<u8>> {
+    let (project, env) = &module.owner;
+    let message = json!({ "op": "map", "project": project, "env": env, "url": module.id });
+    let reply: Value = serde_json::from_str(&request(&message.to_string()).ok()?).ok()?;
+    let map = reply.get("map").filter(|map| map.is_object())?;
+    serde_json::to_vec(map).ok()
 }
 
 pub fn resolve_id_structured(
