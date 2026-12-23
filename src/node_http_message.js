@@ -575,6 +575,11 @@ const __httpEndCallbacks = (message, error) => {
   message[__kHttpEnds] = null;
   for (const callback of callbacks) callback(error);
 };
+// The events of node:diagnostics_channel.
+function __httpTell(name, data) {
+  const channel = __dc.channel(name);
+  if (channel.hasSubscribers) channel.publish(data);
+}
 const __httpFlushFailure = (message, error) => {
   const socket = message[__kHttpSocket], known = error ?? message[__kHttpErrored] ?? socket?.errored;
   return known || (socket?._hadError ? __httpError('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed') : null);

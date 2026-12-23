@@ -326,6 +326,7 @@ function __httpServerRequest(state, request, alive) {
   state.incoming.push(request);
   __httpHoldBack(state);
   const response = __httpServerResponse(state, request, alive);
+  __httpTell('http.server.request.start', { request, response, socket, server });
   if (!__httpRefusedRequest(state, request, response)) server.emit('request', request, response);
   return 0;
 }
@@ -338,6 +339,7 @@ function __httpHoldBack({ socket, pending }) {
 function __httpServerResponse(state, request, alive) {
   const { server, socket } = state;
   const response = new server._response(request, { highWaterMark: socket.writableHighWaterMark, rejectNonStandardBodyWrites: server.rejectNonStandardBodyWrites });
+  __httpTell('http.server.response.created', { request, response });
   response._keepAliveTimeout = server.keepAliveTimeout;
   response._maxRequestsPerSocket = server.maxRequestsPerSocket;
   response._onPendingData = (size) => { state.pending += size; __httpServerDrain(state); };
@@ -379,7 +381,8 @@ function __httpExpected(server, request, response) {
 }
 // The answer is out: what is left of its request is read away, and the next one has its turn.
 function __httpServerAnswered(state, request, response) {
-  const { socket } = state;
+  const { server, socket } = state;
+  __httpTell('http.server.response.finish', { request, response, socket, server });
   __httpForgetSignal(request);
   state.incoming.shift();
   if (!request._consuming && !request._rs.resumeScheduled) request._dump();

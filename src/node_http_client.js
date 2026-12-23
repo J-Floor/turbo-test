@@ -75,6 +75,11 @@ function __httpStartRequest(request, { options, callback }) {
   if (callback) request.once('response', callback);
   __httpRequestHeaders(request, options, __httpHostHeader(target.host, target.port, usual));
   __httpFindSocket(request, target);
+  __httpTell('http.client.request.created', { request });
+}
+function __httpRequestError(request, error) {
+  __httpTell('http.client.request.error', { request, error });
+  request.emit('error', error);
 }
 function __httpFindSocket(request, target) {
   if (request.agent) request.agent.addRequest(request, target);
@@ -89,6 +94,10 @@ function __httpTarget(options, usual) {
 }
 Object.setPrototypeOf(__HttpRequest, __HttpOutgoing);
 Object.setPrototypeOf(__HttpRequest.prototype, __HttpOutgoing.prototype);
+__HttpRequest.prototype._finish = function() {
+  __HttpOutgoing.prototype._finish.call(this);
+  __httpTell('http.client.request.start', { request: this });
+};
 Object.defineProperty(__HttpRequest, 'name', { value: 'ClientRequest' });
 function __httpRequestFields(request, options, host, protocol) {
   const bare = options.setDefaultHeaders === false;
@@ -124,7 +133,7 @@ function __httpConnectAlone(request, target) {
   const created = (error, socket) => {
     if (told) return;
     told = true;
-    if (error) __httpTick(() => request.emit('error', error));
+    if (error) __httpTick(() => __httpRequestError(request, error));
     else request.onSocket(socket);
   };
   try {
@@ -220,7 +229,7 @@ function __httpNoSocket(request, socket, error) {
 }
 function __httpFailed(request, error, socket) {
   if (!request.aborted && !error) error = __httpLost('socket hang up');
-  if (error && !socket?._hadError) request.emit('error', error);
+  if (error && !socket?._hadError) __httpRequestError(request, error);
   request._closed = true;
   request.emit('close');
 }
@@ -241,11 +250,11 @@ function __httpClientFree(request, socket) {
 function __httpHangUp(request, socket) {
   if (request.res || socket._hadError) return;
   socket._hadError = true;
-  request.emit('error', __httpLost('socket hang up'));
+  __httpRequestError(request, __httpLost('socket hang up'));
 }
 const __httpClientDrain = __httpInRequest((socket, request) => { if (request && !request.finished && request[__kHttpDrain]) { request[__kHttpDrain] = false; request.emit('drain'); } });
 const __httpClientError = __httpInRequest((socket, request, error) => {
-  if (request) { socket._hadError = true; request.emit('error', error); }
+  if (request) { socket._hadError = true; __httpRequestError(request, error); }
   __httpClientFree(request, socket);
   socket.removeListener('data', __httpClientData);
   socket.removeListener('end', __httpClientEnd);
@@ -275,7 +284,7 @@ const __httpClientData = __httpInRequest((socket, request, bytes) => {
     __httpClientDetach(socket);
     socket.destroy();
     socket._hadError = true;
-    request.emit('error', taken);
+    __httpRequestError(request, taken);
   } else if (parser.incoming?.upgrade) __httpClientUpgrade(request, socket, bytes.subarray(taken));
   else if (parser.incoming?.complete && !__httpInformational(parser.incoming.statusCode)) {
     __httpClientDetach(socket);
@@ -330,6 +339,7 @@ function __httpClientResponse(request, socket, response) {
   response.on('end', __httpResponseEnd);
   request.on('finish', __httpRequestFinish);
   socket.on('timeout', __httpResponseTimeout);
+  __httpTell('http.client.response.finish', { request, response });
   if (request.aborted || !request.emit('response', response)) response._dump();
   if (response.statusCode !== 304) return request.method === 'HEAD' ? 1 : 0;
   response.complete = true;
