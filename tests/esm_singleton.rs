@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod common;
+mod modes;
 use common::{json_report, turbo_test, Project};
 
 /// Set up an ESM package with `exports: { ".": "./index.js", "./state": "./state.js" }` where
@@ -374,5 +375,26 @@ test('provider and consumer share ctx.js', () => {
             "esbuild={esbuild}:\n{}",
             r.all()
         );
+    }
+}
+
+/// No promise job runs between the end of a module and its registration, where an `import()` of the
+/// module itself would run it a second time.
+#[test]
+fn a_package_that_imports_itself_runs_once() {
+    let package =
+        "const log = (globalThis.__events ??= []);\nlog.push('run');\nexport let x = 0;\n\
+        export const p = import('./index.js');\np.then((ns) => log.push(`x=${ns.x} y=${ns.y}`));\n\
+        x = 1;\nexport const y = 2;\n";
+    let test = "import { expect, test } from 'vitest';\nimport { p } from 'self-import';\n\
+        test('t', async () => { await p; expect(globalThis.__events).toEqual(['run', 'x=1 y=2']); });\n";
+    let manifest = r#"{"name":"self-import","type":"module","exports":"./index.js"}"#;
+    for mode in modes::MODES {
+        let files = [
+            ("a.test.mjs", test),
+            ("node_modules/self-import/package.json", manifest),
+            ("node_modules/self-import/index.js", package),
+        ];
+        modes::passes_in(&modes::project("self-import", &files), mode, 1);
     }
 }

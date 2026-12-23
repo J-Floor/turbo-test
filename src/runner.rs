@@ -7352,8 +7352,12 @@ fn resolve_pending_mocks(scope: &mut v8::PinScope) {
         return;
     };
     if let Ok(promise) = v8::Local::<v8::Promise>::try_from(ret) {
-        // the turns of the test loop: a factory can wait for timers, imports, children or sockets
-        let _ = run_patient_loop(scope, global, promise, (100_000, FILE_PATIENCE));
+        // No job runs when there is nothing to wait for: the module that has just run is not
+        // registered yet, so an `import()` of it from one would run it again.
+        if promise.state() == v8::PromiseState::Pending {
+            // the turns of the test loop: a factory can wait for timers, imports, children or sockets
+            let _ = run_patient_loop(scope, global, promise, (100_000, FILE_PATIENCE));
+        }
     }
     RESOLVING_MOCKS.with(|f| f.set(prev));
 }
