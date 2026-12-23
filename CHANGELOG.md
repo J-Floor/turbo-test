@@ -68,6 +68,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   without esbuild.
 - `request.complete` stays false until the whole body has been read, also for a handler that waits for a
   promise or a tick first.
+- A module imported with a query (`./m.js?b`) is a module of its own, as in Vitest: it runs again, and a
+  mock of one leaves the other alone. The query was dropped. In a package Node's rule applies, where
+  the query is a part of `import.meta.url` too.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.
 - `node:http` publishes its events in `node:diagnostics_channel`.

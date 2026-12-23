@@ -103,12 +103,12 @@ const __viteRunner = (() => {
     if (cached !== undefined) return cached;
     const pending = (async () => {
       if (reply.type === 'builtin' || reply.type === 'network') return import(target);
-      const file = toPath(target);
+      const file = toPath(target).replace(/[?#].*$/, '');
       if (/[\\/]node_modules[\\/]vitest[\\/]dist[\\/]index\.js$/.test(file)) return import('vitest');
       if (/[\\/]node_modules[\\/](vitest|@vitest[\\/][^\\/]+)[\\/]/.test(file)) {
         throw new Error(`[turbo-test] Vitest internal module ${file} is not available in the native runner`);
       }
-      return interopExternal(file, await import(file));
+      return interopExternal(file, await import(/[?#]/.test(target) ? target : file));
     })();
     externalCache.set(target, pending);
     return pending.then(

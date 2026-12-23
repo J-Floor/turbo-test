@@ -28,7 +28,7 @@ use oxc_span::SourceType;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// `code` (the ES module at `file`) with its imports read through the spy overrides and its
+/// `code` (the ES module `file`, which can have a query) with its imports read through the spy overrides and its
 /// namespace registered, or `None` when there is nothing to do (or it does not parse).
 /// The returned shifts are the in-line edits (location.rs maps V8's columns back through them).
 pub fn spyable(file: &Path, code: &str) -> Option<(String, Vec<crate::location::Shift>)> {

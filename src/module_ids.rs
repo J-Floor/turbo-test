@@ -1,0 +1,154 @@
+//! The registry ids of modules that are imported with a query (`./m.js?b`).
+//!
+//! In Vitest and in Node such a module is one of its own: its body runs again, and there is one for
+//! each full id. Everything else here names modules by their file, so an id is a path too, with the
+//! query at its end, and [`file_of`] gives the file back.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use super::{detect_kind, in_node_modules, inlined_dep, resolve_spec, Kind};
+
+struct Queried {
+    file: PathBuf,
+    /// Its URL, for a module that Node loads: Vite gives a module the URL of its file.
+    url: Option<String>,
+}
+
+thread_local! {
+    static QUERIED: RefCell<HashMap<PathBuf, Queried>> = RefCell::default();
+    /// Whether there is one: most runs have none, and then an id is its file.
+    static ANY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn queried<T>(id: &Path, read: impl FnOnce(&Queried) -> T) -> Option<T> {
+    if !ANY.get() {
+        return None;
+    }
+    QUERIED.with(|known| known.borrow().get(id).map(read))
+}
+
+/// The file of the module `id`.
+pub(super) fn file_of(id: &Path) -> Cow<'_, Path> {
+    queried(id, |module| module.file.clone()).map_or(Cow::Borrowed(id), Cow::Owned)
+}
+
+/// The URL of a module that Node loads with a query; `None` for any other.
+pub(super) fn node_url(id: &Path) -> Option<String> {
+    queried(id, |module| module.url.clone()).flatten()
+}
+
+/// Whether Node loads `id` as a module of its own, so that it is not part of a package's bundle.
+pub(super) fn is_node_module(id: &Path) -> bool {
+    queried(id, |module| module.url.is_some()).unwrap_or(false)
+}
+
+/// The registry id of the module that `spec`, imported from the folder `dir`, names.
+pub(super) fn resolve_id(spec: &str, dir: &Path) -> Option<PathBuf> {
+    let file = resolve_spec(spec, dir)?;
+    Some(script_id(spec, &file, dir).unwrap_or(file))
+}
+
+/// The id of the script `file` that `spec` names from the folder `dir`. `None` when `spec` has no
+/// query, or names something else, as an asset (`./a.svg?url`).
+pub(super) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
+    let suffix = suffix_of(spec, file)?;
+    let by_node = external(dir) || external(file);
+    // Node has one instance of a CommonJS file, whatever the query
+    if by_node && detect_kind(file) == Kind::Cjs {
+        return Some(file.to_path_buf());
+    }
+    let suffix = if external(dir) {
+        suffix.to_string()
+    } else {
+        without_vite_parts(suffix)
+    };
+    if suffix.trim_matches(['?', '#']).is_empty() {
+        return Some(file.to_path_buf());
+    }
+    Some(register(file, &suffix, by_node))
+}
+
+/// A package that Vitest leaves to Node.
+fn external(path: &Path) -> bool {
+    in_node_modules(path) && !inlined_dep(path)
+}
+
+/// Whether `spec` names the script `file` with a query, which makes it a module of its own.
+pub(crate) fn is_queried_script(spec: &str, file: &Path) -> bool {
+    suffix_of(spec, file).is_some()
+}
+
+/// The query and fragment of `spec`, when it names the script `file` with one.
+fn suffix_of<'a>(spec: &'a str, file: &Path) -> Option<&'a str> {
+    let spec = super::legacy_bare_specifier(spec);
+    // (`#name` is an entry of the package's `imports`)
+    let mut rest = spec.char_indices().skip(1);
+    let (at, _) = rest.find(|(_, c)| matches!(c, '?' | '#'))?;
+    let suffix = &spec[at..];
+    let in_name = file.to_string_lossy().ends_with(suffix);
+    let asset = crate::vite_asset::is_asset_id(Path::new(spec));
+    (is_script(file) && !in_name && !asset).then_some(suffix)
+}
+
+fn is_script(file: &Path) -> bool {
+    matches!(
+        file.extension().and_then(|extension| extension.to_str()),
+        Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx")
+    )
+}
+
+/// `suffix` without what Vite removes from an id: the `import` flag and a timestamp.
+fn without_vite_parts(suffix: &str) -> String {
+    let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+    let kept: Vec<&str> = query
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|part| !part.is_empty() && *part != "import" && !is_timestamp(part))
+        .collect();
+    if kept.is_empty() {
+        return fragment.to_string();
+    }
+    format!("?{}{fragment}", kept.join("&"))
+}
+
+fn is_timestamp(part: &str) -> bool {
+    part.strip_prefix("t=")
+        .is_some_and(|time| time.len() == 13 && time.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn register(file: &Path, suffix: &str, by_node: bool) -> PathBuf {
+    let url = by_node.then(|| url_of(file, suffix)).flatten();
+    let id = id_path(file, suffix);
+    ANY.set(true);
+    QUERIED.with(|known| {
+        known
+            .borrow_mut()
+            .entry(id.clone())
+            .or_insert_with(|| Queried {
+                file: file.to_path_buf(),
+                url,
+            });
+    });
+    id
+}
+
+/// A slash in the query would make folders of it.
+fn id_path(file: &Path, suffix: &str) -> PathBuf {
+    let mut id = file.as_os_str().to_owned();
+    id.push(suffix.replace('/', "%2F").replace('\\', "%5C"));
+    id.into()
+}
+
+fn url_of(file: &Path, suffix: &str) -> Option<String> {
+    let base = url::Url::from_file_path(file).ok()?;
+    url::Url::parse(&format!("{base}{suffix}"))
+        .ok()
+        .map(Into::into)
+}
+
+#[cfg(test)]
+#[path = "module_ids_tests.rs"]
+mod tests;

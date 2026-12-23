@@ -45,6 +45,10 @@ mod async_modules;
 mod jest_esm_mocks;
 #[path = "mock_graph.rs"]
 mod mock_graph;
+#[path = "module_ids.rs"]
+mod module_ids;
+pub(crate) use module_ids::is_queried_script;
+use module_ids::{file_of, is_node_module, node_url, resolve_id, script_id};
 
 #[derive(Default)]
 struct Registry {
@@ -993,6 +997,7 @@ fn nearest_pkg_type_uncached(path: &Path) -> Option<&'static str> {
 /// detection: ES module syntax makes it ESM, anything else is CommonJS (turbo-test#79 item 5:
 /// a comment mentioning "import " no longer makes tsc's CJS output an ES module).
 fn detect_kind(path: &Path) -> Kind {
+    let path = &*file_of(path);
     let in_nm = path.components().any(|c| c.as_os_str() == "node_modules");
     if in_nm {
         static KIND_MEMO: std::sync::OnceLock<std::sync::RwLock<HashMap<PathBuf, Kind>>> =
@@ -8065,12 +8070,14 @@ struct CjsCallCtx<'s> {
     require: v8::Local<'s, v8::Value>,
 }
 
-fn build_cjs_call_ctx<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<CjsCallCtx<'s>> {
+fn build_cjs_call_ctx<'s>(scope: &mut v8::PinScope<'s, '_>, id: &Path) -> Option<CjsCallCtx<'s>> {
+    let abs = &*file_of(id);
     let dir = abs.parent().unwrap();
     let dir_str = v8::String::new(scope, &dir.to_string_lossy())?;
     let global = scope.get_current_context().global(scope);
     let filename = v8::String::new(scope, &abs.to_string_lossy())?;
-    let require = cjs_require_for(scope, global, abs, dir_str, filename)?;
+    let importer = v8::String::new(scope, &id.to_string_lossy())?;
+    let require = cjs_require_for(scope, global, abs, dir_str, importer)?;
     Some(CjsCallCtx {
         global,
         dir_str,
@@ -8102,6 +8109,7 @@ fn compile_cjs_wrapper<'s>(
     abs: &Path,
     prefer_metadata: bool,
 ) -> Option<v8::Local<'s, v8::Function>> {
+    let abs = &*file_of(abs);
     let Some(module) = module_source_for(abs, prefer_metadata) else {
         throw_transform_failure(scope, abs);
         return None;
@@ -8188,7 +8196,7 @@ fn handle_cjs_body_throw<'s>(
     if std::env::var("TURBO_CJS_LOAD_DIAGNOSTIC").as_deref() == Ok("1") {
         cjs_load_diagnostic("body-failed", abs, prefer_metadata, 0);
     }
-    if !prefer_metadata && !propagated && wants_metadata_retry(abs) {
+    if !prefer_metadata && !propagated && wants_metadata_retry(&file_of(abs)) {
         return load_cjs_inner(scope, abs, drain_mocks, true);
     }
     if let Some(e) = body_exc {
@@ -8369,18 +8377,18 @@ fn cjs_require_for<'s>(
     global: v8::Local<'s, v8::Object>,
     abs: &Path,
     dir_str: v8::Local<'s, v8::String>,
-    filename: v8::Local<'s, v8::String>,
+    importer: v8::Local<'s, v8::String>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let mk_key = v8::String::new(scope, "__mkRequire")?;
     let mk = v8::Local::<v8::Function>::try_from(global.get(scope, mk_key.into())?).ok()?;
     let undef = v8::undefined(scope).into();
     let esm_flag = v8::Boolean::new(scope, is_esm_module(abs));
-    // pass this module's path as the require importer, so native_require can record the import
+    // pass this module's id as the require importer, so native_require can record the import
     // edge (imported <- importer) for mock-graph invalidation under isolate-reuse.
     mk.call(
         scope,
         undef,
-        &[dir_str.into(), esm_flag.into(), filename.into()],
+        &[dir_str.into(), esm_flag.into(), importer.into()],
     )
 }
 
@@ -9024,11 +9032,10 @@ fn native_require_scoped(
     if require_pre_resolve(scope, &mut rv, &dir, &spec) {
         return;
     }
-    let Some(abs) = resolve_spec_as(&spec, Path::new(&dir), esm) else {
+    let Some(abs) = resolve_required(&spec, Path::new(&dir), esm) else {
         require_unresolved(scope, &mut rv, &args, &dir, &spec);
         return;
     };
-    let abs = query_mock_variant(&spec, abs);
     record_import_edge(scope, &args, &abs);
     // mocked? A registered mock is served from its cjs_exports below. Its exports stay while it
     // is registered (invalidate_importers never evicts a mocked module, turbo-test#31 item 2);
@@ -9051,6 +9058,11 @@ fn native_require_scoped(
         return;
     }
     set_cjs_exports(scope, &mut rv, &abs);
+}
+
+fn resolve_required(spec: &str, dir: &Path, esm: bool) -> Option<PathBuf> {
+    let abs = resolve_spec_as(spec, dir, esm)?;
+    Some(query_mock_variant(spec, abs, dir))
 }
 
 /// Whether loading has already returned exports or thrown an error to the caller.
@@ -9349,7 +9361,8 @@ fn require_load_for_kind(
     abs: &Path,
     spec: &str,
 ) -> bool {
-    if mr_enabled() || detect_kind(abs) == Kind::Cjs {
+    let by_runner = mr_enabled() && !is_node_module(abs);
+    if by_runner || detect_kind(abs) == Kind::Cjs {
         return require_load_cjs(scope, args, abs, spec);
     }
     require_load_esm(scope, rv, abs, spec);
@@ -9490,7 +9503,7 @@ fn require_unresolved(
     }
     // the module runner's form of a static import: vitest's import error (turbo-test#108)
     let importer = args.get(3);
-    let importer_path = (importer.is_string()).then(|| importer.to_rust_string_lossy(scope));
+    let importer_path = importer_file(scope, importer);
     let imported = importer_path.as_ref().is_some_and(|f| {
         std::fs::read_to_string(f)
             .is_ok_and(|src| crate::parse_error::imports_statically(Path::new(f), &src, spec))
@@ -9500,8 +9513,18 @@ fn require_unresolved(
         let (message, code) = import_not_found(spec, f, &root, true);
         throw_with_code(scope, &message, code);
     } else {
+        let importer = importer_path.and_then(|f| v8::String::new(scope, &f));
+        let importer = importer.map_or(args.get(3), Into::into);
         throw_module_not_found(scope, spec, importer);
     }
+}
+
+/// The file of the module whose `require` this is.
+fn importer_file(scope: &mut v8::PinScope, importer: v8::Local<v8::Value>) -> Option<String> {
+    let id = importer
+        .is_string()
+        .then(|| importer.to_rust_string_lossy(scope))?;
+    Some(file_of(Path::new(&id)).to_string_lossy().into_owned())
 }
 
 /// Record the import edge (imported <- importer) for mock-graph invalidation under reuse.
@@ -9652,12 +9675,10 @@ fn as_import_compile_error<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let compile = COMPILE_EXC.with(|c| c.borrow().clone());
     if let Some((c, _)) = compile.filter(|(_, m)| *m == abs) {
-        let importer = args.get(3);
-        let imported = importer.is_string() && {
-            let f = importer.to_rust_string_lossy(scope);
+        let imported = importer_file(scope, args.get(3)).is_some_and(|f| {
             std::fs::read_to_string(&f)
                 .is_ok_and(|src| crate::parse_error::imports_statically(Path::new(&f), &src, spec))
-        };
+        });
         if imported && v8::Local::new(scope, &c).strict_equals(e) {
             e = vite_compile_error(scope, abs, e);
             let g = v8::Global::new(scope, e);
@@ -9671,6 +9692,9 @@ fn as_import_compile_error<'s>(
 /// namespace as the require() result. Handles CJS->ESM requires (e.g. tslib).
 fn require_load_esm(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, abs: &Path, spec: &str) {
     let Some(module) = load_graph(scope, abs) else {
+        if is_node_module(abs) {
+            return; // with the module's own error
+        }
         if abs.to_string_lossy().contains("/node_modules/")
             && stub_failed_deps()
             && register_node_stub(scope, abs).is_some()
@@ -9684,11 +9708,48 @@ fn require_load_esm(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, abs: &Pa
     if !link_required(scope, module, spec) {
         return;
     }
+    if is_node_module(abs) {
+        if let Some(exports) = required_node_module(scope, module, abs) {
+            rv.set(exports);
+        }
+        return;
+    }
     if module.get_status() == v8::ModuleStatus::Instantiated {
         let _ = evaluate_guarded(scope, module);
         scope.perform_microtask_checkpoint();
     }
     rv.set(module.get_module_namespace());
+}
+
+/// The exports of a module that Node loads, for a `require` or an `import()` that became one: it
+/// fails with the module, and waits for it. They look like those of the modules that the runner
+/// lowers, so that a bundler's interop in a package finds the default export.
+fn required_node_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    abs: &Path,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if !module_is_running(module) {
+        let evaluation = evaluate_guarded(scope, module)?;
+        if !settle_evaluation(scope, evaluation, abs) {
+            return None;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let name = v8::String::new(scope, "__ttRequiredNamespace")?;
+    let view = v8::Local::<v8::Function>::try_from(global.get(scope, name.into())?).ok()?;
+    let namespace = module.get_module_namespace();
+    view.call(scope, global.into(), &[namespace])
+}
+
+/// `settle_required_module` of an ES module: most have ended at once, and then no other job runs.
+fn settle_evaluation(
+    scope: &mut v8::PinScope,
+    evaluation: v8::Local<v8::Value>,
+    abs: &Path,
+) -> bool {
+    let state = evaluation.cast::<v8::Promise>().state();
+    state == v8::PromiseState::Fulfilled || settle_required_module(scope, evaluation, abs)
 }
 
 /// Link the module a `require()` returns; whether it linked. A refused link has thrown its own
@@ -9713,6 +9774,9 @@ fn link_required(scope: &mut v8::PinScope, module: v8::Local<v8::Module>, spec: 
 /// strips the query to find the file.
 fn mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
     let abs = resolve_spec(spec, dir)?;
+    if let Some(id) = script_id(spec, &abs, dir) {
+        return Some(id);
+    }
     Some(match spec.split_once('?') {
         Some((_, query)) => PathBuf::from(format!("{}?{query}", abs.display())),
         None => abs,
@@ -9738,9 +9802,13 @@ fn runtime_mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
     mock_key(spec, dir)
 }
 
-/// The registry key an import of `spec` (resolved to `abs`) uses: the query-suffixed key when a
-/// mock is registered under it (see mock_key), else the module's own path.
-fn query_mock_variant(spec: &str, abs: PathBuf) -> PathBuf {
+/// The registry key an import of `spec` (resolved to `abs`) from `dir` uses: a script's own id
+/// (`script_id`), the query-suffixed key when a mock is registered under it (see mock_key), else the
+/// module's own path.
+fn query_mock_variant(spec: &str, abs: PathBuf, dir: &Path) -> PathBuf {
+    if let Some(id) = script_id(spec, &abs, dir) {
+        return id;
+    }
     let Some((_, query)) = spec.split_once('?') else {
         return abs;
     };
@@ -9924,12 +9992,12 @@ fn native_import_actual_scoped(
         throw_module_not_found(scope, &spec, args.get(0));
         return;
     };
-    let id = query_mock_variant(&spec, abs.clone());
+    let id = query_mock_variant(&spec, abs, Path::new(&dir));
     if import_actual_asset(scope, &mut rv, &spec, &id, args.get(0)) {
         return;
     }
 
-    if let Some(g) = actual_exports(scope, &abs) {
+    if let Some(g) = actual_exports(scope, &id) {
         rv.set(v8::Local::new(scope, &g));
     }
 }
@@ -10017,6 +10085,9 @@ fn is_virtual_mock_path(path: &Path) -> bool {
 fn isolated_registry_path(path: &Path, registry: &Registry, virtual_scope: bool) -> bool {
     if is_virtual_mock_path(path) {
         return virtual_scope;
+    }
+    if is_node_module(path) {
+        return false; // Node keeps what it has loaded
     }
     (is_app_path(path) || (virtual_scope && !path.to_string_lossy().starts_with('<')))
         && !registry.mocks.contains_key(path)
@@ -10541,17 +10612,17 @@ fn collect_guarded_paths(
 
 /// An app module's source rewritten so `vi.spyOn` on its namespace reaches its importers (the
 /// column shifts recorded for locations); a node_modules module's unchanged.
-fn spyable_app_module(abs: &Path, raw: String) -> String {
-    if abs.components().any(|c| c.as_os_str() == "node_modules") {
+fn spyable_app_module(id: &Path, raw: String) -> String {
+    if in_node_modules(id) || is_node_module(id) {
         return raw;
     }
-    match crate::esm_spy::spyable(abs, &raw) {
+    match crate::esm_spy::spyable(id, &raw) {
         Some((code, shifts)) => {
-            crate::location::set_shifts(abs, shifts);
+            crate::location::set_shifts(&file_of(id), shifts);
             code
         }
         None => {
-            crate::location::set_shifts(abs, Vec::new());
+            crate::location::set_shifts(&file_of(id), Vec::new());
             raw
         }
     }
@@ -10704,11 +10775,12 @@ fn compile_shared_esm_module<'s>(
 
 fn load_graph<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    abs: &Path,
+    id: &Path,
 ) -> Option<v8::Local<'s, v8::Module>> {
+    let abs = &*file_of(id);
     // A prior prepass may have used a CJS wrapper; the real ESM module has no prefix line.
     crate::location::set_offset(abs, 0);
-    if let Some(g) = REGISTRY.with(|r| r.borrow().esm_by_path.get(abs).cloned()) {
+    if let Some(g) = REGISTRY.with(|r| r.borrow().esm_by_path.get(id).cloned()) {
         return Some(v8::Local::new(scope, &g));
     }
     // A generated bundle in the cache dir has no node_modules beside it; resolve its externalized
@@ -10727,7 +10799,7 @@ fn load_graph<'s>(
         compile_shared_esm_module(scope, abs, &shared, &origin)?
     } else {
         let raw = graph_transformed_source(scope, abs)?;
-        let (raw, coverage) = graph_source_with_coverage(scope, abs, &dir, raw);
+        let (raw, coverage) = graph_source_with_coverage(scope, id, &dir, raw);
         let code = v8::String::new(scope, &raw)?;
         let name = v8::String::new(scope, &abs.to_string_lossy())?;
         let origin = module_origin(scope, name);
@@ -10746,11 +10818,11 @@ fn load_graph<'s>(
     let global = v8::Global::new(scope, module);
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
-        reg.esm_by_path.insert(abs.to_path_buf(), global);
-        reg.path_by_hash.insert(hash, abs.to_path_buf());
+        reg.esm_by_path.insert(id.to_path_buf(), global);
+        reg.path_by_hash.insert(hash, id.to_path_buf());
     });
 
-    load_module_requests(scope, abs, &dir, module)?;
+    load_module_requests(scope, id, &dir, module)?;
     Some(module)
 }
 
@@ -10772,16 +10844,16 @@ fn remember_graph_coverage(
 
 fn graph_source_with_coverage(
     scope: &mut v8::PinScope,
-    abs: &Path,
+    id: &Path,
     dir: &Path,
     raw: String,
 ) -> (String, Option<(String, crate::coverage::source::Trace)>) {
-    if !crate::coverage::enabled() || !is_app_source_path(abs) {
-        return (graph_source_rewrites(scope, abs, dir, raw), None);
+    if !crate::coverage::enabled() || !is_app_source_path(&file_of(id)) {
+        return (graph_source_rewrites(scope, id, dir, raw), None);
     }
     let base = raw.clone();
     let (code, trace) =
-        crate::coverage::source::capture(|| graph_source_rewrites(scope, abs, dir, raw));
+        crate::coverage::source::capture(|| graph_source_rewrites(scope, id, dir, raw));
     (code, Some((base, trace)))
 }
 
@@ -10836,7 +10908,8 @@ fn record_jos_script(abs: &Path, id: i32, code: &str, prefix: usize) {
 /// (turbo-test#151), the `vi.spyOn` namespace rewrite (turbo-test#131/#146), the CJS graph
 /// interop rewrite, and the ESM `__dirname` / `__filename` injection. Each pass leaves the source
 /// unchanged when it does not apply.
-fn graph_source_rewrites(scope: &mut v8::PinScope, abs: &Path, dir: &Path, raw: String) -> String {
+fn graph_source_rewrites(scope: &mut v8::PinScope, id: &Path, dir: &Path, raw: String) -> String {
+    let abs = &*file_of(id);
     if jest_esm_mocks::native_mode() {
         return inject_dirname_esm(abs, &raw).unwrap_or(raw);
     }
@@ -10845,7 +10918,7 @@ fn graph_source_rewrites(scope: &mut v8::PinScope, abs: &Path, dir: &Path, raw: 
     let raw = guard_mock_default_reads(scope, abs, &raw).unwrap_or(raw);
     // vi.spyOn on an app module's namespace reaches its importers (turbo-test#131, #146); test
     // locations / failure frames map V8's columns back through the in-line edits
-    let raw = spyable_app_module(abs, raw);
+    let raw = spyable_app_module(id, raw);
     let raw = graph_interop(abs, dir, &raw).unwrap_or(raw);
     // CJS gets __dirname/__filename via the wrapper params; a real ES module has neither in scope.
     inject_dirname_esm(abs, &raw).unwrap_or(raw)
@@ -10912,18 +10985,27 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
     }
     let Some(dep) = resolve_spec(spec, dir) else {
         let root = std::env::current_dir().unwrap_or_default();
-        let (message, code) = import_not_found(spec, &abs.to_string_lossy(), &root, true);
+        let (message, code) = import_not_found(spec, &file_of(abs).to_string_lossy(), &root, true);
         throw_with_code(scope, &message, code);
         return None;
     };
     // (`./a.md?raw` is a module of its own: the file is not one)
-    let dep = query_mock_variant(spec, dep);
+    let dep = query_mock_variant(spec, dep, dir);
     add_import_edge(&dep, abs);
-    load_requested_dependency(scope, &dep, spec)
+    load_requested_dependency(scope, abs, &dep, spec)
 }
 
-fn load_requested_dependency(scope: &mut v8::PinScope, dep: &Path, spec: &str) -> Option<()> {
+fn load_requested_dependency(
+    scope: &mut v8::PinScope,
+    importer: &Path,
+    dep: &Path,
+    spec: &str,
+) -> Option<()> {
     prepare_selected_legacy(scope, dep, spec)?;
+    // The rest of a package that Node loads this module of is there as the runner loads it: once.
+    if is_node_module(importer) && !is_node_module(dep) && !is_asset_like(dep) {
+        return import_load_target(scope, dep);
+    }
     if jest_esm_mocks::native_mode() && matches!(detect_kind(dep), Kind::Esm) {
         return load_graph(scope, dep).map(|_| ());
     }
@@ -10941,7 +11023,7 @@ fn graph_interop(abs: &Path, dir: &Path, src: &str) -> Option<String> {
         if is_test_api_module(spec) || is_node_builtin(spec) || lazy_stub_match(spec).is_some() {
             return Target::Other;
         }
-        match resolve_spec(spec, dir).map(|p| query_mock_variant(spec, p)) {
+        match resolve_spec(spec, dir).map(|p| query_mock_variant(spec, p, dir)) {
             Some(p) if crate::vite_asset::is_asset_id(&p) => Target::Other,
             Some(p) if is_asset(&p) || p.extension().and_then(|e| e.to_str()) == Some("json") => {
                 Target::Other
@@ -10961,7 +11043,7 @@ fn ordered_namespace<'s>(
     abs: &Path,
     ns: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let order = read_transformed(abs, false, false)
+    let order = read_transformed(&file_of(abs), false, false)
         .and_then(|src| crate::esm_cjs::export_order(&src))
         .unwrap_or_default();
     let items: Vec<v8::Local<v8::Value>> = order
@@ -11456,8 +11538,7 @@ fn resolve_dependency<'s>(
     if let Some(module) = jest_esm_mocks::resolve(scope, referrer, spec) {
         return Some(module);
     }
-    let lookup = resolve_spec_lookup(scope, referrer, spec);
-    let abs = query_mock_variant(spec, lookup?);
+    let abs = resolve_spec_lookup(scope, referrer, spec)?;
     // a mock factory that threw: linking the importer fails with its error (vitest)
     if let Some(e) = mock_factory_error(scope, &abs) {
         scope.throw_exception(e);
@@ -11478,7 +11559,8 @@ fn load_resolved_dependency<'s>(
     if let Some(module) = loaded_module(scope, abs) {
         return Some(module);
     }
-    if mr_enabled() && esbuild_transform_cjs(abs, false).is_some() {
+    let by_runner = mr_enabled() && !is_node_module(abs);
+    if by_runner && esbuild_transform_cjs(&file_of(abs), false).is_some() {
         load_cjs(scope, abs, true);
     } else {
         load_dep(scope, abs);
@@ -11524,18 +11606,20 @@ fn resolve_spec_lookup<'s>(
         let from = REGISTRY.with(|r| r.borrow().path_by_hash.get(&ref_hash).cloned());
         return Some(builtin_import_key(scope, from.as_deref(), spec));
     }
-    REGISTRY.with(|r| {
-        let reg = r.borrow();
-        let from = reg.path_by_hash.get(&ref_hash)?;
-        // A generated bundle lives in the cache dir (no node_modules beside it); resolve its
-        // externalized bare imports relative to the recorded source dir instead.
-        let base = reg
-            .bundle_src_dir
-            .get(from)
-            .cloned()
-            .or_else(|| from.parent().map(|p| p.to_path_buf()))?;
-        resolve_spec(spec, &base)
-    })
+    REGISTRY
+        .with(|r| {
+            let reg = r.borrow();
+            let from = reg.path_by_hash.get(&ref_hash)?;
+            // A generated bundle lives in the cache dir (no node_modules beside it); resolve its
+            // externalized bare imports relative to the recorded source dir instead.
+            let base = reg
+                .bundle_src_dir
+                .get(from)
+                .cloned()
+                .or_else(|| from.parent().map(|p| p.to_path_buf()))?;
+            Some((resolve_spec(spec, &base)?, base))
+        })
+        .map(|(abs, base)| query_mock_variant(spec, abs, &base))
 }
 
 /// The module an ES `import` of a builtin in `from` links to: its registered mock, else the
@@ -11686,9 +11770,11 @@ extern "C" fn import_meta_callback(
     // every module is registered by path when it is compiled (load_esm), before its code can
     // reach import.meta, and runtime.js defines __ttFillImportMeta
     if let (Some(p), Some(fill)) = (path, fill) {
-        let file = v8::String::new(scope, &p.to_string_lossy()).unwrap();
+        let file = v8::String::new(scope, &file_of(&p).to_string_lossy()).unwrap();
         let undefined = v8::undefined(scope).into();
-        fill.call(scope, undefined, &[meta.into(), file.into()]);
+        let url = node_url(&p).and_then(|url| v8::String::new(scope, &url));
+        let url = url.map_or(undefined, Into::into);
+        fill.call(scope, undefined, &[meta.into(), file.into(), url]);
     }
 }
 
@@ -11697,10 +11783,10 @@ fn dynamic_import_callback<'s>(
     host_defined_options: v8::Local<'s, v8::Data>,
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
-    _import_attributes: v8::Local<'s, v8::FixedArray>,
+    import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     if let Some(id) = crate::vm_compat::import_loader_id(scope, host_defined_options) {
-        return vm_dynamic_import(scope, id, resource_name, specifier, _import_attributes);
+        return vm_dynamic_import(scope, id, resource_name, specifier, import_attributes);
     }
     let _flags = resolver_runtime_flags(scope)?;
     // vitest awaits a vi.doMock's async factory before an import() of its module resolves
@@ -11729,7 +11815,7 @@ fn vm_dynamic_import<'s>(
         return dynamic_import(scope, resource, specifier);
     }
     let id = v8::Integer::new(scope, id);
-    let attributes = vm_import_attributes(scope, attributes)?;
+    let attributes = vmimport_attributes(scope, attributes)?;
     let undefined = v8::undefined(scope);
     bridge
         .call(
@@ -11741,7 +11827,7 @@ fn vm_dynamic_import<'s>(
         .ok()
 }
 
-fn vm_import_attributes<'s>(
+fn vmimport_attributes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Object>> {
@@ -11978,6 +12064,9 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
     if legacy_esm_loaded(abs) {
         return Some(());
     }
+    if is_node_module(abs) {
+        return load_dep(scope, abs);
+    }
     // Under the Vite module runner the native oxc transform takes app modules through the module
     // runner as esbuild does, so vi.resetModules() re-runs them on the next import() without a
     // project esbuild. Elsewhere, and for a module with a top-level await, the ES module graph
@@ -11996,14 +12085,15 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
         }
         return Some(());
     }
+    let file = &*file_of(abs);
     let native = crate::vite_modules::enabled()
         && !in_node_modules
-        && !has_top_level_await(abs)
+        && !has_top_level_await(file)
         && crate::esm_cjs::enabled()
         && !crate::coverage::enabled()
-        && matches!(read_transformed_native(abs), Some(Some(_)));
+        && matches!(read_transformed_native(file), Some(Some(_)));
     // (a stylesheet is never code: esbuild would hand back its own text)
-    let is_code = || !is_asset(abs) && (native || esbuild_transform_cjs(abs, false).is_some());
+    let is_code = || !is_asset(abs) && (native || esbuild_transform_cjs(file, false).is_some());
     if mr_enabled() && is_code() {
         load_cjs(scope, abs, true)?;
     } else {
@@ -12431,8 +12521,8 @@ fn dynamic_import_target<'s>(
     {
         return (Some(key), false);
     }
-    let abs = from_dir.and_then(|d| resolve_spec(spec, d));
-    (abs.map(|a| query_mock_variant(spec, a)), false)
+    let abs = from_dir.and_then(|d| Some(query_mock_variant(spec, resolve_spec(spec, d)?, d)));
+    (abs, false)
 }
 
 /// Reject `resolver` with the Node-style `ERR_MODULE_NOT_FOUND` for a missing dynamic import.

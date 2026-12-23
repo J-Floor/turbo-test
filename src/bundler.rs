@@ -80,10 +80,12 @@ fn make_resolver() -> oxc_resolver::Resolver {
     })
 }
 
-/// Resolve a relative specifier from `importer`'s directory to an absolute file path.
+/// Resolve a relative specifier from `importer`'s directory to an absolute file path. `None` for
+/// `./m.js?a` too: that is a module of its own, which the runtime loads.
 fn resolve_rel(resolver: &oxc_resolver::Resolver, importer: &Path, spec: &str) -> Option<PathBuf> {
     let dir = importer.parent()?;
-    resolver.resolve(dir, spec).ok().map(|r| r.full_path())
+    let found = resolver.resolve(dir, spec).ok()?;
+    (!crate::runner::is_queried_script(spec, found.path())).then(|| found.full_path())
 }
 
 /// `require` or `module.require`, by syntax.
@@ -336,7 +338,7 @@ fn collect_edges(
             }
             edges.insert(spec, abs);
         }
-        // an unresolvable relative spec stays `External` (runtime require) — rare; harness gates.
+        // any other relative spec stays `External` (runtime require) — rare; harness gates.
     }
     edges
 }

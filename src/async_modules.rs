@@ -104,12 +104,13 @@ fn runner_loads(abs: &Path) -> bool {
         && (native || project_root(abs).is_some_and(|root| esbuild_bin(&root).is_file()))
 }
 
-fn is_candidate(file: &Path) -> bool {
+fn is_candidate(id: &Path) -> bool {
+    let file = &*file_of(id);
     let script = file
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext, "js" | "jsx" | "mjs" | "ts" | "tsx" | "mts"));
-    script && !in_node_modules(file) && file.is_file()
+    script && !is_node_module(id) && !in_node_modules(file) && file.is_file()
 }
 
 fn is_registered(file: &Path) -> bool {
@@ -164,7 +165,7 @@ fn targets(file: &Path, specs: &[String]) -> Vec<PathBuf> {
     let dir = file.parent().unwrap_or(Path::new("."));
     let mocked = |spec: &&String| runtime_mock_key(spec, dir).is_some_and(|key| is_mocked(&key));
     let real = specs.iter().filter(|spec| !mocked(spec));
-    real.filter_map(|spec| resolve_spec(spec, dir)).collect()
+    real.filter_map(|spec| resolve_id(spec, dir)).collect()
 }
 
 fn is_mocked(key: &Path) -> bool {
@@ -172,7 +173,8 @@ fn is_mocked(key: &Path) -> bool {
 }
 
 /// The facts of a file, read once for each version of it.
-fn facts(file: &Path) -> Option<Arc<Facts>> {
+fn facts(id: &Path) -> Option<Arc<Facts>> {
+    let file = &*file_of(id);
     type Known = HashMap<PathBuf, (SourceStamp, Arc<Facts>)>;
     static KNOWN: std::sync::OnceLock<Mutex<Known>> = std::sync::OnceLock::new();
     let known = || {
@@ -302,7 +304,7 @@ fn visit(
         });
     }
     stack.push(file.to_path_buf());
-    for import in targets(file, &jest_esm_mocks::direct_dependencies(file)) {
+    for import in targets(file, &jest_esm_mocks::direct_dependencies(&file_of(file))) {
         match visit(scope, load, &import, stack, seen)? {
             Step::Done => {}
             step => return Some(step),

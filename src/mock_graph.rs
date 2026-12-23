@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    in_node_modules, jest_esm_mocks, resolve_spec, runtime_mock_key, MOCKS_IN_MAKING, REGISTRY,
+    file_of, in_node_modules, jest_esm_mocks, resolve_id, runtime_mock_key, MOCKS_IN_MAKING,
+    REGISTRY,
 };
 
 /// `__ttMocksBelow(dir, spec)`: the keys of those mocks, in the order of the imports.
@@ -33,14 +34,14 @@ pub(super) fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
         return found;
     }
     let mut seen = HashSet::new();
-    let mut open: Vec<PathBuf> = resolve_spec(spec, dir).into_iter().collect();
+    let mut open: Vec<PathBuf> = resolve_id(spec, dir).into_iter().collect();
     while let Some(file) = open.pop() {
         // (what a loaded module imports is loaded: it waits for nothing more)
         if !seen.insert(file.clone()) || !is_followed(&file) || is_loaded(&file) {
             continue;
         }
         let dir = file.parent().unwrap_or(Path::new("."));
-        for spec in jest_esm_mocks::direct_dependencies(&file) {
+        for spec in jest_esm_mocks::direct_dependencies(&file_of(&file)) {
             match runtime_mock_key(&spec, dir) {
                 Some(key) if making.contains(&key) => {
                     if !found.contains(&key) {
@@ -48,7 +49,7 @@ pub(super) fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
                     }
                 }
                 Some(key) if is_mocked(&key) => {}
-                _ => open.extend(resolve_spec(&spec, dir)),
+                _ => open.extend(resolve_id(&spec, dir)),
             }
         }
     }
@@ -74,7 +75,7 @@ fn is_loaded(abs: &Path) -> bool {
 
 /// A package's own imports are Node's: no mock applies to them.
 fn is_followed(file: &Path) -> bool {
-    file.is_file() && !in_node_modules(file)
+    file_of(file).is_file() && !in_node_modules(file)
 }
 
 fn is_mocked(key: &Path) -> bool {

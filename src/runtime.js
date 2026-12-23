@@ -1998,8 +1998,8 @@ const __ttMetaResolve = (specifier, parent) => {
   if (resolved !== null) return resolved;
   throw __ttMetaMissing(spec, from);
 };
-globalThis.__ttFillImportMeta = (m, filename) => {
-  const url = globalThis.__pathToFileURL(filename).href;
+globalThis.__ttFillImportMeta = (m, filename, nodeUrl) => {
+  const url = nodeUrl || globalThis.__pathToFileURL(filename).href;
   const dirname = globalThis.__dirnameOf(filename);
   m.filename = filename;
   m.dirname = dirname;
@@ -2008,7 +2008,7 @@ globalThis.__ttFillImportMeta = (m, filename) => {
   m.resolve = { resolve(specifier, parent) { return __ttMetaResolve(specifier, parent ?? url); } }.resolve;
   m.glob = __ttMetaGlob;
   m.main = false;
-  __ttMetas.set(filename, m);
+  if (!nodeUrl) __ttMetas.set(filename, m);
   return __ttMetaVitest(m, filename);
 };
 // the test file's `vitest` (its import.meta can be made before the file is the current one: the
@@ -6788,6 +6788,18 @@ function __ttEsmNs(m) {
   }
   return v;
 }
+// The exports a `require` gets of an ES module that V8 has linked, as those of a lowered one.
+const __ttRequiredViews = new WeakMap();
+globalThis.__ttRequiredNamespace = (namespace) => {
+  let view = __ttRequiredViews.get(namespace);
+  if (view) return view;
+  view = Object.defineProperties({}, { __esModule: { value: true, configurable: true }, [__ttEsmMark]: { value: 'pkg' } });
+  for (const name of Reflect.ownKeys(namespace)) {
+    if (typeof name === 'string') Object.defineProperty(view, name, { enumerable: true, get: () => namespace[name] });
+  }
+  __ttRequiredViews.set(namespace, view);
+  return view;
+};
 // Node's namespace of a CommonJS module (vitest imports a package through Node): `default` and
 // `'module.exports'` are `module.exports`, then its own enumerable names; any other name reads
 // `module.exports` too (vitest's interop). Writes go to `module.exports`.
