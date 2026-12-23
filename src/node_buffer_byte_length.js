@@ -18,7 +18,9 @@ function __bufferMemoryLength(value) {
 function __bufferSurrogatePair(code, next) {
   return code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
 }
-function __bufferUtf8Length(value) {
+// Counting is faster than the call for a short text.
+const __bufferUtf8Length = (value) => (value.length > 64 && globalThis.__ttUtf8Length ? globalThis.__ttUtf8Length(value) : __bufferUtf8Count(value));
+function __bufferUtf8Count(value) {
   let bytes = 0;
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);

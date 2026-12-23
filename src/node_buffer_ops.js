@@ -102,19 +102,22 @@ function __bufferCompare(source, target, targetStart, targetEnd, sourceStart, so
 }
 
 // Encoders return at most `limit` bytes, never a partial character.
-function __bufferUtf8Bytes(string, limit) {
+const __bufferUtf8Bytes = (string, limit) => __textToBytes(string, __textEncodings.utf8, limit, __bufferUtf8Loop);
+function __bufferUtf8Loop(string, limit) {
   // Every UTF-16 unit takes at least one byte, so a longer prefix can never fit.
   const bytes = new globalThis.TextEncoder().encode(string.slice(0, limit));
   let end = Math.min(bytes.length, limit);
   if (end < bytes.length) while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end);
 }
-function __bufferLatin1Bytes(string, limit) {
+const __bufferLatin1Bytes = (string, limit) => __textToBytes(string, __textEncodings.latin1, limit, __bufferLatin1Loop);
+function __bufferLatin1Loop(string, limit) {
   const bytes = new Uint8Array(Math.min(string.length, limit));
   for (let index = 0; index < bytes.length; index++) bytes[index] = string.charCodeAt(index);
   return bytes;
 }
-function __bufferUtf16Bytes(string, limit) {
+const __bufferUtf16Bytes = (string, limit) => __textToBytes(string, __textEncodings.utf16, limit, __bufferUtf16Loop);
+function __bufferUtf16Loop(string, limit) {
   const units = Math.min(string.length, Math.floor(limit / 2));
   const bytes = new Uint8Array(units * 2);
   for (let index = 0; index < units; index++) {
@@ -125,14 +128,14 @@ function __bufferUtf16Bytes(string, limit) {
   return bytes;
 }
 // V8's own codecs for hex and base64, about a hundred times faster than a loop. They refuse what
-// Node reads leniently, so that text goes through the loops below.
+// Node reads leniently, so that text goes through src/buffer_text.rs or the loops below.
 const __bufferNative = { toHex: Uint8Array.prototype.toHex, toBase64: Uint8Array.prototype.toBase64, fromHex: Uint8Array.fromHex, fromBase64: Uint8Array.fromBase64 };
 function __bufferNativeBytes(decode, string, options) {
   try { return decode?.call(Uint8Array, string, options); } catch { return undefined; }
 }
 function __bufferHexBytes(string, limit) {
   const pairs = Math.min(Math.floor(string.length / 2), limit);
-  return __bufferNativeBytes(__bufferNative.fromHex, string.slice(0, pairs * 2)) || __bufferHexPairs(string, pairs);
+  return __bufferNativeBytes(__bufferNative.fromHex, string.slice(0, pairs * 2)) || __textToBytes(string, __textEncodings.hex, limit, () => __bufferHexPairs(string, pairs));
 }
 function __bufferHexPairs(string, pairs) {
   const bytes = [];
@@ -161,7 +164,7 @@ function __bufferBase64Sextets(string) {
 function __bufferBase64Bytes(string, limit) {
   const alphabet = string.includes('-') || string.includes('_') ? 'base64url' : 'base64';
   const bytes = __bufferNativeBytes(__bufferNative.fromBase64, string, { alphabet });
-  return bytes ? bytes.subarray(0, limit) : __bufferBase64Loose(string, limit);
+  return bytes ? bytes.subarray(0, limit) : __textToBytes(string, __textEncodings.base64, limit, __bufferBase64Loose);
 }
 function __bufferBase64Loose(string, limit) {
   const bytes = [];
@@ -209,9 +212,18 @@ function __bufferWrite(buffer, string, offset, length, encoding) {
   const [start, limit, name] = __bufferWriteArgs(buffer, offset, length, encoding);
   const encode = __bufferWriteEncoder(name);
   if (typeof string !== 'string') throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', 'argument must be a string');
-  const bytes = encode(string, limit);
-  buffer.set(bytes, start);
-  return bytes.length;
+  return __bufferEncodeInto(buffer, encode, string, start, limit);
+}
+// These encoders can write into the buffer itself.
+const __bufferDirectEncodings = new Map([
+  [__bufferUtf8Bytes, __textEncodings.utf8], [__bufferLatin1Bytes, __textEncodings.latin1], [__bufferUtf16Bytes, __textEncodings.utf16],
+]);
+function __bufferEncodeInto(bytes, encode, string, at, limit) {
+  const encoding = __bufferDirectEncodings.get(encode);
+  if (encoding !== undefined && globalThis.__ttWriteText) return globalThis.__ttWriteText(string, bytes, encoding, at, limit);
+  const encoded = encode(string, limit);
+  bytes.set(encoded, at);
+  return encoded.length;
 }
 
 // toString(encoding, start, end): Node clamps the range before it resolves the encoding.
@@ -222,16 +234,19 @@ function __bufferCharString(codes) {
   for (let index = 0; index < codes.length; index += 8192) out += String.fromCharCode.apply(null, codes.subarray(index, index + 8192));
   return out;
 }
-function __bufferUtf16String(bytes) {
+const __bufferLatin1String = (bytes) => __bytesToText(bytes, __textEncodings.latin1, __bufferCharString);
+const __bufferAsciiString = (bytes) => __bytesToText(bytes, __textEncodings.ascii, () => __bufferCharString(bytes.map((byte) => byte & 0x7f)));
+const __bufferUtf16String = (bytes) => __bytesToText(bytes, __textEncodings.utf16, __bufferUnitString);
+function __bufferUnitString(bytes) {
   const units = new Uint16Array(bytes.length >> 1);
   for (let index = 0; index < units.length; index++) units[index] = bytes[index * 2] | (bytes[index * 2 + 1] << 8);
   return __bufferCharString(units);
 }
-const __bufferUtf8String = (bytes) => new globalThis.TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes); // Node keeps a BOM
+const __bufferUtf8String = __utf8Decode; // Node keeps a BOM
 const __bufferBase64String = (bytes) => (__bufferNative.toBase64 ? __bufferNative.toBase64.call(bytes) : globalThis.__b64encodeBytes(bytes));
 const __bufferStringDecoders = Object.assign(Object.create(null), {
   utf8: __bufferUtf8String, 'utf-8': __bufferUtf8String,
-  latin1: __bufferCharString, binary: __bufferCharString, ascii: (bytes) => __bufferCharString(bytes.map((byte) => byte & 0x7f)),
+  latin1: __bufferLatin1String, binary: __bufferLatin1String, ascii: __bufferAsciiString,
   ucs2: __bufferUtf16String, 'ucs-2': __bufferUtf16String, utf16le: __bufferUtf16String, 'utf-16le': __bufferUtf16String,
   hex: (bytes) => (__bufferNative.toHex ? __bufferNative.toHex.call(bytes) : Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')),
   base64: __bufferBase64String,
@@ -549,18 +564,13 @@ function __bufferWriteReceiver(view, string) {
   if (typeof string !== 'string') throw __bufferError(TypeError, 'ERR_INVALID_ARG_TYPE', 'argument must be a string');
   return bytes;
 }
-function __bufferEncodeInto(bytes, string, at, limit, encoding) {
-  const encoded = __bufferWriteEncoder(encoding)(string, limit);
-  bytes.set(encoded, at);
-  return encoded.length;
-}
 // StringWrite (base64, base64url, hex, ucs2): the length is clamped to the room left.
 function __bufferInternalWrite(view, string, offset, length, encoding) {
   const bytes = __bufferWriteReceiver(view, string);
   const at = __bufferArrayIndex(offset, 0);
   if (at > bytes.length) throw __bufferOutOfBounds('offset');
   const limit = Math.min(bytes.length - at, __bufferArrayIndex(length, bytes.length - at));
-  return __bufferEncodeInto(bytes, string, at, limit, encoding);
+  return __bufferEncodeInto(bytes, __bufferWriteEncoder(encoding), string, at, limit);
 }
 // The latin1 / ascii / utf8 writes: offset and length outside the buffer throw.
 function __bufferChecked(value, fallback, room, name) {
@@ -572,7 +582,7 @@ function __bufferCheckedWrite(view, string, offset, length, encoding) {
   const bytes = __bufferWriteReceiver(view, string);
   const at = __bufferChecked(offset, 0, bytes.length, 'offset');
   const limit = __bufferChecked(length, bytes.length - at, bytes.length - at, 'length');
-  return __bufferEncodeInto(bytes, string, Math.trunc(at) || 0, Math.trunc(limit) || 0, encoding);
+  return __bufferEncodeInto(bytes, __bufferWriteEncoder(encoding), string, Math.trunc(at) || 0, Math.trunc(limit) || 0);
 }
 function __bufferInstallInternalOps(proto) {
   for (const encoding of ['latin1', 'ascii', 'utf8', 'base64', 'base64url', 'hex', 'ucs2']) {

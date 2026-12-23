@@ -13044,6 +13044,7 @@ fn install_dom_raster(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
 
 fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     crate::fast_bytes::install(scope, global);
+    crate::buffer_text::install(scope, global);
     crate::vite_modules::install(scope, global);
     crate::convex_bridge::install(scope, global);
     install_unhandled_frame_natives(scope, global);

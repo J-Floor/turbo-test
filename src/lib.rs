@@ -130,6 +130,8 @@ pub(crate) mod unix_socket;
 
 mod fast_bytes;
 
+mod buffer_text;
+
 mod vitest_hoist;
 
 pub(crate) mod perf_profile;

@@ -1108,8 +1108,28 @@ function __utf8Run(b, start, end, stream, onBad) {
   }
   return [out + String.fromCharCode.apply(null, units), i];
 }
-// UTF-8 decode without BOM handling (Buffer#toString, querystring, URLSearchParams, StringDecoder)
-function __utf8Decode(b, start = 0, end = b.length) { return __utf8Run(b, start, end, false, null)[0]; }
+// src/buffer_text.rs converts whole strings at once. It is not there yet while the startup snapshot
+// is made: the loops serve until then.
+const __textEncodings = { utf8: 0, latin1: 1, ascii: 2, utf16: 3, strictUtf8: 4, hex: 5, base64: 6 };
+// Node's error for a text longer than V8's string limit (turbo-test#187)
+const __textTooLong = () => __codecError(Error, 'ERR_STRING_TOO_LONG', 'Cannot create a string longer than 0x1fffffe8 characters');
+function __bytesToText(bytes, encoding, loop) {
+  if (!globalThis.__ttBytesToText) return loop(bytes);
+  const text = globalThis.__ttBytesToText(bytes, encoding);
+  if (text === undefined) throw __textTooLong();
+  return text;
+}
+const __textToBytes = (text, encoding, limit, loop) =>
+  globalThis.__ttTextToBytes ? globalThis.__ttTextToBytes(text, encoding, limit) : loop(text, limit);
+// UTF-8 decode without BOM handling (Buffer#toString, querystring, URLSearchParams, StringDecoder);
+// some callers have a plain array of bytes
+const __utf8Loop = (b) => __utf8Run(b, 0, b.length, false, null)[0];
+const __utf8Decode = (b) => (ArrayBuffer.isView(b) ? __bytesToText(b, __textEncodings.utf8, __utf8Loop) : __utf8Loop(b));
+// Where the character starts that the next chunk has to complete (the length when there is none)
+function __utf8Complete(b) {
+  const tail = __utf8Tail(b);
+  return tail ? __utf8Run(b, b.length - tail, b.length, true, null)[1] : b.length;
+}
 if (typeof globalThis.TextEncoder === 'undefined') {
   // Write one code point as `len` UTF-8 bytes into out starting at j; returns new j.
   const writeCp = (out, j, c, len) => {
@@ -1138,20 +1158,22 @@ if (typeof globalThis.TextEncoder === 'undefined') {
     }
     return [i, j];
   };
+  const encodeLoop = (s) => {
+    const out = new Uint8Array(s.length * 3);
+    return out.slice(0, encodeTo(s, out)[1]);
+  };
   globalThis.TextEncoder = class TextEncoder {
     get encoding() { return 'utf-8'; }
     encode(input = '') {
       if (!(this instanceof TextEncoder)) throw new TypeError('Receiver must be an instance of class TextEncoder');
-      const s = `${input}`;
-      const out = new Uint8Array(s.length * 3);
-      return out.slice(0, encodeTo(s, out)[1]);
+      return __textToBytes(`${input}`, __textEncodings.utf8, Infinity, encodeLoop);
     }
     encodeInto(src, dest) {
       if (!(this instanceof TextEncoder)) throw new TypeError('Receiver must be an instance of class TextEncoder');
       if (typeof src !== 'string') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "src" argument must be of type string');
       if (!(dest instanceof Uint8Array)) throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "dest" argument must be an instance of Uint8Array');
       if (globalThis.__ttFastBytesEnabled) { const count = globalThis.__ttFastAscii(src, dest); if (count >= 0) return { read: count, written: count }; }
-      const [read, written] = encodeTo(src, dest);
+      const [read, written] = (globalThis.__ttEncodeInto || encodeTo)(src, dest);
       return { read, written };
     }
   };
@@ -1174,8 +1196,6 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     if (typeof o !== 'object' && typeof o !== 'function') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
     return o;
   };
-  // Node's error for a text longer than V8's string limit (turbo-test#187)
-  const tooLong = () => __codecError(Error, 'ERR_STRING_TOO_LONG', 'Cannot create a string longer than 0x1fffffe8 characters');
   const state = new WeakMap();
   const self = (d) => {
     const st = state.get(d);
@@ -1196,9 +1216,11 @@ if (typeof globalThis.TextDecoder === 'undefined') {
   const decodeUtf8 = (st, b, stream) => {
     if (st.pending) { const m = new Uint8Array(st.pending.length + b.length); m.set(st.pending); m.set(b, st.pending.length); b = m; st.pending = null; }
     const fail = () => { st.pending = null; st.bomSeen = false; throw __codecError(TypeError, 'ERR_ENCODING_INVALID_ENCODED_DATA', 'The encoded data was not valid for encoding utf-8'); };
-    let decoded, rest;
-    try { [decoded, rest] = __utf8Run(b, 0, b.length, stream, st.fatal ? fail : null); } catch (e) { throw e instanceof RangeError ? tooLong() : e; }
-    if (rest < b.length) st.pending = b.slice(rest);
+    const end = stream ? __utf8Complete(b) : b.length;
+    const encoding = st.fatal ? __textEncodings.strictUtf8 : __textEncodings.utf8;
+    const decoded = __bytesToText(b.subarray(0, end), encoding, (bytes) => __utf8Run(bytes, 0, end, false, st.fatal ? fail : null)[0]);
+    if (decoded === null) fail();
+    if (end < b.length) st.pending = b.slice(end);
     return stripBom(st, decoded, stream);
   };
   globalThis.TextDecoder = class TextDecoder {
@@ -1222,7 +1244,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       if (st.id) {
         const text = globalThis.__ttTextDecode(st.id, st.encoding, st.ignoreBOM, st.fatal, stream, b);
         if (text === null) throw __codecError(TypeError, 'ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${st.encoding}`);
-        if (text === undefined) throw tooLong();
+        if (text === undefined) throw __textTooLong();
         return text;
       }
       return decodeUtf8(st, b, stream);
@@ -1744,7 +1766,7 @@ if (typeof globalThis.btoa === 'undefined') {
     if (arguments.length === 0) throw missing();
     const text = `${input}`;
     if (/[^\0-\xff]/.test(text)) throw invalid('Invalid character');
-    return globalThis.__b64encodeBytes(Array.from(text, (c) => c.charCodeAt(0)));
+    return __bufferBase64String(__bufferLatin1Bytes(text, Infinity));
   };
   globalThis.atob = function atob(input) {
     if (arguments.length === 0) throw missing();
@@ -1752,10 +1774,7 @@ if (typeof globalThis.btoa === 'undefined') {
     if (text.length % 4 === 0) text = text.replace(/={1,2}$/, '');
     if (/[^A-Za-z0-9+/]/.test(text)) throw invalid('Invalid character');
     if (text.length % 4 === 1) throw invalid('The string to be decoded is not correctly encoded.');
-    const bytes = globalThis.__b64decodeToBytes(text);
-    let out = '';
-    for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.slice(i, i + 8192));
-    return out;
+    return __bufferLatin1String(__bufferBase64Bytes(text, Infinity));
   };
 }
 if (typeof globalThis.fetch === 'undefined') {
@@ -3900,7 +3919,7 @@ class __StringDecoder {
     this._rest = new Uint8Array(0);
   }
   _bytes(buf) {
-    const b = typeof buf === 'string' ? new globalThis.TextEncoder().encode(buf) : buf instanceof Uint8Array ? buf : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(0);
+    const b = typeof buf === 'string' ? new globalThis.TextEncoder().encode(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(0);
     if (!this._rest.length) return b;
     const all = new Uint8Array(this._rest.length + b.length);
     all.set(this._rest); all.set(b, this._rest.length);
@@ -3909,13 +3928,11 @@ class __StringDecoder {
   _decodeUtf8(b, final) {
     const keep = final ? 0 : __utf8Tail(b);
     this._rest = b.slice(b.length - keep);
-    return __utf8Decode(b, 0, b.length - keep);
+    return __utf8Decode(b.subarray(0, b.length - keep));
   }
   _decodeSingleByte(b) {
     this._rest = new Uint8Array(0);
-    let s = '';
-    for (const c of b) s += this.encoding === 'hex' ? c.toString(16).padStart(2, '0') : String.fromCharCode(this.encoding === 'ascii' ? c & 0x7f : c);
-    return s;
+    return __bufferStringDecoder(this.encoding)(b);
   }
   _decode(b, final) {
     if (this.encoding === 'utf8') return this._decodeUtf8(b, final);
@@ -3927,17 +3944,12 @@ class __StringDecoder {
     let n = b.length - (b.length % 2);
     if (!final && n >= 2) { const last = b[n - 2] | (b[n - 1] << 8); if (last >= 0xd800 && last <= 0xdbff) n -= 2; }
     this._rest = final ? new Uint8Array(0) : b.slice(n);
-    let s = '';
-    for (let i = 0; i < n; i += 2) s += String.fromCharCode(b[i] | (b[i + 1] << 8));
-    return s;
+    return __bufferUtf16String(b.subarray(0, n));
   }
   _base64(b, final) {
     const n = final ? b.length : b.length - (b.length % 3);
     this._rest = b.slice(n);
-    let bin = '';
-    for (let i = 0; i < n; i++) bin += String.fromCharCode(b[i]);
-    const s = n ? globalThis.btoa(bin) : '';
-    return this.encoding === 'base64' ? s : s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return __bufferStringDecoder(this.encoding)(b.subarray(0, n));
   }
   write(buf) { return this._decode(this._bytes(buf), false); }
   end(buf) { const s = this._decode(this._bytes(buf === undefined ? new Uint8Array(0) : buf), true); this._rest = new Uint8Array(0); return s; }
