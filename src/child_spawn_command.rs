@@ -20,6 +20,10 @@ pub(crate) fn start(
 
 pub(crate) fn command(request: &Value) -> Command {
     let mut command = Command::new(request["file"].as_str().unwrap_or_default());
+    #[cfg(unix)]
+    if let Some(name) = request["argv0"].as_str() {
+        std::os::unix::process::CommandExt::arg0(&mut command, name);
+    }
     if let Some(arguments) = request["args"].as_array() {
         command.args(arguments.iter().map(|arg| arg.as_str().unwrap_or_default()));
     }

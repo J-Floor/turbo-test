@@ -837,6 +837,13 @@ fn ipc_message_kind(message: &Value) -> &'static str {
         "message"
     }
 }
+/// The errors of a start that Node reports by an event. `spawn` throws any other.
+fn is_event(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EACCES | libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOENT)
+    )
+}
 fn status_value(status: &ExitStatus) -> Value {
     json!({"code":status.code(),"signal":crate::process_compat::signal_name(status)})
 }
@@ -852,6 +859,7 @@ impl Table {
         let (channel, child_end) = prepare_ipc(args)?.unzip();
         match child_spawn::start(args, child_end) {
             Ok((child, extras)) => self.register(id, child, channel, (args, extras)),
+            Err(error) if !is_event(&error) => Err(io_failure(error)),
             Err(error) => {
                 let code = -error.raw_os_error().unwrap_or(1);
                 self.pending.push(event(

@@ -126,9 +126,8 @@ function __ttInstallEnvProfile(g, env) {
       __ttReplaceInstalled(g, name, value);
     }
     // happy-dom's requestAnimationFrame is an immediate (its TIMER.setImmediate), its id a number.
-    // Note: Node Immediate has no Symbol.toPrimitive, so extract its numeric _id via __timerId().
     const perf = g.performance;
-    Object.defineProperty(g, 'requestAnimationFrame', { value: (cb) => __timerId(__realTimers.setImmediate(() => cb(perf.now()))), writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(g, 'requestAnimationFrame', { value: (cb) => __realTimers.setImmediate(() => cb(perf.now())), writable: true, configurable: true, enumerable: true });
     Object.defineProperty(g, 'cancelAnimationFrame', { value: (id) => __realTimers.clearImmediate(id), writable: true, configurable: true, enumerable: true });
     __ttHappyDomResourceEvents(g);
     __ttHappyDomStorageBinding(g);

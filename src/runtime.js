@@ -285,7 +285,7 @@ function __arm(s) {
     const due = s.immediate ? turn : __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
-    __loop.macro.add({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
+    __loop.macro.add({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, spec: s, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   }
 }
 // The spec of the timer __schedule armed last: __newTimer reads it right after the call, so the
@@ -681,32 +681,39 @@ const [__Timeout, __Immediate] = (() => {
   class Timeout extends Handle {
     // restarts the timer with the same delay
     refresh() { __refreshTimer(__handleSpecs.get(this)); return this; }
-    close() { __clearTimer(__handleSpecs.get(this).id); return this; }
+    close() { __cancelTimer(this); return this; }
     [Symbol.toPrimitive]() { return __handleSpecs.get(this).id; }
   }
   class Immediate extends Handle {}
   if (Symbol.dispose) {
-    Timeout.prototype[Symbol.dispose] = function () { __clearTimer(__handleSpecs.get(this).id); };
+    Timeout.prototype[Symbol.dispose] = function () { __cancelTimer(this); };
     Immediate.prototype[Symbol.dispose] = Timeout.prototype[Symbol.dispose];
   }
   return [Timeout, Immediate];
 })();
 // refresh() re-arms the same timer (same id, callback and async resource) with a new order, as Node
 // and @sinonjs/fake-timers do: also one that already fired, or from inside its own callback. It
-// never goes through __clearTimer, which the async hooks wrap to destroy the resource.
+// never goes through __clearTimer, which the async hooks wrap to destroy the resource. One that was
+// cleared stays so in Node; @sinonjs/fake-timers starts it again.
 function __refreshTimer(s) {
+  if (s.cleared && !s.fake) return;
   if (s.fake) __loop.fmacro = __loop.fmacro.filter((t) => t.id !== s.id);
   else __loop.macro.remove(__loop.macro.withId(s.id));
   __arm(s);
 }
-// the numeric id of a handle (clearTimeout takes the handle or its id)
-function __timerId(x) {
-  const spec = x !== null && typeof x === 'object' ? __handleSpecs.get(x) : undefined;
-  return spec ? spec.id : x;
+// clearTimeout and the others: they take the handle, or its id as a number or a string
+function __cancelTimer(x) {
+  const handle = x !== null && typeof x === 'object' ? __handleSpecs.get(x) : undefined;
+  if (handle) { handle.cleared = true; __clearTimer(handle.id); return; }
+  const id = typeof x === 'string' ? Number(x) : x;
+  if (typeof id !== 'number') return;
+  const waiting = __loop.macro.withId(id);
+  if (waiting) waiting.spec.cleared = true;
+  __clearTimer(id);
 }
 function __timerFns(fake, handles) {
   const out = (spec, Handle) => (handles ? new Handle(spec) : spec.id);
-  const clear = (x) => __clearTimer(__timerId(x));
+  const clear = __cancelTimer;
   return {
     // Node makes a real timer's delay below 1 ms (0, NaN, negative) 1 ms, so a setImmediate or a
     // MessageChannel message queued after a setTimeout(fn, 0) runs first (turbo-test#212); that

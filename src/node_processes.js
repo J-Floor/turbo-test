@@ -41,7 +41,8 @@ function __processEnvironment(value) {
   if (value === undefined) return undefined;
   if (value === null || typeof value !== 'object') throw __processType('env must be an object');
   const result = Object.create(null);
-  for (const key of Object.keys(value)) {
+  // the inherited ones too, as Node
+  for (const key in value) {
     __processString(key, 'environment key');
     if (value[key] !== undefined) result[key] = __processString(String(value[key]), 'environment value');
   }
@@ -66,7 +67,8 @@ function __stdioDescriptor(mode) {
 // at its own index is the parent's stream, i.e. inherit.
 function __processStdioMode(mode, fd) {
   if (mode == null) return fd < 3 ? 'pipe' : 'ignore';
-  if (mode === 'overlapped') return 'pipe';
+  // (-1 has no descriptor to give, and makes a pipe in Node too)
+  if (mode === 'overlapped' || mode === -1) return 'pipe';
   if (__stdioModes.has(mode)) return mode;
   return __processStdioFrom(mode, fd);
 }
@@ -77,6 +79,7 @@ function __processStdioFrom(mode, fd) {
 }
 // One mode for each descriptor, at least stdin, stdout and stderr; a single string applies to those.
 function __processStdioModes(stdio) {
+  if (stdio != null && typeof stdio !== 'string' && !Array.isArray(stdio)) throw __processInvalidStdio(stdio);
   const modes = Array.isArray(stdio) ? [...stdio] : [stdio, stdio, stdio];
   while (modes.length < 3) modes.push(undefined);
   return modes.map(__processStdioMode);
@@ -115,10 +118,17 @@ function __processCwd(value) {
   if (value instanceof globalThis.URL) return __processString(globalThis.__fileURLToPath(value), 'cwd');
   return __processString(value, 'cwd');
 }
+// What the child sees as its own name, instead of `file`.
+function __processName(argv0) {
+  if (argv0 == null) return undefined;
+  if (typeof argv0 !== 'string') throw __processType(`The "options.argv0" property must be of type string. Received ${__bufferReceived(argv0)}`);
+  if (argv0.includes('\0')) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.argv0' must be a string without null bytes. Received ${__util.inspect(argv0)}`);
+  return argv0;
+}
 function __processRequest(file, args, options) {
   const command = __processShell(file, args, options.shell);
   const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : options.maxBuffer;
-  return { ...command, cwd: __processCwd(options.cwd),
+  return { ...command, argv0: __processName(options.argv0), cwd: __processCwd(options.cwd),
     env: __processEnvironment(options.env === undefined ? process.env : options.env), timeout: __processLimit(options.timeout, 0, 'timeout'),
     maxBuffer: __processLimit(maximum, 1048576, 'maxBuffer'), killSignal: __processSignal(options.killSignal), stdio: __processStdio(options.stdio) };
 }

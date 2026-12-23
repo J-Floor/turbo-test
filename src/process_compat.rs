@@ -45,10 +45,7 @@ pub(crate) fn stdio_mode(request: &Value, fd: usize) -> &str {
 
 #[cfg(unix)]
 fn terminate(child: &mut Child, signal: i32) {
-    // Each child owns a new process group; kill descendants too so inherited pipes close.
-    unsafe {
-        libc::kill(-(child.id() as i32), signal);
-    }
+    signal_group(child.id(), signal);
 }
 #[cfg(not(unix))]
 fn terminate(child: &mut Child, _signal: i32) {
@@ -68,7 +65,7 @@ impl Drop for ChildGuard {
 fn read_pipe(
     mut pipe: impl Read + Send + 'static,
     maximum: usize,
-    overflow: Arc<AtomicBool>,
+    overflow: Arc<Overflow>,
     finished: Arc<AtomicUsize>,
 ) -> Reader {
     std::thread::spawn(move || {
@@ -81,7 +78,7 @@ fn read_pipe(
 fn read_optional_pipe<T: Read + Send + 'static>(
     pipe: Option<T>,
     maximum: usize,
-    overflow: Arc<AtomicBool>,
+    overflow: Arc<Overflow>,
     finished: Arc<AtomicUsize>,
 ) -> Reader {
     match pipe {
@@ -104,7 +101,7 @@ fn write_optional_input<T: Write + Send + 'static>(
 fn drain_pipe(
     pipe: &mut impl Read,
     maximum: usize,
-    overflow: &AtomicBool,
+    overflow: &Overflow,
 ) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -116,7 +113,7 @@ fn drain_pipe(
         let available = maximum.saturating_sub(bytes.len());
         bytes.extend_from_slice(&chunk[..count.min(available)]);
         if count > available {
-            overflow.store(true, Ordering::Relaxed);
+            overflow.found();
         }
     }
 }
@@ -133,8 +130,49 @@ fn write_input(
     })
 }
 
-fn abort_reason(start: Instant, timeout: u64, overflow: &AtomicBool) -> Option<&'static str> {
-    if overflow.load(Ordering::Relaxed) {
+/// Whether a child has written more than `maxBuffer`. The thread that reads it ends the child at once,
+/// as Node does: a child that is about to end would look like one that ended by itself.
+#[derive(Default)]
+struct Overflow {
+    seen: AtomicBool,
+    /// The child has its signal, or gets none for this.
+    settled: AtomicBool,
+    child: Option<(u32, i32)>,
+}
+impl Overflow {
+    fn of(pid: u32, signal: i32) -> Self {
+        Self {
+            child: Some((pid, signal)),
+            ..Self::default()
+        }
+    }
+    fn seen(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
+    }
+    /// The child is ended for another reason, and may be gone by the time it writes too much.
+    fn settle(&self) -> bool {
+        !self.settled.swap(true, Ordering::AcqRel)
+    }
+    fn found(&self) {
+        if let (true, Some((pid, signal))) = (self.settle(), self.child) {
+            // before the other thread hears of it, which reaps the child
+            signal_group(pid, signal);
+        }
+        self.seen.store(true, Ordering::Release);
+    }
+}
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: i32) {
+    // Each child owns a new process group; kill descendants too so inherited pipes close.
+    unsafe {
+        libc::kill(-(pid as i32), signal);
+    }
+}
+#[cfg(not(unix))]
+fn signal_group(_pid: u32, _signal: i32) {}
+
+fn abort_reason(start: Instant, timeout: u64, overflow: &Overflow) -> Option<&'static str> {
+    if overflow.seen() {
         return Some("ENOBUFS");
     }
     if timeout > 0 && start.elapsed() >= Duration::from_millis(timeout) {
@@ -146,7 +184,7 @@ fn abort_reason(start: Instant, timeout: u64, overflow: &AtomicBool) -> Option<&
 fn wait_child(
     child: &mut Child,
     timeout: u64,
-    overflow: &AtomicBool,
+    overflow: &Overflow,
     signal: i32,
     (finished, streams): (&AtomicUsize, usize),
     cancelled: &impl Fn() -> bool,
@@ -154,10 +192,15 @@ fn wait_child(
     let start = Instant::now();
     loop {
         if cancelled() {
+            overflow.settle();
             return abort_child(child, 9, "ECANCELED");
         }
         if let Some(reason) = abort_reason(start, timeout, overflow) {
-            return abort_child(child, signal, reason);
+            // for too much output it has its signal
+            if overflow.settle() || cfg!(not(unix)) {
+                terminate(child, signal);
+            }
+            return await_end(child, reason);
         }
         if finished.load(Ordering::Acquire) == streams {
             if let Some(status) = child.try_wait()? {
@@ -174,6 +217,14 @@ fn abort_child(
     reason: &'static str,
 ) -> std::io::Result<(ExitStatus, Option<&'static str>)> {
     terminate(child, signal);
+    await_end(child, reason)
+}
+
+/// The end of a child that has its signal: a second one follows, which nothing can ignore.
+fn await_end(
+    child: &mut Child,
+    reason: &'static str,
+) -> std::io::Result<(ExitStatus, Option<&'static str>)> {
     let deadline = Instant::now() + Duration::from_millis(100);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
@@ -260,7 +311,8 @@ fn spawn_with_cancel(
     };
     let mut child = ChildGuard(child);
     let maximum = request["maxBuffer"].as_u64().unwrap_or(1_048_576) as usize;
-    let overflow = Arc::new(AtomicBool::new(false));
+    let signal = request["killSignal"].as_i64().unwrap_or(15) as i32;
+    let overflow = Arc::new(Overflow::of(child.0.id(), signal));
     let finished = Arc::new(AtomicUsize::new(0));
     let stdout = read_optional_pipe(
         child.0.stdout.take(),
@@ -288,7 +340,7 @@ fn spawn_with_cancel(
         &mut child.0,
         request["timeout"].as_u64().unwrap_or(0),
         &overflow,
-        request["killSignal"].as_i64().unwrap_or(15) as i32,
+        signal,
         (&finished, streams),
         &cancelled,
     );
@@ -309,7 +361,7 @@ fn finish_child(
     stdout: Reader,
     stderr: Reader,
     writer: JoinHandle<std::io::Result<()>>,
-    overflow: Arc<AtomicBool>,
+    overflow: Arc<Overflow>,
 ) -> std::io::Result<Value> {
     if result.is_err() {
         terminate(&mut child.0, 9);
@@ -323,7 +375,7 @@ fn finish_child(
     let stdout = stdout?;
     let stderr = stderr?;
     let (status, mut reason) = result?;
-    if overflow.load(Ordering::Relaxed) && reason.is_none() {
+    if overflow.seen() && reason.is_none() {
         reason = Some("ENOBUFS");
     }
     let error = reason

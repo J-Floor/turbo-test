@@ -129,12 +129,13 @@ impl Program {
         let file = request["file"].as_str().unwrap_or_default();
         let path = variables.iter().find(|(name, _)| name == b"PATH");
         let path = path.map_or(&b"/bin:/usr/bin"[..], |(_, value)| value);
+        let name = request["argv0"].as_str().unwrap_or(file);
         let arguments = request["args"].as_array().into_iter().flatten();
         let arguments = arguments.map(|argument| argument.as_str().unwrap_or_default());
         Ok(Self {
             places: places(file.as_bytes(), path)?,
             arguments: Strings(
-                [file]
+                [name]
                     .into_iter()
                     .chain(arguments)
                     .map(CString::new)

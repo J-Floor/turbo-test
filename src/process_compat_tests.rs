@@ -79,7 +79,7 @@ fn pipe_failures_and_panics_propagate_without_fabricated_output() {
             Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
         }
     }
-    let overflow = AtomicBool::new(false);
+    let overflow = Overflow::default();
     assert_eq!(
         drain_pipe(&mut FailedRead, 8, &overflow)
             .unwrap_err()
@@ -108,7 +108,7 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
         reader(),
         reader(),
         writer,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(Overflow::default()),
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "synthetic wait failure");
@@ -124,7 +124,7 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
         reader(),
         reader(),
         writer,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(Overflow::default()),
     )
     .unwrap();
     assert_eq!(result["error"]["code"], "EPIPE");
@@ -204,7 +204,10 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
         reader(),
         reader(),
         std::thread::spawn(|| Ok(())),
-        Arc::new(AtomicBool::new(true)),
+        Arc::new(Overflow {
+            seen: AtomicBool::new(true),
+            ..Overflow::default()
+        }),
     )
     .unwrap();
     assert_eq!(result["error"]["code"], "ENOBUFS");
@@ -218,7 +221,7 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
         reader(),
         reader(),
         std::thread::spawn(|| panic!("synthetic writer panic")),
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(Overflow::default()),
     )
     .unwrap();
     assert!(result["error"]["message"]

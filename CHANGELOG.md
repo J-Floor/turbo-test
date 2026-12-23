@@ -70,6 +70,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - On Linux a child process starts without a fork, which took longer the more memory the test file used.
   A script that names no interpreter runs in `/bin/sh`, and the child gets its environment in the given
   order, as in Node.
+- Child processes take `argv0`, the inherited properties of `env`, and `-1` in `stdio`. `spawn` throws an
+  error of the system that is not about a missing or refused file, such as `E2BIG`, as Node does.
+- `refresh()` does not start a timer again that was cleared, and `clearTimeout` takes an id as a string.
 - `spawnSync` returns the error `EBADF` when `stdio` names a descriptor that is not open. It threw.
 - `http.get` and `http.request` use what a URL object carries besides its parts, such as `method`.
 - `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.

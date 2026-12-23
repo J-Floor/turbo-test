@@ -178,7 +178,7 @@ const __asyncChildEvents = {
 class __AsyncChildProcess extends __EventEmitter {
   constructor(record, request) {
     super(); this._id = record.id; this.pid = record.pid || undefined;
-    this.spawnfile = request.file; this.spawnargs = [request.file, ...request.args];
+    this.spawnfile = request.file; this.spawnargs = [request.argv0 ?? request.file, ...request.args];
     this.exitCode = null; this.signalCode = null; this.killed = false; this.connected = Boolean(request.ipc && record.pid);
     this._callbacks = new Map(); this._refed = true;
     this._dispatch = __asyncChildCapture((event) => __asyncChildEvents[event.kind](this, event));
@@ -281,12 +281,23 @@ function __asyncChildNormalize(file, args, options) {
   __validateAbortSignal(original.signal, 'options.signal');
   return { file, args: __asyncChildArguments(args || []), options, original };
 }
+function __asyncChildStart(request) {
+  let record;
+  try { record = __asyncChildNative('spawn', request); } catch (error) { throw __asyncChildNotStarted(error); }
+  return new __AsyncChildProcess(record, request);
+}
+// The system's errors that are not worth an event name neither the file nor its arguments.
+function __asyncChildNotStarted(error) {
+  const number = globalThis.__nodeBuiltins.os.constants.errno[error.code];
+  if (number === undefined) return error;
+  return Object.assign(new Error(`spawn ${error.code}`), { errno: -number, code: error.code, syscall: 'spawn' });
+}
 function __spawnAsync(file, args, options) {
   const normalized = __asyncChildNormalize(file, args, options);
   const request = __processRequest(normalized.file, normalized.args, normalized.options);
   request.stdio = __asyncChildStdio(normalized.original); request.ipc = request.stdio.includes('ipc');
   request.detached = normalized.options.detached === true; request.serialization = normalized.options.serialization;
-  return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
+  return __asyncChildFollow(__asyncChildStart(request), normalized.original.signal, normalized.original.killSignal);
 }
 function __forkAsync(module, args, options) {
   const normalized = __asyncChildNormalize(module, args, options);
@@ -295,7 +306,7 @@ function __forkAsync(module, args, options) {
   const request = __processRequest(__processString(executable, 'execPath'), [...execArgs, normalized.file, ...normalized.args], { ...normalized.options, shell: false });
   request.ipc = true; request.stdio = __asyncChildStdio({ stdio: __asyncChildForkStdio(normalized.original) });
   request.detached = normalized.options.detached === true; request.serialization = normalized.options.serialization;
-  return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
+  return __asyncChildFollow(__asyncChildStart(request), normalized.original.signal, normalized.original.killSignal);
 }
 __childProcess.spawn = __spawnAsync;
 __childProcess.fork = __forkAsync;

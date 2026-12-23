@@ -14342,7 +14342,7 @@ fn fs_exists_sync(
 /// The Node error code and description of an OS error (`EEXIST`, "file already exists"), as
 /// libuv names them; None for an error that is not one of these.
 pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static str)> {
-    const NAMES: [(i32, &str, &str); 25] = [
+    const NAMES: [(i32, &str, &str); 26] = [
         (2, "ENOENT", "no such file or directory"),
         (13, "EACCES", "permission denied"),
         (17, "EEXIST", "file already exists"),
@@ -14356,6 +14356,7 @@ pub(crate) fn errno_name(e: &std::io::Error) -> Option<(&'static str, &'static s
         (libc::EINVAL, "EINVAL", "invalid argument"),
         (libc::EFBIG, "EFBIG", "file too large"),
         (libc::ELOOP, "ELOOP", "too many symbolic links encountered"),
+        (libc::E2BIG, "E2BIG", "argument list too long"),
         (libc::EAGAIN, "EAGAIN", "resource temporarily unavailable"),
         (libc::EBUSY, "EBUSY", "resource busy or locked"),
         (libc::EIO, "EIO", "i/o error"),
