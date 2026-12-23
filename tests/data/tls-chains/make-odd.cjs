@@ -26,7 +26,12 @@ const SHA256 = algorithm('1.2.840.10045.4.3.2'), SHA384 = algorithm('1.2.840.100
 const digest = algorithm('2.16.840.1.101.3.4.2.1', NULL);
 const pss = (salt) => algorithm('1.2.840.113549.1.1.10', sequence(der(0xa0, digest), der(0xa1, algorithm('1.2.840.113549.1.1.8', digest)), der(0xa2, der(2, [salt]))));
 const key = (name) => fs.readFileSync(name + '.key');
-const signed = (contents, { by = 'authority', inner = SHA256, outer = inner, ...how }) => sequence(contents, outer, der(3, [how.unused ?? 0], sign('sha256', contents, { key: key(by), ...how })));
+function signed(contents, { by = 'authority', inner = SHA256, outer = inner, unused = 0, ...how }) {
+  let signature;
+  // (each signature is another one; unused bits have to be zero)
+  do signature = sign('sha256', contents, { key: key(by), ...how }); while (unused && signature.at(-1) & 1);
+  return sequence(contents, outer, der(3, [unused], signature));
+}
 const write = (file, label, bytes) => fs.writeFileSync(file, `-----BEGIN ${label}-----\n${bytes.toString('base64').replace(/.{1,64}/g, '$&\n')}-----END ${label}-----\n`);
 let serial = 0;
 function certificate(name, subject, issuer, holder, extensions, how = {}) {
@@ -106,7 +111,7 @@ peer('namesUnreadable', [names(DNS('localhost'), der(0x80, 'x'))]);
 
 // dates in another form than seconds and Z
 const FROM = der(0x17, '240101000000Z'), TO = der(0x18, '21240101000000Z');
-for (const [name, dates] of [['Offset', [FROM, der(0x18, '21240101000000+0100')]], ['Fraction', [FROM, der(0x18, '21240101000000.5Z')]], ['OffsetFirst', [der(0x17, '240101000000+0100'), TO]]]) {
+for (const [name, dates] of [['Offset', [FROM, der(0x17, '490101000000+0100')]], ['Fraction', [FROM, der(0x18, '21240101000000.5Z')]], ['OffsetFirst', [der(0x17, '240101000000+0100'), TO]]]) {
   peer('date' + name, [HOST], { dates });
   const own = [common('R date' + name)];
   certificate('rdate' + name, own, own, 'authority', [CA, SIGNS], { dates });
