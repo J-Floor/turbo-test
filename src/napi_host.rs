@@ -3496,6 +3496,7 @@ pub unsafe extern "C" fn napi_fatal_error(
     message: *const c_char,
     message_len: usize,
 ) -> ! {
+    crate::live_report::settle();
     // as Node: print the error and abort the process
     eprintln!(
         "{}",

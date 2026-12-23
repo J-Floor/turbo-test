@@ -325,6 +325,7 @@ fn spawn_with_cancel(
     input: Vec<u8>,
     cancelled: impl Fn() -> bool,
 ) -> std::io::Result<Value> {
+    crate::live_report::before_child(request);
     let (child, pipes) = match spawn_command(request) {
         Ok(started) => started,
         Err(error) => return Ok(spawn_error(&error)),

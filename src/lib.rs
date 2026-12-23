@@ -52,6 +52,7 @@ pub mod launcher;
 mod legacy_addon_bridge;
 mod legacy_addon_source;
 mod legacy_addon_transport;
+mod live_report;
 pub mod location;
 mod loop_idle;
 pub mod mock_read;

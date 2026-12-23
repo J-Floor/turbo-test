@@ -376,6 +376,7 @@ fn view_bytes<'a>(value: v8::Local<'a, v8::Value>, offset: usize, length: usize)
 }
 
 struct Transfer<'a> {
+    fd: i64,
     file: ManuallyDrop<File>,
     bytes: &'a mut [u8],
     position: i64,
@@ -387,8 +388,10 @@ fn transfer<'a>(
 ) -> Transfer<'a> {
     let offset = integer(scope, args, 2).max(0) as usize;
     let length = integer(scope, args, 3).max(0) as usize;
+    let fd = integer(scope, args, 0);
     Transfer {
-        file: borrowed(integer(scope, args, 0)),
+        fd,
+        file: borrowed(fd),
         bytes: view_bytes(args.get(1), offset, length),
         position: integer(scope, args, 4),
     }
@@ -410,6 +413,16 @@ pub fn native_read(
     fd_result(scope, &mut rv, read.map(|n| vec![n as f64]), "read");
 }
 
+/// One write at the file position. One to the runner's own stdout or stderr takes its place among
+/// the lines of the reporter.
+fn write_next(t: &Transfer) -> std::io::Result<usize> {
+    let write = || (&*t.file).write(t.bytes);
+    if crate::stdio_fds::is_closed(t.fd) {
+        return write();
+    }
+    crate::live_report::write_raw(t.fd, t.bytes, write)
+}
+
 /// native __fs_write(fd, view, offset, length, position) -> bytes written (one write, as Node)
 pub fn native_write(
     scope: &mut v8::PinScope,
@@ -418,7 +431,7 @@ pub fn native_write(
 ) {
     let t = transfer(scope, &args);
     let written = if t.position < 0 {
-        (&*t.file).write(t.bytes)
+        write_next(&t)
     } else {
         t.file.write_at(t.bytes, t.position as u64)
     };

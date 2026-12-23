@@ -13522,13 +13522,18 @@ fn native_write(
     use std::io::Write;
     let fd = args.get(0).int32_value(scope).unwrap_or(1);
     let text = args.get(1).to_rust_string_lossy(scope);
-    if fd == 1 && !CONSOLE_TO_STDERR.load(Ordering::Relaxed) {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
-    } else {
-        let _ = std::io::stderr().lock().write_all(text.as_bytes());
-    }
+    let stdout = fd == 1 && !CONSOLE_TO_STDERR.load(Ordering::Relaxed);
+    let write = || {
+        if stdout {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes());
+            let _ = out.flush();
+        } else {
+            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+        }
+        Ok(text.len())
+    };
+    let _ = crate::live_report::write_raw(if stdout { 1 } else { 2 }, text.as_bytes(), write);
 }
 
 // Tinybench runs inside V8, so its Node engine floor does not constrain npm consumers.
@@ -13821,6 +13826,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     );
     bind_fn(scope, global, "log", native_log);
     bind_fn(scope, global, "__ttWrite", native_write);
+    crate::live_report::bind(scope, global);
     bind_fn(scope, global, "__ttProcessDlopen", native_process_dlopen);
     bind_fn(scope, global, "__ttCallSite", native_call_site);
     bind_fn(
@@ -17577,6 +17583,7 @@ fn run_turn(
     if turbo_dom_browser_env::browser_env::enabled() {
         turbo_dom_browser_env::browser_env::flush_ownership(scope);
     }
+    crate::live_report::flush_logs();
     promise.state() == v8::PromiseState::Pending && step_macrotask(scope, global, promise)
 }
 
@@ -17604,6 +17611,7 @@ fn run_until_settled(scope: &mut v8::PinScope, promise: v8::Local<v8::Promise>) 
         // the handles of one turn, as in run_turn
         v8::scope!(let scope, scope);
         drain_microtasks(scope, global);
+        crate::live_report::flush_logs();
         if promise.state() != v8::PromiseState::Pending {
             return String::new();
         }
@@ -17927,7 +17935,10 @@ fn failure_messages<'s>(
 }
 
 /// One runtime.js test record as a `TestCase`.
-fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Object>) -> TestCase {
+pub(crate) fn test_case_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    o: v8::Local<'s, v8::Object>,
+) -> TestCase {
     let text = |scope: &mut v8::PinScope, key: &str| -> String {
         let k = v8::String::new(scope, key).unwrap();
         o.get(scope, k.into())

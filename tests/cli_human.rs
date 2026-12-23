@@ -271,6 +271,28 @@ fn normalize(text: &str, root: &str) -> String {
         + if text.ends_with('\n') { "\n" } else { "" }
 }
 
+/// `text` of one file with its console output first, then its tests. Vitest's worker sends the
+/// two apart, the tests up to 100 ms later, so its reference runs have them so; turbo-test prints
+/// a test before the output of the next one.
+fn console_first(text: &str) -> String {
+    let (mut console, mut rest) = (String::new(), String::new());
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        let heads = ["\u{1b}[90mstdout\u{1b}[2m | ", "stdout | "];
+        // the dots of finished tests stand before a block, on its first line
+        let head = heads.iter().find_map(|head| line.find(head));
+        rest.push_str(&line[..head.unwrap_or(0)]);
+        in_block |= head.is_some();
+        let to = if in_block { &mut console } else { &mut rest };
+        to.push_str(&line[head.unwrap_or(0)..]);
+        in_block &= line != "\n";
+    }
+    // the banner's three lines stay in front
+    let banner = rest.match_indices('\n').nth(2).map_or(0, |(at, _)| at + 1);
+    rest.insert_str(banner, &console);
+    rest
+}
+
 fn project(name: &str, files: &[(&str, &str)], esbuild: bool) -> Project {
     let p = Project::new(name);
     if esbuild {
@@ -301,7 +323,10 @@ fn human_reporters_print_what_vitest_prints() {
                 let ctx = format!("{scenario} {reporter} esbuild={esbuild}\n{}", r.all());
                 let want = reference(scenario, reporter, "out");
                 assert_eq!(
-                    without_unreferenced_slow_lines(normalize(&r.stdout, &root), &want),
+                    without_unreferenced_slow_lines(
+                        normalize(&console_first(&r.stdout), &root),
+                        &want
+                    ),
                     want,
                     "{ctx}"
                 );
@@ -330,7 +355,7 @@ fn an_agent_gets_vitests_agent_reporter() {
         let ctx = format!("{scenario}\n{}", r.all());
         let want = reference(scenario, "agent", "out");
         assert_eq!(
-            without_unreferenced_slow_lines(normalize(&r.stdout, &root), &want),
+            without_unreferenced_slow_lines(normalize(&console_first(&r.stdout), &root), &want),
             want,
             "{ctx}"
         );
@@ -368,7 +393,7 @@ fn slow_tests_retries_and_obsolete_snapshots_print_what_vitest_prints() {
             let ctx = format!("{scenario} {reporter} esbuild={esbuild}\n{}", r.all());
             let want = reference(scenario, reporter, "out");
             assert_eq!(
-                without_unreferenced_slow_lines(normalize(&r.stdout, &root), &want),
+                without_unreferenced_slow_lines(normalize(&console_first(&r.stdout), &root), &want),
                 want,
                 "{ctx}"
             );
@@ -557,7 +582,7 @@ fn coloured_output_is_vitests() {
                     )
                 };
                 assert_eq!(
-                    normalize_colored(&r.stdout, &root),
+                    normalize_colored(&console_first(&r.stdout), &root),
                     reference("out"),
                     "{ctx}"
                 );
@@ -619,7 +644,7 @@ fn dot_reporter_prints_what_vitest_prints() {
                         normalize(text, &root)
                     }
                 };
-                assert_eq!(norm(&r.stdout), reference("out"), "{ctx}");
+                assert_eq!(norm(&console_first(&r.stdout)), reference("out"), "{ctx}");
                 assert_eq!(norm(&r.stderr), reference("err"), "{ctx}");
             }
         }
@@ -666,7 +691,7 @@ fn skip_notes_and_annotations_print_what_vitest_prints() {
         let ctx = format!("s20 {reporter} esbuild={esbuild}\n{}", r.all());
         let want = reference("s20", reporter, "out");
         assert_eq!(
-            without_unreferenced_slow_lines(normalize(&r.stdout, &root), &want),
+            without_unreferenced_slow_lines(normalize(&console_first(&r.stdout), &root), &want),
             want,
             "{ctx}"
         );
@@ -714,7 +739,7 @@ fn thrown_values_and_error_properties_print_what_vitest_prints() {
             let ctx = format!("{scenario} {reporter} esbuild={esbuild}\n{}", r.all());
             let want = reference(scenario, reporter, "out");
             assert_eq!(
-                without_unreferenced_slow_lines(normalize(&r.stdout, &root), &want),
+                without_unreferenced_slow_lines(normalize(&console_first(&r.stdout), &root), &want),
                 want,
                 "{ctx}"
             );

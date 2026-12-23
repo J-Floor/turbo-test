@@ -45,6 +45,7 @@ pub fn reset() {
 /// write waits, as Node's writes to these three do.
 pub(crate) struct Stdio {
     duplicate: TcpStream,
+    original: i32,
 }
 
 impl Stdio {
@@ -57,7 +58,10 @@ impl Stdio {
             }
             TcpStream::from_raw_fd(duplicate)
         };
-        Ok(Self { duplicate })
+        Ok(Self {
+            duplicate,
+            original: fd,
+        })
     }
 
     fn has_input(&self) -> Result<bool> {
@@ -98,7 +102,9 @@ impl Read for Stdio {
 impl Write for Stdio {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         // SAFETY: as in `read`.
-        moved(unsafe { libc::write(self.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) })
+        let write =
+            || moved(unsafe { libc::write(self.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) });
+        crate::live_report::write_raw(self.original.into(), bytes, write)
     }
     fn flush(&mut self) -> Result<()> {
         Ok(())

@@ -25,16 +25,19 @@ const __emit = (tag) => (...a) => {
 let __ttTestLogs = null;
 let __ttFileLogs = [];
 let __ttLogTask = '';
+const __ttGrowLog = (entry, tick, content) => {
+  if (!entry || entry[2] !== tick) return false;
+  entry[1] += content;
+  return true;
+};
 function __ttLog(type, content) {
   const tick = __loop.ticks;
-  if (__ttTestLogs) {
-    const last = __ttTestLogs.findLast((l) => l[0] === type);
-    if (last && last[2] === tick) last[1] += content;
-    else __ttTestLogs.push([type, content, tick]);
-  }
-  const lastF = __ttFileLogs.findLast((l) => l[0] === type && l[3] === __ttLogTask);
-  if (lastF && lastF[2] === tick) lastF[1] += content;
-  else __ttFileLogs.push([type, content, tick, __ttLogTask]);
+  // a live reporter has printed the open entry when it says that this write starts a new one
+  const starts = globalThis.__ttLiveLog?.(type, __ttLogTask, content, tick);
+  const ofTest = __ttTestLogs?.findLast((l) => l[0] === type);
+  if (__ttTestLogs && !__ttGrowLog(ofTest, tick, content)) __ttTestLogs.push([type, content, tick]);
+  const ofFile = __ttFileLogs.findLast((l) => l[0] === type && l[3] === __ttLogTask);
+  if (starts || !__ttGrowLog(ofFile, tick, content)) __ttFileLogs.push([type, content, tick, __ttLogTask]);
 }
 globalThis.console = {
   log: __emit('[log]'),
@@ -11155,6 +11158,15 @@ function __testRecord(t, chain, status, extra) {
   };
 }
 
+// A test has its record: the live reporters print it now. `name` is its path, unless a describe has
+// no name. Nothing is allocated for a test that only passed: files have thousands.
+const __onlyPassed = (r) => r.status === 'passed' && !r.retry_count && !r.repeat_count && !r.annotations.length && !r.ancestors.includes('');
+function __addRecord(summary, record) {
+  summary.tests.push(record);
+  if (!__onlyPassed(record)) globalThis.__ttLiveTest?.(record, __loop.ticks);
+  else globalThis.__ttLivePassed?.(record.name, record.duration_ms, __loop.ticks);
+}
+
 // ---- the test context (turbo-test#96): what vitest 4.1.12 passes every test function, and its
 // beforeEach / afterEach hooks (@vitest/runner `createTestContext` + the runner's `expect`).
 // What `ctx.skip()` throws: the test is reported skipped (with the note) at run time.
@@ -11501,7 +11513,7 @@ function __skipTest(t, chain, summary, label, skipAll, hookFailed, filtered) {
   summary.skipped++;
   // a forbidden `.only` test that does not run keeps its error (vitest)
   const extra = t.forbiddenOnly ? { failure_messages: [__onlyForbiddenError()] } : undefined;
-  summary.tests.push(__testRecord(t, chain, todo ? 'todo' : 'skipped', extra));
+  __addRecord(summary, __testRecord(t, chain, todo ? 'todo' : 'skipped', extra));
   // vitest marks a skipped test's snapshots checked (not obsolete)
   if (!todo) summary.skippedNames.push(label);
   return true;
@@ -11550,7 +11562,7 @@ function __failAsJestHook(t, chain, summary, label, hookFailed) {
   const msg = __failMessage(e);
   summary.failed++;
   summary.failures.push(`${label}: ${msg}`);
-  summary.tests.push(__testRecord(t, chain, 'failed', { message: msg, failure_messages: [__failureMessage(e)], errors: [__errorInfo(e)] }));
+  __addRecord(summary, __testRecord(t, chain, 'failed', { message: msg, failure_messages: [__failureMessage(e)], errors: [__errorInfo(e)] }));
   return true;
 }
 // retry: per-test `{ retry }` wins; else the global default (--retry → __TT_DEFAULT_RETRY).
@@ -11787,20 +11799,20 @@ function __recordTest(t, chain, summary, label, run, timing, dur) {
     task.result = { state: 'skip', note: task.result.note, pending: true, duration: dur };
     summary.skipped++;
     summary.skippedNames.push(label);
-    summary.tests.push(__testRecord(t, chain, 'skipped', { ...timing, note: task.result.note === undefined ? '' : String(task.result.note) }));
+    __addRecord(summary, __testRecord(t, chain, 'skipped', { ...timing, note: task.result.note === undefined ? '' : String(task.result.note) }));
     return false;
   }
   task.result.duration = dur;
   // a passing it.fails is vitest's `expected fail` in the summary footer (#78)
   if (run.ok) {
     summary.passed++;
-    summary.tests.push(__testRecord(t, chain, 'passed', { ...timing, ...(t.fails && { expected_fail: true }), ...__passErrors(run) }));
+    __addRecord(summary, __testRecord(t, chain, 'passed', { ...timing, ...(t.fails && { expected_fail: true }), ...__passErrors(run) }));
     return false;
   }
   summary.failed++;
   const msg = __failMessage(run.lastErr);
   summary.failures.push(`${label}: ${msg}`);
-  summary.tests.push(__testRecord(t, chain, 'failed', { ...timing, message: msg, ...__recordErrors(run) }));
+  __addRecord(summary, __testRecord(t, chain, 'failed', { ...timing, message: msg, ...__recordErrors(run) }));
   return true;
 }
 // An attempt's end: it.fails inverted; whether the repeat stands failed — a repeat after a
@@ -11909,7 +11921,7 @@ async function __runTest(t, chain, summary, label, suiteTask) {
 // one test of a suite (not a nested suite): whether it failed, or the promise of that when it runs
 function __runSuiteOnlyUnderSkip(t, chain, summary, skipAll, label) {
   if (!(t.only && (skipAll === 'skip' || skipAll === 'todo'))) return false;
-  summary.tests.push(__testRecord(t, chain, 'pending'));
+  __addRecord(summary, __testRecord(t, chain, 'pending'));
   summary.skippedNames.push(label);
   return true;
 }
@@ -11917,7 +11929,7 @@ function __runSuiteForbiddenOnly(t, chain, summary, label) {
   if (!t.forbiddenOnly) return false;
   summary.failed++;
   summary.failures.push(`${label}: ${__ONLY_FORBIDDEN}`);
-  summary.tests.push(__testRecord(t, chain, 'failed', { message: __ONLY_FORBIDDEN, failure_messages: [__onlyForbiddenError()], not_run: true }));
+  __addRecord(summary, __testRecord(t, chain, 'failed', { message: __ONLY_FORBIDDEN, failure_messages: [__onlyForbiddenError()], not_run: true }));
   return true;
 }
 function __runSuiteTest(t, chain, summary, skipAll, hookFailed, suiteTask) {
@@ -12028,6 +12040,7 @@ function __suiteOpen(suite, ancestors, summary, mode) {
 }
 function __suiteClose(st) {
   __recordHookErrors(st);
+  globalThis.__ttLiveSuite?.(st.suiteTask, st.failed);
   __ttLogTask = st.outerTask;
   st.record(__suiteState(st.failed, st.skipAll, st.idle));
   return st.failed;

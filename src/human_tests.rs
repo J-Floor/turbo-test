@@ -69,6 +69,35 @@ fn run<'a>(root: &'a Path, names: &'a [PathBuf]) -> Run<'a> {
     }
 }
 
+/// `(stdout, stderr)` of a run whose files end one after another.
+fn render(kind: Kind, res: &[FileResult], run: &Run) -> (String, String) {
+    let written = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+    let sink = written.clone();
+    let write = move |stderr: bool, text: &[u8]| {
+        let text = std::str::from_utf8(text).unwrap();
+        let mut to = sink.lock().unwrap();
+        if stderr {
+            to.1.push_str(text);
+        } else {
+            to.0.push_str(text);
+        }
+    };
+    let output = crate::live_report::Output {
+        write: Box::new(write),
+        ready: |_, _| false,
+    };
+    let live = crate::live_report::Live::new(kind, run.colors, output);
+    live.banner(run.root);
+    for r in res {
+        crate::live_report::begin_file(Some(&live), &run.names[r.idx]);
+        crate::live_report::end_file(r);
+    }
+    live.finish();
+    let (out, err) = end(kind, res, run);
+    let written = written.lock().unwrap();
+    (written.0.clone() + &out, written.1.clone() + &err)
+}
+
 #[test]
 fn format_time_is_vitests() {
     assert_eq!(format_time(0.0), "0ms");

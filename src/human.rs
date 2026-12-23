@@ -12,12 +12,15 @@
 //! empty line — and the footer (Snapshots, Test Files, Tests, Start at, Duration with its breakdown).
 //! stderr: the `stderr | …` blocks and the Failed Suites / Failed Tests sections, each error
 //! printed with the code frame of its nearest frame and numbered dividers.
+//!
+//! The texts are made here; `crate::live_report` prints those of a file while the run goes on.
 
 use std::path::{Path, PathBuf};
 
 use crate::cli::FileResult;
 use crate::colors::{strip, Colors};
 use crate::failure::{ErrorInfo, Frame};
+use crate::live_report::Log;
 use crate::runner::{Annotation, TestCase};
 
 /// Which human reporter.
@@ -51,127 +54,109 @@ pub struct Run<'a> {
 /// vitest's default `slowTestThreshold`, ms: a slower passing test gets a line of its own.
 const SLOW_MS: f64 = 300.0;
 
-/// `(stdout, stderr)` of `kind` for the run.
-pub fn render(kind: Kind, res: &[FileResult], run: &Run) -> (String, String) {
-    let c = &run.colors;
-    let (mut out, mut err) = (String::new(), String::new());
-    // printBanner: withLabel('cyan', 'RUN', `v${version} `) + c.gray(root)
-    out.push_str(&format!(
+/// printBanner: `withLabel('cyan', 'RUN', `v${version} `) + c.gray(root)`.
+pub(crate) fn banner(c: &Colors, root: &Path) -> String {
+    format!(
         "\n{} {}{}\n\n",
         c.bold(&c.black(&c.bg_cyan(" RUN "))),
         c.cyan("v4.1.12 "),
-        c.gray(&run.root.display().to_string())
-    ));
-    for r in res {
-        let name = run.names[r.idx].to_string_lossy().to_string();
-        console_logs(c, kind, r, &name, &mut out, &mut err);
-        match kind {
-            Kind::Dot => dot_tests(c, r, &mut out),
-            Kind::Verbose => verbose_tests(c, r, &name, &mut out),
-            Kind::Default | Kind::Agent => default_tests(c, kind, r, &name, &mut out),
-        }
-    }
-    err.push_str(&errors_summary(res, run, kind == Kind::Verbose));
+        c.gray(&root.display().to_string())
+    )
+}
+
+/// `(stdout, stderr)` of `kind` once all files have ended: the errors and the summary.
+pub(crate) fn end(kind: Kind, res: &[FileResult], run: &Run) -> (String, String) {
+    let mut out = String::new();
     if kind == Kind::Dot {
         // DotReporter.onTestRunEnd off a TTY: logger.log()
         out.push('\n');
     }
-    summary(c, res, run, &mut out);
-    (out, err)
+    summary(&run.colors, res, run, &mut out);
+    (out, errors_summary(res, run, kind == Kind::Verbose))
 }
 
-/// A file's console output, each block under its task's header (onUserConsoleLog).
-fn console_logs(
-    c: &Colors,
-    kind: Kind,
-    r: &FileResult,
-    name: &str,
-    out: &mut String,
-    err: &mut String,
-) {
-    let sep = c.dim(" > ");
-    let logs: Vec<&(String, String, String)> = if kind == Kind::Agent {
+/// The console output of a file that `kind` prints.
+pub(crate) fn shown_logs(kind: Kind, r: &FileResult) -> Vec<&Log> {
+    if kind == Kind::Agent {
         agent_logs(r)
     } else {
         r.logs.iter().collect()
-    };
-    for (stream, task, content) in logs {
-        // onUserConsoleLog: c.gray(type + c.dim(` | ${getFullName(task, separator)}\n`))
-        let header = if task.is_empty() {
-            name.to_string()
-        } else {
-            format!(
-                "{name}{sep}{}",
-                task.split(" > ").collect::<Vec<_>>().join(&sep)
-            )
-        };
-        let block = format!(
-            "{}{content}\n",
-            c.gray(&format!("{stream}{}", c.dim(&format!(" | {header}\n"))))
-        );
-        if stream == "stderr" {
-            err.push_str(&block);
-        } else {
-            out.push_str(&block);
-        }
     }
 }
 
-/// DotReporter.onTestCaseResult off a TTY: formatTests([state]) for each test, an empty yellow
-/// (pending) run before its icon.
-fn dot_tests(c: &Colors, r: &FileResult, out: &mut String) {
-    for t in &r.tests {
-        out.push_str(&c.yellow(""));
-        out.push_str(&match t.status.as_str() {
-            "passed" => c.green("·"),
-            "failed" => c.red("x"),
-            _ => c.dim(&c.gray("-")),
-        });
-    }
-}
-
-/// The verbose reporter's line per test, its errors' messages and its annotations.
-fn verbose_tests(c: &Colors, r: &FileResult, name: &str, out: &mut String) {
+/// One block of console output of the file `name`, under its task's header (onUserConsoleLog).
+pub(crate) fn log_block(c: &Colors, name: &str, (stream, task, content): &Log) -> String {
     let sep = c.dim(" > ");
-    for t in &r.tests {
-        let path = test_path(t).split(" > ").collect::<Vec<_>>().join(&sep);
-        out.push_str(&format!(
-            " {} {name}{sep}{path}{}\n",
-            symbol(c, t),
-            suffix(c, t)
-        ));
-        if t.status == "failed" {
-            for e in errors(t) {
-                let message = if e.no_message {
-                    "undefined"
-                } else {
-                    &e.message
-                };
-                out.push_str(&c.red(&format!("   → {message}")));
-                out.push('\n');
-            }
-        }
-        if !t.annotations.is_empty() {
-            out.push('\n');
-            out.push_str(&annotation_lines(c, &t.annotations, name, 3));
-            out.push('\n');
-        }
-    }
+    // onUserConsoleLog: c.gray(type + c.dim(` | ${getFullName(task, separator)}\n`))
+    let header = if task.is_empty() {
+        name.to_string()
+    } else {
+        format!(
+            "{name}{sep}{}",
+            task.split(" > ").collect::<Vec<_>>().join(&sep)
+        )
+    };
+    format!(
+        "{}{content}\n",
+        c.gray(&format!("{stream}{}", c.dim(&format!(" | {header}\n"))))
+    )
 }
 
-/// The default (and agent) reporter's module line and DefaultReporter.printTestCase (the agent
-/// reporter prints only failed files' failed tests).
-fn default_tests(c: &Colors, kind: Kind, r: &FileResult, name: &str, out: &mut String) {
-    if kind == Kind::Agent && !r.failed_file {
-        return;
+/// DotReporter.onTestCaseResult off a TTY: formatTests([state]), an empty yellow (pending) run
+/// before the icon.
+pub(crate) fn dot(c: &Colors, t: &TestCase) -> String {
+    let icon = match t.status.as_str() {
+        "passed" => c.green("·"),
+        "failed" => c.red("x"),
+        _ => c.dim(&c.gray("-")),
+    };
+    c.yellow("") + &icon
+}
+
+/// The verbose reporter's line for a test of the file `name`, its errors' messages and its
+/// annotations.
+pub(crate) fn verbose_test(c: &Colors, t: &TestCase, name: &str) -> String {
+    let sep = c.dim(" > ");
+    let path = test_path(t).split(" > ").collect::<Vec<_>>().join(&sep);
+    let mut out = format!(" {} {name}{sep}{path}{}\n", symbol(c, t), suffix(c, t));
+    if t.status == "failed" {
+        for e in errors(t) {
+            let message = if e.no_message {
+                "undefined"
+            } else {
+                &e.message
+            };
+            out.push_str(&c.red(&format!("   → {message}")));
+            out.push('\n');
+        }
     }
-    out.push_str(&module_line(c, r, name));
+    if !t.annotations.is_empty() {
+        out.push('\n');
+        out.push_str(&annotation_lines(c, &t.annotations, name, 3));
+        out.push('\n');
+    }
+    out
+}
+
+/// What the default and the agent reporter print when a file has ended: the module line and
+/// DefaultReporter.printTestCase (the agent reporter: only failed files and their failed tests).
+pub(crate) fn file_lines(c: &Colors, kind: Kind, r: &FileResult, name: &str) -> String {
+    let shown = match kind {
+        Kind::Default => true,
+        Kind::Agent => r.failed_file,
+        Kind::Verbose | Kind::Dot => false,
+    };
+    if !shown {
+        return String::new();
+    }
+    let mut out = module_line(c, r, name);
     for t in &r.tests {
         if let Some(line) = default_test_line(c, kind, r, t) {
             out.push_str(&line);
             out.push('\n');
         }
     }
+    out
 }
 
 /// One test's reporter line, or `None` when it should be skipped in this mode.
@@ -230,7 +215,7 @@ fn summary(c: &Colors, res: &[FileResult], run: &Run, out: &mut String) {
 /// The console output the agent reporter prints (vitest's `silent: 'passed-only'`): only that of
 /// failed tasks — the file, a suite holding a failed test or whose hook failed, a failed test —
 /// each task's output when the task finishes (tests, then their suites inside out, the file last).
-fn agent_logs(r: &FileResult) -> Vec<&(String, String, String)> {
+fn agent_logs(r: &FileResult) -> Vec<&Log> {
     let paths: Vec<String> = r.tests.iter().map(test_path).collect();
     let within = |p: &str, task: &str| p == task || p.starts_with(&format!("{task} > "));
     let failed = |task: &str| {
@@ -264,8 +249,7 @@ fn agent_logs(r: &FileResult) -> Vec<&(String, String, String)> {
                 .unwrap_or(usize::MAX - 1)
         }
     };
-    let mut logs: Vec<&(String, String, String)> =
-        r.logs.iter().filter(|(_, task, _)| failed(task)).collect();
+    let mut logs: Vec<&Log> = r.logs.iter().filter(|(_, task, _)| failed(task)).collect();
     logs.sort_by_key(|(_, task, _)| rank(task));
     logs
 }
@@ -280,7 +264,7 @@ pub fn format_time(ms: f64) -> String {
 }
 
 /// A test's name path below its file (`describe > it`).
-fn test_path(t: &TestCase) -> String {
+pub(crate) fn test_path(t: &TestCase) -> String {
     let mut parts = t.ancestors.clone();
     parts.push(t.title.clone());
     parts.join(" > ")

@@ -863,6 +863,7 @@ impl Table {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (channel, child_end) = prepare_ipc(args)?.unzip();
+        crate::live_report::before_child(args);
         match child_spawn::start(args, child_end) {
             Ok((child, extras)) => self.register(id, child, channel, (args, extras)),
             Err(error) if !is_event(&error) => Err(io_failure(error)),

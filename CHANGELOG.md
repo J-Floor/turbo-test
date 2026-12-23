@@ -42,6 +42,12 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   `loadExtension()`, `backup()` and all constants.
 - `worker_threads.receiveMessageOnPort` takes a message from a port without the event loop. A `MessagePort` gets all that
   waits in one turn, also when a listener closes it, and a port closes with its peer, as in Node.
+- The human reporters print while the run goes on, as in Vitest: `verbose` and `dot` each test when it
+  has finished, `default` and `agent` each file, console output as it comes. A run that is killed
+  has written all finished tests, except those of a file that runs in a reused isolate: they are written
+  when the file ends. Before, everything came at the end of the run.
+  A child process that inherits stdout waits, as any program does, while the reader of a full pipe
+  is stopped; that time counts for its test.
 
 ### Fixed
 

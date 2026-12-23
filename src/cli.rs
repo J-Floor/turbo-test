@@ -15,10 +15,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::coverage;
+use crate::live_report::{Live, Output};
 use crate::runner::{self, TestCase, TestReport};
 
 /// What running one test file produced: a report, or a load error message.
@@ -784,7 +785,7 @@ pub fn execute_file(engine: &Engine, file: &Path) -> FileOutcome {
     // A file that did not run its tests is re-run (up to 3x), keeping the best attempt. A report
     // never is (turbo-test#144) — under reuse a second run on the reused isolate would also find
     // the file's module already evaluated and collect no tests ("No test suite found").
-    let r = retry_best(|| execute_file_once(engine, file));
+    let r = retry_best(true, || execute_file_once(engine, file));
     // Fresh-isolate retry (turbo-test#126): reuse is vitest's `isolate: false` (the config or
     // `--no-isolate`), which runs each file once and reports it, so a passing file or one whose
     // failures are assertion failures is final — re-running it fresh doubled its cost and could
@@ -793,7 +794,7 @@ pub fn execute_file(engine: &Engine, file: &Path) -> FileOutcome {
     // fresh isolate, whose result is authoritative.
     if (engine.reuse_enabled)() && !reuse_result_is_final(&r) {
         // fresh is the source of truth — adopt it (even if it also fails: that's real).
-        return retry_best(|| (engine.run_fresh)(file));
+        return retry_best(false, || (engine.run_fresh)(file));
     }
     r
 }
@@ -811,7 +812,12 @@ fn execute_file_once(engine: &Engine, file: &Path) -> FileOutcome {
 }
 
 /// Run `attempt` up to 3 times while the result looks transient, returning the best-scoring one.
-fn retry_best(mut attempt: impl FnMut() -> FileOutcome) -> FileOutcome {
+/// `first`: isolate reuse can replace that result ([`execute_file`]).
+fn retry_best(first: bool, mut attempt: impl FnMut() -> FileOutcome) -> FileOutcome {
+    let mut attempt = || {
+        crate::live_report::begin_attempt(first);
+        attempt()
+    };
     let mut r = attempt();
     let mut tries = 0;
     while looks_transient(&r) && tries < 2 {
@@ -912,7 +918,15 @@ pub fn run_files(
     jobs: usize,
     bail: usize,
 ) -> Vec<FileResult> {
-    run_files_reporting(engine, files, names, order, jobs, bail, None)
+    let reports = Reports::default();
+    run_files_reporting(engine, files, names, order, jobs, bail, reports)
+}
+
+/// What is written while the files run.
+#[derive(Default)]
+struct Reports<'a> {
+    checkpoint: Option<JsonCheckpoint<'a>>,
+    live: Option<Arc<Live>>,
 }
 
 fn run_files_reporting(
@@ -922,7 +936,7 @@ fn run_files_reporting(
     order: &[usize],
     jobs: usize,
     bail: usize,
-    checkpoint: Option<JsonCheckpoint<'_>>,
+    Reports { checkpoint, live }: Reports<'_>,
 ) -> Vec<FileResult> {
     let cursor = AtomicUsize::new(0);
     let results = Mutex::new((Vec::<FileResult>::new(), false));
@@ -937,8 +951,8 @@ fn run_files_reporting(
         });
         let handles: Vec<_> = (0..jobs)
             .map(|pool| {
-                let (cursor, results, failed_total, ready) =
-                    (&cursor, &results, &failed_total, &ready);
+                let (cursor, results, failed_total, ready, live) =
+                    (&cursor, &results, &failed_total, &ready, live.as_ref());
                 s.spawn(move || {
                     let mut last_file = None;
                     loop {
@@ -953,6 +967,7 @@ fn run_files_reporting(
                         last_file = Some(idx);
                         let file = &files[idx];
                         runner::set_worker_slot(pool, i);
+                        crate::live_report::begin_file(live, &names[idx]);
                         let t = Instant::now();
                         crate::run_history::begin(file);
                         let r = execute_file(engine, file);
@@ -962,6 +977,7 @@ fn run_files_reporting(
                         let mut fr =
                             file_result(idx, &names[idx], r, elapsed_ns as f64 / 1_000_000.0);
                         fr.dependencies = dependencies;
+                        crate::live_report::end_file(&fr);
                         if bail > 0 {
                             failed_total.fetch_add(
                                 fr.failed.max(u32::from(fr.failed_file)) as usize,
@@ -987,6 +1003,9 @@ fn run_files_reporting(
             outcome.unwrap();
         }
     });
+    if let Some(live) = &live {
+        live.settle(); // a failing global teardown writes next
+    }
     crate::perf_profile::stop(t_pool, &crate::perf_profile::POOL_WALL, 0);
     let (mut res, _) = results.into_inner().unwrap();
     res.sort_by_key(|r| r.idx);
@@ -2354,6 +2373,26 @@ fn write_stderr(text: &str) {
     }
 }
 
+/// Whether stderr (true) or stdout takes `bytes` now, without a wait for its reader. A pipe that
+/// polls as writable has room for `PIPE_BUF` bytes, and a file always has.
+#[cfg(unix)]
+fn takes_at_once(stderr: bool, bytes: usize) -> bool {
+    let mut stream = libc::pollfd {
+        fd: if stderr { 2 } else { 1 },
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and no wait.
+    bytes <= libc::PIPE_BUF
+        && unsafe { libc::poll(&mut stream, 1, 0) } == 1
+        && stream.revents & libc::POLLOUT != 0
+}
+
+#[cfg(not(unix))]
+fn takes_at_once(_stderr: bool, _bytes: usize) -> bool {
+    false
+}
+
 /// Print a [`crate::launcher::meta_command`] text (stdout when it succeeded, else stderr) and
 /// return its exit code.
 fn print_meta(text: &str, code: i32) -> i32 {
@@ -2455,12 +2494,17 @@ fn run_prepared(opts: Options) -> i32 {
             return 1;
         }
     };
+    let live = human.map(|kind| start_live(kind, colors));
     let mut all_files = Vec::new();
     let mut res = Vec::new();
     let mut teardown_failed = false;
     for project in &projects {
         runner::activate_vitest_project(project);
-        let result = execute_project(&opts, &files, &names, &order, jobs, start_ms, &history_root);
+        let reports = Reports {
+            checkpoint: JsonCheckpoint::new(&opts, &files, start_ms),
+            live: live.clone(),
+        };
+        let result = execute_project(&opts, &files, &names, &order, jobs, reports, &history_root);
         let (mut results, failed) = match result {
             Ok(result) => result,
             Err(code) => return code,
@@ -2478,6 +2522,9 @@ fn run_prepared(opts: Options) -> i32 {
         std::env::var_os("TURBO_ROOT").map(PathBuf::from).as_deref(),
     );
     let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
+    if let Some(live) = live {
+        live.finish();
+    }
 
     let t = tally(&res);
     let code = match human {
@@ -2511,7 +2558,7 @@ fn execute_project(
     names: &[PathBuf],
     order: &[usize],
     jobs: usize,
-    start_ms: f64,
+    reports: Reports<'_>,
     history_root: &Path,
 ) -> Result<(Vec<FileResult>, bool), i32> {
     std::env::remove_var("TURBO_VITEST_PROVIDED");
@@ -2527,16 +2574,7 @@ fn execute_project(
     }
     let mut global_dependencies = crate::run_history::finish();
     let vite_start = std::time::SystemTime::now();
-    let checkpoint = JsonCheckpoint::new(opts, files, start_ms);
-    let mut res = run_files_reporting(
-        &Engine::v8(),
-        files,
-        names,
-        order,
-        jobs,
-        opts.bail,
-        checkpoint,
-    );
+    let mut res = run_files_reporting(&Engine::v8(), files, names, order, jobs, opts.bail, reports);
     let (vite_dependencies, vite_failed) =
         collect_vite_inputs(history_root, files, &res, vite_start);
     merge_vite_inputs(files, &mut res, &vite_dependencies);
@@ -2775,7 +2813,25 @@ fn apply_cli_prelude(opts: &Options) -> Option<i32> {
     None
 }
 
-/// `run`'s human-reporter branch (vitest's default / agent reporters).
+/// The human reporter `kind`, its banner printed.
+fn start_live(kind: crate::human::Kind, colors: crate::colors::Colors) -> Arc<Live> {
+    let write = |stderr: bool, text: &[u8]| {
+        if stderr {
+            write_stdio_all(std::io::stderr().lock(), text);
+        } else {
+            write_stdio_all(std::io::stdout().lock(), text);
+        }
+    };
+    let output = Output {
+        write: Box::new(write),
+        ready: takes_at_once,
+    };
+    let live = Live::new(kind, colors, output);
+    live.banner(&junit_root());
+    live
+}
+
+/// The end of `run` with a human reporter: the errors and the summary.
 #[allow(clippy::too_many_arguments)]
 fn report_human(
     kind: crate::human::Kind,
@@ -2803,10 +2859,10 @@ fn report_human(
         did_update: opts.env.iter().any(|(k, _)| *k == "TURBO_UPDATE_SNAPSHOTS"),
         colors: *colors,
     };
-    let (out, err) = crate::human::render(kind, res, &run);
+    let (out, err) = crate::human::end(kind, res, &run);
     // vitest's human reporters write no --outputFile
-    write_stdout(&out);
     write_stderr(&err);
+    write_stdout(&out);
     let cov_ok = !coverage::enabled() || coverage::report();
     exit_code(t, cov_ok)
 }
