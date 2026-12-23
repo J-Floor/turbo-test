@@ -178,3 +178,15 @@ it('x', async () => { expect((await import('./a.js')).u).toBe('mb'); });"#,
         ],
     );
 }
+
+/// An `import()` of a module that is not loaded yet settles, with no mock in the file.
+#[test]
+fn an_import_without_mocks_settles() {
+    passes(
+        "early-import",
+        &[
+            ("x.js", "export const v = 1;"),
+            ("t.test.js", "import { expect, it } from 'vitest';\nit('x', async () => { await null; expect((await import('./x.js')).v).toBe(1); }, 1000);"),
+        ],
+    );
+}

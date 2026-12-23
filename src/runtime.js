@@ -1003,10 +1003,16 @@ function __ttLeaveToFile(m) {
   globalThis.__ttRegisterMock(m.early.dir, m.spec, undefined);
 }
 // (each on its own: one that never finishes holds up no other)
-globalThis.__resolvePendingMocks = async () => {
-  await Promise.all((globalThis.__pendingMocks || []).map(__ttSettlePendingMock));
-  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => !m.left);
+// Without one it has settled at the return: a module that loads from a promise job asks for this too,
+// and no other job runs before that one ends.
+globalThis.__resolvePendingMocks = () => {
+  const waiting = (globalThis.__pendingMocks || []).filter((m) => typeof m.exports?.then === 'function');
+  return waiting.length ? __ttSettlePendingMocks(waiting) : Promise.resolve();
 };
+async function __ttSettlePendingMocks(waiting) {
+  await Promise.all(waiting.map(__ttSettlePendingMock));
+  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => !m.left);
+}
 
 // hooks for the Rust drive loop
 globalThis.__drainNextTicks = () => __loop.drainNextTicks();
