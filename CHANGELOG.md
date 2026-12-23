@@ -66,6 +66,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `spawnSync` and `execFileSync` collect the pipes beyond stderr; they were refused.
 - The tests of a long file no longer become slower one by one. Each turn of the event loop left its V8
   handles behind until the file ended, more than a gigabyte in a file of some minutes.
+- A turn of the event loop takes the same time however many timers wait. It sorted all of them.
 - On Linux a child process starts without a fork, which took longer the more memory the test file used.
   A script that names no interpreter runs in `/bin/sh`, and the child gets its environment in the given
   order, as in Node.

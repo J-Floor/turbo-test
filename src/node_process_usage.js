@@ -71,9 +71,11 @@ const __processUptime = () => __usageNative('__ttUptime', 'uptime')() + __loop.w
 // connections are not reported.
 const __activeHandles = [() => Array.from(__fsWatchers.values(), (sharing) => [...sharing]).flat().filter((watcher) => watcher._refed).map(() => 'FSEventWrap')];
 function __processActiveResourcesInfo() {
-  const pending = [...__loop.macro, ...__loop.fmacro].filter((timer) => timer.gen >= __loop.gen);
-  const timeouts = pending.filter((timer) => !timer.immediate).map(() => 'Timeout');
-  return [...__activeHandles.flatMap((names) => names()), ...timeouts, ...pending.filter((timer) => timer.immediate).map(() => 'Immediate')];
+  const pending = [...__loop.fmacro];
+  __loop.macro.each((timer) => pending.push(timer));
+  const mine = pending.filter((timer) => timer.gen >= __loop.gen);
+  const timeouts = mine.filter((timer) => !timer.immediate).map(() => 'Timeout');
+  return [...__activeHandles.flatMap((names) => names()), ...timeouts, ...mine.filter((timer) => timer.immediate).map(() => 'Immediate')];
 }
 for (const [name, fn] of [['getActiveResourcesInfo', __processActiveResourcesInfo], ['uptime', __processUptime], ['memoryUsage', __processMemoryUsage], ['cpuUsage', __processCpuUsage], ['resourceUsage', __processResourceUsage], ['umask', __processUmask]]) {
   Object.defineProperty(fn, 'name', { value: name, configurable: true });

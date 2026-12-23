@@ -126,14 +126,88 @@ function __deliverHostEvent(fn, ...args) {
 // the native host (napi_fatal_exception, an exception left by an async native callback)
 // reports through the same path
 globalThis.__reportUncaught = __reportUncaught;
+// Timers by the order they run in, the next one first. A turn of the loop looks at the first one, and
+// sets and clears some, however many wait: sorted and filtered as a list, thousands of them take
+// longer than the work. `before(a, b)`: a runs first, never the same for (b, a).
+// A test may spy on or replace any method of a prototype while its timers run, those of Map and
+// Array too, so this uses none: only objects, indexes and `length`.
+class __TimerHeap {
+  constructor(before) { this._before = before; this._items = []; this._ids = Object.create(null); }
+  get size() { return this._items.length; }
+  first() { return this._items[0]; }
+  // in no order
+  each(visit) { for (let at = 0; at < this._items.length; at++) visit(this._items[at]); }
+  some(test) {
+    for (let at = 0; at < this._items.length; at++) if (test(this._items[at])) return true;
+    return false;
+  }
+  withId(id) { return this._ids[id]; }
+  add(timer) {
+    this._ids[timer.id] = timer;
+    this._place(timer, this._items.length);
+    this._rise(timer);
+  }
+  // whatever its id says: a timer that has run must not stay the first one
+  remove(timer) {
+    if (timer === undefined || this._items[timer.at] !== timer) return;
+    if (this._ids[timer.id] === timer) delete this._ids[timer.id];
+    const last = this._items[this._items.length - 1];
+    this._items.length--;
+    if (last === timer) return;
+    this._place(last, timer.at);
+    this.moved(last);
+  }
+  // `timer` is in the heap, and its time has changed
+  moved(timer) { this._rise(timer); this._sink(timer); }
+  keep(test) {
+    const items = this._items;
+    this._items = [];
+    this._ids = Object.create(null);
+    for (let at = 0; at < items.length; at++) if (test(items[at])) this.add(items[at]);
+  }
+  // The first one that `skipped` does not name: those after a timer that is not skipped are later.
+  firstBut(skipped, at = 0) {
+    const timer = this._items[at];
+    if (timer === undefined || !skipped(timer)) return timer;
+    const left = this.firstBut(skipped, 2 * at + 1);
+    const right = this.firstBut(skipped, 2 * at + 2);
+    return !left || (right && this._before(right, left)) ? right : left;
+  }
+  _place(timer, at) { this._items[at] = timer; timer.at = at; }
+  _rise(timer) {
+    while (timer.at > 0) {
+      const at = timer.at;
+      const up = this._items[(at - 1) >> 1];
+      if (!this._before(timer, up)) return;
+      this._place(timer, up.at);
+      this._place(up, at);
+    }
+  }
+  _sink(timer) {
+    for (;;) {
+      const at = timer.at;
+      const next = this._earlier(2 * at + 1);
+      if (next === undefined || !this._before(next, timer)) return;
+      this._place(timer, next.at);
+      this._place(next, at);
+    }
+  }
+  // the earlier one of the two from `at` on
+  _earlier(at) {
+    const left = this._items[at];
+    const right = this._items[at + 1];
+    return right !== undefined && this._before(right, left) ? right : left;
+  }
+}
 const __loop = {
-  macro: [],       // real-clock user timers {id, due, cb, interval, gen}
+  // real-clock user timers {id, due, ord, seq, cb, interval, gen}
+  macro: new __TimerHeap((a, b) => a.ord < b.ord || (a.ord === b.ord && a.seq < b.seq)),
   fmacro: [],      // fake-clock user timers (set while `fake`), due on `fnow`
   // Internal one-shot timers (test-timeout enforcement). Kept SEPARATE from `macro` so they are
   // invisible to the fake-timer API (getTimerCount / runAllTimers / advance / clearAllTimers) —
   // otherwise a test's `vi.runAllTimers()` would fire the timeout reject. Driven only by the
   // real-mode drive loop (stepMacro) so a genuinely hung async test still times out.
-  internal: [],    // {id, due, cb, gen}
+  internal: new __TimerHeap((a, b) => a.due < b.due || (a.due === b.due && a.id < b.id)), // {id, due, cb, gen}
   nextTicks: [],
   fjobs: [],
   fjobHead: 0,
@@ -211,7 +285,7 @@ function __arm(s) {
     const due = s.immediate ? turn : __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
-    __loop.macro.push({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
+    __loop.macro.add({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   }
 }
 // The spec of the timer __schedule armed last: __newTimer reads it right after the call, so the
@@ -229,8 +303,6 @@ function __newTimer(cb, delay, interval, fake, immediate, clamped) {
   __lastSpec = null;
   return spec;
 }
-const __byOrd = (a, b) => a.ord - b.ord || a.seq - b.seq;
-const __byInternal = (a, b) => a.due - b.due || a.id - b.id;
 // Isolate-reuse: drop timers left over from a PRIOR file (gen < current) WITHOUT running them.
 // A finished file's leaked setInterval / self-rescheduling setTimeout would otherwise fire in the
 // next file and re-arm itself → the loop never settles → the 2M guard spins (run crawls/hangs).
@@ -239,28 +311,24 @@ const __byInternal = (a, b) => a.due - b.due || a.id - b.id;
 function __dropStaleTimers() {
   if (__loop.droppedGen === __loop.gen) return;
   __loop.droppedGen = __loop.gen;
-  if (__loop.macro.length && __loop.macro.some((t) => t.gen < __loop.gen)) {
-    __loop.macro = __loop.macro.filter((t) => t.gen >= __loop.gen);
-  }
+  __loop.macro.keep((t) => t.gen >= __loop.gen);
   if (__loop.fmacro.length && __loop.fmacro.some((t) => t.gen < __loop.gen)) {
     __loop.fmacro = __loop.fmacro.filter((t) => t.gen >= __loop.gen);
   }
-  if (__loop.internal.length && __loop.internal.some((t) => t.gen < __loop.gen)) {
-    __loop.internal = __loop.internal.filter((t) => t.gen >= __loop.gen);
-  }
+  __loop.internal.keep((t) => t.gen >= __loop.gen);
 }
 function __clearTimer(id) {
-  __loop.macro = __loop.macro.filter((t) => t.id !== id);
-  __loop.fmacro = __loop.fmacro.filter((t) => t.id !== id);
+  __loop.macro.remove(__loop.macro.withId(id));
+  if (__loop.fmacro.length) __loop.fmacro = __loop.fmacro.filter((t) => t.id !== id);
 }
 // Internal one-shot timer (test-timeout). Separate queue → invisible to the fake-timer API.
 function __scheduleInternal(cb, delay) {
   const id = __loop.seq++;
   __catchUpClock();
-  __loop.internal.push({ id, due: __loop.now + Math.max(0, delay | 0), cb, gen: __loop.gen });
+  __loop.internal.add({ id, due: __loop.now + Math.max(0, delay | 0), cb, gen: __loop.gen });
   return id;
 }
-function __clearInternal(id) { __loop.internal = __loop.internal.filter((t) => t.id !== id); }
+function __clearInternal(id) { __loop.internal.remove(__loop.internal.withId(id)); }
 function __dueSorted(upto) {
   return __loop.fmacro.filter((t) => t.due <= upto).sort((a, b) => a.due - b.due || a.seq - b.seq);
 }
@@ -383,13 +451,13 @@ function __hostCallback(fn, ...args) {
 __loop.ticks = 0;
 function __fireInternalTimer(it) {
   __loop.turn = __loop.now = Math.max(__loop.now, it.due);
-  __clearInternal(it.id);
+  __loop.internal.remove(it);
   try { it.cb(); } catch (e) { __reportUncaught(e, it.cb); }
 }
 function __fireMacroTimer(m) {
   __loop.turn = __loop.now = Math.max(__loop.now, m.due);
-  if (m.interval == null) __clearTimer(m.id);
-  else m.ord = m.due = __loop.now + m.interval;
+  if (m.interval == null) { __clearTimer(m.id); __loop.macro.remove(m); }
+  else { m.ord = m.due = __loop.now + m.interval; __loop.macro.moved(m); }
   __loop.inImmediate = m.immediate;
   try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); } finally { __loop.inImmediate = false; }
 }
@@ -446,10 +514,8 @@ __loop.stepMacro = function () {
   __loop.ticks++;
   const wallDelta = __wallSinceLastTurn();
   __dropStaleTimers();
-  if (__loop.macro.length > 1) __loop.macro.sort(__byOrd);
-  if (__loop.internal.length > 1) __loop.internal.sort(__byInternal);
-  const m = __loop.macro[0];
-  const it = __loop.internal[0];
+  const m = __loop.macro.first();
+  const it = __loop.internal.first();
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
   if (__followRealClock(pick.due)) return true;
@@ -473,7 +539,7 @@ globalThis.__ttTimerPhase = () => {
   if (__loop.handing.length) return true;
   if (!phase) return false;
   __dropStaleTimers();
-  const [next] = __loop.macro.sort(__byOrd);
+  const next = __loop.macro.first();
   if (next && !next.immediate && next.due <= phase.end && next.seq < phase.seq) return true;
   __loop.phase = null;
   return false;
@@ -630,7 +696,7 @@ const [__Timeout, __Immediate] = (() => {
 // never goes through __clearTimer, which the async hooks wrap to destroy the resource.
 function __refreshTimer(s) {
   if (s.fake) __loop.fmacro = __loop.fmacro.filter((t) => t.id !== s.id);
-  else __loop.macro = __loop.macro.filter((t) => t.id !== s.id);
+  else __loop.macro.remove(__loop.macro.withId(s.id));
   __arm(s);
 }
 // the numeric id of a handle (clearTimeout takes the handle or its id)
@@ -1071,9 +1137,7 @@ globalThis.__ttNextWait = () => {
 };
 function __nextMacroDelay(skipped) {
   __dropStaleTimers();
-  let due = Infinity;
-  for (const t of __loop.macro) if (t.due < due && !skipped(t)) due = t.due;
-  for (const t of __loop.internal) due = Math.min(due, t.due);
+  const due = Math.min(__loop.macro.firstBut(skipped)?.due ?? Infinity, __loop.internal.first()?.due ?? Infinity);
   return due === Infinity ? -1 : Math.max(0, due - __loop.now);
 }
 

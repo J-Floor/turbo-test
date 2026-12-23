@@ -668,6 +668,49 @@ fn the_loop_keeps_no_handle_of_a_turn_that_is_over() {
     });
 }
 
+/// Random operations, against a list that is sorted for each question.
+#[test]
+fn the_timer_heap_answers_as_a_sorted_list() {
+    let script = r#"(() => {
+        let seed = 7;
+        const random = (end) => { seed = (seed * 48271) % 2147483647; return seed % end; };
+        const before = (a, b) => a.due < b.due || (a.due === b.due && a.id < b.id);
+        const heap = new __TimerHeap(before);
+        let list = [];
+        const steps = [
+            (id) => { const timer = { id, due: random(50) }; heap.add(timer); list.push(timer); },
+            (id) => { const timer = { id, due: random(50) }; heap.add(timer); list.push(timer); },
+            (id) => { const gone = random(id); heap.remove(heap.withId(gone)); list = list.filter((timer) => timer.id !== gone); },
+            () => { const timer = list[random(list.length || 1)]; if (timer) { timer.due = random(50); heap.moved(timer); } },
+            () => { const first = heap.first(); if (first) { heap.remove(first); list = list.filter((timer) => timer !== first); } },
+            () => { if (random(40) === 0) { heap.keep((timer) => timer.id % 3); list = list.filter((timer) => timer.id % 3); } },
+        ];
+        for (let id = 1; id <= 20000; id++) {
+            steps[random(steps.length)](id);
+            list.sort((a, b) => (before(a, b) ? -1 : 1));
+            const skipped = list.slice(0, random(3));
+            const wrong = heap.size !== list.length || heap.first() !== list[0]
+                || heap.firstBut((timer) => skipped.includes(timer)) !== list[skipped.length];
+            if (wrong) return 'wrong after ' + id;
+        }
+        return 'same';
+    })()"#;
+    with_context(|scope, _| assert_eq!(eval(scope, script), "same"));
+}
+
+#[test]
+fn a_turn_looks_at_few_of_the_timers_that_wait() {
+    let script = r#"(() => {
+        let compared = 0;
+        const heap = new __TimerHeap((a, b) => { compared++; return a.due < b.due; });
+        for (let id = 0; id < 10000; id++) heap.add({ id, due: 1000 + id });
+        compared = 0;
+        for (let id = 10000; id < 11000; id++) { heap.add({ id, due: 1 }); heap.firstBut((timer) => timer.id === id); heap.remove(heap.withId(id)); }
+        return compared <= 1000 * 60 ? 'few' : String(compared);
+    })()"#;
+    with_context(|scope, _| assert_eq!(eval(scope, script), "few"));
+}
+
 #[test]
 fn call_global_bool_tolerates_missing_and_throwing_hooks() {
     with_context(|scope, global| {
