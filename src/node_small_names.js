@@ -72,3 +72,34 @@ __crypto.randomFill = function randomFill(buffer, ...rest) {
   __randomFillSync(buffer, ...rest);
   __realTimers.setImmediate(() => callback(null, buffer));
 };
+
+// crypto.randomInt([min, ]max[, callback]): 48 random bits, drawn again when they would favour the
+// low numbers.
+const __RANDOM_INT_RANGE = 2 ** 48 - 1;
+function __randomIntArguments(min, max, callback) {
+  return max === undefined || typeof max === 'function' ? [0, min, max, 'max'] : [min, max, callback, 'max - min'];
+}
+function __randomIntBounds(min, max, name) {
+  for (const [bound, value] of [['min', min], ['max', max]]) if (!Number.isSafeInteger(value)) throw __argTypeError(bound, 'a safe integer', value);
+  if (max <= min) throw __randomIntRange('max', `greater than the value of "min" (${min})`, max);
+  if (max - min > __RANDOM_INT_RANGE) throw __randomIntRange(name, `<= ${__RANDOM_INT_RANGE}`, max - min);
+}
+function __randomIntRange(name, range, value) {
+  const digits = Math.abs(value) > 2 ** 32 ? String(value).replace(/\B(?=(\d{3})+$)/g, '_') : value;
+  return Object.assign(new RangeError(`The value of "${name}" is out of range. It must be ${range}. Received ${digits}`), { code: 'ERR_OUT_OF_RANGE' });
+}
+function __randomIntBelow(range) {
+  const limit = __RANDOM_INT_RANGE - (__RANDOM_INT_RANGE % range);
+  for (;;) {
+    const drawn = __secureRandomBytes(6).readUIntBE(0, 6);
+    if (drawn < limit) return drawn % range;
+  }
+}
+__crypto.randomInt = function randomInt(...given) {
+  const [min, max, callback, name] = __randomIntArguments(...given);
+  if (callback !== undefined) __operatorFunction('callback', callback);
+  __randomIntBounds(min, max, name);
+  const drawn = min + __randomIntBelow(max - min);
+  if (callback === undefined) return drawn;
+  __realTimers.setImmediate(() => callback(undefined, drawn));
+};
