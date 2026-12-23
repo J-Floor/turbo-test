@@ -43,6 +43,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 - In Vite mode, reading an import of a CommonJS package with thousands of exports (`ts.isIdentifier`) took
   0.1 ms or more for each read. It takes no longer than for a small package now.
+- The module of an `import()` starts after the code that called `import()`, as in Node and Vitest, and
+  not within the call.
 - As in Node: a timer cleared with the function of the other kind stays, timers and jobs refuse what is
   no function, a child that did not start has an `exitCode`, `spawnSync` keeps the whole read that
   exceeds `maxBuffer`, `require()` takes the `module-sync` build of a package, and a module that a

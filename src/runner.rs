@@ -12035,11 +12035,28 @@ fn dynamic_import_callback<'s>(
     if let Some(id) = crate::vm_compat::import_loader_id(scope, host_defined_options) {
         return vm_dynamic_import(scope, id, resource_name, specifier, import_attributes);
     }
-    let _flags = resolver_runtime_flags(scope)?;
-    module_hooks::keep_attributes(scope, import_attributes);
     let resource_name =
         module_hooks::importer_id(scope, host_defined_options).unwrap_or(resource_name);
-    import_from(scope, resource_name, specifier)
+    import_later(scope, resource_name, specifier, import_attributes)
+}
+
+/// runtime.js `__ttImportFrom`: the load starts in a later job, as in Node and Vitest.
+fn import_later<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    importer: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__ttImportFrom")?;
+    let import: v8::Local<v8::Function> = global.get(scope, key.into())?.try_into().ok()?;
+    let options = v8::Object::new(scope);
+    let with = v8::String::new(scope, "with")?;
+    let attributes = vmimport_attributes(scope, attributes)?;
+    options.set(scope, with.into(), attributes.into());
+    let arguments = [importer, specifier.into(), options.into()];
+    let undefined = v8::undefined(scope).into();
+    import.call(scope, undefined, &arguments)?.try_into().ok()
 }
 
 /// `__ttNativeImport(importer, specifier, attributes)`: the `import()` of a module in a package's

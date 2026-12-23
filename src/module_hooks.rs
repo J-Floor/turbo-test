@@ -253,16 +253,6 @@ pub(super) fn forget_links(importer: &Path) {
     });
 }
 
-pub(super) fn keep_attributes<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    attributes: v8::Local<'s, v8::FixedArray>,
-) {
-    if on() {
-        let object = import_attributes(scope, attributes, 2);
-        set_attributes(scope, object);
-    }
-}
-
 pub(super) fn set_attributes(scope: &mut v8::PinScope, object: Option<v8::Local<v8::Object>>) {
     if !on() {
         return;

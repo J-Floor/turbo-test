@@ -224,8 +224,10 @@ const __viteRunner = (() => {
     let nextStack;
     const getStack = () => nextStack || (nextStack = callstack.length === 0 ? [reply.id] : callstack.concat(reply.id));
     const ssrImport = (url) => runImport(url, reply.id, getStack());
+    // (the load starts in a later job, as Vitest asks its server first)
     const ssrDynamicImport = (url) => {
-      const loading = runImport(url, reply.id, getStack(), true);
+      const stack = getStack();
+      const loading = Promise.resolve().then(() => runImport(url, reply.id, stack, true));
       globalThis.__ttTrackImport(loading);
       return loading;
     };

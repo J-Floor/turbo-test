@@ -7821,7 +7821,8 @@ function __ttMockRegister(spec, factory, vitest, isDoMock, dir, key, exports) {
 // clock (vitest's safe timers, so fake timers do not hold it), then for every import() still
 // pending — the loader's import() hook tracks them — and again until none is left.
 const __ttPendingImports = new Set();
-// The import() of a module in a package's bundle (esm_cjs.rs), whose id is `importer`. The load
+// The import() of the module `importer` (dynamic_import_callback, and esm_cjs.rs for one in a package's
+// bundle). The load
 // starts in a later job, as in Node: what calls import() goes on first, and an importer that is
 // still running is there when the module asks for it.
 globalThis.__ttImportFrom = (importer, specifier, options) => {
