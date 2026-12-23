@@ -7125,7 +7125,7 @@ globalThis.__ttMockSettled = (key) => {
   for (const wake of waiting) wake();
 };
 function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, importOriginal }) {
-  if (making && __ttInPrepass() && __ttEarlyReads.has(e)) return __ttDeferHoisted(spec, factory, dir, making);
+  if (making && __ttTooSoon(e)) return __ttDeferHoisted(spec, factory, dir, making);
   // The entry's mock prepass (__ttMockPrepass) runs factories outside the module's scope; a
   // throw there is not registered — the module's own vi.mock call re-runs it in scope.
   // Until then an import of the module gets the original instead of waiting for it.
@@ -7138,6 +7138,7 @@ function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, imp
   const lazy = !isDoMock && __ttMayRunLater(e, factory);
   return [true, lazy ? __ttLazyFactoryMock(() => __ttRunFactory(factory, importOriginal, making), vitest) : __ttFactoryErrorMock(e, vitest)];
 }
+const __ttTooSoon = (e) => __ttInPrepass() && __ttEarlyReads.has(e);
 const __ttMayRunLater = (e, factory) => e instanceof ReferenceError && typeof factory === 'function';
 // The prepass marks the factories that read a variable of the file at once: they are not even tried
 // before the file runs, so each still runs once.
