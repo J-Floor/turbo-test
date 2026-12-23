@@ -5,13 +5,13 @@ use std::sync::Arc;
 #[derive(Default)]
 struct State {
     vm_timeouts: AtomicUsize,
-    heap_limit: AtomicBool,
+    for_good: AtomicBool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct NativeCancellation(Arc<State>);
 impl NativeCancellation {
     pub(crate) fn cancelled(&self) -> bool {
-        self.0.heap_limit.load(Ordering::Acquire) || self.0.vm_timeouts.load(Ordering::Acquire) != 0
+        self.0.for_good.load(Ordering::Acquire) || self.0.vm_timeouts.load(Ordering::Acquire) != 0
     }
     pub(crate) fn request_vm_timeout(&self) {
         self.0.vm_timeouts.fetch_add(1, Ordering::AcqRel);
@@ -20,7 +20,11 @@ impl NativeCancellation {
         self.0.vm_timeouts.fetch_sub(1, Ordering::AcqRel);
     }
     pub(crate) fn request_heap_limit(&self) {
-        self.0.heap_limit.store(true, Ordering::Release);
+        self.request_stop();
+    }
+    /// The isolate runs nothing any more: nobody takes this back.
+    pub(crate) fn request_stop(&self) {
+        self.0.for_good.store(true, Ordering::Release);
     }
 }
 pub(crate) fn for_isolate(isolate: &mut v8::Isolate) -> NativeCancellation {

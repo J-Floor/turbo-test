@@ -1,21 +1,22 @@
 // `worker_threads.Worker`. Under Vitest a worker is plain Node: no transforms and no mocks apply
 // in it. So each Worker runs in a Node process of its own, which creates the real Worker
 // (src/node_worker_child.js) and relays its events over the IPC channel. Values cross in V8's
-// serialization format (src/node_worker_shared.js). Memory cannot cross: see __workerUnsupported.
+// serialization format (src/node_worker_shared.js). Memory and ports cannot cross: a Worker that is
+// created with some runs on a thread of this process instead (src/node_worker_thread.js).
 const __workerStates = new WeakMap();
 // How long a process that was told to stop has before it is killed. All that a worker
 // posted while the process handled earlier messages is handled in one turn of its loop. When the
 // worker posts faster than that, each turn is longer than the last, and the request is not read.
 const __workerStopLimit = 500;
 let __workerCount = 0;
-function __workerReset() { __workerCount = 0; }
+function __workerReset() { __workerCount = 0; __threadReset(); }
 
 function __workerUnsupported(part, reason) {
   return Object.assign(new Error('turbo-test: worker_threads.Worker does not support ' + part + ' (' + reason + ')'), { code: 'ERR_WORKER_UNSUPPORTED' });
 }
 const __workerOwnProcess = 'each worker runs in a Node process of its own';
 function __workerUnsendable(name) {
-  const reason = name === 'SharedArrayBuffer' ? ', so memory cannot be shared and Atomics cannot reach the other side' : '';
+  const reason = __threadShares.includes(name) ? '; one that gets a ' + name + ' in its workerData runs on a thread of the test process, and can be sent more of them' : '';
   return __workerUnsupported('sending a ' + name, __workerOwnProcess + reason);
 }
 
@@ -73,16 +74,25 @@ function __workerOptions(options) {
 const __workerUncloneable = ['URL', 'URLSearchParams', 'Headers', 'Request', 'Response', 'FormData'];
 // Node can send these within one process.
 const __workerInProcess = {
-  SharedArrayBuffer: () => globalThis.SharedArrayBuffer, MessagePort: () => __NodeMessagePort, 'WebAssembly.Module': () => globalThis.WebAssembly?.Module,
+  SharedArrayBuffer: () => globalThis.SharedArrayBuffer, MessagePort: () => __NodeMessagePort, 'WebAssembly.Module': () => globalThis.WebAssembly?.Module, 'WebAssembly.Memory': () => globalThis.WebAssembly?.Memory,
   ReadableStream: () => globalThis.ReadableStream, WritableStream: () => globalThis.WritableStream, TransformStream: () => globalThis.TransformStream,
   X509Certificate: () => __crypto.X509Certificate, BlockList: () => __net.BlockList, SocketAddress: () => __net.SocketAddress, FileHandle: () => FileHandle,
 };
 function __workerIsA(value, type) { return typeof type === 'function' && value instanceof type; }
-function __workerRefuse(value) {
+// The class of a value that Node sends only within one process.
+function __workerInProcessName(value) {
   if (__workerUncloneable.some((name) => __workerIsA(value, globalThis[name]))) throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
-  const name = Object.keys(__workerInProcess).find((key) => __workerIsA(value, __workerInProcess[key]()));
-  if (name) throw __workerUnsendable(name);
+  return Object.keys(__workerInProcess).find((key) => __workerIsA(value, __workerInProcess[key]()));
 }
+function __workerRefuse(value) {
+  const name = __workerInProcessName(value);
+  if (!name) return;
+  const error = __workerUnsendable(name);
+  if (__threadShares.includes(name)) __workerWantsThread.add(error);
+  throw error;
+}
+// The errors that a worker on a thread of this process would not have.
+const __workerWantsThread = new WeakSet();
 let __workerCodec = null;
 function __workerCodecOf() {
   __workerCodec ||= __workerValues({
@@ -199,6 +209,7 @@ function __workerState(options) {
 function __workerStop(state) {
   state.stopping = true;
   state.channel.clear();
+  if (state.child.stop) { state.child.stop(); return; }
   __asyncChildWrite(state.child, 'send', { message: { stop: true } }, () => {});
   state.deadline = __realTimers.setTimeout(() => state.child.kill('SIGKILL'), __workerStopLimit);
 }
@@ -212,6 +223,7 @@ function __workerAnswer(state, { id, value, error }) {
 }
 function __workerAsk(worker, method, args) {
   const state = __workerStates.get(worker);
+  if (state.child.stop) return Promise.reject(__threadUnsupported(method));
   if (state.exited) return Promise.reject(__workerNotRunning());
   return new Promise((resolve, reject) => {
     const id = ++state.askedCount;
@@ -228,10 +240,18 @@ function __workerLoadBetween(now, before) {
 // A synchronous reading cannot come from another process. The first call returns zeros, as Node
 // does for a worker that has not started, and asks the process to report every 100 ms.
 function __workerLoad(state, later, earlier) {
+  if (state.child.stop) throw __threadUnsupported('performance.eventLoopUtilization');
   if (later && earlier) return __workerLoadBetween(later, earlier);
   if (!state.load) { state.load = { idle: 0, active: 0, utilization: 0 }; __workerSend(state, 'load'); }
   const started = state.load.idle + state.load.active > 0;
   return later && started ? __workerLoadBetween(state.load, later) : { ...state.load };
+}
+
+// where a worker runs: what it starts with, written for there, and how to start it
+function __workerPlace(start, transferList) {
+  try { return [__workerEncode(start, transferList), __workerSpawn]; }
+  catch (error) { if (!__workerWantsThread.has(error)) throw error; }
+  return [__threadStart(start, transferList), __threadSpawn];
 }
 
 class __NodeWorker extends __EventEmitter {
@@ -241,18 +261,21 @@ class __NodeWorker extends __EventEmitter {
     const entry = __workerEntry(filename, options);
     const real = __workerOptions(options);
     if ('workerData' in options) real.workerData = options.workerData;
-    const start = __workerEncode({ ...entry, threadId: __workerCount + 1, environmentData: [...__envData], options: real }, options.transferList || []);
+    const start = { ...entry, threadId: __workerCount + 1, environmentData: [...__envData], options: real };
+    const [encoded, spawn] = __workerPlace(start, options.transferList || []);
     const state = __workerState(options);
-    __workerSpawn(this, state);
+    spawn(this, state);
     __workerStates.set(this, state);
-    __workerSend(state, 'start', start);
+    __workerSend(state, 'start', encoded);
     if (options.stdin) state.stdin = __workerInput(state);
     this.performance = { eventLoopUtilization: (later, earlier) => __workerLoad(state, later, earlier) };
   }
   postMessage(value, options) {
     const state = __workerStates.get(this);
-    const bytes = __workerEncode(value, __portTransferOptions(options));
-    __workerSend(state, 'message', bytes);
+    const transfer = __portTransferOptions(options);
+    // a thread that has ended drops the message itself, and the ports in it close
+    if (state.child.stop) state.channel.send('message', new __ThreadPacked(value, Array.from(transfer)));
+    else __workerSend(state, 'message', __workerEncode(value, transfer));
   }
   terminate() {
     const state = __workerStates.get(this);

@@ -385,6 +385,17 @@ messages still inside it are lost. Inside the worker, `process.pid` is that proc
 `execArgv` flags are reported by the `error` event, not by the constructor.
 `performance.eventLoopUtilization()` starts at zero and is refreshed every 100 ms.
 
+A `Worker` that is created with a `SharedArrayBuffer`, a shared `WebAssembly.Memory` or a
+`MessagePort` in its `workerData` runs on a thread of the test process instead, with turbo-test's own
+runtime; no mocks apply in it. `Atomics.wait` and `notify`, `receiveMessageOnPort` and ports to the
+test or to another such worker behave as in Node, and later messages can carry more memory and ports.
+The thread ends with its worker, and with the test file at the latest. The other values listed above, `SHARE_ENV`,
+`resourceLimits.stackSizeMb` and `codeRangeSizeMb`, `execArgv` flags that the test process does not have, and
+`eventLoopUtilization()`, `cpuUsage()` and `getHeapStatistics()` of the Worker throw an error that names them.
+Limits that were not set read as -1 in `resourceLimits`. Native addons run one at a time in the whole process,
+but a JavaScript callback of an addon may wait for a worker that calls an addon too. An addon that holds a lock of its
+own across such a callback can still block both.
+
 An ES import of a missing export fails the whole file, so the built-in modules' ES exports carry
 Node 22's public names even where turbo-test has no implementation: such a name throws
 `turbo-test: <module>.<name> is not available` when called, for example `stream.compose`,

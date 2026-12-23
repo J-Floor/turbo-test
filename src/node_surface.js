@@ -349,4 +349,4 @@ const __perfHooks = globalThis.__nodeBuiltins.perf_hooks;
 __addUnsupported(__perfHooks, 'perf_hooks', 'createHistogram');
 
 __addMissing(__worker_threads, { isInternalThread: false, threadName: '' });
-__addUnsupported(__worker_threads, 'worker_threads', 'BroadcastChannel moveMessagePortToContext postMessageToThread receiveMessageOnPort');
+__addUnsupported(__worker_threads, 'worker_threads', 'BroadcastChannel moveMessagePortToContext postMessageToThread');

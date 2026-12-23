@@ -7,8 +7,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Added
 
-- `worker_threads.Worker` runs workers, each in a Node process of its own. A
-  `SharedArrayBuffer` or `MessagePort` cannot be sent to one and throws.
+- `worker_threads.Worker` runs workers, each in a Node process of its own. A Worker that is created with a
+  `SharedArrayBuffer` or a `MessagePort` in its `workerData` runs on a thread of the test process instead, so
+  `Atomics` and ports work between the two. Sending either to a worker that was created without one throws,
+  as does what a worker on a thread cannot do.
 - Node names that test files use and the runtime lacked: `process.stdin`, `stdout` and
   `stderr` as streams, `fs.watchFile`, the operators of `Readable` (`map`, `toArray` and
   the others), `CustomEvent`, `punycode`, `resetAndDestroy`, `appendHeader`, `setHeaders`,
@@ -38,6 +40,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - The rest of `node:sqlite` in Node 24, with the SQL functions of its SQLite: `aggregate()` with window functions, `createSession()`,
   `applyChangeset()`, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
   `loadExtension()`, `backup()` and all constants.
+- `worker_threads.receiveMessageOnPort` takes a message from a port without the event loop. A `MessagePort` gets all that
+  waits in one turn, also when a listener closes it, and a port closes with its peer, as in Node.
 
 ### Fixed
 

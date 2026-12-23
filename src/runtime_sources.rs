@@ -380,7 +380,13 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_WORKER_CHILD__ */",
                 include_str!("node_worker_child.js"),
             ),
-            ("/* __TT_NODE_WORKER__ */", include_str!("node_worker.js")),
+            (
+                "/* __TT_NODE_WORKER__ */",
+                concat!(
+                    include_str!("node_worker.js"),
+                    include_str!("node_worker_thread.js"),
+                ),
+            ),
             ("/* __TT_NODE_SQLITE__ */", include_str!("node_sqlite.js")),
             (
                 "/* __TT_NODE_SURFACE_BACKEND__ */",

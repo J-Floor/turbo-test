@@ -49,6 +49,8 @@ mod mock_graph;
 mod module_hooks;
 #[path = "module_ids.rs"]
 pub(crate) mod module_ids;
+#[path = "worker_thread.rs"]
+pub(crate) mod worker_thread;
 use module_ids::{
     file_of, is_node_module, node_kind, node_source, node_url, resolve_id, script_id,
 };
@@ -6558,7 +6560,7 @@ fn lowered_import(code: &str) -> Option<(&str, usize)> {
 
 /// Module-runner: is it enabled? (default on; TURBO_NO_MR disables → legacy bundle path)
 fn mr_enabled() -> bool {
-    std::env::var("TURBO_NO_MR").is_err()
+    std::env::var("TURBO_NO_MR").is_err() && !worker_thread::inside()
 }
 
 // E12 (shipped v0.2.14): memoize nearest_tsconfig + resolve_spec_as. Default ON — a clean win on
@@ -8030,6 +8032,7 @@ fn load_cjs_inner<'s>(
     let (exports_obj, module_obj, exports_key) =
         async_modules::begun_module(scope, abs).or_else(|| build_cjs_module_object(scope))?;
     let ctx = build_cjs_call_ctx(scope, abs)?;
+    worker_thread::name_module(scope, module_obj, ctx.require, ctx.filename);
     let prev_dir = swap_in_tt_dir(scope, ctx.global, ctx.dir_str);
     let (call_ok, body_exc) = run_cjs_body_scope(
         scope,
@@ -13829,6 +13832,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(scope, global, "__nativeRequire", native_require);
     bind_fn(scope, global, "__ttNativeImport", native_import);
     module_hooks::bind(scope, global);
+    worker_thread::bind(scope, global);
     bind_fn(scope, global, "__ttRegBundled", native_reg_bundled);
     bind_fn(scope, global, "__ttRegisterMock", native_register_mock);
     bind_fn(scope, global, "__ttMockMaking", native_mock_making);
@@ -14251,6 +14255,7 @@ fn activate_backend(
 }
 
 fn reset_backend_transports() {
+    worker_thread::reset();
     crate::async_process::reset();
     crate::tcp_compat::reset();
     crate::node_sqlite::reset();
@@ -17055,8 +17060,10 @@ fn run_test_file_reused(entry_abs: &Path, plan: &EntryPlan) -> Result<TestReport
             recycle,
         )
     });
-    // A database a file left open must not hold its locks into the worker's next file.
+    // A database a file left open must not hold its locks into the worker's next file, and no worker
+    // thread of a file outlives it.
     crate::node_sqlite::reset();
+    worker_thread::reset();
     if recycle {
         let cleanup = finish_worker();
         return outcome.and_then(|report| cleanup.map(|()| report));
@@ -17600,6 +17607,9 @@ fn run_until_settled(scope: &mut v8::PinScope, promise: v8::Local<v8::Promise>) 
         if promise.state() != v8::PromiseState::Pending {
             return String::new();
         }
+        if worker_thread::is_over() {
+            return "can never settle: its worker has ended".into();
+        }
         if std::time::Instant::now() >= deadline {
             return format!("did not settle within {millis}ms");
         }
@@ -17659,6 +17669,9 @@ fn drain_microtasks(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     loop {
         v8::scope!(let scope, scope);
         let ran = call_global_bool(scope, global, "__drainNextTicks");
+        if worker_thread::is_over() {
+            return;
+        }
         scope.perform_microtask_checkpoint();
         let pending = call_global_bool(scope, global, "__hasNextTicks");
         if !ran && !pending {
@@ -17732,6 +17745,8 @@ struct Sources {
     stdin: bool,
     children: bool,
     sockets: bool,
+    /// Other threads of a `worker_threads.Worker`: the workers, or the creator.
+    threads: bool,
 }
 impl Sources {
     fn open(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> Self {
@@ -17748,10 +17763,16 @@ impl Sources {
                 && call_global_bool(scope, global, "__ttAsyncProcessPreparePoll"),
             sockets: crate::tcp_compat::has_pending_io()
                 && call_global_bool(scope, global, "__ttTcpPreparePoll"),
+            threads: worker_thread::has_pending_io(),
         }
     }
     fn none(&self) -> bool {
-        !(self.addon || self.watchers || self.stdin || self.children || self.sockets)
+        !(self.addon
+            || self.watchers
+            || self.stdin
+            || self.children
+            || self.sockets
+            || self.threads)
     }
     #[cfg(unix)]
     fn descriptors(&self) -> Vec<libc::pollfd> {
@@ -17796,9 +17817,16 @@ fn poll_handles(
     let timeout = crate::io_wait::timeout(delay);
     crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
     // an open watcher keeps the loop alive too: its next event can come at any time
-    let mut progressed = sources.addon || sources.watchers;
+    let mut progressed = sources.addon || sources.watchers || sources.threads;
     if crate::fs_watch::has_events() {
         progressed |= call_global_bool(scope, global, "__ttFsWatchPump");
+    }
+    if worker_thread::has_events() {
+        progressed |= call_global_bool(scope, global, "__ttThreadPump");
+        // it took a turn's share: the next turn does not wait for the rest
+        if worker_thread::has_messages() {
+            crate::io_wait::stir();
+        }
     }
     if sources.children {
         progressed |= call_global_bool(scope, global, "__ttAsyncProcessPump");
@@ -18355,6 +18383,10 @@ fn call_global_number(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, n
 /// Call the global function `name` with no arguments, its result as a bool: false when it is
 /// missing. What it throws is reported as an uncaught exception.
 fn call_global_bool(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, name: &str) -> bool {
+    // the turn of a worker's loop that stopped it goes on to here
+    if worker_thread::is_over() {
+        return false;
+    }
     let key = v8::String::new(scope, name).unwrap();
     let Some(f) = global
         .get(scope, key.into())

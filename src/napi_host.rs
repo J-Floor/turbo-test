@@ -497,10 +497,85 @@ pub struct AsyncCleanupHook {
 }
 
 /// Process-global lock serializing native `.node` addon entry across worker threads (the shared
-/// addon's internal state isn't thread-safe). `IN_ADDON` allows same-thread re-entry.
+/// addon's internal state isn't thread-safe). A thread that has a `worker_threads.Worker` beside it,
+/// or is one, lets it go while the addon runs JS: that JS may wait for the other thread, which may
+/// call an addon too. A lock of the addon's own that it holds across such a call stays held.
 static ADDON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 thread_local! {
-    static IN_ADDON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The lock, while this thread has it.
+    static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether JS that an addon called runs now, and not the addon.
+    static IN_JS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn holds_addon_lock() -> bool {
+    HELD.with(|held| held.borrow().is_some())
+}
+fn take_addon_lock() {
+    if !holds_addon_lock() {
+        let guard = ADDON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        HELD.with(|held| *held.borrow_mut() = Some(guard));
+    }
+}
+/// Only JS runs on this thread now, and it may wait for another one.
+pub(crate) fn let_addon_lock_go() {
+    let guard = HELD.with(|held| held.borrow_mut().take());
+    drop(guard);
+}
+fn has_threads() -> bool {
+    crate::runner::worker_thread::has_threads()
+}
+
+/// This thread inside native addon code, with the lock. A same-thread re-entry has it already.
+struct InAddon {
+    held_before: bool,
+    from_js: bool,
+}
+impl InAddon {
+    fn enter() -> Self {
+        let held_before = holds_addon_lock();
+        take_addon_lock();
+        let from_js = IN_JS.replace(false);
+        InAddon {
+            held_before,
+            from_js,
+        }
+    }
+}
+impl Drop for InAddon {
+    fn drop(&mut self) {
+        IN_JS.set(self.from_js);
+        if !self.held_before || (self.from_js && has_threads()) {
+            let_addon_lock_go();
+        }
+    }
+}
+
+/// JS that addon code calls. The addon goes on with the lock, however the JS ends.
+struct InJs {
+    held_before: bool,
+    from_js: bool,
+}
+impl InJs {
+    fn enter() -> Self {
+        let held_before = holds_addon_lock();
+        if has_threads() {
+            let_addon_lock_go();
+        }
+        let from_js = IN_JS.replace(true);
+        InJs {
+            held_before,
+            from_js,
+        }
+    }
+}
+impl Drop for InJs {
+    fn drop(&mut self) {
+        IN_JS.set(self.from_js);
+        if self.held_before {
+            take_addon_lock();
+        }
+    }
 }
 
 #[inline]
@@ -589,6 +664,18 @@ unsafe fn js_call(
         return record(env, status);
     }
     catching(env, f)
+}
+
+/// `js_call` for a call that can run the program's own JS (a function, a getter, a trap of a Proxy, a
+/// `toString`): without the addon lock when another thread may be waited for.
+unsafe fn user_js_call(
+    env: napi_env,
+    f: impl FnOnce(&mut v8::PinScope<'static, 'static>) -> NapiResult,
+) -> napi_status {
+    js_call(env, |s| {
+        let _outside = InJs::enter();
+        f(s)
+    })
 }
 
 /// Run `f` in a TryCatch: a JS exception thrown inside it is caught and parked on the env as
@@ -1188,7 +1275,7 @@ pub unsafe extern "C" fn napi_coerce_to_number(
     v: napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(v)?;
         let out = out_arg(out)?;
         // as Node's CHECK_TO_NUMBER: a ToNumber that throws is napi_number_expected
@@ -1217,7 +1304,7 @@ pub unsafe extern "C" fn napi_coerce_to_string(
     v: napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(v)?;
         let out = out_arg(out)?;
         // as Node's CHECK_TO_STRING: a ToString that throws is napi_string_expected
@@ -1264,7 +1351,7 @@ pub unsafe extern "C" fn napi_set_named_property(
     name: *const c_char,
     value: napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(value)?;
         let o = obj_arg(s, obj)?;
         let k = cstr_arg(s, name)?;
@@ -1280,7 +1367,7 @@ pub unsafe extern "C" fn napi_get_named_property(
     name: *const c_char,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let k = cstr_arg(s, name)?;
         let o = obj_arg(s, obj)?;
@@ -1296,7 +1383,7 @@ pub unsafe extern "C" fn napi_set_element(
     index: u32,
     value: napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(value)?;
         let o = obj_arg(s, obj)?;
         v8_true(o.set_index(s, index, value))
@@ -1326,7 +1413,7 @@ pub unsafe extern "C" fn napi_instanceof(
     constructor: napi_value,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(object)?;
         let out = out_arg(out)?;
         *out = false;
@@ -1419,7 +1506,7 @@ pub unsafe extern "C" fn napi_set_property(
     key: napi_value,
     value: napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let (k, v) = (val_arg(key)?, val_arg(value)?);
         let o = obj_arg(s, object)?;
         v8_true(o.set(s, k, v))
@@ -1433,7 +1520,7 @@ pub unsafe extern "C" fn napi_get_property(
     key: napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let k = val_arg(key)?;
         let out = out_arg(out)?;
         let o = obj_arg(s, object)?;
@@ -1449,7 +1536,7 @@ pub unsafe extern "C" fn napi_has_property(
     key: napi_value,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let k = val_arg(key)?;
         let o = obj_arg(s, object)?;
@@ -1465,7 +1552,7 @@ pub unsafe extern "C" fn napi_delete_property(
     key: napi_value,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let k = val_arg(key)?;
         let o = obj_arg(s, object)?;
         // as Node: the result is optional (false: the property is non-configurable)
@@ -1484,7 +1571,7 @@ pub unsafe extern "C" fn napi_has_own_property(
     key: napi_value,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let k = val_arg(key)?;
         let out = out_arg(out)?;
         let o = obj_arg(s, object)?;
@@ -1502,7 +1589,7 @@ pub unsafe extern "C" fn napi_has_named_property(
     name: *const c_char,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let o = obj_arg(s, object)?;
         let k = cstr_arg(s, name)?;
@@ -1518,7 +1605,7 @@ pub unsafe extern "C" fn napi_has_element(
     index: u32,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let o = obj_arg(s, object)?;
         *out = o.has_index(s, index).ok_or(V8_GAVE_NOTHING)?;
@@ -1533,7 +1620,7 @@ pub unsafe extern "C" fn napi_delete_element(
     index: u32,
     out: *mut bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let o = obj_arg(s, object)?;
         let deleted = o.delete_index(s, index).ok_or(V8_GAVE_NOTHING)?;
         if !out.is_null() {
@@ -1561,7 +1648,7 @@ pub unsafe extern "C" fn napi_get_all_property_names(
     key_conversion: i32,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let o = obj_arg(s, object)?;
         let property_filter = KEY_FILTERS
@@ -1612,7 +1699,7 @@ unsafe fn set_integrity(
     object: napi_value,
     level: v8::IntegrityLevel,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let o = obj_arg(s, object)?;
         v8_true(o.set_integrity_level(s, level))
     })
@@ -1684,29 +1771,11 @@ fn napi_fn_trampoline(
     }
 }
 
-/// Enter native addon code on this thread: `(reentrant, guard)`. The outermost entry marks the
-/// thread as inside the addon and takes the process-global `ADDON_LOCK`; a same-thread re-entry
-/// takes no lock (it would self-deadlock). The caller clears `IN_ADDON` when not `reentrant`.
-fn enter_addon() -> (bool, Option<std::sync::MutexGuard<'static, ()>>) {
-    let reentrant = IN_ADDON.with(|f| f.get());
-    let guard = if reentrant {
-        None
-    } else {
-        IN_ADDON.with(|f| f.set(true));
-        Some(ADDON_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
-    };
-    (reentrant, guard)
-}
-
-/// Run native addon code (a callback, a module init) under `enter_addon`, catching a Rust panic
+/// Run native addon code (a callback, a module init) with the addon lock, catching a Rust panic
 /// out of it (one crossing the `extern "C"` boundary is UB) as an `Err`.
 fn call_addon<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
-    let (reentrant, _guard) = enter_addon();
-    let ret = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    if !reentrant {
-        IN_ADDON.with(|f| f.set(false));
-    }
-    ret
+    let _inside = InAddon::enter();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 
 /// The JS-visible outcome of a native callback: a non-null `napi_value` is the return value,
@@ -1870,7 +1939,7 @@ pub unsafe extern "C" fn napi_call_function(
     argv: *const napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         // as Node (CHECK_ARG(env, recv)): a receiver is required; an addon passes `undefined`.
         // So is argv when argc > 0 (CHECK_ARG(env, argv)): nothing is called.
         if recv.is_null() || (argc > 0 && argv.is_null()) {
@@ -2665,7 +2734,7 @@ pub unsafe extern "C" fn napi_get_element(
     index: u32,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let out = out_arg(out)?;
         let o = obj_arg(s, obj)?;
         *out = to_napi(o.get_index(s, index).ok_or(V8_GAVE_NOTHING)?);
@@ -3109,7 +3178,7 @@ unsafe fn conclude_deferred(
     value: napi_value,
     resolve: bool,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let value = val_arg(value)?;
         // (a NULL deferred: Node would crash)
         if deferred.is_null() {
@@ -3163,7 +3232,7 @@ pub unsafe extern "C" fn napi_new_instance(
     argv: *const napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let ctor = val_arg(constructor)?;
         if argc > 0 && argv.is_null() {
             return Err(napi_invalid_arg);
@@ -3235,7 +3304,7 @@ unsafe fn throw_new_error(
     code: *const c_char,
     msg: *const c_char,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let ms = cstr_arg(s, msg)?;
         let exc = new_error(s, kind, ms);
         if !code.is_null() {
@@ -3292,6 +3361,7 @@ unsafe fn create_new_error(
 ) -> napi_status {
     // No NAPI_PREAMBLE in Node, but setting `code` can run JS (a setter): park what it throws.
     catching(env, |s| {
+        let _outside = InJs::enter();
         if msg.is_null() || out.is_null() {
             return Err(napi_invalid_arg);
         }
@@ -3384,7 +3454,7 @@ pub(crate) fn report_uncaught(s: &mut v8::PinScope, err: v8::Local<v8::Value>) {
 
 #[no_mangle]
 pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, err: napi_value) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         if err.is_null() {
             return Err(napi_invalid_arg);
         }
@@ -3827,7 +3897,7 @@ pub unsafe extern "C" fn napi_run_script(
     script: napi_value,
     out: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let script = val_arg(script)?;
         let out = out_arg(out)?;
         let source: v8::Local<v8::String> = script.try_into().map_err(|_| napi_string_expected)?;
@@ -4018,7 +4088,7 @@ pub unsafe extern "C" fn napi_define_properties(
     property_count: usize,
     properties: *const napi_property_descriptor,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         let props = descriptors(property_count, properties)?;
         if object.is_null() {
             return Err(napi_invalid_arg);

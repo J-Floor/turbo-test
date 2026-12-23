@@ -116,6 +116,7 @@ globalThis.process = {
 /* __TT_NODE_UNHANDLED__ */
 function __reportUncaught(e, callback) {
   __ttReportUnhandledException(e, callback);
+  if (__ttUncaughtSink) return;
   try { globalThis.console.error('uncaught', (e && e.message) || e); } catch {}
 }
 // Node reports what an event listener throws as an uncaught exception on the next tick; the
@@ -339,10 +340,17 @@ function __clearTimer(id) {
   if (at >= 0) __loop.fmacro.splice(at, 1);
 }
 // Internal one-shot timer (test-timeout). Separate queue → invisible to the fake-timer API.
-function __scheduleInternal(cb, delay) {
+// `loose`: it keeps no worker alive
+function __scheduleInternal(cb, delay, loose = false) {
   const id = __loop.seq++;
   __catchUpClock();
-  __loop.internal.add({ id, due: __loop.now + Math.max(0, delay | 0), cb, gen: __loop.gen });
+  __loop.internal.add({ id, due: __loop.now + Math.max(0, delay | 0), cb, gen: __loop.gen, loose });
+  return id;
+}
+// A timer of the runtime's own that keeps no worker alive.
+function __looseTimer(id) {
+  const timer = __loop.macro.withId(id);
+  if (timer) timer.spec.ref = false;
   return id;
 }
 function __clearInternal(id) { __loop.internal.remove(__loop.internal.withId(id)); }
@@ -2145,7 +2153,7 @@ globalThis.__ttFillImportMeta = (m, filename, nodeUrl) => {
   m.env = globalThis.__ttImportMetaEnv;
   m.resolve = { resolve(specifier, parent) { return __ttMetaResolve(specifier, parent ?? url); } }.resolve;
   m.glob = __ttMetaGlob;
-  m.main = false;
+  m.main = filename === globalThis.__ttMainFile; // (the entry of a worker's thread)
   __ttMetas.set(nodeUrl || filename, m);
   return __ttMetaVitest(m, filename);
 };
@@ -4401,6 +4409,7 @@ const __worker_threads = {
   Worker: __runtimeBackendUnavailable('worker_threads.Worker'),
   MessageChannel: __NodeMessageChannel,
   MessagePort: __NodeMessagePort,
+  receiveMessageOnPort: __receiveMessageOnPort,
   getEnvironmentData: (k) => __envData.get(k),
   setEnvironmentData: (k, v) => { if (v === undefined) __envData.delete(k); else __envData.set(k, v); },
   // Node 22.10.0 (in 24 and 26): structuredClone and postMessage of the object, or of anything

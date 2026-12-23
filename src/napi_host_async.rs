@@ -419,7 +419,7 @@ pub unsafe extern "C" fn napi_make_callback(
     argv: *const napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    js_call(env, |s| {
+    user_js_call(env, |s| {
         if recv.is_null() || (argc > 0 && argv.is_null()) {
             return Err(napi_invalid_arg);
         }

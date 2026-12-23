@@ -93,6 +93,15 @@ fn reentrant_callbacks_work() {
     assert_all_pass(&p, 3);
 }
 
+/// The JS that an addon calls waits for a `worker_threads.Worker` that calls the addon as well.
+#[test]
+fn a_callback_can_wait_for_a_worker_that_calls_the_addon() {
+    let p = project("napi-worker");
+    compile_addon(&p, "full");
+    p.file("worker.test.ts", spec("worker.test.ts"));
+    assert_all_pass(&p, 6);
+}
+
 #[test]
 fn each_addon_keeps_its_own_env() {
     let p = project("napi-addons");

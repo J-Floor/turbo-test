@@ -338,11 +338,11 @@ const __ELDHistogram = class ELDHistogram extends __Histogram {
     const now = __loop.elapsed();
     if (this.#last > 0) this[__histogramRecord]((now - this.#last) * 1e6);
     this.#last = now;
-    this.#timer = __scheduleInternal(() => this.#tick(), this.#resolution);
+    this.#timer = __scheduleInternal(() => this.#tick(), this.#resolution, true);
   }
   enable() {
     if (this.#timer !== null) return false;
-    this.#timer = __scheduleInternal(() => this.#tick(), this.#resolution);
+    this.#timer = __scheduleInternal(() => this.#tick(), this.#resolution, true);
     return true;
   }
   disable() {

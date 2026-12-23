@@ -306,14 +306,14 @@ const onlyInProcess = async (create, part) => {
 };
 
 const emptyModule = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-test('shared memory, ports and the shared environment need one process', async () => {
+test('what a worker in a process of its own cannot get or send', async () => {
   const shared = new Int32Array(new SharedArrayBuffer(4));
-  await onlyInProcess(() => evaluate('', { workerData: { shared } }), 'SharedArrayBuffer');
-  const { port1 } = new MessageChannel();
-  await onlyInProcess(() => evaluate('', { workerData: port1, transferList: [port1] }), 'MessagePort');
+  const { port1, port2 } = new MessageChannel();
   await onlyInProcess(() => evaluate('', { env: SHARE_ENV }), 'SHARE_ENV');
   const worker = new Worker(local('echo.mjs'));
   await onlyInProcess(() => { worker.postMessage(shared); }, 'SharedArrayBuffer');
+  await onlyInProcess(() => { worker.postMessage(port1, [port1]); }, 'MessagePort');
+  port2.close();
   await onlyInProcess(() => { worker.postMessage([new WebAssembly.Module(emptyModule)]); }, 'WebAssembly.Module');
   await onlyInProcess(() => { worker.postMessage([new BlockList()]); }, 'BlockList');
   const stream = new ReadableStream();

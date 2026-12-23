@@ -151,7 +151,7 @@ function __tlsWatchHandshake(server, socket) {
     __realTimers.clearTimeout(socket._tls.timer);
     failed(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
   });
-  if (server._tlsTimeout) socket._tls.timer = __realTimers.setTimeout(() => failed(Object.assign(new Error('TLS handshake timeout'), { code: 'ERR_TLS_HANDSHAKE_TIMEOUT' })), server._tlsTimeout);
+  if (server._tlsTimeout) socket._tls.timer = __looseTimer(__realTimers.setTimeout(() => failed(Object.assign(new Error('TLS handshake timeout'), { code: 'ERR_TLS_HANDSHAKE_TIMEOUT' })), server._tlsTimeout));
 }
 class __TlsServerState extends __TcpServer {
   constructor(options, listener) {

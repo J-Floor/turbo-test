@@ -52,13 +52,30 @@ function __ttCallbackUnhandledOwner(callback) {
   const frame = callback && __ttUnhandledCallbacks.get(callback);
   return frame ? __ttUnhandledOwner(frame) : __ttUnhandledOwner();
 }
+// A worker thread ends with what nobody handles: its creator hears of it.
+let __ttUncaughtSink = null;
+function __ttKeepException(error, handled, callback) {
+  const owner = __ttCallbackUnhandledOwner(callback);
+  if (globalThis.__ttJestProject && owner) owner.errors.push(error);
+  else if (!handled || globalThis.__ttJestProject) __ttUnhandledErrors.push(__ttUnhandledText(error));
+}
 function __ttReportUnhandledException(error, callback) {
   let handled = false;
   try { handled = __ttEmitUnhandled('uncaughtException', error); }
   catch (listenerError) { error = listenerError; }
-  const owner = __ttCallbackUnhandledOwner(callback);
-  if (globalThis.__ttJestProject && owner) owner.errors.push(error);
-  else if (!handled || globalThis.__ttJestProject) __ttUnhandledErrors.push(__ttUnhandledText(error));
+  if (!__ttUncaughtSink) __ttKeepException(error, handled, callback);
+  else if (!handled) __ttUncaughtSink(error);
+}
+function __ttRejectionText(reason) {
+  if (reason === null || typeof reason !== 'object') return String(reason);
+  return `#<${reason.constructor?.name || 'Object'}>`;
+}
+// Node's error for a rejection with something else than an error.
+function __ttRejectionError(reason) {
+  if (reason?.stack !== undefined) return reason;
+  const text = __ttRejectionText(reason);
+  const message = 'This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "' + text + '".';
+  return Object.assign(new Error(message), { name: 'UnhandledPromiseRejection', code: 'ERR_UNHANDLED_REJECTION' });
 }
 function __ttNotifyUnhandled(promise, entry) {
   entry.notified = true;
@@ -66,7 +83,10 @@ function __ttNotifyUnhandled(promise, entry) {
   let handled = false;
   try { handled = __ttEmitUnhandled('unhandledRejection', entry.reason, promise); }
   catch (error) { __ttReportUnhandledException(error); }
-  if (!globalThis.__ttJestProject && !handled) __ttUnhandledErrors.push(__ttUnhandledText(entry.reason));
+  if (globalThis.__ttJestProject || handled) return;
+  // as Node: a rejection that nobody handles is an uncaught exception
+  if (__ttUncaughtSink) __ttReportUnhandledException(__ttRejectionError(entry.reason));
+  else __ttUnhandledErrors.push(__ttUnhandledText(entry.reason));
 }
 function __ttFlushUnhandledRejections() {
   for (const [promise, entry] of __ttUnhandledPending) {

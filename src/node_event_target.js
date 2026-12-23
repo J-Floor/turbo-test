@@ -458,7 +458,7 @@ const __NodeAbortSignal = class AbortSignal extends __NodeEventTarget {
   static timeout(delay) {
     __checkAbortDelay(delay);
     const signal = new __NodeAbortSignal(__kMakeSignal);
-    __realTimers.setTimeout(() => __abortNodeSignal(signal, new DOMException('The operation was aborted due to timeout', 'TimeoutError')), delay);
+    __looseTimer(__realTimers.setTimeout(() => __abortNodeSignal(signal, new DOMException('The operation was aborted due to timeout', 'TimeoutError')), delay));
     return signal;
   }
 };

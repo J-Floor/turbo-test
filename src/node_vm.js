@@ -82,6 +82,8 @@ function __vmFunctionParameters(params) {
 }
 const __vmImportFunctions = new Map();
 const __vmImportCallbacks = new WeakMap();
+// Callbacks of the runtime itself, which give what its own import() gives: not always one of V8's namespaces.
+const __vmHostImports = new WeakSet();
 let __vmImportNextId = 2;
 let __vmImportFinalizer;
 function __vmImportId(callback) {
@@ -102,7 +104,7 @@ globalThis.__ttVmImport = async (id, specifier, attributes) => {
   const callback = fn && __vmImportCallbacks.get(fn);
   if (!callback) throw Object.assign(new TypeError('A dynamic import callback was not specified.'), {code:'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING'});
   const namespace = await callback(specifier, fn, attributes);
-  if (!globalThis.__ttVmNamespace(namespace)) throw Object.assign(new Error('Provided module is not an instance of Module'), {code:'ERR_VM_MODULE_NOT_MODULE'});
+  if (!__vmHostImports.has(callback) && !globalThis.__ttVmNamespace(namespace)) throw Object.assign(new Error('Provided module is not an instance of Module'), {code:'ERR_VM_MODULE_NOT_MODULE'});
   return namespace;
 };
 function __vmFunctionOptions(options) {

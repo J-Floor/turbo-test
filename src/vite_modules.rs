@@ -10,6 +10,7 @@ use crate::vite_host::{CachedFetch, CachedViteError, InlinedModule};
 
 pub fn enabled() -> bool {
     std::env::var("TURBO_VITE_MODULES").as_deref() == Ok("1")
+        && !crate::runner::worker_thread::inside()
 }
 
 fn code_cache_enabled() -> bool {

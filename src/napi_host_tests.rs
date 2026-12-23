@@ -75,28 +75,52 @@ fn stored_pending_exception_is_reported_then_cleared() {
     });
 }
 
+fn is_locked() -> bool {
+    std::thread::spawn(|| ADDON_LOCK.try_lock().is_err())
+        .join()
+        .unwrap()
+}
+
 #[test]
 fn addon_lock_is_reentrant_per_thread_and_exclusive_across_threads() {
     std::thread::spawn(|| {
-        let (outer_reentrant, outer) = enter_addon();
-        assert!(!outer_reentrant);
-        assert!(outer.is_some());
-        assert!(IN_ADDON.with(|f| f.get()));
-        // another thread cannot enter while this one is inside the addon
-        let blocked = std::thread::spawn(|| ADDON_LOCK.try_lock().is_err())
-            .join()
-            .unwrap();
-        assert!(blocked);
-        // same-thread re-entry takes no lock (no self-deadlock)
-        let (inner_reentrant, inner) = enter_addon();
-        assert!(inner_reentrant);
-        assert!(inner.is_none());
-        IN_ADDON.with(|f| f.set(false));
+        {
+            let _outer = InAddon::enter();
+            assert!(is_locked());
+            // same-thread re-entry takes no lock (no self-deadlock), and leaves the outer one's
+            drop(InAddon::enter());
+            assert!(is_locked());
+            // without a worker, JS keeps the lock
+            let _js = InJs::enter();
+            assert!(is_locked());
+        }
+        assert!(!is_locked());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn js_that_starts_a_worker_lets_the_addon_lock_go_until_the_addon_goes_on() {
+    std::thread::spawn(|| {
+        let outer = InAddon::enter();
+        let js = InJs::enter();
+        let_addon_lock_go(); // as the start of a worker does
+        assert!(!is_locked());
+        {
+            let _inner = InAddon::enter();
+            assert!(is_locked());
+        }
+        assert!(!is_locked());
+        let panic = std::panic::catch_unwind(|| {
+            let _js = InJs::enter();
+            panic!("JS panicked");
+        });
+        assert!(panic.is_err());
+        drop(js);
+        assert!(is_locked());
         drop(outer);
-        let free = std::thread::spawn(|| ADDON_LOCK.try_lock().is_ok())
-            .join()
-            .unwrap();
-        assert!(free);
+        assert!(!is_locked());
     })
     .join()
     .unwrap();
