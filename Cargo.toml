@@ -136,3 +136,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarpaulin)"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Without it a debug build takes seconds, and at random many, to make one RSA key.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
