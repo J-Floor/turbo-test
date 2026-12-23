@@ -6895,8 +6895,9 @@ function __ttFactoriesWait(key) {
 globalThis.__ttFactoryUse = (key) => {
   const uses = __ttFactoriesOf(globalThis.__ttFactoryFrameGet()).filter(([made]) => made === key);
   if (uses.some(([, body]) => !body)) return 'own';
-  if (uses.length) return 'body';
-  return __ttWaitsForAny(key, __ttFactoryKeys()) ? 'own' : 'outside';
+  // (the import that started a factory can come from the factory asked for)
+  if (__ttWaitsForAny(key, __ttFactoryKeys().filter((running) => running !== key))) return 'own';
+  return uses.length ? 'body' : 'outside';
 };
 // The imports waiting for a mock. Each ends when its key settles, or when the deadline passes: it
 // is a timer of the runtime's own, so a loop with nothing else left reaches it at once.
