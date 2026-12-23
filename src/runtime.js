@@ -199,7 +199,8 @@ function __arm(s) {
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
   if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + __fakeDelay(s.delay), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   else {
-    __catchUpClock();
+    // an immediate keeps its place before a timer set earlier in this turn, however slow the turn is
+    if (!s.immediate) __catchUpClock();
     const due = __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
@@ -391,7 +392,7 @@ function __stepMacroPick(m, it) {
 // While the drive loop waits on a real handle (a socket, a child process) the clock follows real
 // time and never jumps: true while the next timer is not due yet.
 globalThis.__ttPaced = () => {
-  __loop.pacedSince ??= __loop.realNow();
+  __loop.pacedSince ??= __loop.lastWall;
   __loop.paced = true;
 };
 // The next wait of a file that has met the real clock, in ms, for the drive loop to sleep; -1 when
@@ -409,12 +410,12 @@ function __followRealClock(due) {
   return due > __loop.now;
 }
 // A timer is set: the work done since the last turn counts for the timers already set, not for this
-// one. Only while the loop waits on a handle is the clock behind by that time.
+// one.
 function __catchUpClock() {
-  if (__loop.pacedSince === null) return;
   const real = __loop.realNow();
-  __loop.now += Math.max(0, real - __loop.pacedSince);
-  __loop.pacedSince = __loop.lastWall = real;
+  __loop.now += Math.max(0, real - (__loop.pacedSince ?? __loop.lastWall));
+  if (__loop.pacedSince !== null) __loop.pacedSince = real;
+  __loop.lastWall = real;
 }
 // A test or hook starts: the time before it does not count for its own timeout.
 function __startClockHere() {
@@ -424,8 +425,8 @@ function __startClockHere() {
 // The wall time since the last turn; none on a paced turn, where __followRealClock counts it.
 function __wallSinceLastTurn() {
   const wall = __loop.realNow();
-  const delta = wall - __loop.lastWall;
-  if (delta > 0) __loop.lastWall = wall;
+  const delta = Math.max(0, wall - __loop.lastWall);
+  __loop.lastWall = wall;
   return __loop.paced ? 0 : delta;
 }
 __loop.stepMacro = function () {
@@ -439,13 +440,11 @@ __loop.stepMacro = function () {
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
   if (__followRealClock(pick.due)) return true;
+  // The clock is the real time plus the waits it jumps over. The work since the last turn counts
+  // first, so a chain of short timers cannot hold up the timers already due; only what is then
+  // left of the wait is a jump.
+  __loop.now += wallDelta;
   if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
-  // A timer that is already due runs without the clock moving: advance real-mode virtual time by
-  // the wall time spent so zero-delay/setImmediate loops (e.g. happy-dom requestAnimationFrame
-  // polling loops) cannot starve due timers or testTimeouts. A wait jumps the clock to the timer
-  // instead; wall time on top of the jump would fire timers early (expect.poll's 1000 ms, a
-  // jest `advanceTimers` interval) and let a slow machine reorder a 1 ms timer after immediates.
-  else if (wallDelta > 0) __loop.now += wallDelta;
   if (pick.useInternal) __fireInternalTimer(it);
   else __fireMacroTimer(m);
   return true;
