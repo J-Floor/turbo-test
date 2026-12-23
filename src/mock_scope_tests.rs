@@ -166,6 +166,23 @@ fn the_binder_goes_after_the_first_import() {
 }
 
 #[test]
+fn a_mock_of_an_import_names_its_module() {
+    let plain = |src: &str| plain_mock_paths(std::path::Path::new("/p/a.test.ts"), src);
+    assert_eq!(
+        plain("vi.mock(import('./m'), f);\nvi.doUnmock(import(\n'./n' ));\n").unwrap(),
+        "vi.mock(       './m' , f);\nvi.doUnmock(       \n'./n'  );\n"
+    );
+    for src in [
+        "vi.mock('./m', () => import('./n'));",
+        "other.mock(import('./m'));",
+        "vi.mock(import(name));",
+        "// vi.mock(import('./m'))",
+    ] {
+        assert_eq!(plain(src), None, "{src}");
+    }
+}
+
+#[test]
 fn a_use_at_once_is_in_the_factorys_own_body() {
     let names = ["x".to_string()];
     assert!(uses("() => ({ v: () => x })", &names, false));

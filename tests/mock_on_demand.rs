@@ -339,3 +339,32 @@ fn a_factory_reads_what_the_file_has_set() {
         passes(name, &test, &[]);
     }
 }
+
+#[test]
+fn a_module_to_mock_can_be_given_as_an_import() {
+    passes(
+        "demand-form",
+        "const x = 'x';\n\
+         vi.mock(import('./m.js'), async (original) => ({ ...(await original()), v: x }));\n\
+         vi.mock(import('./f.js'), { spy: true });\n\
+         test('t', async () => {\n\
+           expect((await import('./app.js')).v).toBe('x');\n\
+           expect(vi.isMockFunction((await import('./f.js')).f)).toBe(true);\n\
+           vi.doMock(import('./later.js'), () => ({ v: 'done' }));\n\
+           expect((await import('./later.js')).v).toBe('done');\n\
+           vi.doUnmock(import('./later.js'));\n\
+           expect((await import('./later.js')).v).toBe('later');\n\
+         });",
+        &[
+            ("f.js", "export const f = () => 'f';\n"),
+            ("later.js", "export const v = 'later';\n"),
+        ],
+    );
+    passes(
+        "demand-form-static",
+        "import { v } from './app.js';\n\
+         vi.mock(import('./m.js'), () => ({ v: 'mock' }));\n\
+         test('t', () => { expect(v).toBe('mock'); });",
+        &[],
+    );
+}

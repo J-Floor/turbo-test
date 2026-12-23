@@ -360,6 +360,65 @@ pub fn mock_calls(src: &str, callees: &[&str]) -> Option<Vec<(String, String)>> 
     None
 }
 
+/// `vi.mock(import('./x'), …)` names the module, as vitest takes it: the `import(` and its `)` give
+/// way to spaces, so the module is not loaded and no position moves. `None`: no such call.
+pub fn plain_mock_paths(path: &Path, src: &str) -> Option<String> {
+    if !src.contains("import(") || !MOCK_CALLS.iter().any(|name| src.contains(name)) {
+        return None;
+    }
+    let alloc = Allocator::default();
+    let kind = SourceType::from_path(path).unwrap_or_default();
+    let parsed = Parser::new(&alloc, src, kind).parse();
+    let mut found = ImportForms(Vec::new());
+    oxc_ast_visit::Visit::visit_program(&mut found, &parsed.program);
+    if found.0.is_empty() {
+        return None;
+    }
+    let mut out = src.to_string();
+    for range in found.0 {
+        let blank: String = src[range.clone()]
+            .chars()
+            .map(|c| {
+                if c == '\n' {
+                    "\n".to_string()
+                } else {
+                    " ".repeat(c.len_utf8())
+                }
+            })
+            .collect();
+        out.replace_range(range, &blank);
+    }
+    Some(out)
+}
+
+const MOCK_CALLS: [&str; 4] = [".mock(", ".unmock(", ".doMock(", ".doUnmock("];
+
+/// The text around the module's name in each such call.
+struct ImportForms(Vec<std::ops::Range<usize>>);
+
+impl<'a> oxc_ast_visit::Visit<'a> for ImportForms {
+    fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'a>) {
+        use oxc_ast::ast::{Argument, Expression};
+        if let (
+            Expression::StaticMemberExpression(callee),
+            Some(Argument::ImportExpression(import)),
+        ) = (&it.callee, it.arguments.first())
+        {
+            let of_vitest = matches!(&callee.object, Expression::Identifier(o) if matches!(o.name.as_str(), "vi" | "vitest"));
+            let mocks = MOCK_CALLS.contains(&format!(".{}(", callee.property.name).as_str());
+            if let (true, true, Expression::StringLiteral(name)) =
+                (of_vitest, mocks, &import.source)
+            {
+                self.0
+                    .push(import.span.start as usize..name.span.start as usize);
+                self.0
+                    .push(name.span.end as usize..import.span.end as usize);
+            }
+        }
+        oxc_ast_visit::walk::walk_call_expression(self, it);
+    }
+}
+
 struct MockCalls<'s> {
     src: &'s str,
     callees: &'s [&'s str],
@@ -379,6 +438,10 @@ impl<'a> oxc_ast_visit::Visit<'a> for MockCalls<'_> {
         };
         let spec = match it.arguments.first() {
             Some(Argument::StringLiteral(s)) => Some(s.value.to_string()),
+            Some(Argument::ImportExpression(i)) => match &i.source {
+                Expression::StringLiteral(s) => Some(s.value.to_string()),
+                _ => None,
+            },
             Some(Argument::TemplateLiteral(t)) if t.expressions.is_empty() => t
                 .quasis
                 .first()

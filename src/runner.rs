@@ -8890,6 +8890,7 @@ fn read_app_source(file: &Path) -> Option<String> {
     if file.components().any(|c| c.as_os_str() == "node_modules") {
         return Some(src);
     }
+    let src = crate::mock_scope::plain_mock_paths(file, &src).unwrap_or(src);
     let root = std::env::current_dir().ok()?;
     let aliases: Vec<(String, String)> = std::env::var("TURBO_ALIAS")
         .map(|raw| {
