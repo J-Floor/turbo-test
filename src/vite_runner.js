@@ -313,21 +313,24 @@ const __viteRunner = (() => {
   }
 
   const mockIdOf = (key) => 'mock:' + key;
+  // the mock of a module without a factory: a file in __mocks__, else one made from the module
+  function generatedMock(key, mock, reply, callstack) {
+    const mockFile = mock.spy ? null : manualMockFile(reply.file || key);
+    if (mockFile) {
+      const mockReply = fetchModule(mockFile, mock.importer || state.entry);
+      return mockReply.externalize ? importExternal(mockReply) : inlined(mockReply, callstack.concat(key));
+    }
+    const mockId = mockIdOf(key);
+    return resolveMockOnce(mockId, [...callstack, mockId], async () =>
+      globalThis.__ttGenerateMock(await importActualReply(reply, [...callstack, mockId]), mock.spy, reply.type === 'builtin'));
+  }
   async function resolveMock(key, mock, reply, callstack) {
     const mockId = mockIdOf(key);
     if (mockExports.has(key) && !pendingFactories.has(mockId)) return mockExports.get(key);
     if (typeof mock.factory !== 'function') {
-      const mockFile = manualMockFile(reply.file || key);
-      if (mockFile) {
-        const pending = (async () => {
-          const mockReply = fetchModule(mockFile, mock.importer || state.entry);
-          if (mockReply.externalize) return importExternal(mockReply);
-          return inlined(mockReply, callstack.concat(key));
-        })();
-        mockExports.set(key, pending);
-        return pending;
-      }
-      throw new Error(`[turbo-test] vi.mock("${mock.raw}") without a factory (automock / __mocks__) is not supported by the native runner`);
+      const generated = (async () => generatedMock(key, mock, reply, callstack))();
+      mockExports.set(key, generated);
+      return generated;
     }
     const pending = resolveMockOnce(mockId, [...callstack, mockId], async () => {
       const exports = await mock.factory(() => importActualReply(reply, [...callstack, mockId]));
@@ -385,7 +388,7 @@ const __viteRunner = (() => {
     const importer = callerFile();
     const key = resolveMockKey(raw, importer);
     const factory = typeof factoryOrOptions === 'function' ? factoryOrOptions : undefined;
-    mocks.set(key, { raw: String(raw), factory, importer });
+    mocks.set(key, { raw: String(raw), factory, spy: !factory && Boolean(factoryOrOptions?.spy), importer });
     mockExports.delete(key);
     pendingFactories.delete(mockIdOf(key));
   }

@@ -1,5 +1,6 @@
 //! vi.mock of a Node builtin reaches every import of it: static or `import()`, by either spelling,
-//! in the test file and in the modules it loads, also in a project that has no esbuild.
+//! in the test file and in the modules it loads, also in a project that has no esbuild. And
+//! `{ spy: true }`, for a builtin and for the project's own modules.
 #![cfg(unix)]
 mod common;
 mod modes;
@@ -76,4 +77,18 @@ fn also_without_esbuild() {
     );
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], 3, "{}", run.all());
+}
+
+const SPIES: [(&str, &str); 3] = [
+    ("package.json", r#"{"name":"mock-spy","type":"module"}"#),
+    ("things.ts", include_str!("data/mock-spy/things.ts")),
+    ("spy.test.ts", include_str!("data/mock-spy/spy.test.ts")),
+];
+
+/// `{ spy: true }` in the place of a factory: the module works, and its functions are spies.
+#[test]
+fn a_module_can_be_spied_whole() {
+    for env in modes::MODES {
+        modes::passes_in(&modes::project("mock-spy", &SPIES), env, 6);
+    }
 }

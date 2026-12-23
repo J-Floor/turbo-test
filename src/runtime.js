@@ -4422,7 +4422,7 @@ const __ttGeneratedMockKeys = new Set();
 function __ttMarkMockKind(dir, spec, factory) {
   const key = __ttSpecKey(dir, spec);
   __ttMockedKeys.add(key);
-  if (factory === undefined) __ttGeneratedMockKeys.add(key);
+  if (__ttIsGenerated(factory)) __ttGeneratedMockKeys.add(key);
   else __ttGeneratedMockKeys.delete(key);
 }
 function __ttRequireMock(p) {
@@ -6420,7 +6420,7 @@ function __automockObj(mod, depth, spy, graph) {
 }
 function __automockAccessor(source,target,key,spy) {
   const descriptor=Object.getOwnPropertyDescriptor(source,key);
-  if (!descriptor.get || globalThis.__ttJestProject || source.__esModule || source[Symbol.for('turbo-test.esm')]) return false;
+  if (!descriptor.get || globalThis.__ttJestProject || __isModuleObject(source)) return false;
   Object.defineProperty(target,key,spy?descriptor:{configurable:descriptor.configurable,enumerable:descriptor.enumerable,get:__noop,set:descriptor.set?__noop:undefined});
   return true;
 }
@@ -6460,9 +6460,26 @@ function __autospy(value,depth,graph) {
   if (graph.has(value)) return graph.get(value);
   if (typeof value==='function') return __automockFn(value,depth,true,graph);
   if (Array.isArray(value)) return __autospyArray(value,depth,graph);
-  graph.set(value,value);
-  return __autospyProperties(value,value,depth,graph);
+  return __automockKeeps(value)?value:__autospyObject(value,depth,graph);
 }
+function __autospyObject(value,depth,graph) {
+  const target = graph.copies || __isModuleObject(value) ? {} : value;
+  graph.set(value,target);
+  return __autospyProperties(value,target,depth,graph);
+}
+// its exports are getters, and it takes no spies
+const __isModuleObject = (value) => value.__esModule || value[Symbol.for('turbo-test.esm')] || Object.prototype.toString.call(value) === '[object Module]';
+// The mock of a module without a factory. With `spy` its functions call their originals and what
+// its objects hold is spied in place, as in vitest; `copies` leaves the objects of a Node builtin
+// alone, which the runtime itself uses.
+globalThis.__ttGenerateMock = (module, spy, copies) => {
+  if (!spy) return __automock(module);
+  const graph = Object.assign(new WeakMap(), { copies }), mock = {};
+  graph.set(module, mock);
+  __autospyProperties(module, mock, 0, graph);
+  if (module[Symbol.for('turbo-test.esm')]) Object.defineProperty(mock, Symbol.for('turbo-test.esm'), { value: true });
+  return mock;
+};
 // Registry behind vi.clearAllMocks/resetAllMocks/restoreAllMocks, held WEAKLY (turbo-test#124,
 // from alphajew420's miaskiewicz/turbo-test#107). Each spy keeps every call's arguments, receiver
 // and result (`mock.calls` / `instances` / `results`); a strong never-truncated array kept the
@@ -6816,16 +6833,24 @@ function __ttMockPrepassed(spec, vitest, key, dir) {
   if (pending) __ttDoMockWaits.delete(pending);
   return false;
 }
+// `{ spy: true }` in a factory's place; it passes over a file in __mocks__, as in vitest
+const __ttSpyMock = () => {};
+const __ttIsGenerated = (factory) => factory === undefined || factory === __ttSpyMock;
+// vi.mock's second argument is a factory or options; without a factory the mock is generated
+function __viMockFactory(given) {
+  if (typeof given === 'function') return given;
+  return given?.spy ? __ttSpyMock : undefined;
+}
 // AUTOMOCK: no factory -> auto-generate a mock from the real module (functions -> vi.fn()).
 // A real module that fails to load is left unmocked: importing it reports its own error.
 // vitest automocks the module's namespace: a package's CommonJS one is Node's (`default`,
 // `module.exports` and the names cjs-module-lexer finds; turbo-test#136, #133).
 // [false] when the module is left unmocked
-function __ttAutomockOf(dir, spec) {
+function __ttAutomockOf(dir, spec, spy) {
   let actual;
   try {
     // Jest: when a colocated __mocks__/<basename> exists, load it as the mock (turbo-test#341).
-    const mp = __ttManualMockPath(dir, spec);
+    const mp = spy ? null : __ttManualMockPath(dir, spec);
     if (mp) {
       const manual = globalThis.__ttImportActual(globalThis.__dirnameOf(mp), './' + __basename(mp));
       return [true, manual];
@@ -6842,7 +6867,7 @@ function __ttAutomockOf(dir, spec) {
   if (__ttAutomockGenerator !== __ttAutomockDefaultGen) {
     return [true, __ttAutomockApply(actual, __ttAutomockResolve(dir, String(spec)))];
   }
-  const exports = __automock(globalThis.__ttToESM(actual));
+  const exports = globalThis.__ttGenerateMock(globalThis.__ttToESM(actual), spy, __isBuiltinModule(String(spec)));
   // its own names stay importable on the ESM graph (reading undefined, as vitest's)
   if (__ttExternalCjs.has(actual)) __ttMockNames.set(exports, Object.keys(actual));
   return [true, exports];
@@ -7038,7 +7063,7 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   finally { leave(); }
 }
 function __ttMockMake(spec, factory, vitest, isDoMock, dir) {
-  return factory === undefined ? __ttAutomockOf(dir, spec) : __ttFactoryExports(spec, factory, vitest, isDoMock, dir);
+  return __ttIsGenerated(factory) ? __ttAutomockOf(dir, spec, factory === __ttSpyMock) : __ttFactoryExports(spec, factory, vitest, isDoMock, dir);
 }
 // The calling module's dir: the module-runner's __ttDir, else (ESM graph, where modules have
 // none) the entry file's dir, so a runtime vi.doMock registers immediately and a later import()
@@ -7304,7 +7329,7 @@ function __ttMockRegister(spec, factory, vitest, isDoMock, dir, key, exports) {
   // queue for __resolvePendingMocks (run_entry_mocks prepass / drain).
   if (globalThis.__ttMockPrepass) __ttPrepassMocks.add(__ttPrepassKey(spec));
   if (exports && typeof exports.then === 'function') return __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports);
-  const final = factory !== undefined ? __ttStrictMock(exports, key, String(spec), vitest) : exports;
+  const final = !__ttIsGenerated(factory) ? __ttStrictMock(exports, key, String(spec), vitest) : exports;
   if (__ttTryRegisterNow(dir, spec, final, key)) return;
   __ttQueueMock(spec, final, vitest, key);
 }
@@ -7525,12 +7550,12 @@ globalThis.vi = {
   // Record (specifier, evaluated-exports) into a queue the native loader drains after the
   // module runs, registering the mock keyed by the resolved absolute path. The factory runs
   // here, in the calling module's scope (so closures over setup-file vars work).
-  mock: (spec, factory) => __ttMock(spec, factory, true),
+  mock: (spec, factory) => __ttMock(spec, __viMockFactory(factory), true),
   unmock: (spec) => __viUnmock(spec),
   // vitest's: a string path or a TypeError; the result disposes the mock (`using`)
   doMock: (spec, factory) => {
     __viPath('doMock', spec);
-    __ttMock(spec, factory, true, true);
+    __ttMock(spec, __viMockFactory(factory), true, true);
     const r = {};
     if (Symbol.dispose) r[Symbol.dispose] = () => globalThis.vi.doUnmock(spec);
     return r;
