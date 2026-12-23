@@ -216,7 +216,7 @@ fn wait_child(
     timeout: u64,
     overflow: &AtomicBool,
     signal: i32,
-    finished: &AtomicUsize,
+    (finished, streams): (&AtomicUsize, usize),
     cancelled: &impl Fn() -> bool,
 ) -> std::io::Result<(ExitStatus, Option<&'static str>)> {
     let start = Instant::now();
@@ -227,7 +227,7 @@ fn wait_child(
         if let Some(reason) = abort_reason(start, timeout, overflow) {
             return abort_child(child, signal, reason);
         }
-        if finished.load(Ordering::Acquire) == 3 {
+        if finished.load(Ordering::Acquire) == streams {
             if let Some(status) = child.try_wait()? {
                 return Ok((status, None));
             }
@@ -289,15 +289,34 @@ pub fn spawn(request: &Value, input: Vec<u8>) -> std::io::Result<Value> {
     spawn_with_cancel(request, input, || false)
 }
 
+/// The parent's end of a pipe beyond stderr, and its number in the child.
+type ExtraPipe = (i32, Box<dyn Read + Send>);
+
 #[cfg(unix)]
-fn spawn_command(request: &Value) -> std::io::Result<Child> {
+fn spawn_command(request: &Value) -> std::io::Result<(Child, Vec<ExtraPipe>)> {
     let mut command = command(request);
-    let _prepared = crate::child_stdio::prepare(&mut command, request, None)?;
-    command.spawn()
+    let prepared = crate::child_stdio::prepare(&mut command, request, None)?;
+    let child = command.spawn()?;
+    let mut pipes: Vec<ExtraPipe> = Vec::new();
+    for extra in prepared.extras {
+        extra.pipe.set_nonblocking(false)?;
+        pipes.push((extra.fd, Box::new(extra.pipe)));
+    }
+    Ok((child, pipes))
 }
 #[cfg(not(unix))]
-fn spawn_command(request: &Value) -> std::io::Result<Child> {
-    command(request).spawn()
+fn spawn_command(request: &Value) -> std::io::Result<(Child, Vec<ExtraPipe>)> {
+    Ok((command(request).spawn()?, Vec::new()))
+}
+
+/// What the child wrote to its pipes beyond stderr, by descriptor.
+fn join_extras(readers: Vec<(i32, Reader)>) -> std::io::Result<Value> {
+    let encoding = base64::engine::general_purpose::STANDARD;
+    let mut extras = serde_json::Map::new();
+    for (fd, reader) in readers {
+        extras.insert(fd.to_string(), encoding.encode(join_reader(reader)?).into());
+    }
+    Ok(extras.into())
 }
 
 fn spawn_with_cancel(
@@ -305,8 +324,8 @@ fn spawn_with_cancel(
     input: Vec<u8>,
     cancelled: impl Fn() -> bool,
 ) -> std::io::Result<Value> {
-    let child = match spawn_command(request) {
-        Ok(child) => child,
+    let (child, pipes) = match spawn_command(request) {
+        Ok(started) => started,
         Err(error) => return Ok(spawn_error(&error)),
     };
     let mut child = ChildGuard(child);
@@ -326,13 +345,21 @@ fn spawn_with_cancel(
         finished.clone(),
     );
     let writer = write_optional_input(child.0.stdin.take(), input, finished.clone());
+    let streams = 3 + pipes.len();
+    let extras = pipes
+        .into_iter()
+        .map(|(fd, pipe)| {
+            let reader = read_pipe(pipe, maximum, overflow.clone(), finished.clone());
+            (fd, reader)
+        })
+        .collect();
     let pid = child.0.id();
     let result = wait_child(
         &mut child.0,
         request["timeout"].as_u64().unwrap_or(0),
         &overflow,
         request["killSignal"].as_i64().unwrap_or(15) as i32,
-        &finished,
+        (&finished, streams),
         &cancelled,
     );
     let mut output = finish_child(child, pid, result, stdout, stderr, writer, overflow)?;
@@ -341,6 +368,7 @@ fn spawn_with_cancel(
             output[name] = Value::Null;
         }
     }
+    output["extras"] = join_extras(extras)?;
     Ok(output)
 }
 

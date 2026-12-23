@@ -81,11 +81,10 @@ function __processStdioModes(stdio) {
   while (modes.length < 3) modes.push(undefined);
   return modes.map(__processStdioMode);
 }
-// spawnSync collects stdout and stderr only.
 function __processStdio(stdio) {
   const modes = __processStdioModes(stdio);
   if (modes.includes('ipc')) throw Object.assign(new Error('IPC cannot be used with synchronous forks'), { code: 'ERR_IPC_SYNC_FORK' });
-  if (modes.includes('pipe', 3)) __processUnsupported('spawnSync with a pipe beyond stderr');
+  if (process.platform === 'win32' && modes.includes('pipe', 3)) __processUnsupported('spawnSync with a pipe beyond stderr');
   return modes;
 }
 function __processExecOptions(options) {
@@ -143,7 +142,9 @@ function __processSpawnError(call, file, args, details) {
 function __processResult(result, { file, args, stdio }, encoding) {
   result.stdout = __processCollected(result.stdout, stdio[1], encoding);
   result.stderr = __processCollected(result.stderr, stdio[2], encoding);
-  result.output = [null, result.stdout, result.stderr, ...stdio.slice(3).map(() => null)];
+  const { extras = {} } = result;
+  delete result.extras;
+  result.output = [null, result.stdout, result.stderr, ...stdio.slice(3).map((mode, i) => __processDecode(extras[i + 3] ?? null, encoding))];
   if (result.pid === 0) Object.assign(result, { output: null, stdout: undefined, stderr: undefined }); // never started
   if (result.error) result.error = __processSpawnError('spawnSync', file, args, result.error);
   else delete result.error;
