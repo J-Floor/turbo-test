@@ -57,6 +57,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:http` publishes its events in `node:diagnostics_channel`.
 - A server can answer a request after a `for await` loop, a `pipeline` or `stream.destroy()` has stopped
   reading its body, such as with a 413. The connection was cut.
+- On Linux a server can listen on an abstract socket name, and a client connect to it.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`

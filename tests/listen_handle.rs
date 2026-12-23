@@ -14,3 +14,10 @@ fn a_server_has_a_limit_and_tells_of_lost_connections() {
     let source = include_str!("data/listen-handle/limits.test.cjs");
     modes::matches_node("listen-limits", &[("limits.test.cjs", source)], 3);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_listens_on_an_abstract_name() {
+    let source = include_str!("data/listen-handle/abstract.test.cjs");
+    modes::matches_node("listen-abstract", &[("abstract.test.cjs", source)], 3);
+}

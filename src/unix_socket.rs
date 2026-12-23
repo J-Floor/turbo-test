@@ -21,7 +21,7 @@ mod platform {
         result == 0 && address.ss_family as i32 == libc::AF_UNIX
     }
     pub fn connect(path: &str) -> io::Result<TcpStream> {
-        let address = address(path)?;
+        let (address, len) = address(path)?;
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -29,8 +29,6 @@ mod platform {
         // Transfer ownership at once; every error below closes the descriptor.
         let socket = unsafe { TcpStream::from_raw_fd(fd) };
         configure(&socket)?;
-        let len =
-            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
         let result =
             unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), len) };
         if result < 0 {
@@ -41,21 +39,33 @@ mod platform {
         }
         Ok(socket)
     }
-    fn address(path: &str) -> io::Result<libc::sockaddr_un> {
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        if path.is_empty() || path.as_bytes().contains(&0) || path.len() >= address.sun_path.len() {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    /// A name of Linux's abstract namespace starts with a zero byte, and has no file.
+    fn is_abstract(path: &str) -> bool {
+        cfg!(target_os = "linux") && path.starts_with('\0')
+    }
+    /// The bytes that `path` takes in an address: a file's name ends with a zero byte.
+    fn occupied(path: &str) -> Option<usize> {
+        if is_abstract(path) {
+            return Some(path.len());
         }
+        (!path.is_empty() && !path.contains('\0')).then_some(path.len() + 1)
+    }
+    fn address(path: &str) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let occupied = occupied(path).filter(|size| *size <= address.sun_path.len());
+        let Some(occupied) = occupied else {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + occupied;
         address.sun_family = libc::AF_UNIX as _;
         for (target, byte) in address.sun_path.iter_mut().zip(path.bytes()) {
             *target = byte as _;
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            address.sun_len =
-                (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as _;
+            address.sun_len = len as _;
         }
-        Ok(address)
+        Ok((address, len as libc::socklen_t))
     }
     pub fn peer_ready(socket: &TcpStream) -> io::Result<()> {
         let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -82,10 +92,25 @@ mod platform {
     pub fn bind(path: &str) -> io::Result<TcpListener> {
         // std refuses a path that is too long without the system's number
         address(path)?;
-        let socket = UnixListener::bind(path)?;
+        let socket = listener(path)?;
         socket.set_nonblocking(true)?;
         // TcpListener is an owning stream-listener descriptor; accept uses raw I/O below.
         Ok(unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) })
+    }
+    #[cfg(target_os = "linux")]
+    fn listener(path: &str) -> io::Result<UnixListener> {
+        use std::os::linux::net::SocketAddrExt;
+        match path.strip_prefix('\0') {
+            Some(name) => {
+                let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+                UnixListener::bind_addr(&address)
+            }
+            None => UnixListener::bind(path),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn listener(path: &str) -> io::Result<UnixListener> {
+        UnixListener::bind(path)
     }
     pub fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
         if !is_unix(listener) {
