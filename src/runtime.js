@@ -6039,11 +6039,11 @@ globalThis.expect.hasAssertions = function hasAssertions() {
 // fails the test when it is done. As vitest's, a proxy over one chai Assertion (`expect(null)`)
 // whose matchers run on fn's value as the assertion's `object`.
 const __pollUnsupported = ['matchSnapshot', 'toMatchSnapshot', 'toMatchInlineSnapshot', 'toThrowErrorMatchingSnapshot', 'toThrowErrorMatchingInlineSnapshot', 'throws', 'Throw', 'throw', 'toThrow', 'toThrowError'];
+const __definedOf = (options) => Object.fromEntries(Object.entries(options ?? {}).filter(([, value]) => value !== undefined));
 // vitest's raceWith: the outcome of `promise`, or `ok: false` once `other` is done
 const __raceWith = (promise, other) => Promise.race([promise.then((value) => ({ ok: true, value })), other.then((value) => ({ ok: false, value }))]);
 globalThis.expect.poll = function poll(fn, options = {}) {
-  const defaults = __ttConfig.expect?.poll ?? {};
-  const { interval = defaults.interval ?? 50, timeout = defaults.timeout ?? 1000, message } = options;
+  const { interval, timeout, message } = { interval: 50, timeout: 1000, ...__definedOf(__ttConfig.expect?.poll), ...__definedOf(options) };
   const {test,assertion}=__v5PollContext(this,message);
   fn = fn.bind(assertion);
   const __pollRejectKey = (key) => {
@@ -6069,6 +6069,11 @@ globalThis.expect.poll = function poll(fn, options = {}) {
         const passed = await __raceWith(Promise.resolve().then(() => matcher.apply(assertion, args)), deadline);
         return passed.ok ? passed : { late: "expect.poll() assertion didn't resolve in time." };
       };
+      const pause = async (deadline) => {
+        const { ok } = await __raceWith(new Promise((resolve) => { __scheduleInternal(resolve, interval); }), deadline);
+        if (ok && __loop.fake) __loop.advance(interval);
+        return ok;
+      };
       const run = async () => {
         await null; // vitest's onStart
         const controller = new AbortController();
@@ -6084,8 +6089,7 @@ globalThis.expect.poll = function poll(fn, options = {}) {
               break;
             } catch (err) {
               lastError = err;
-              if (!(await __raceWith(new Promise((resolve) => { __scheduleInternal(resolve, interval); }), deadline)).ok) break;
-              if (__loop.fake) __loop.advance(interval);
+              if (!(await pause(deadline))) break;
             }
           }
         } finally {
@@ -7337,12 +7341,13 @@ function __ttJestLazyRun(dir, spec) {
   __ttJestLazyFinalize(entry);
 }
 globalThis.__ttJestLazyRun = __ttJestLazyRun;
+const __ttAwaitOwnMock = (...mock) => !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(...mock);
 // Async (Promise) factory branch of __ttMockRegister: a doMock (not hoisted: it applies to
 // later imports) waits on its own; a hoisted vi.mock is awaited by the loader's resolve + drain.
 function __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports) {
   // (the queue of the file's own calls is dropped after its body: the prepass has registered them)
   const own = isDoMock || (vitest && __ttLeftMocks.has(__ttPrepassKey(spec)));
-  if (own && !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(dir, spec, exports, key, vitest)) return;
+  if (own && __ttAwaitOwnMock(dir, spec, exports, key, vitest)) return;
   __ttQueueMock(spec, exports, vitest, key);
   if (vitest && globalThis.__ttMockPrepass) globalThis.__pendingMocks.at(-1).early = { dir, prepassKey: __ttPrepassKey(spec) };
 }
