@@ -133,7 +133,7 @@ function __wsRefused(response, key, protocols) {
   return null;
 }
 function __wsError(message, error = new TypeError(message)) {
-  return Object.assign(new Event('error'), { message, error });
+  return Object.assign(new __NodeEvent('error'), { message, error });
 }
 class __WebSocket extends __NodeEventTarget {
   #url; #state = 0; #protocol = ''; #binaryType = 'blob'; #buffered = 0; #queue = Promise.resolve();
@@ -194,7 +194,7 @@ class __WebSocket extends __NodeEventTarget {
     this.#state = 1;
     socket.on('data', (bytes) => this.#receive(bytes));
     socket.on('end', () => socket.end());
-    this.dispatchEvent(new Event('open'));
+    this.dispatchEvent(new __NodeEvent('open'));
   }
   // the connection failed: an error event, then close 1006
   #fail(message, error) {
@@ -258,7 +258,7 @@ class __WebSocket extends __NodeEventTarget {
     this.#opcode = 0; this.#fragments = [];
     if (this.#state !== 1) return;
     const data = text ? __wsText(bytes) : this.#binary(bytes);
-    this.dispatchEvent(new MessageEvent('message', { data, origin: new URL(this.#url).origin }));
+    this.dispatchEvent(new __NodeMessageEvent('message', { data, origin: new URL(this.#url).origin }));
   }
   #binary(bytes) {
     const copy = new Uint8Array(bytes).buffer;

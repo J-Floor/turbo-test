@@ -138,7 +138,7 @@ test('messages, protocols, binary types and a clean close', () => withServer(asy
   assert.equal(socket.readyState, WebSocket.CLOSING);
   const event = await closing;
   assert.equal(event.constructor.name, 'CloseEvent');
-  assert.equal(newer && !(event instanceof CloseEvent), false);
+  assert.equal(newer && typeof document === 'undefined' && !(event instanceof CloseEvent), false);
   assert.deepEqual([event.code, event.wasClean, socket.readyState], [3000, true, WebSocket.CLOSED]);
 }));
 

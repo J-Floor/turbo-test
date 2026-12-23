@@ -27,14 +27,19 @@ fn global_websocket_behaves_as_nodes() {
         "{}",
         String::from_utf8_lossy(&node.stdout)
     );
-    for features in ["22", "26"] {
-        let run = turbo_test(
-            &p.dir,
-            &["--reporter", "json", "--node-features", features],
-            &[],
-        );
+    // The client is Node's in a DOM environment too, whose page has event classes of its own.
+    for (features, environment) in [("22", "node"), ("26", "node"), ("24", "jsdom")] {
+        let args = [
+            "--reporter",
+            "json",
+            "--node-features",
+            features,
+            "--environment",
+            environment,
+        ];
+        let run = turbo_test(&p.dir, &args, &[]);
         let report = json_report(&run);
-        assert_eq!(report["numPassedTests"], 6, "{}", run.all());
-        assert_eq!(report["numFailedTests"], 0, "{}", run.all());
+        assert_eq!(report["numPassedTests"], 6, "{environment} {}", run.all());
+        assert_eq!(report["numFailedTests"], 0, "{environment} {}", run.all());
     }
 }
