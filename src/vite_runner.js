@@ -205,24 +205,84 @@ const __viteRunner = (() => {
     }
   }
 
+  // Vitest's mocker on rings: the factories running in this async context (the innermost is last),
+  // and what waits for each factory that has not finished. An import that would wait for itself gets
+  // the original module, or the exports so far of a module still evaluating.
+  const runningFactories = () => globalThis.__ttFactoryFrameGet()?.ttViteFactories || [];
+  const pendingFactories = new Map(); // mock id -> { promise, waiting: Set of module and mock ids }
+  const waitListeners = new Set();
+  function inFactory(mockId, run) {
+    const frame = globalThis.__ttFactoryFrameGet();
+    globalThis.__ttFactoryFrameSet({ ...frame, ttViteFactories: [...runningFactories(), mockId] });
+    try { return run(); } finally { globalThis.__ttFactoryFrameSet(frame); }
+  }
+  function waitsForFactories(id, factories = runningFactories()) {
+    const open = [...factories], seen = new Set(factories);
+    while (open.length) {
+      const waiting = pendingFactories.get(open.pop())?.waiting || [];
+      for (const waiter of waiting) {
+        if (waiter === id) return true;
+        if (pendingFactories.has(waiter) && !seen.has(waiter)) { seen.add(waiter); open.push(waiter); }
+      }
+    }
+    return false;
+  }
+  function isResolvingMock(mockId) {
+    if (!pendingFactories.has(mockId)) return false;
+    const factories = runningFactories();
+    return factories.includes(mockId) || waitsForFactories(mockId, factories);
+  }
+  // The module may come to wait for this factory only later: then the factory goes on with the
+  // exports so far.
+  function awaitEvaluation(id, node) {
+    const done = node.promise.then(() => node.exports);
+    const factories = runningFactories();
+    if (!factories.length) return done;
+    let onWait;
+    const ring = new Promise((resolve) => {
+      onWait = () => { if (waitsForFactories(id, factories)) resolve(node.exports); };
+    });
+    waitListeners.add(onWait);
+    onWait();
+    return Promise.race([done, ring]).finally(() => waitListeners.delete(onWait));
+  }
+  function resolveMockOnce(mockId, callstack, resolve) {
+    const waiting = [...callstack, ...runningFactories()];
+    const pending = pendingFactories.get(mockId);
+    if (pending) {
+      for (const waiter of waiting) pending.waiting.add(waiter);
+      for (const onWait of [...waitListeners]) onWait();
+      return pending.promise;
+    }
+    const factory = { promise: null, waiting: new Set(waiting) };
+    pendingFactories.set(mockId, factory);
+    factory.promise = inFactory(mockId, resolve).finally(() => {
+      if (pendingFactories.get(mockId) === factory) pendingFactories.delete(mockId);
+    });
+    return factory.promise;
+  }
+
   function inlined(reply, callstack) {
     let node = modules.get(reply.id);
     if (node) {
       if (node.resolved) return node.resolved;
       if (node.evaluated) return (node.resolved = Promise.resolve(node.exports));
       if (callstack.length > 0 && callstack.includes(reply.id)) return Promise.resolve(node.exports);
-      return node.promise.then(() => node.exports);
+      return awaitEvaluation(reply.id, node);
     }
     node = { exports: newExports(), evaluated: false, resolved: null, promise: null, file: reply.file, url: reply.url };
     modules.set(reply.id, node);
-    node.promise = evaluate(node, reply, callstack).then(() => {
+    // there before the body starts: what the body starts at once can import this module again
+    const { promise, resolve } = Promise.withResolvers();
+    node.promise = promise;
+    resolve(evaluate(node, reply, callstack).then(() => {
       node.evaluated = true;
       node.resolved = Promise.resolve(node.exports);
       return node.exports;
     }, (error) => {
       modules.delete(reply.id);
       throw error;
-    });
+    }));
     return node.promise;
   }
 
@@ -250,8 +310,10 @@ const __viteRunner = (() => {
     return null;
   }
 
+  const mockIdOf = (key) => 'mock:' + key;
   async function resolveMock(key, mock, reply, callstack) {
-    if (mockExports.has(key)) return mockExports.get(key);
+    const mockId = mockIdOf(key);
+    if (mockExports.has(key) && !pendingFactories.has(mockId)) return mockExports.get(key);
     if (typeof mock.factory !== 'function') {
       const mockFile = manualMockFile(reply.file || key);
       if (mockFile) {
@@ -265,8 +327,8 @@ const __viteRunner = (() => {
       }
       throw new Error(`[turbo-test] vi.mock("${mock.raw}") without a factory (automock / __mocks__) is not supported by the native runner`);
     }
-    const pending = (async () => {
-      const exports = await mock.factory(() => importActualReply(reply, callstack));
+    const pending = resolveMockOnce(mockId, [...callstack, mockId], async () => {
+      const exports = await mock.factory(() => importActualReply(reply, [...callstack, mockId]));
       if (isPrimitive(exports)) {
         throw new Error(`[vitest] vi.mock("${mock.raw}", factory?) is not returning an object. Did you mean to return an object with a "default" key?`);
       }
@@ -283,7 +345,7 @@ const __viteRunner = (() => {
           return value;
         },
       });
-    })();
+    });
     mockExports.set(key, pending);
     return pending;
   }
@@ -299,7 +361,7 @@ const __viteRunner = (() => {
       if (mocks.size > 0) {
         const key = mockKey(reply);
         const mock = mocks.get(key);
-        if (mock && !callstack.includes(key)) return resolveMock(key, mock, reply, callstack);
+        if (mock && !callstack.includes(key) && !callstack.includes(mockIdOf(key)) && !isResolvingMock(mockIdOf(key))) return resolveMock(key, mock, reply, callstack);
       }
       if (reply.externalize) return importExternal(reply);
       return inlined(reply, callstack);
@@ -323,11 +385,13 @@ const __viteRunner = (() => {
     const factory = typeof factoryOrOptions === 'function' ? factoryOrOptions : undefined;
     mocks.set(key, { raw: String(raw), factory, importer });
     mockExports.delete(key);
+    pendingFactories.delete(mockIdOf(key));
   }
   function unmock(raw) {
     const key = resolveMockKey(raw, callerFile());
     mocks.delete(key);
     mockExports.delete(key);
+    pendingFactories.delete(mockIdOf(key));
   }
   async function importActual(raw) {
     const importer = callerFile();
@@ -389,7 +453,7 @@ const __viteRunner = (() => {
     await runImport(entry, undefined, []);
   }
 
-  function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); fetchCache.clear(); resolveCache.clear(); externalCache.clear(); state.stack = []; }
+  function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); pendingFactories.clear(); waitListeners.clear(); fetchCache.clear(); resolveCache.clear(); externalCache.clear(); state.stack = []; }
 
   return { runFile, runSetup, runEntry, reset, CODE_DEFINITION };
 })();

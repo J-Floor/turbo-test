@@ -31,6 +31,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- With `TURBO_VITE_MODULES=1`, `vi.mock` factories that import each other's modules end as in Vitest.
+  They waited for each other until the test timed out.
 - The module that `importOriginal()` or `vi.importActual()` loads in a `vi.mock` factory imports the
   file's other mocks. It got their originals when their factories were still running.
 - A `let` or an array inside a `vi.mock` factory is a variable of its own in each call. It was
