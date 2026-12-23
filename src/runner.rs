@@ -11784,8 +11784,8 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
         && !crate::coverage::enabled()
         && matches!(read_transformed_native(abs), Some(Some(_)));
     // (a stylesheet is never code: esbuild would hand back its own text)
-    let code = !is_asset(abs) && (esbuild_transform_cjs(abs, false).is_some() || native);
-    if mr_enabled() && code {
+    let is_code = || !is_asset(abs) && (native || esbuild_transform_cjs(abs, false).is_some());
+    if mr_enabled() && is_code() {
         load_cjs(scope, abs, true)?;
     } else {
         load_dep(scope, abs)?;
