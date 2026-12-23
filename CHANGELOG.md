@@ -49,6 +49,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:sqlite` opens databases with the defensive flag, as Node 24 does, and has the `defensive` option
   and `enableDefensive()`.
 - `spawnSync` and `execFileSync` collect the pipes beyond stderr; they were refused.
+- `spawnSync` returns the error `EBADF` when `stdio` names a descriptor that is not open. It threw.
+- `http.get` and `http.request` use what a URL object carries besides its parts, such as `method`.
 - `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.
 - A connection that fails before it is secure raises no `error` on the server's socket, only the server's
   `tlsClientError`.
