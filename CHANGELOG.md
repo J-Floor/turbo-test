@@ -79,6 +79,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   mock of one leaves the other alone. The query was dropped. In a package Node's rule applies, where
   the query is a part of `import.meta.url` too.
 - The source of an `export * from` runs at its place among the imports. It ran after all of them.
+- `TURBO_VITE_MODULES=1` works with every Vitest 5 and with Vitest 4, not only with 5.1: it uses the public
+  API of Vite. A project whose Vite or Vitest is too old is told which versions it needs. With Vitest's
+  option `fsModuleCache`, transformed modules are kept in `node_modules/.turbo-test-modules`.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.
 - `node:http` publishes its events in `node:diagnostics_channel`.

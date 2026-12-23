@@ -1,5 +1,5 @@
 // Vite module runner (TURBO_VITE_MODULES): app modules are fetched from the project's own Vite
-// host exactly as Vitest's worker fetches them (`project._transformService.fetch`), and evaluated
+// host as Vitest's worker gets them (scripts/vite-module-fetch.mjs), and evaluated
 // with Vitest 5.1.2's evaluator wrapper and CJS globals (module-evaluator.js, MIT), so V8 runs the
 // same code Vitest runs. Externalized modules load through the runner's native loader; `vitest`
 // is the runtime's own API. Mocks follow Vitest's mocker for factory mocks, importOriginal /

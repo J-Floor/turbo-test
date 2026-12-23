@@ -18,6 +18,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const HOST: &str = include_str!("../scripts/vite-config-host.mjs");
+/// Imported by the host, from the folder it is in.
+const MODULE_FETCH: &str = include_str!("../scripts/vite-module-fetch.mjs");
+const MODULE_CACHE: &str = include_str!("../scripts/vite-module-cache.mjs");
 
 pub const CODE_DEFINITION: &str = "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{";
 pub const CODE_SUFFIX: &str = "\n}}";
@@ -31,14 +34,27 @@ fn node() -> String {
     std::env::var("TURBO_NODE").unwrap_or_else(|_| "node".into())
 }
 
+/// Write the host's scripts under `out_dir` and return the path of the one to run.
+fn write_host(out_dir: &Path) -> Result<PathBuf, String> {
+    for (name, source) in [
+        ("vite-module-cache.mjs", MODULE_CACHE),
+        ("vite-module-fetch.mjs", MODULE_FETCH),
+        ("vite-config-host.mjs", HOST),
+    ] {
+        let script = out_dir.join(name);
+        std::fs::write(&script, source)
+            .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    }
+    Ok(out_dir.join("vite-config-host.mjs"))
+}
+
 /// Resolve the config for `root` (and an explicit `--config`), write it under `out_dir` and
 /// return its path. Any host failure is an error: there is no static fallback.
 pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
-    let script = out_dir.join("vite-config-host.mjs");
-    std::fs::write(&script, HOST).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    let script = write_host(out_dir)?;
     let (held, config) = hold_host(root, config, &script)?;
     *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
     let resolved = out_dir.join("resolved-config.json");
@@ -258,7 +274,17 @@ fn spawn_host_child(
     let mut service = start_host(command.stderr(Stdio::inherit()))?;
     let first = read_protocol_line(&mut service.stdout)
         .map_err(|e| format!("the Vite host did not resolve the configuration: {e}"))?;
+    if let Some(reason) = unsupported(&first) {
+        end_hosts(vec![service]);
+        return Err(reason);
+    }
     Ok((service, first))
+}
+
+/// Why the project's Vite cannot serve modules, when the host says so in its first line.
+fn unsupported(first: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(first).ok()?;
+    Some(reply.get("unsupported")?.as_str()?.to_string())
 }
 
 /// Start the host as the run's transform service (`--serve`): it resolves the configuration
@@ -283,8 +309,7 @@ pub fn serve(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
-    let script = out_dir.join("vite-config-host.mjs");
-    std::fs::write(&script, HOST).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    let script = write_host(out_dir)?;
     let spec = ServeSpec {
         root: root.to_path_buf(),
         config: config.map(Path::to_path_buf),

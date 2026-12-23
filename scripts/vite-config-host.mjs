@@ -7,7 +7,8 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { readFileSync } from "node:fs";
+import { cacheKeyListener } from "./vite-module-cache.mjs";
+import { missingApi, moduleFetcher, transformMap } from "./vite-module-fetch.mjs";
 
 const [root, ...rest] = process.argv.slice(2);
 if (!root) throw new Error("vite-config-host: missing <root>");
@@ -120,9 +121,17 @@ const vitest = await vitestNode.createVitest("test", {
   run: true,
   reporters: [],
   coverage: { enabled: false },
-}, { server: { watch: null } });
+}, { plugins: serve ? [cacheKeyListener] : [], server: { watch: null } });
+// Vite is Vitest's: the project itself may not depend on it.
+const versions = () => {
+  const manifest = require.resolve("vitest/package.json");
+  return { vitest: require(manifest).version, vite: createRequire(manifest)("vite/package.json").version };
+};
+const unsupported = serve ? missingApi(vitest.projects, versions) : undefined;
 try {
-  if (workerOnly) {
+  if (unsupported) {
+    process.stdout.write(PROTOCOL + JSON.stringify({ unsupported }) + "\n");
+  } else if (workerOnly) {
     process.stdout.write(PROTOCOL + JSON.stringify({ ready: true }) + "\n");
     await serveTransforms(vitest);
   } else {
@@ -153,12 +162,13 @@ try {
 if (serve || hold) process.exit();
 
 // Transform service for the native module runner: one JSON request per stdin line, one JSON reply
-// per stdout line, in order. `fetch` is exactly what a Vitest worker gets for a module
-// (`project._transformService.fetch`, the processed result with the source map Vitest keeps);
-// `resolve` is the mocker's id resolution (the environment's plugin container).
+// per stdout line, in order. `fetch` gives what a Vitest worker gets for a module, with the source
+// map of Vite's transform where coverage reads one; `resolve` is the mocker's id resolution (the
+// environment's plugin container).
 async function serveTransforms(vitest) {
   const { createInterface } = await import("node:readline");
   const byName = new Map(vitest.projects.map((project) => [project.name, project]));
+  const fetchers = new Map(vitest.projects.map((project) => [project, moduleFetcher(project)]));
   const environmentOf = (message) => {
     const project = byName.get(message.project);
     if (!project) throw new Error(`unknown project ${JSON.stringify(message.project)}`);
@@ -166,7 +176,9 @@ async function serveTransforms(vitest) {
     if (!environment) throw new Error(`unknown environment ${JSON.stringify(message.env)}`);
     return { project, environment };
   };
-  const prof = { fetch: 0, fetchMs: 0, transform: 0, transformMs: 0, readTmp: 0, readTmpMs: 0, resolve: 0, resolveMs: 0, stringifyMs: 0, uncoveredMs: 0, dedupHit: 0 };
+  // what coverage reports on: the project's own files
+  const isCovered = ({ id, file }) => !(file || id).includes("/node_modules/") && !id.includes("?") && !id.startsWith("\0");
+  const prof = { fetch: 0, fetchMs: 0, transform: 0, transformMs: 0, resolve: 0, resolveMs: 0, stringifyMs: 0, uncoveredMs: 0, dedupHit: 0 };
   const sentModules = new Set();
   const nowMs = () => performance.now();
   const handlers = {
@@ -176,47 +188,22 @@ async function serveTransforms(vitest) {
     async fetch(message) {
       const { project, environment } = environmentOf(message);
       const t0 = nowMs();
-      const result = await project._transformService.fetch(message.url, message.importer, environment, false);
+      const result = await fetchers.get(project)(environment, message.url, message.importer);
       prof.fetch++; prof.fetchMs += nowMs() - t0;
       if ("externalize" in result) return { externalize: result.externalize, type: result.type };
       const modKey = `${message.project}\0${message.env}\0${result.id}`;
-      if (!message.includeMap && sentModules.has(modKey)) {
+      if (sentModules.has(modKey)) {
         prof.dedupHit++;
         return { cachedId: result.id };
       }
       let coverageMap = null;
-      if (message.needCovMap !== false) {
-        const modFile = result.file || result.id;
-        if (message.includeMap || (!modFile.includes("/node_modules/") && !result.id.includes("?") && !result.id.startsWith("\0"))) {
-          // the map coverage-v8 reads for this module (its `onTransform`: the transform result)
-          const t1 = nowMs();
-          const transformed = environment.moduleGraph.getModuleById(result.id)?.transformResult
-            ?? await project._transformService.transform(result.id, environment);
-          prof.transform++; prof.transformMs += nowMs() - t1;
-          coverageMap = transformed?.map && "version" in transformed.map ? transformed.map : null;
-        }
+      if (message.needCovMap !== false && isCovered(result)) {
+        const t1 = nowMs();
+        coverageMap = await transformMap(environment, result);
+        prof.transform++; prof.transformMs += nowMs() - t1;
       }
-      if ("tmp" in result) {
-        // Vitest's cached result file: the code, then its cache record and source map comments
-        // (cli-api `cacheComment`, moduleSourceMap `SOURCE_MAP_SEPARATOR`), read as its worker does.
-        const t2 = nowMs();
-        const text = readFileSync(result.tmp, "utf8");
-        prof.readTmp++; prof.readTmpMs += nowMs() - t2;
-        const cacheAt = text.indexOf("\n//# vitestCache=");
-        if (cacheAt < 0) throw new Error(`unreadable Vitest cache file ${result.tmp}`);
-        let map = null;
-        if (message.includeMap) {
-          const mapAt = text.indexOf("\n//# vitestSourceMap=");
-          const mapText = mapAt >= 0 ? text.slice(mapAt + "\n//# vitestSourceMap=".length).trim() : "";
-          map = mapText ? JSON.parse(mapText) : null;
-        } else {
-          sentModules.add(modKey);
-        }
-        return { id: result.id, file: result.file, url: result.url, code: text.slice(0, cacheAt), map, coverageMap, invalidate: result.invalidate };
-      }
-      if (!("code" in result)) throw new Error(`no code for ${message.url}: ${JSON.stringify(result)}`);
-      if (!message.includeMap) sentModules.add(modKey);
-      return { id: result.id, file: result.file, url: result.url, code: result.code, map: message.includeMap ? (result.sourceMap ?? null) : null, coverageMap, invalidate: result.invalidate };
+      sentModules.add(modKey);
+      return { id: result.id, file: result.file, url: result.url, code: result.code, coverageMap };
     },
     // Every coverage.include file under the coverage roots, transformed as Vitest's
     // createUncoveredFileTransformer does (first project whose root holds it, `client` for
