@@ -263,15 +263,28 @@ const __viteRunner = (() => {
     return factory.promise;
   }
 
+  // Vite's isCircularRequest: a module below this one waits for one of the importers. Two imports at
+  // once can meet so, and would wait for each other.
+  function waitsForImporter(node, callstack, seen = new Set()) {
+    if (seen.has(node)) return false;
+    seen.add(node);
+    return [...node.imports].some((id) => {
+      const imported = modules.get(id);
+      if (!imported || imported.evaluated) return false;
+      return callstack.includes(id) || waitsForImporter(imported, callstack, seen);
+    });
+  }
+  function inlinedAgain(id, node, callstack) {
+    if (node.resolved) return node.resolved;
+    if (node.evaluated) return (node.resolved = Promise.resolve(node.exports));
+    if (callstack.includes(id) || waitsForImporter(node, callstack)) return Promise.resolve(node.exports);
+    return awaitEvaluation(id, node);
+  }
   function inlined(reply, callstack) {
+    modules.get(callstack.at(-1))?.imports.add(reply.id);
     let node = modules.get(reply.id);
-    if (node) {
-      if (node.resolved) return node.resolved;
-      if (node.evaluated) return (node.resolved = Promise.resolve(node.exports));
-      if (callstack.length > 0 && callstack.includes(reply.id)) return Promise.resolve(node.exports);
-      return awaitEvaluation(reply.id, node);
-    }
-    node = { exports: newExports(), evaluated: false, resolved: null, promise: null, file: reply.file, url: reply.url };
+    if (node) return inlinedAgain(reply.id, node, callstack);
+    node = { exports: newExports(), imports: new Set(), evaluated: false, resolved: null, promise: null, file: reply.file, url: reply.url };
     modules.set(reply.id, node);
     // there before the body starts: what the body starts at once can import this module again
     const { promise, resolve } = Promise.withResolvers();
@@ -281,7 +294,9 @@ const __viteRunner = (() => {
       node.resolved = Promise.resolve(node.exports);
       return node.exports;
     }, (error) => {
-      modules.delete(reply.id);
+      // it does not run again: a later import rejects with the same error, as in Vite
+      node.evaluated = true;
+      node.resolved = promise;
       throw error;
     }));
     return node.promise;

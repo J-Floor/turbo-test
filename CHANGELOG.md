@@ -52,6 +52,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   and links.
 - In the `jsdom` environment, selectors with characters outside ASCII match, computed styles follow the
   focus, and style values are spelled as jsdom spells them.
+- With `TURBO_VITE_MODULES=1`, a module that failed rejects every import with the same error and does
+  not run again, and two imports at once that meet in a ring do not wait for each other.
 - A paused socket hears that the other side has ended, so a socket whose pipe is gone closes. Its
   server's `close()` never came back.
 - A `data` listener no longer takes the chunks from an async iterator or a `readable` listener of the
