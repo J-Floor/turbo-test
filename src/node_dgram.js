@@ -109,7 +109,7 @@ class __UdpLookup {
     __tcpSockets.set(id, this);
     __tcpPreparePoll();
   }
-  _tcpCheckTimeout() {}
+  _tcpLate() { return false; }
   _tcpDispatch({ addresses }) {
     __tcpSockets.delete(this._id);
     const error = addresses.length ? null : __udpLookupError(this._host, { errno: -3008, code: 'ENOTFOUND' });
@@ -142,7 +142,7 @@ class __UdpHandle {
     this._tcpId = null; this._tcpRef = true; this._tcpNativeClosed = false; this._socket = socket;
     __tcpResource(this, 'UDPWRAP');
   }
-  _tcpCheckTimeout() {}
+  _tcpLate() { return false; }
   _tcpClearTimeout() {}
   _tcpEvent(event) { __udpEvents[event.kind](this._socket, event); }
   // the value, or { failed } with the system's error

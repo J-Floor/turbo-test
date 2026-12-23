@@ -58,8 +58,6 @@ fn kind_code(kind: std::io::ErrorKind) -> &'static str {
         ConnectionReset => "ECONNRESET",
         BrokenPipe => "EPIPE",
         TimedOut => "ETIMEDOUT",
-        // a socket path that is too long
-        InvalidInput => "EINVAL",
         _ => "ERR_TCP_IO",
     }
 }

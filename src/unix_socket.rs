@@ -44,10 +44,7 @@ mod platform {
     fn address(path: &str) -> io::Result<libc::sockaddr_un> {
         let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         if path.is_empty() || path.as_bytes().contains(&0) || path.len() >= address.sun_path.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid Unix socket path",
-            ));
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         address.sun_family = libc::AF_UNIX as _;
         for (target, byte) in address.sun_path.iter_mut().zip(path.bytes()) {

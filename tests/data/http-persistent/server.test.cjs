@@ -278,6 +278,8 @@ test('listen names the reason and the place', async () => {
     const missing = await failure(`${folder}/none/a.sock`);
     assert.equal(missing.message, `listen EACCES: permission denied ${folder}/none/a.sock`);
     assert.equal(missing.code, 'EACCES');
+    const long = await failure(`${folder}/${'x'.repeat(200)}`);
+    assert.deepEqual([long.message, long.syscall, long.errno], [`listen EINVAL: invalid argument ${folder}/${'x'.repeat(200)}`, 'listen', -require('node:os').constants.errno.EINVAL]);
     const occupied = await failure(folder);
     assert.equal(occupied.message, `listen EADDRINUSE: address already in use ${folder}`);
   } finally { require('node:fs').rmSync(folder, { recursive: true }); }
