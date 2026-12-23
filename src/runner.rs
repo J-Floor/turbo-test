@@ -6455,6 +6455,42 @@ fn await_do_mocks_on_import(code: String) -> String {
     out
 }
 
+/// Gives a module with a top-level await its `import()` back, which `await_do_mocks_on_import` took
+/// over: a `require` in the place of one cannot wait for a mock still in the making, nor for another
+/// such module. Every replacement keeps its length, and so the columns after it.
+fn restore_imports(code: &str) -> String {
+    const READY: &str = "__ttImportReady(__dirname, ";
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find(READY) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = match lowered_import(&rest[READY.len()..]) {
+            Some((spec, len)) => {
+                let len = READY.len() + len;
+                out.push_str(&format!("{:len$}", format!("import({spec})")));
+                len
+            }
+            None => {
+                out.push_str(READY);
+                READY.len()
+            }
+        };
+        rest = &rest[len..];
+    }
+    out + rest
+}
+
+/// The specifier of a lowered `import()`, and the length of all after `__ttImportReady(__dirname, `.
+fn lowered_import(code: &str) -> Option<(&str, usize)> {
+    let end = code.find(").then(() => __toESM(require(")?;
+    let spec = &code[..end];
+    let tail = format!(").then(() => __toESM(require({spec})))");
+    code[end..]
+        .starts_with(&tail)
+        .then_some((spec, end + tail.len()))
+}
+
 /// Module-runner: is it enabled? (default on; TURBO_NO_MR disables → legacy bundle path)
 fn mr_enabled() -> bool {
     std::env::var("TURBO_NO_MR").is_err()
@@ -8185,7 +8221,10 @@ fn compile_async_wrapper<'s>(
     abs: &Path,
     module: &ModuleSource,
 ) -> Option<v8::Global<v8::Script>> {
-    let wrapped = module.wrapped.replacen("(function", "(async function", 1);
+    let mut wrapped = module.wrapped.replacen("(function", "(async function", 1);
+    if !crate::location::is_entry(abs) {
+        wrapped = restore_imports(&wrapped);
+    }
     let code = v8::String::new(scope, &wrapped)?;
     let origin = cjs_script_origin(scope, abs);
     let script = v8::Script::compile(scope, code, origin.as_ref())?;
@@ -13137,6 +13176,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         mock_graph::native_mocks_below,
     );
     bind_fn(scope, global, "__ttAsyncStep", async_modules::native_step);
+    bind_fn(scope, global, "__ttAsyncNeed", async_modules::native_need);
     bind_fn(scope, global, "__ttAsyncDone", async_modules::native_done);
     bind_fn(scope, global, "__ttAsyncEnd", async_modules::native_end);
     bind_fn(scope, global, "__ttResetModules", native_reset_modules);

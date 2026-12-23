@@ -47,6 +47,13 @@ test('a static dependency waits for a promise, a timer or a file', async () => {
   expect(runs.timer).toBe(1);
 });
 
+test('an import() inside a module waits for one that is running', async () => {
+  const { each } = await import('./asks-later');
+  const loads = await Promise.all([import('./slow'), each(), each()]);
+  expect(loads.map((slow) => slow.value)).toEqual(['slow', 'slow', 'slow']);
+  expect(runs.slow).toBe(1);
+});
+
 test('rings through a module that waits', async () => {
   const a = await import('./ring-a');
   const b = await import('./ring-b');

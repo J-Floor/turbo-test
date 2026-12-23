@@ -17,6 +17,6 @@ fn an_import_waits_for_a_top_level_await_with_the_runners_own_modules() {
         .map(|(n, s)| (n.as_str(), s.as_str()))
         .collect();
     for env in modes::MODES {
-        modes::passes_in(&modes::project("tla-imports", &files), env, 13);
+        modes::passes_in(&modes::project("tla-imports", &files), env, 15);
     }
 }

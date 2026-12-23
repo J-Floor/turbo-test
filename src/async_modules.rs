@@ -76,6 +76,25 @@ pub(super) fn import<'s>(
     import_after(scope, wait, referrer, abs, [false, true])
 }
 
+/// `__ttAsyncNeed(dir, spec)`: the file that a lowered `import()`, a `require`, needs loaded before,
+/// as it cannot wait; undefined when there is none.
+pub(super) fn native_need(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let dir = path_argument(scope, &args, 0);
+    let spec = args.get(1).to_rust_string_lossy(scope);
+    let target = targets(&dir.join("importer"), &[spec]).pop();
+    let needed = target.filter(|abs| {
+        is_candidate(abs) && !is_registered(abs) && runner_loads(abs) && waits_below(abs)
+    });
+    let name = needed.and_then(|abs| v8::String::new(scope, &abs.to_string_lossy()));
+    if let Some(name) = name {
+        rv.set(name.into());
+    }
+}
+
 /// Whether the module runner takes this project's app modules on `import()` (`import_load_regular`).
 fn runner_loads(abs: &Path) -> bool {
     let native =

@@ -6849,7 +6849,15 @@ globalThis.__ttImportWait = (dir, spec) => {
 };
 // ... and the promise the module-runner's lowered import() chains its require() on:
 // Promise.resolve() when nothing is pending, so the timing is unchanged.
-globalThis.__ttImportReady = (dir, spec) => globalThis.__ttImportWait(dir, spec) || __ttMockReady(dir, spec) || Promise.resolve();
+// (a module that waits at its top level is loaded before, as a require cannot wait)
+globalThis.__ttImportReady = (dir, spec) => {
+  const mock = globalThis.__ttImportWait(dir, spec) || __ttMockReady(dir, spec);
+  return mock ? mock.then(() => __ttAsyncReady(dir, spec)) : __ttAsyncReady(dir, spec) || Promise.resolve();
+};
+function __ttAsyncReady(dir, spec) {
+  const file = globalThis.__ttAsyncNeed(dir, String(spec));
+  return file && globalThis.__ttLoadAsync(file, '');
+}
 // Register `exports` as the mock of `spec` from `dir` now; false when it cannot be (no loader
 // registry yet).
 function __ttRegisterMockNow(dir, spec, exports, key) {
@@ -7120,6 +7128,9 @@ globalThis.__ttLoadAsync = async (target, referrer) => {
   const load = ++__ttAsyncLoadId;
   let over;
   __ttAsyncLoads.set(load, new Promise((done) => { over = done; }));
+  // No body runs inside the import() itself, as in Vitest: one that a mock's factory makes would run
+  // the factories of the mocks it asks for before it is known who waits for whom.
+  await null;
   try {
     for (;;) {
       const step = globalThis.__ttAsyncStep(load, target, referrer);

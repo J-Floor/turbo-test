@@ -136,6 +136,24 @@ const d = __ttImportReady(__dirname, './d').then(() => __toESM(require('./d')));
 }
 
 #[test]
+fn a_waiting_module_keeps_its_imports() {
+    let code = r#"const a = Promise.resolve().then(() => __toESM(require("./a")));
+const b = ((__tt_spec) => Promise.resolve().then(() => __toESM(require(__tt_spec))))(x); end"#;
+    let lowered = await_do_mocks_on_import(code.to_string());
+    let restored = restore_imports(&lowered);
+    assert_eq!(restored.len(), lowered.len());
+    let words: Vec<_> = restored.split_whitespace().collect();
+    assert_eq!(
+        words.join(" "),
+        r#"const a = import("./a") ; const b = ((__tt_spec) => import(__tt_spec) )(x); end"#
+    );
+    assert_eq!(
+        restore_imports("__ttImportReady(__dirname, x)"),
+        "__ttImportReady(__dirname, x)"
+    );
+}
+
+#[test]
 fn extract_do_mocks_reads_only_do_mock_calls() {
     let src = "vi.mock('./a', () => 1);\nvi.doMock('./b', () => 2);\njest.doMock(\"./c\");\nvi.doMock(dyn, f);";
     assert_eq!(
