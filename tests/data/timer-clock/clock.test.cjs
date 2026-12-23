@@ -42,6 +42,16 @@ test('immediates come before the timers of their turn', async () => {
   }
 });
 
+test('an immediate set by an immediate comes after the timers that are due', async () => {
+  const order = [];
+  await new Promise((resolve) => setImmediate(() => {
+    setTimeout(() => order.push('timer'), 2);
+    work(10);
+    setImmediate(() => { order.push('immediate'); resolve(); });
+  }));
+  assert.deepStrictEqual(order, ['timer', 'immediate']);
+});
+
 test('an interval that is cleared by its own immediate runs once', async () => {
   let ticks = 0;
   const interval = setInterval(() => {

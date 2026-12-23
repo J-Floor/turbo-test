@@ -1,7 +1,7 @@
 const test = globalThis.it ?? require('node:test').test;
 const assert = require('node:assert/strict');
 const { constants } = require('node:os');
-const { execFile, execFileSync, execSync, spawnSync } = require('node:child_process');
+const { exec, execFile, execFileSync, execSync, spawnSync } = require('node:child_process');
 const { promisify } = require('node:util');
 
 const NODE = process.execPath;
@@ -38,10 +38,23 @@ test('a child ended for its time or its output has the number of the system', ()
   assert.deepEqual([loud.code, loud.errno], ['ENOBUFS', -constants.errno.ENOBUFS]);
 });
 
+test('with a shell, an error of the system names the shell', () => {
+  const error = thrown(() => execSync('sleep 5', { timeout: 60 }));
+  assert.equal(error.message, 'spawnSync /bin/sh ETIMEDOUT');
+  assert.deepEqual([error.path, error.spawnargs], ['/bin/sh', ['-c', 'sleep 5']]);
+});
+
+test('a path through a file is ENOTDIR', () => {
+  const { error } = spawnSync(`${__filename}/x`);
+  assert.deepEqual([error.message, error.code, error.errno], [`spawnSync ${__filename}/x ENOTDIR`, 'ENOTDIR', -20]);
+});
+
 test('execFile gives stdout and stderr on the error only when promisified', async () => {
   const error = await new Promise((resolve) => { execFile(NODE, FAILS, resolve); });
   assert.equal(error.message, `Command failed: ${NODE} ${FAILS.join(' ')}\nwhy\n`);
   assert.equal('stderr' in error, false);
+  const silent = await new Promise((resolve) => { exec('exit 4', { encoding: 'buffer' }, resolve); });
+  assert.equal(silent.message, 'Command failed: exit 4\n');
   const promised = await promisify(execFile)(NODE, FAILS).catch((reason) => reason);
   assert.deepEqual([promised.code, promised.stdout, promised.stderr], [3, '', 'why\n']);
 });

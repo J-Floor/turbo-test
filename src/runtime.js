@@ -142,6 +142,7 @@ const __loop = {
   seq: 1,
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
+  inImmediate: false,
   fnow: 0,         // fake clock (ms): only vi.advanceTimersByTime / runAllTimers / ... move it
   gen: 0,          // file generation (isolate-reuse): timers from a prior file are dropped, unrun
   droppedGen: 0,   // last generation whose stale timers were purged
@@ -202,7 +203,9 @@ function __arm(s) {
   else {
     __catchUpClock();
     // an immediate is due when its turn began: before every timer the turn sets, however slow it is
-    const due = s.immediate ? __loop.turn : __loop.now + Math.max(0, s.delay | 0);
+    // One set by another immediate comes in the next round, after the timers that are due by now.
+    const turn = __loop.inImmediate ? __loop.now : __loop.turn;
+    const due = s.immediate ? turn : __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
     __loop.macro.push({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
@@ -384,7 +387,8 @@ function __fireMacroTimer(m) {
   __loop.turn = __loop.now = Math.max(__loop.now, m.due);
   if (m.interval == null) __clearTimer(m.id);
   else m.ord = m.due = __loop.now + m.interval;
-  try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); }
+  __loop.inImmediate = m.immediate;
+  try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); } finally { __loop.inImmediate = false; }
 }
 function __stepMacroPick(m, it) {
   if (!m && !it) return null;
@@ -687,7 +691,7 @@ const __epochOf = (t) => (t == null ? 0 : typeof t === 'number' ? t : t instance
 // project's `test.fakeTimers` (turbo-test#180); `clearMocks` / `mockReset` / `restoreMocks` /
 // `unstubEnvs` / `unstubGlobals` undo mocks and stubs before each test (turbo-test#183). The
 // runner applies the project's config per file (__ttApplyConfig).
-const __ttConfigDefaults = () => ({ dangerouslyIgnoreUnhandledErrors: false, fakeTimers: { loopLimit: 10000, shouldClearNativeTimers: true }, get clearMocks() { return !globalThis.__ttJestProject; }, set clearMocks(value) { Object.defineProperty(this, 'clearMocks', {value,writable:true,enumerable:true,configurable:true}); }, mockReset: false, restoreMocks: false, unstubEnvs: false, unstubGlobals: false });
+const __ttConfigDefaults = () => ({ expect: {}, dangerouslyIgnoreUnhandledErrors: false, fakeTimers: { loopLimit: 10000, shouldClearNativeTimers: true }, get clearMocks() { return !globalThis.__ttJestProject; }, set clearMocks(value) { Object.defineProperty(this, 'clearMocks', {value,writable:true,enumerable:true,configurable:true}); }, mockReset: false, restoreMocks: false, unstubEnvs: false, unstubGlobals: false });
 let __ttConfig = __ttConfigDefaults();
 let __ttConfigSaved = null;
 // Under isolate reuse the worker's config once its setup files ran (__ttCaptureConfigBaseline):

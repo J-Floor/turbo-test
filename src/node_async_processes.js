@@ -353,7 +353,7 @@ function __execOutput(chunks, encoding) {
 }
 function __execError(error, command, code, signal, child, stdout, stderr) {
   if (!error && code === 0 && !signal) return null;
-  error ||= Object.assign(__processFailure(command, stderr), { code, killed: child.killed, signal });
+  error ||= Object.assign(new Error(`Command failed: ${command}\n${stderr}`), { code, killed: child.killed, signal });
   return Object.assign(error, { cmd: command });
 }
 function __execPromisified(execute) {

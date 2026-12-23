@@ -134,14 +134,11 @@ function __processCollected(bytes, mode, encoding) {
   return mode === 'pipe' ? __processDecode(bytes, encoding) : null;
 }
 // libuv's error for a child that did not start, or was ended for its time or its output.
-function __processSpawnError(call, file, args, { code, errno }) {
-  const number = errno ?? -globalThis.__nodeBuiltins.os.constants.errno[code];
-  return Object.assign(new Error(`${call} ${file} ${code}`), { errno: number, code, syscall: `${call} ${file}`, path: file, spawnargs: args });
-}
-// Node's `Command failed: ` with the whole command, then what the child wrote to stderr.
-function __processFailure(command, stderr) {
-  const said = stderr && stderr.length ? `\n${stderr}` : '';
-  return new Error(`Command failed: ${command}${said}`);
+function __processSpawnError(call, file, args, details) {
+  const numbers = globalThis.__nodeBuiltins.os.constants.errno;
+  const errno = details.errno ?? -numbers[details.code];
+  const code = details.code === 'UNKNOWN' ? Object.keys(numbers).find((name) => numbers[name] === -errno) ?? details.code : details.code;
+  return Object.assign(new Error(`${call} ${file} ${code}`), { errno, code, syscall: `${call} ${file}`, path: file, spawnargs: args });
 }
 function __processResult(result, { file, args, stdio }, encoding) {
   result.stdout = __processCollected(result.stdout, stdio[1], encoding);
@@ -163,11 +160,12 @@ function __spawnSync(file, args = [], options = {}) {
   const input = __processInput(options.input, encoding);
   __loop.outside = true;
   const result = JSON.parse(globalThis.__ttSpawnSync(JSON.stringify(request), input));
-  return __processResult(result, { file, args, stdio: request.stdio }, encoding);
+  return __processResult(result, request, encoding);
 }
 function __processChecked(result, command) {
   if (!result.error && result.status === 0) return result.stdout;
-  throw Object.assign(result.error || __processFailure(command, result.stderr), result);
+  const said = result.stderr?.length ? `\n${result.stderr}` : '';
+  throw Object.assign(result.error || new Error(`Command failed: ${command}${said}`), result);
 }
 // Unless stdio is given, execSync and execFileSync pass the child's stderr on to the parent's.
 function __processRelayStderr(options, result) {

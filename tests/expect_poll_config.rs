@@ -46,3 +46,19 @@ fn the_config_gives_the_defaults() {
         modes::passes_in(&p, mode, 6);
     }
 }
+
+#[test]
+fn reset_config_gives_the_default_time_back() {
+    let source = r#"import { expect, test, vi } from 'vitest';
+test('reset', async () => {
+  vi.setConfig({ expect: { poll: { timeout: 60 } } });
+  vi.resetConfig();
+  const start = Date.now();
+  await expect(expect.poll(() => 1, { interval: 20 }).toBe(2)).rejects.toThrow();
+  expect(Date.now() - start).toBeGreaterThan(900);
+});"#;
+    for mode in modes::MODES {
+        let p = modes::project("expect-poll-reset", &[("a.test.mjs", source)]);
+        modes::passes_in(&p, mode, 1);
+    }
+}
