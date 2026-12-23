@@ -11262,6 +11262,8 @@ fn builtin_import_key(scope: &mut v8::PinScope, from: Option<&Path>, spec: &str)
 
 fn builtin_key_from(scope: &mut v8::PinScope, dir: Option<&Path>, spec: &str) -> PathBuf {
     ensure_node_builtin(scope, spec);
+    // Jest's native ES modules have mocks of their own, which are looked up before this
+    let dir = dir.filter(|_| !jest_esm_mocks::native_mode());
     dir.and_then(|dir| applicable_builtin_mock_key(&dir.to_string_lossy(), spec))
         .unwrap_or_else(|| PathBuf::from(format!("<node:{spec}>")))
 }
