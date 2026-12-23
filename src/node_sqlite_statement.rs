@@ -3,7 +3,7 @@
 //! because rusqlite keeps its connection borrowed while it prepares, and SQLite can call a
 //! JavaScript function that prepares another statement then.
 
-use crate::node_sqlite::{c_text, cell, flag, items, to_value, Database, Fault};
+use crate::node_sqlite::{c_text, cell, copied, flag, items, to_value, Database, Fault};
 use rusqlite::{
     ffi,
     types::{Value, ValueRef},
@@ -11,9 +11,19 @@ use rusqlite::{
 use serde_json::{json, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::c_int;
 use std::ptr::NonNull;
 use std::rc::Rc;
+
+thread_local! {
+    /// What SQLite uses for the statements of this thread.
+    static BYTES: Cell<i64> = const { Cell::new(0) };
+}
+
+/// The memory of the live statements, which V8 does not see.
+pub fn live_bytes() -> i64 {
+    BYTES.get()
+}
 
 pub struct Statement {
     handle: NonNull<ffi::sqlite3_stmt>,
@@ -24,12 +34,16 @@ pub struct Statement {
     bare_names: RefCell<Option<HashMap<String, c_int>>>,
     busy: Cell<bool>,
     generation: Cell<u32>,
-    /// How often SQLite had prepared the statement again when an iterator last got the names.
-    named: Cell<c_int>,
+    /// The iterator has the names. SQLite prepares a statement anew only when it starts to run.
+    named: Cell<bool>,
+    id: u32,
+    bytes: i64,
 }
 
 impl Drop for Statement {
     fn drop(&mut self) {
+        BYTES.set(BYTES.get() - self.bytes);
+        self.database.statements.borrow_mut().remove(&self.id);
         // SAFETY: the handle is finalized once, here, and `database` is still open.
         unsafe { ffi::sqlite3_finalize(self.handle.as_ptr()) };
     }
@@ -37,6 +51,13 @@ impl Drop for Statement {
 
 /// The statement is running: nothing may step, reset or finalize it.
 pub struct Busy<'a>(&'a Cell<bool>);
+
+impl<'a> Busy<'a> {
+    pub fn of(busy: &'a Cell<bool>) -> Busy<'a> {
+        busy.set(true);
+        Busy(busy)
+    }
+}
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -51,15 +72,6 @@ impl Drop for Finished<'_> {
     fn drop(&mut self) {
         self.0.reset();
     }
-}
-
-/// A copy of a string that SQLite owns.
-///
-/// # Safety
-/// `text` is null or a string that ends with a null character.
-unsafe fn copied(text: *const c_char) -> Option<String> {
-    let text = (!text.is_null()).then(|| CStr::from_ptr(text))?;
-    Some(text.to_string_lossy().into_owned())
 }
 
 impl Statement {
@@ -80,15 +92,28 @@ impl Statement {
             let message = "The SQL query contains no statements.";
             Fault::new("TypeError", "ERR_INVALID_ARG_VALUE", message)
         })?;
+        let counter = ffi::SQLITE_STMTSTATUS_MEMUSED;
+        // SAFETY: the statement is live.
+        let bytes = i64::from(unsafe { ffi::sqlite3_stmt_status(handle.as_ptr(), counter, 0) });
+        BYTES.set(BYTES.get() + bytes);
         Ok(Statement {
+            bytes,
             handle,
             database,
             owner,
             bare_names: RefCell::new(None),
             busy: Cell::new(false),
             generation: Cell::new(0),
-            named: Cell::new(-1),
+            named: Cell::new(false),
+            id: 0,
         })
+    }
+
+    /// The id JavaScript knows it by, which the database notes until it is finalized.
+    pub fn known_as(mut self, id: u32) -> Statement {
+        self.id = id;
+        self.database.statements.borrow_mut().insert(id);
+        self
     }
 
     fn raw(&self) -> *mut ffi::sqlite3_stmt {
@@ -105,8 +130,7 @@ impl Statement {
     }
 
     pub fn occupy(&self) -> Busy<'_> {
-        self.busy.set(true);
-        Busy(&self.busy)
+        Busy::of(&self.busy)
     }
 
     pub fn generation(&self) -> u32 {
@@ -121,12 +145,32 @@ impl Statement {
     /// Reset the statement, which ends its iterators, and bind the values of the request.
     pub fn restart(&self, request: &Json) -> Result<(), Fault> {
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.named.set(-1);
+        self.named.set(false);
         self.database.check(self.reset())?;
         self.database
             .check(unsafe { ffi::sqlite3_clear_bindings(self.raw()) })?;
+        if flag(request, "template") {
+            return self.bind_template(request);
+        }
         self.bind_named(request)?;
         self.bind_positional(request)
+    }
+
+    /// The values of a template literal: one for each parameter, names or not.
+    fn bind_template(&self, request: &Json) -> Result<(), Fault> {
+        let values = items(request, "positional");
+        if values.len() != self.parameter_count() as usize {
+            let message = "SQLite parameters must be bound using template literal placeholders.";
+            return Err(Fault::new("TypeError", "ERR_INVALID_ARG_VALUE", message));
+        }
+        for (index, value) in (1..).zip(values) {
+            self.bind_value(index, value)?;
+        }
+        Ok(())
+    }
+
+    fn parameter_count(&self) -> c_int {
+        unsafe { ffi::sqlite3_bind_parameter_count(self.raw()) }
     }
 
     fn bind_named(&self, request: &Json) -> Result<(), Fault> {
@@ -177,7 +221,7 @@ impl Statement {
             return Ok(());
         }
         let names = bare_names.insert(HashMap::new());
-        for index in 1..=unsafe { ffi::sqlite3_bind_parameter_count(self.raw()) } {
+        for index in 1..=self.parameter_count() {
             let Some(full) = self.parameter_name(index) else {
                 continue;
             };
@@ -240,7 +284,10 @@ impl Statement {
         match unsafe { ffi::sqlite3_step(self.raw()) } {
             ffi::SQLITE_ROW => Ok(true),
             ffi::SQLITE_DONE => Ok(false),
-            _ => Err(self.database.fault()),
+            _ => {
+                self.named.set(false);
+                Err(self.database.fault())
+            }
         }
     }
 
@@ -276,17 +323,14 @@ impl Statement {
         Ok(json!({"columns": self.column_names(), "rows": rows}))
     }
 
-    /// The next row of an iterator. The names come with the first one, and again when a change of
-    /// the schema made SQLite prepare the statement anew.
+    /// The next row of an iterator. The names come with the first one.
     pub fn next_row(&self, big_ints: bool) -> Result<Json, Fault> {
         if !self.step()? {
             self.reset();
             return Ok(json!({"done": true}));
         }
         let mut reply = json!({"row": self.read_row(big_ints)?});
-        let counter = ffi::SQLITE_STMTSTATUS_REPREPARE;
-        let prepared = unsafe { ffi::sqlite3_stmt_status(self.raw(), counter, 0) };
-        if self.named.replace(prepared) != prepared {
+        if !self.named.replace(true) {
             reply["columns"] = json!(self.column_names());
         }
         Ok(reply)

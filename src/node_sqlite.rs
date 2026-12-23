@@ -1,8 +1,8 @@
 //! The engine behind `node:sqlite` (`DatabaseSync` / `StatementSync`): bundled SQLite through
 //! rusqlite's bindings. `node_sqlite.js` speaks to it with one JSON request per call and gets one
 //! JSON response (`call`); the V8 binding is `node_sqlite_native.rs`, a prepared statement is
-//! `node_sqlite_statement.rs`. Connections live in a thread-local table (one worker thread per V8
-//! isolate) until `close()` or `reset()`.
+//! `node_sqlite_statement.rs`, a backup `node_sqlite_copies.rs`. All of them live in thread-local tables (one worker thread per V8
+//! isolate) until they are closed or `reset()`.
 //!
 //! SQLite calls JavaScript functions in the middle of a request (`node_sqlite_callbacks.rs`), and
 //! those send requests of their own. So no borrow of the tables is held while SQLite runs.
@@ -12,8 +12,10 @@
 //! `{"blob": "<base64>"}`, `{"real": "…"}`). JavaScript numbers are always sent as `{"real"}`
 //! so that no float is rounded by a JSON parser.
 
-use crate::node_sqlite_callbacks as callbacks;
+use crate::node_sqlite_callbacks::{self as callbacks, Authorizer};
+use crate::node_sqlite_copies::{self as copies, Backup};
 use crate::node_sqlite_statement::Statement;
+use crate::node_sqlite_table::Table;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{
     config::DbConfig,
@@ -23,30 +25,31 @@ use rusqlite::{
 };
 use serde_json::{json, Value as Json};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::ffi::{c_int, CStr, CString};
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::rc::Rc;
 use std::time::Duration;
 
 /// 2^53 - 1: the largest integer a JavaScript number holds exactly.
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// The first number of statements at which `sweep` looks for the ones JavaScript has dropped.
-const SWEEP_AT: usize = 256;
-
 /// Everything this thread holds open.
+#[derive(Default)]
 struct Registry {
-    statements: RefCell<HashMap<u32, Rc<Statement>>>,
-    databases: RefCell<HashMap<u32, Rc<Database>>>,
-    next_statement: Cell<u32>,
-    next_database: Cell<u32>,
-    sweep_at: Cell<usize>,
+    backups: Table<Backup>,
+    statements: Table<Statement>,
+    databases: Table<Database>,
 }
 
-/// An open connection. Its statements hold it too, so it closes after the last of them.
+/// An open connection. Its statements and backups hold it too, so it closes after the
+/// last of them.
 pub struct Database {
     connection: Connection,
     id: u32,
+    /// Boxed, because SQLite has a pointer to it.
+    authorizer: RefCell<Option<Box<Authorizer>>>,
+    /// The ids of its statements.
+    pub statements: RefCell<HashSet<u32>>,
     /// How many JavaScript callbacks of this connection are running now.
     pub depth: Rc<Cell<u32>>,
 }
@@ -66,17 +69,24 @@ impl Database {
     }
 
     pub fn fault(&self) -> Fault {
-        let handle = self.handle();
-        // SAFETY: the connection is open; the message is copied before SQLite is called again.
-        let (code, message) = unsafe {
-            let message = CStr::from_ptr(ffi::sqlite3_errmsg(handle));
-            (
-                ffi::sqlite3_extended_errcode(handle),
-                message.to_string_lossy().into_owned(),
-            )
-        };
-        Fault::sqlite(code, message)
+        sqlite_fault(self.handle())
     }
+
+    fn configure(&self, option: DbConfig, enabled: bool) -> Result<Json, Fault> {
+        self.connection.set_db_config(option, enabled)?;
+        Ok(Json::Null)
+    }
+}
+
+/// The last error of a connection, which is open.
+pub(crate) fn sqlite_fault(connection: *mut ffi::sqlite3) -> Fault {
+    // SAFETY: the message is copied before SQLite is called again.
+    let (code, message) = unsafe {
+        let message = CStr::from_ptr(ffi::sqlite3_errmsg(connection));
+        let code = ffi::sqlite3_extended_errcode(connection);
+        (code, message.to_string_lossy().into_owned())
+    };
+    Fault::sqlite(code, message)
 }
 
 /// One call from JavaScript: the JSON request, and the V8 values that came with it.
@@ -94,66 +104,26 @@ impl std::ops::Deref for Request {
 }
 
 thread_local! {
-    static REGISTRY: Registry = Registry {
-        statements: RefCell::new(HashMap::new()),
-        databases: RefCell::new(HashMap::new()),
-        next_statement: Cell::new(1),
-        next_database: Cell::new(1),
-        sweep_at: Cell::new(SWEEP_AT),
-    };
+    static REGISTRY: Registry = Registry::default();
 }
 
-/// The next id after `next` that `in_use` does not hold, so a wrapped counter never replaces a
-/// live entry.
-fn fresh_id(next: &Cell<u32>, in_use: impl Fn(u32) -> bool) -> u32 {
-    loop {
-        let id = next.get();
-        next.set(id.wrapping_add(1).max(1));
-        if !in_use(id) {
-            return id;
-        }
-    }
-}
-
-/// Close every connection this thread still holds.
+/// Close everything this thread still holds.
 pub fn reset() {
-    drop_statements(|_| true);
-    let databases = REGISTRY.with(|registry| registry.databases.take());
-    drop(databases);
-}
-
-/// Finalize the statements that `doomed` picks. SQLite can call back while it finalizes, so they
-/// leave the table first.
-fn drop_statements(doomed: impl Fn(&Statement) -> bool) {
-    let dropped: Vec<_> = REGISTRY.with(|registry| {
-        let mut statements = registry.statements.borrow_mut();
-        statements
-            .extract_if(|_, statement| doomed(statement))
-            .collect()
+    REGISTRY.with(|registry| {
+        registry.backups.clear();
+        registry.statements.clear();
+        registry.databases.clear();
     });
-    drop(dropped);
-}
-
-/// Finalize the statements whose JavaScript object is gone, as Node does when it collects one.
-/// Each sweep waits until the table has doubled, so that `prepare` stays cheap.
-fn sweep() {
-    let count = || REGISTRY.with(|registry| registry.statements.borrow().len());
-    if count() < REGISTRY.with(|registry| registry.sweep_at.get()) {
-        return;
-    }
-    drop_statements(Statement::is_abandoned);
-    let next = (count() * 2).max(SWEEP_AT);
-    REGISTRY.with(|registry| registry.sweep_at.set(next));
 }
 
 /// An error as Node throws it: the JavaScript class, its `code` and message, and for a SQLite
 /// failure its `errcode` / `errstr`.
 #[derive(Debug)]
 pub struct Fault {
-    class: &'static str,
+    pub class: &'static str,
     pub code: &'static str,
     pub message: String,
-    sqlite: Option<(i32, String)>,
+    sqlite: Option<(c_int, String)>,
 }
 
 impl Fault {
@@ -188,7 +158,7 @@ impl Fault {
 }
 
 /// `sqlite3_errstr`: the generic text of a result code (Node's `errstr`).
-fn error_string(code: i32) -> String {
+pub fn error_string(code: i32) -> String {
     // SAFETY: sqlite3_errstr returns a pointer to a static, NUL-terminated string for any code.
     let text = unsafe { CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(code)) };
     text.to_string_lossy().into_owned()
@@ -213,6 +183,15 @@ pub fn c_text(text: &str) -> CString {
     CString::new(&text[..end]).unwrap_or_default()
 }
 
+/// A copy of a string that SQLite owns.
+///
+/// # Safety
+/// `text` is null or a string that ends with a null character.
+pub unsafe fn copied(text: *const c_char) -> Option<String> {
+    let text = (!text.is_null()).then(|| CStr::from_ptr(text))?;
+    Some(text.to_string_lossy().into_owned())
+}
+
 pub fn text<'a>(request: &'a Json, key: &str) -> &'a str {
     request[key].as_str().unwrap_or("")
 }
@@ -235,13 +214,13 @@ fn number(request: &Json, key: &str) -> u32 {
 
 fn database_of(request: &Request) -> Result<Rc<Database>, Fault> {
     let id = number(request, "id");
-    let found = REGISTRY.with(|registry| registry.databases.borrow().get(&id).cloned());
+    let found = REGISTRY.with(|registry| registry.databases.get(id));
     found.ok_or_else(not_open)
 }
 
 fn statement_of(request: &Request) -> Result<Rc<Statement>, Fault> {
     let id = number(request, "statement");
-    let found = REGISTRY.with(|registry| registry.statements.borrow().get(&id).cloned());
+    let found = REGISTRY.with(|registry| registry.statements.get(id));
     found.ok_or_else(|| Fault::state("statement has been finalized"))
 }
 
@@ -263,6 +242,20 @@ fn open_flags(read_only: bool) -> OpenFlags {
     mode | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
+/// For `loadExtension()` alone: the SQL function `load_extension()` stays off, as in Node.
+fn allow_extensions(connection: &Connection, allow: bool) -> Result<(), Fault> {
+    let option = ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION;
+    let unused = std::ptr::null_mut::<c_int>();
+    // SAFETY: the connection is open; this option takes an int and a pointer that may be null.
+    unsafe {
+        let handle = connection.handle();
+        match ffi::sqlite3_db_config(handle, option, c_int::from(allow), unused) {
+            ffi::SQLITE_OK => Ok(()),
+            _ => Err(sqlite_fault(handle)),
+        }
+    }
+}
+
 fn configure(database: &Connection, request: &Json) -> Result<(), Fault> {
     // rusqlite waits 5 s on a locked database by default; Node waits only when asked to.
     let timeout = request["timeout"].as_u64().unwrap_or(0);
@@ -278,7 +271,7 @@ fn configure(database: &Connection, request: &Json) -> Result<(), Fault> {
         DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
         flag(request, "defensive"),
     )?;
-    Ok(())
+    allow_extensions(database, flag(request, "allowExtension"))
 }
 
 /// rusqlite appends the path to "unable to open database file"; Node reports SQLite's text.
@@ -297,30 +290,52 @@ fn open(request: &Request) -> Result<Json, Fault> {
     let connection = Connection::open_with_flags(location, flags)
         .map_err(|error| open_fault(error, location))?;
     configure(&connection, request)?;
-    let id = REGISTRY.with(|registry| {
-        let mut databases = registry.databases.borrow_mut();
-        let id = fresh_id(&registry.next_database, |id| databases.contains_key(&id));
-        let database = Database {
-            connection,
-            id,
-            depth: Rc::new(Cell::new(0)),
-        };
-        databases.insert(id, Rc::new(database));
-        id
-    });
+    let database = |id| Database {
+        connection,
+        id,
+        authorizer: RefCell::new(None),
+        statements: RefCell::default(),
+        depth: Rc::new(Cell::new(0)),
+    };
+    let id = REGISTRY.with(|registry| registry.databases.insert(database));
+    for limit in items(request, "limits") {
+        let (limit, value) = (limit[0].as_i64(), limit[1].as_i64());
+        set_limit(id, limit.unwrap_or(-1), value.unwrap_or(-1));
+    }
     Ok(json!(id))
 }
 
+fn set_limit(database: u32, limit: i64, value: i64) -> Option<c_int> {
+    let database = REGISTRY.with(|registry| registry.databases.get(database))?;
+    // SAFETY: the connection is open; a negative value only asks.
+    Some(unsafe { ffi::sqlite3_limit(database.handle(), limit as c_int, value as c_int) })
+}
+
+/// The limit before the call, which sets it unless the value is negative.
+fn limit(request: &Request) -> Result<Json, Fault> {
+    let asked = |key| request[key].as_i64().unwrap_or(-1);
+    let before = set_limit(number(request, "id"), asked("limit"), asked("value"));
+    before.map(|limit| json!(limit)).ok_or_else(not_open)
+}
+
 fn close(request: &Request) -> Result<Json, Fault> {
+    let database = outside_callbacks(request, "closed")?;
+    REGISTRY.with(|registry| {
+        registry.statements.drop_all(database.statements.take());
+        registry.databases.remove(database.id);
+    });
+    Ok(Json::Null)
+}
+
+/// The database, unless one of its callbacks is running.
+fn outside_callbacks(request: &Request, action: &str) -> Result<Rc<Database>, Fault> {
     let database = database_of(request)?;
     if database.depth.get() > 0 {
-        return Err(Fault::state(
-            "database cannot be closed while in a callback",
-        ));
+        return Err(Fault::state(format!(
+            "database cannot be {action} while in a callback"
+        )));
     }
-    drop_statements(|statement| statement.database.id == database.id);
-    REGISTRY.with(|registry| registry.databases.borrow_mut().remove(&database.id));
-    Ok(Json::Null)
+    Ok(database)
 }
 
 fn exec(request: &Request) -> Result<Json, Fault> {
@@ -341,31 +356,62 @@ fn exec(request: &Request) -> Result<Json, Fault> {
 
 fn defensive(request: &Request) -> Result<Json, Fault> {
     let active = flag(request, "active");
-    let database = database_of(request)?;
-    let connection = &database.connection;
-    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)?;
+    database_of(request)?.configure(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)
+}
+
+fn enable_extensions(request: &Request) -> Result<Json, Fault> {
+    let allow = flag(request, "allow");
+    allow_extensions(&database_of(request)?.connection, allow)?;
     Ok(Json::Null)
+}
+
+fn load_extension(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    let path = c_text(text(request, "path"));
+    let entry = request["entry"].as_str().map(c_text);
+    let entry = entry
+        .as_ref()
+        .map_or(std::ptr::null(), |entry| entry.as_ptr());
+    let mut problem = std::ptr::null_mut();
+    // SAFETY: the connection is open, the strings end with a null character, and the message is
+    // ours to free, after it is copied.
+    let (code, message) = unsafe {
+        let code =
+            ffi::sqlite3_load_extension(database.handle(), path.as_ptr(), entry, &mut problem);
+        let message = copied(problem).unwrap_or_default();
+        ffi::sqlite3_free(problem.cast());
+        (code, message)
+    };
+    match code {
+        ffi::SQLITE_OK => Ok(Json::Null),
+        _ => Err(Fault::new("Error", "ERR_LOAD_SQLITE_EXTENSION", message)),
+    }
+}
+
+/// The file of a database of the connection, null when it is in memory.
+fn location(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    let name = c_text(text(request, "name"));
+    // SAFETY: the connection is open, and it owns the string.
+    let file = unsafe { copied(ffi::sqlite3_db_filename(database.handle(), name.as_ptr())) };
+    Ok(json!(file.filter(|file| !file.is_empty())))
 }
 
 fn prepare(request: &Request) -> Result<Json, Fault> {
     let database = database_of(request)?;
     let owner = request.values.owner.clone();
     let statement = Statement::prepare(database, text(request, "sql"), owner)?;
-    sweep();
-    let id = REGISTRY.with(|registry| {
-        let mut statements = registry.statements.borrow_mut();
-        let id = fresh_id(&registry.next_statement, |id| statements.contains_key(&id));
-        statements.insert(id, Rc::new(statement));
-        id
-    });
-    Ok(json!(id))
+    Ok(REGISTRY.with(|registry| {
+        registry.statements.sweep(Statement::is_abandoned);
+        json!(registry.statements.insert(|id| statement.known_as(id)))
+    }))
 }
 
 /// `close()` of a statement.
 fn finalize(request: &Request) -> Result<Json, Fault> {
     let statement = idle_statement(request)?;
     let id = number(request, "statement");
-    REGISTRY.with(|registry| registry.statements.borrow_mut().remove(&id));
+    REGISTRY.with(|registry| registry.statements.remove(id));
     drop(statement);
     Ok(Json::Null)
 }
@@ -376,6 +422,64 @@ fn in_transaction(request: &Request) -> Result<Json, Fault> {
 
 fn define_function(request: &Request) -> Result<Json, Fault> {
     callbacks::define_function(&*database_of(request)?, request)?;
+    Ok(Json::Null)
+}
+
+fn define_aggregate(request: &Request) -> Result<Json, Fault> {
+    crate::node_sqlite_aggregate::define(&*database_of(request)?, request)?;
+    Ok(Json::Null)
+}
+
+/// `setAuthorizer()`: without a function there is none any more.
+fn authorize(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    let callback = request.values.function(0);
+    let authorizer =
+        callback.map(|callback| Box::new(Authorizer::new(callback, database.depth.clone())));
+    database.check(callbacks::set_authorizer(&database, authorizer.as_deref()))?;
+    database.authorizer.replace(authorizer);
+    Ok(Json::Null)
+}
+
+/// The bytes of a `{"blob": …}` cell.
+fn bytes_of(request: &Request, key: &str) -> Result<Vec<u8>, Fault> {
+    match to_value(&request[key], 0)? {
+        Value::Blob(bytes) => Ok(bytes),
+        _ => Err(unbindable(0)),
+    }
+}
+
+fn serialize(request: &Request) -> Result<Json, Fault> {
+    copies::serialize(&*database_of(request)?, text(request, "name"))
+}
+
+/// Without bytes it only asks whether `deserialize()` is allowed now.
+fn deserialize(request: &Request) -> Result<Json, Fault> {
+    let database = outside_callbacks(request, "deserialized")?;
+    if request["bytes"].is_null() {
+        return Ok(Json::Null);
+    }
+    let bytes = bytes_of(request, "bytes")?;
+    let statements = database.statements.take();
+    REGISTRY.with(|registry| registry.statements.drop_all(statements));
+    copies::deserialize(&database, text(request, "name"), &bytes)?;
+    Ok(Json::Null)
+}
+
+fn start_backup(request: &Request) -> Result<Json, Fault> {
+    let backup = Backup::start(database_of(request)?, request)?;
+    let id = REGISTRY.with(|registry| registry.backups.insert(|_| backup));
+    Ok(json!(id))
+}
+
+fn step_backup(request: &Request) -> Result<Json, Fault> {
+    let backup = REGISTRY.with(|registry| registry.backups.get(number(request, "backup")));
+    let pages = request["pages"].as_i64().unwrap_or(-1) as c_int;
+    backup.ok_or_else(not_open)?.step(pages)
+}
+
+fn end_backup(request: &Request) -> Result<Json, Fault> {
+    REGISTRY.with(|registry| registry.backups.remove(number(request, "backup")));
     Ok(Json::Null)
 }
 
@@ -467,8 +571,12 @@ pub fn cell(value: ValueRef<'_>, big_ints: bool) -> Result<Json, Fault> {
         ValueRef::Integer(integer) => integer_cell(integer, big_ints),
         ValueRef::Real(real) => Ok(real_cell(real)),
         ValueRef::Text(bytes) => Ok(json!(String::from_utf8_lossy(bytes))),
-        ValueRef::Blob(bytes) => Ok(json!({"blob": STANDARD.encode(bytes)})),
+        ValueRef::Blob(bytes) => Ok(bytes_cell(bytes)),
     }
+}
+
+pub fn bytes_cell(bytes: &[u8]) -> Json {
+    json!({"blob": STANDARD.encode(bytes)})
 }
 
 /// `run`, `get` and `all`: bind, step, and report the rows, or the connection's counters.
@@ -517,6 +625,17 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("prepare", prepare),
     ("finalize", finalize),
     ("function", define_function),
+    ("aggregate", define_aggregate),
+    ("authorize", authorize),
+    ("limit", limit),
+    ("location", location),
+    ("extensions", enable_extensions),
+    ("load", load_extension),
+    ("serialize", serialize),
+    ("deserialize", deserialize),
+    ("backup", start_backup),
+    ("copy", step_backup),
+    ("endBackup", end_backup),
     ("transaction", in_transaction),
     ("defensive", defensive),
     ("columns", columns),

@@ -1,0 +1,266 @@
+const test = globalThis.it ?? require('node:test').test;
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync, backup, constants } = require('node:sqlite');
+
+const SCHEMA = 'CREATE TABLE fruit (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE box (id INTEGER PRIMARY KEY, size INTEGER)';
+const orchard = (options = {}) => {
+  const db = new DatabaseSync(':memory:', options);
+  db.exec(SCHEMA);
+  return db;
+};
+const numbers = (...list) => {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE numbers (n INTEGER)');
+  for (const n of list) db.prepare('INSERT INTO numbers VALUES (?)').run(n);
+  return db;
+};
+const value = (db, sql) => db.prepare(`SELECT ${sql} AS v`).get().v;
+const values = (db, sql) => db.prepare(sql).all().map((row) => row.v);
+const stateError = (message) => ({ name: 'Error', code: 'ERR_INVALID_STATE', message });
+const typeError = (message) => ({ name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE', message });
+const rangeError = (message) => ({ name: 'RangeError', code: 'ERR_OUT_OF_RANGE', message });
+
+const WINDOW = 'SELECT total(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS v FROM numbers';
+const total = { start: 0, step: (sum, n) => sum + n };
+
+test('aggregate() folds the rows of a group', () => {
+  const db = numbers(1, 2, 3);
+  const calls = [];
+  db.aggregate('total', {
+    start: () => { calls.push('start'); return []; },
+    step: (list, n) => { calls.push(n); return [...list, n]; },
+    result: (list) => list.join(),
+  });
+  assert.equal(value(db, '(SELECT total(n) FROM numbers)'), '1,2,3');
+  assert.deepEqual(calls, ['start', 1, 2, 3]);
+  assert.deepEqual(values(db, 'SELECT total(n) AS v FROM numbers GROUP BY n % 2 ORDER BY n % 2'), ['2', '1,3']);
+  assert.equal(value(db, '(SELECT total(n) FROM numbers WHERE 0)'), '');
+  db.aggregate('total', { start: 10n, useBigIntArguments: true, varargs: true, step: (sum, ...list) => sum + list.reduce((a, b) => a + b) });
+  assert.equal(value(db, '(SELECT total(n, 1) FROM numbers)'), 19);
+  db.aggregate('none', { start: 0, step: (count) => count + 1 });
+  assert.equal(value(db, '(SELECT none() FROM numbers)'), 3);
+});
+
+test('aggregate() with inverse is a window function', () => {
+  const db = numbers(1, 2, 3, 4);
+  db.aggregate('total', total);
+  assert.throws(() => values(db, WINDOW), { code: 'ERR_SQLITE_ERROR', message: 'total() may not be used as a window function' });
+  db.aggregate('total', { ...total, inverse: (sum, n) => sum - n, result: (sum) => sum * 10 });
+  assert.deepEqual(values(db, WINDOW), [10, 30, 50, 70]);
+  assert.equal(value(db, '(SELECT total(n) FROM numbers)'), 100);
+  const iterator = db.prepare(WINDOW).iterate();
+  assert.equal(iterator.next().value.v, 10);
+  iterator.return();
+  db.prepare(WINDOW).iterate().next();
+  db.close();
+});
+
+test('what an aggregate throws comes out as the same object', () => {
+  const db = numbers(1, 2, 3);
+  const own = new Error('own');
+  const fail = () => { throw own; };
+  const same = (run) => assert.throws(run, (error) => error === own);
+  for (const part of [{ start: fail }, { result: fail }, { inverse: fail }]) {
+    db.aggregate('total', { ...total, inverse: (sum) => sum, ...part });
+    same(() => values(db, WINDOW));
+    same(() => db.exec(WINDOW));
+  }
+  db.aggregate('total', { start: 0, step: (sum, n) => db.prepare('SELECT ? + ? AS v').get(sum, n).v });
+  assert.equal(value(db, '(SELECT total(n) FROM numbers)'), 6);
+  db.aggregate('total', { start: 0, step: (sum, n) => { db.close(); return n; } });
+  // (Node 24 loses what `step` throws when `result` then returns)
+  if (globalThis.it) assert.throws(() => value(db, '(SELECT total(n) FROM numbers)'), stateError('database cannot be closed while in a callback'));
+  assert.equal(db.isOpen, true);
+});
+
+test('aggregate() checks its options in the order of Node', () => {
+  const db = numbers();
+  const step = () => 1;
+  for (const [options, message] of [
+    [{}, 'The "options.start" argument must be a function or a primitive value.'],
+    [{ start: 1, varargs: 1 }, 'The "options.step" argument must be a function.'],
+    [{ start: 1, step, useBigIntArguments: 1, varargs: 1 }, 'The "options.useBigIntArguments" argument must be a boolean.'],
+    [{ start: 1, step, varargs: 1, directOnly: 1 }, 'The "options.varargs" argument must be a boolean.'],
+    [{ start: 1, step, directOnly: 1, inverse: 1 }, 'The "options.directOnly" argument must be a boolean.'],
+    [{ start: 1, step, inverse: 1 }, 'The "options.inverse" argument must be a function.'],
+  ]) assert.throws(() => db.aggregate('total', options), typeError(message));
+});
+
+test('serialize() and deserialize() copy a database', () => {
+  const db = orchard();
+  db.exec("INSERT INTO fruit VALUES (1, 'apple')");
+  const bytes = db.serialize();
+  assert.equal(Buffer.from(bytes.subarray(0, 15)).toString(), 'SQLite format 3');
+  const copy = new DatabaseSync(':memory:');
+  const before = copy.prepare('SELECT 1');
+  assert.equal(copy.deserialize(bytes), undefined);
+  assert.throws(() => before.get(), stateError('statement has been finalized'));
+  copy.exec("INSERT INTO fruit VALUES (2, 'plum')");
+  assert.deepEqual(values(copy, 'SELECT name AS v FROM fruit'), ['apple', 'plum']);
+  assert.throws(() => copy.serialize(1), typeError('The "dbName" argument must be a string.'));
+  assert.throws(() => copy.deserialize('x'), typeError('The "buffer" argument must be a Uint8Array.'));
+  assert.throws(() => copy.deserialize(new Uint8Array(0)), { name: 'TypeError', code: 'ERR_INVALID_ARG_VALUE' });
+  assert.throws(() => copy.deserialize(bytes, { dbName: 1 }), typeError('The "options.dbName" argument must be a string.'));
+  copy.function('swap', () => copy.deserialize(bytes));
+  assert.throws(() => value(copy, 'swap()'), stateError('database cannot be deserialized while in a callback'));
+});
+
+test('setAuthorizer() allows, denies and ignores', () => {
+  const db = orchard();
+  db.exec("INSERT INTO fruit VALUES (1, 'apple')");
+  const calls = [];
+  assert.equal(db.setAuthorizer((...details) => { calls.push(details); return constants.SQLITE_OK; }), undefined);
+  const select = db.prepare('SELECT name FROM fruit');
+  assert.deepEqual(calls, [[constants.SQLITE_SELECT, null, null, null, null], [constants.SQLITE_READ, 'fruit', 'name', 'main', null]]);
+  select.get();
+  select.all();
+  assert.equal(calls.length, 2, 'only prepare() asks');
+  const onRead = (answer) => db.setAuthorizer((action) => (action === constants.SQLITE_READ ? answer : constants.SQLITE_OK));
+  onRead(constants.SQLITE_DENY);
+  const denied = { code: 'ERR_SQLITE_ERROR', errcode: 23, message: 'access to fruit.name is prohibited' };
+  assert.throws(() => db.prepare('SELECT name FROM fruit'), denied);
+  assert.throws(() => select.get(), denied, 'a prepared statement asks again');
+  onRead(constants.SQLITE_IGNORE);
+  assert.equal(value(db, '(SELECT name FROM fruit)'), null);
+  for (const [answer, name, message] of [['x', 'TypeError', 'Authorizer callback must return an integer authorization code'], [3, 'RangeError', 'Authorizer callback returned a invalid authorization code']]) {
+    db.setAuthorizer(() => answer);
+    assert.throws(() => db.prepare('SELECT 1'), { name, message });
+  }
+  const own = new Error('own');
+  db.setAuthorizer(() => { throw own; });
+  assert.throws(() => db.exec('SELECT 1'), (error) => error === own);
+  db.setAuthorizer(null);
+  assert.equal(value(db, '1'), 1);
+  assert.throws(() => db.setAuthorizer(undefined), typeError('The "callback" argument must be a function or null.'));
+});
+
+test('an authorizer cannot use its database', () => {
+  const db = orchard();
+  const select = db.prepare('SELECT 1 AS v');
+  const store = db.createTagStore();
+  const refused = stateError('database cannot be accessed from an authorizer callback');
+  let checked = 0;
+  db.setAuthorizer(() => {
+    for (const use of [
+      () => db.exec('SELECT 1'), () => db.prepare('SELECT 1'), () => select.get(), () => select.iterate(), () => db.function('f', () => 1),
+      () => db.setAuthorizer(null), () => db.serialize(), () => store.get`SELECT 1`, () => { db.limits.attach = 1; }, () => db.enableDefensive(true),
+    ]) assert.throws(use, refused);
+    assert.throws(() => db.close(), stateError('database cannot be closed while in a callback'));
+    assert.equal(select.sourceSQL, 'SELECT 1 AS v');
+    checked += 1;
+    return constants.SQLITE_OK;
+  });
+  db.exec('SELECT 2');
+  assert.equal(checked, 1);
+});
+
+test('createTagStore() keeps statements by their SQL', () => {
+  const db = orchard();
+  const sql = db.createTagStore(2);
+  assert.deepEqual([sql.capacity, sql.size, sql.db === db], [2, 0, true]);
+  assert.deepEqual(sql.run`INSERT INTO fruit (name) VALUES (${'apple'})`, { changes: 1, lastInsertRowid: 1 });
+  sql.run`INSERT INTO fruit (name) VALUES (${'plum'})`;
+  assert.equal(sql.size, 1);
+  assert.equal(sql.get`SELECT name FROM fruit WHERE id = ${2}`.name, 'plum');
+  assert.equal(sql.all`SELECT name FROM fruit`.length, 2);
+  assert.equal(sql.size, 2);
+  const iterator = sql.iterate`SELECT name FROM fruit`;
+  assert.equal(iterator.next().value.name, 'apple');
+  sql.get`SELECT name FROM fruit`;
+  assert.throws(() => iterator.next(), stateError('iterator was invalidated'));
+  assert.throws(() => sql.get`SELECT ${1}, :named`, { code: 'ERR_INVALID_ARG_VALUE', message: 'SQLite parameters must be bound using template literal placeholders.' });
+  assert.throws(() => sql.get`SELECT ${{}}`, typeError('Provided value cannot be bound to SQLite parameter 1.'));
+  assert.throws(() => sql.get('SELECT 1'), typeError('First argument must be an array of strings (template literal).'));
+  sql.clear();
+  assert.equal(sql.size, 0);
+  sql.get`SELECT 1`;
+  db.close();
+  assert.throws(() => sql.get`SELECT 1`, stateError('database is not open'));
+  db.open();
+  assert.equal(sql.get`SELECT 1 AS v`.v, 1);
+  assert.throws(() => db.createTagStore('x'), typeError('The "maxSize" argument must be a positive integer.'));
+  assert.throws(() => db.createTagStore(0), rangeError('The "maxSize" argument must be a positive integer.'));
+});
+
+test('limits are read, set and given to the constructor', () => {
+  const db = orchard({ limits: { attach: 0 } });
+  assert.equal(db.limits.attach, 0);
+  assert.throws(() => db.exec("ATTACH ':memory:' AS other"), { message: 'too many attached databases - max 0' });
+  db.limits.attach = 3;
+  assert.equal(db.limits.attach, 3);
+  db.limits.attach = Infinity;
+  assert.equal(db.limits.attach, 10);
+  assert.throws(() => { db.limits.attach = 1.5; }, typeError('Limit value must be a non-negative integer or Infinity.'));
+  assert.throws(() => { db.limits.attach = -1; }, rangeError('Limit value must be non-negative.'));
+  assert.throws(() => orchard({ limits: { attach: 'x' } }), typeError('The "options.limits.attach" argument must be an integer.'));
+  assert.throws(() => orchard({ limits: { attach: -1 } }), rangeError('The "options.limits.attach" argument must be non-negative.'));
+  db.close();
+  assert.throws(() => db.limits.attach, stateError('database is not open'));
+});
+
+test('the first value is an object of names unless it is bytes', () => {
+  const db = orchard();
+  const first = (sql, given) => db.prepare(sql).get(given).v;
+  assert.equal(first('SELECT ? AS v', () => {}), null);
+  assert.equal(first('SELECT $a AS v', Object.assign(() => {}, { a: 5 })), 5);
+  assert.deepEqual(first('SELECT ? AS v', new SharedArrayBuffer(2)), new Uint8Array(2));
+  assert.throws(() => db.prepare('SELECT ?, ?').get(1, () => {}), typeError('Provided value cannot be bound to SQLite parameter 2.'));
+});
+
+test('a length that is no count is refused', () => {
+  if (!globalThis.it && !process.version.startsWith('v24.')) return; // Node 26 converts it
+  const db = orchard();
+  for (const length of [undefined, Infinity, NaN, 2 ** 40, 5000]) {
+    const callback = Object.defineProperty(() => 1, 'length', { value: length });
+    assert.throws(() => db.function('f', callback), { code: 'ERR_SQLITE_ERROR', errcode: 0, message: 'not an error' });
+    assert.throws(() => db.aggregate('f', { start: 0, step: callback }), { code: 'ERR_SQLITE_ERROR', errcode: 0, message: 'not an error' });
+  }
+});
+
+test('extensions load only when they are allowed', () => {
+  const db = orchard();
+  assert.throws(() => db.loadExtension('/nowhere/x'), stateError('extension loading is not allowed'));
+  assert.throws(() => db.enableLoadExtension(true), stateError('Cannot enable extension loading because it was disabled at database creation.'));
+  assert.throws(() => db.enableLoadExtension(1), typeError('The "allow" argument must be a boolean.'));
+  const open = orchard({ allowExtension: true });
+  assert.throws(() => open.loadExtension('/nowhere/x'), { code: 'ERR_LOAD_SQLITE_EXTENSION' });
+  assert.throws(() => open.loadExtension(1), typeError('The "path" argument must be a string.'));
+  open.enableLoadExtension(false);
+  assert.throws(() => open.loadExtension('/nowhere/x'), stateError('extension loading is not allowed'));
+});
+
+test('backup() copies to a file, a part at a time', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-backup-'));
+  const file = (name) => path.join(dir, name);
+  const db = numbers();
+  db.exec('WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 50) INSERT INTO numbers SELECT zeroblob(4000) FROM c');
+  try {
+    const seen = [];
+    const total = await backup(db, file('a.db'), { rate: 30, progress: (state) => seen.push(state) });
+    assert.deepEqual(seen, [{ totalPages: total, remainingPages: total - 30 }]);
+    const copy = new DatabaseSync(new URL(`file://${file('a.db')}?mode=ro`));
+    assert.equal(value(copy, '(SELECT count(*) FROM numbers)'), 50);
+    assert.equal(copy.location(), fs.realpathSync(file('a.db')));
+    assert.throws(() => copy.exec('DROP TABLE numbers'), { message: 'attempt to write a readonly database' });
+    copy.close();
+    const before = process.cwd();
+    process.chdir(dir);
+    try { assert.equal(new DatabaseSync('a.db').location(), fs.realpathSync(file('a.db'))); } finally { process.chdir(before); }
+    const own = new Error('own');
+    await assert.rejects(backup(db, file('b.db'), { rate: 1, progress: () => { throw own; } }), (error) => error === own);
+    await assert.rejects(backup(db, file('none/c.db')), { code: 'ERR_SQLITE_ERROR', errcode: 14, message: 'unable to open database file' });
+    await assert.rejects(backup(db, file('d.db'), { source: 'nope' }), { message: 'unknown database nope' });
+    const running = backup(db, file('e.db'), { rate: 1 });
+    db.close();
+    assert.equal(await running, total, 'the source can close meanwhile');
+    assert.throws(() => backup(db, file('f.db')), stateError('database is not open'));
+    assert.throws(() => backup(), { code: 'ERR_INVALID_ARG_TYPE' });
+    assert.throws(() => backup(orchard(), 1), typeError('The "path" argument must be a string, Uint8Array, or URL without null bytes.'));
+    assert.throws(() => backup(orchard(), 'x', { rate: 0 }), rangeError('The "options.rate" argument must be a positive integer.'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

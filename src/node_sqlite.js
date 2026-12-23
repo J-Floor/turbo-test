@@ -1,6 +1,7 @@
-// node:sqlite (DatabaseSync, StatementSync, constants), over the engine in node_sqlite.rs. Every
-// call is one JSON request and one JSON response (`__ttSqlite`); a function that SQLite is to call,
-// and the object that a new statement belongs to, go beside the request.
+// node:sqlite, over the engine in node_sqlite.rs. Every call is one JSON request and one JSON
+// response (`__ttSqlite`); the functions that SQLite is to call, and the object that a new
+// statement belongs to, go beside the request. As in Node, the methods are enumerable,
+// and the properties with a getter belong to each object.
 const __sqlite = (() => {
   const OPTION_DEFAULTS = {
     open: true,
@@ -28,8 +29,9 @@ const __sqlite = (() => {
     return error;
   }
   // Throws what a function that SQLite called has thrown, as the same object.
-  function nativeCall(request, ...values) {
-    const reply = JSON.parse(globalThis.__ttSqlite(__nativeJson(request), ...values));
+  const nativeCall = (request, ...values) => nativeText(__nativeJson(request), ...values);
+  function nativeText(request, ...values) {
+    const reply = JSON.parse(globalThis.__ttSqlite(request, ...values));
     if (reply.error) throw makeError(reply.error);
     return reply.ok;
   }
@@ -43,10 +45,11 @@ const __sqlite = (() => {
   function blobCell(buffer, offset, length) {
     return { blob: globalThis.Buffer.from(buffer, offset, length).toString('base64') };
   }
+  const isBuffer = (value) => value instanceof ArrayBuffer || value instanceof SharedArrayBuffer;
   function encodeObject(value) {
     if (value === null) return null;
     if (ArrayBuffer.isView(value)) return blobCell(value.buffer, value.byteOffset, value.byteLength);
-    if (nodeAtLeast(24) && value instanceof ArrayBuffer) return blobCell(value, 0, value.byteLength);
+    if (nodeAtLeast(24) && isBuffer(value)) return blobCell(value, 0, value.byteLength);
     return UNBINDABLE;
   }
   const ENCODERS = {
@@ -79,8 +82,8 @@ const __sqlite = (() => {
 
   // The first argument is the named-parameter object unless it is a value that binds as a blob.
   function isNamedObject(value) {
-    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return false;
-    return !(nodeAtLeast(24) && value instanceof ArrayBuffer);
+    if (!isObject(value) || ArrayBuffer.isView(value)) return false;
+    return !(nodeAtLeast(24) && isBuffer(value));
   }
   function splitArguments(args) {
     if (!isNamedObject(args[0])) return { positional: args.map(encode) };
@@ -98,7 +101,38 @@ const __sqlite = (() => {
   function readOptions(passed, options) {
     if (passed) requireObject(options, 'options');
     const source = passed ? options : {};
-    return { timeout: timeoutOption(source), ...booleanOptions(source, OPTION_DEFAULTS) };
+    return { timeout: timeoutOption(source), ...booleanOptions(source, OPTION_DEFAULTS), limits: limitsOption(source.limits) };
+  }
+  // The names of SQLite's limits, each at the index of its number.
+  const LIMITS = [
+    'length', 'sqlLength', 'column', 'exprDepth', 'compoundSelect', 'vdbeOp',
+    'functionArg', 'attach', 'likePatternLength', 'variableNumber', 'triggerDepth',
+  ];
+  function limitOption(value, name) {
+    if (!isInt32(value)) argumentType(`The "options.limits.${name}" argument must be an integer.`);
+    if (value < 0) fail('RangeError', 'ERR_OUT_OF_RANGE', `The "options.limits.${name}" argument must be non-negative.`);
+    return value;
+  }
+  function limitsOption(limits) {
+    if (limits === undefined) return [];
+    requireObject(limits, 'options.limits');
+    const given = LIMITS.map((name, limit) => [limit, limits[name], name]).filter(([, value]) => value !== undefined);
+    return given.map(([limit, value, name]) => [limit, limitOption(value, name)]);
+  }
+  function limitValue(value) {
+    if (value === Infinity) return 2 ** 31 - 1;
+    if (!isInt32(value)) argumentType('Limit value must be a non-negative integer or Infinity.');
+    if (value < 0) fail('RangeError', 'ERR_OUT_OF_RANGE', 'Limit value must be non-negative.');
+    return value;
+  }
+  function limitsOf(database) {
+    const limits = {};
+    LIMITS.forEach((name, limit) => Object.defineProperty(limits, name, {
+      enumerable: true,
+      get: () => nativeCall({ op: 'limit', id: openState(database).id, limit }),
+      set: (value) => { nativeCall({ op: 'limit', id: usableState(database).id, limit, value: limitValue(value) }); },
+    }));
+    return limits;
   }
   const isObject = (value) => (typeof value === 'object' && value !== null) || typeof value === 'function';
   function requireObject(value, name) {
@@ -114,18 +148,39 @@ const __sqlite = (() => {
     }
     return chosen;
   }
-  function locationOf(path) {
-    let text = null;
-    if (typeof path === 'string') text = path;
-    else if (path instanceof URL) text = globalThis.__fileURLToPath(path);
-    else if (ArrayBuffer.isView(path)) text = globalThis.Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString();
-    if (text === null || text.includes('\0')) {
-      argumentType('The "path" argument must be a string, Uint8Array, or URL without null bytes.');
-    }
-    return text;
+  const isInt32 = (value) => typeof value === 'number' && (value | 0) === value;
+  const isBytes = (value) => ArrayBuffer.isView(value) && value[Symbol.toStringTag] === 'Uint8Array';
+  function requireFunction(value, name) {
+    if (typeof value !== 'function') argumentType(`The "${name}" argument must be a function.`);
+    return value;
   }
-  function requireSql(sql) {
-    if (typeof sql !== 'string') argumentType('The "sql" argument must be a string.');
+  function requireString(value, name) {
+    if (typeof value !== 'string') argumentType(`The "${name}" argument must be a string.`);
+    return value;
+  }
+  const stringOr = (value, fallback, name) => (value === undefined ? fallback : requireString(value, name));
+  // SQLite reads a `file:` URL itself, with its query.
+  function fileUrl(href) {
+    if (!URL.canParse(href)) fail('TypeError', 'ERR_INVALID_URL', 'Invalid URL');
+    if (!href.startsWith('file:')) fail('TypeError', 'ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file:');
+    return href;
+  }
+  // `process.chdir()` moves only this isolate, and SQLite would use the directory of the process.
+  function fromCwd(text) {
+    if (!globalThis.__ttChdirActive || !text || /^(:memory:$|file:)/.test(text)) return text;
+    return __path.resolve(text);
+  }
+  const withoutNull = (text) => (typeof text === 'string' && !text.includes('\0') ? text : undefined);
+  function pathText(path) {
+    if (isBytes(path)) return withoutNull(globalThis.Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString());
+    if (!isObject(path)) return withoutNull(path);
+    const href = withoutNull(path.href);
+    return href === undefined ? undefined : fileUrl(href);
+  }
+  function locationOf(path) {
+    const text = pathText(path);
+    if (text === undefined) argumentType('The "path" argument must be a string, Uint8Array, or URL without null bytes.');
+    return fromCwd(text);
   }
   function requireBoolean(value, name) {
     if (typeof value !== 'boolean') argumentType(`The "${name}" argument must be a boolean.`);
@@ -136,6 +191,24 @@ const __sqlite = (() => {
     if (!state.id) invalidState('database is not open');
     return state;
   }
+  // SQLite's authorizer must not use the connection that calls it.
+  const refuseAuthorizer = () => invalidState('database cannot be accessed from an authorizer callback');
+  function usableState(database) {
+    const state = openState(database);
+    if (state.authorizing > 0) refuseAuthorizer();
+    return state;
+  }
+  function showMethods(...classes) {
+    for (const { prototype } of classes) {
+      for (const key of Reflect.ownKeys(prototype)) {
+        if (key !== 'constructor') Object.defineProperty(prototype, key, { enumerable: true });
+      }
+    }
+  }
+  // The objects of a class share the functions: V8 would keep a hidden class for each object.
+  function defineGetters(object, getters) {
+    for (const [key, get] of Object.entries(getters)) Object.defineProperty(object, key, { get, enumerable: true });
+  }
 
   function statementFlags({ returnArrays, readBigInts, allowBareNamedParameters, allowUnknownNamedParameters }, options) {
     const flags = { returnArrays, readBigInts, allowBareNamedParameters, allowUnknownNamedParameters };
@@ -143,6 +216,8 @@ const __sqlite = (() => {
     requireObject(options, 'options');
     return booleanOptions(options, flags);
   }
+  // A length that is no integer gives a count that SQLite refuses, as in Node.
+  const argumentCount = (callback) => (isInt32(callback.length) ? callback.length : 2 ** 31 - 1);
   // `DatabaseSync.function(name[, options], fn)`: the options are there only with three arguments.
   const FUNCTION_DEFAULTS = { useBigIntArguments: false, varargs: false, deterministic: false, directOnly: false };
   function functionOptions(args) {
@@ -150,42 +225,123 @@ const __sqlite = (() => {
     requireObject(args[1], 'options');
     return booleanOptions(args[1], FUNCTION_DEFAULTS);
   }
-  function requireFunction(value, name) {
-    if (typeof value !== 'function') argumentType(`The "${name}" argument must be a function.`);
-    return value;
+
+  // `DatabaseSync.aggregate(name, options)`. The value of the group is not an argument of the SQL.
+  const AGGREGATE_DEFAULTS = { useBigIntArguments: false, varargs: false, directOnly: false };
+  const inverseCount = (inverse) => (isInt32(inverse?.length) ? inverse.length : 0);
+  function aggregateOptions(options) {
+    const { start } = options;
+    if (start === undefined) argumentType('The "options.start" argument must be a function or a primitive value.');
+    const step = requireFunction(options.step, 'options.step');
+    const { result } = options;
+    const { varargs, ...flags } = booleanOptions(options, AGGREGATE_DEFAULTS);
+    const { inverse } = options;
+    if (inverse !== undefined) requireFunction(inverse, 'options.inverse');
+    const count = varargs ? -1 : Math.max(argumentCount(step) - 1, inverseCount(inverse) - 1, 0);
+    return { flags: { ...flags, count }, callbacks: [start, step, inverse, result] };
   }
+
+  // The answer of an authorizer: allow, deny or ignore.
+  function authorizationCode(code) {
+    if (!isInt32(code)) throw new TypeError('Authorizer callback must return an integer authorization code');
+    if (code < 0 || code > 2) throw new RangeError('Authorizer callback returned a invalid authorization code');
+    return code;
+  }
+  function authorizerOf(state, callback) {
+    return (...details) => {
+      state.authorizing += 1;
+      try { return authorizationCode(Reflect.apply(callback, undefined, details)); } finally { state.authorizing -= 1; }
+    };
+  }
+
+  // What each way to run a statement makes of the engine's reply.
+  const RESULTS = {
+    run({ changes, rowid }, { readBigInts }) {
+      const counter = readBigInts ? BigInt : Number;
+      return { changes: counter(changes), lastInsertRowid: counter(rowid) };
+    },
+    get({ columns, rows }, { returnArrays }) {
+      return rows.length ? shapeRow(columns, rows[0], returnArrays) : undefined;
+    },
+    all({ columns, rows }, { returnArrays }) {
+      return rows.map((cells) => shapeRow(columns, cells, returnArrays));
+    },
+    iterate: (generation, flags, stepper) => new StatementSyncIterator(CONSTRUCT, stepper(generation), flags),
+  };
+  const STEPS = new Set(['run', 'get', 'all', 'iterate', 'next', 'finish']);
+  // Runs a statement with the values of a template literal.
+  let runTemplate;
 
   // The engine keeps the statement until `close()`, or until this object is collected.
   class StatementSync {
     #id;
+    #state;
     #flags;
 
-    constructor(token, id, sql, flags) {
+    constructor(token, state, sql, flags) {
       if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+      this.#state = state;
       this.#flags = flags;
-      this.#id = nativeCall({ op: 'prepare', id, sql }, this);
+      this.#id = nativeCall({ op: 'prepare', id: state.id, sql }, this);
+      defineGetters(this, StatementSync.#getters);
+    }
+    static #getters = {
+      sourceSQL() { return this.#call('source'); },
+      expandedSQL() { return this.#expanded(); },
+    };
+    static {
+      runTemplate = (statement, op, values) => statement.#run(op, { positional: values.map(encode), template: true });
+    }
+    #guard(op) {
+      if (this.#state.authorizing === 0 || !STEPS.has(op)) return;
+      this.#call('source');
+      refuseAuthorizer();
     }
     #call(op, request) {
+      this.#guard(op);
       return nativeCall({ op, statement: this.#id, bigints: this.#flags.readBigInts, ...request });
     }
-    #execute(op, args) {
+    #run(op, values) {
       const { allowBareNamedParameters: bare, allowUnknownNamedParameters: unknown } = this.#flags;
-      return this.#call(op, { ...splitArguments(args), bare, unknown });
+      const reply = this.#call(op, { ...values, bare, unknown });
+      return RESULTS[op](reply, this.#flags, (generation) => this.#stepper(generation));
     }
-    #counter(text) {
-      return this.#flags.readBigInts ? BigInt(text) : Number(text);
+    // An iterator sends the same requests for each row, so their text is made once.
+    #stepper(generation) {
+      const texts = new Map();
+      return (op) => {
+        this.#guard(op);
+        const bigints = this.#flags.readBigInts;
+        const key = bigints ? `${op} bigints` : op;
+        if (!texts.has(key)) texts.set(key, __nativeJson({ op, statement: this.#id, bigints, generation }));
+        return nativeText(texts.get(key));
+      };
     }
     #setFlag(flag, enabled, name = flag) {
       this.#call('source');
       this.#flags[flag] = requireBoolean(enabled, name);
     }
-    get sourceSQL() {
-      return this.#call('source');
-    }
-    get expandedSQL() {
+    #expanded() {
       const sql = this.#call('expanded');
       if (sql === null) fail('Error', 'ERR_SQLITE_ERROR', 'Expanded SQL text would exceed configured limits');
       return sql;
+    }
+    iterate(...args) {
+      return this.#run('iterate', splitArguments(args));
+    }
+    all(...args) {
+      return this.#run('all', splitArguments(args));
+    }
+    get(...args) {
+      return this.#run('get', splitArguments(args));
+    }
+    run(...args) {
+      return this.#run('run', splitArguments(args));
+    }
+    columns() {
+      return this.#call('columns').map((column) => Object.assign(Object.create(null), {
+        column: column.column, database: column.database, name: column.name, table: column.table, type: column.type,
+      }));
     }
     setAllowBareNamedParameters(enabled) {
       this.#setFlag('allowBareNamedParameters', enabled);
@@ -198,27 +354,6 @@ const __sqlite = (() => {
     }
     setReturnArrays(enabled) {
       this.#setFlag('returnArrays', enabled);
-    }
-    columns() {
-      return this.#call('columns').map((column) => Object.assign(Object.create(null), {
-        column: column.column, database: column.database, name: column.name, table: column.table, type: column.type,
-      }));
-    }
-    run(...args) {
-      const reply = this.#execute('run', args);
-      return { changes: this.#counter(reply.changes), lastInsertRowid: this.#counter(reply.rowid) };
-    }
-    get(...args) {
-      const { columns, rows } = this.#execute('get', args);
-      return rows.length ? shapeRow(columns, rows[0], this.#flags.returnArrays) : undefined;
-    }
-    all(...args) {
-      const { columns, rows } = this.#execute('all', args);
-      return rows.map((cells) => shapeRow(columns, cells, this.#flags.returnArrays));
-    }
-    iterate(...args) {
-      const generation = this.#execute('iterate', args);
-      return new StatementSyncIterator(CONSTRUCT, (op) => this.#call(op, { generation }), this.#flags);
     }
     close() {
       this.#call('finalize');
@@ -266,22 +401,88 @@ const __sqlite = (() => {
     }
   }
 
+  // `DatabaseSync.createTagStore()`: statements by the SQL of a template literal, the least used
+  // one first. Closing the database finalizes them, so each is known by the opening it is from.
+  class SQLTagStore {
+    #database;
+    #capacity;
+    #statements = new Map();
+
+    constructor(token, database, capacity) {
+      if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+      this.#database = database;
+      this.#capacity = capacity;
+      defineGetters(this, SQLTagStore.#getters);
+    }
+    static #getters = {
+      capacity() { return this.#capacity; },
+      db() { return this.#database; },
+      size() { return this.#statements.size; },
+    };
+    #cached(sql, { opening }) {
+      const entry = this.#statements.get(sql);
+      this.#statements.delete(sql);
+      return entry?.opening === opening ? entry : undefined;
+    }
+    #run(op, strings, values) {
+      const state = usableState(this.#database);
+      const sql = templateSql(strings, values.length);
+      const entry = this.#cached(sql, state)
+        ?? { opening: state.opening, statement: new StatementSync(CONSTRUCT, state, sql, statementFlags(state)) };
+      this.#statements.set(sql, entry);
+      if (this.#statements.size > this.#capacity) this.#statements.delete(this.#statements.keys().next().value);
+      return runTemplate(entry.statement, op, values);
+    }
+    get(strings, ...values) {
+      return this.#run('get', strings, values);
+    }
+    all(strings, ...values) {
+      return this.#run('all', strings, values);
+    }
+    iterate(strings, ...values) {
+      return this.#run('iterate', strings, values);
+    }
+    run(strings, ...values) {
+      return this.#run('run', strings, values);
+    }
+    clear() {
+      this.#statements.clear();
+    }
+  }
+  function templateSql(strings, count) {
+    if (!Array.isArray(strings)) argumentType('First argument must be an array of strings (template literal).');
+    return strings.map((part, index) => {
+      if (typeof part !== 'string') argumentType('Template literal parts must be strings.');
+      return index < count ? `${part}?` : part;
+    }).join('');
+  }
+  function tagCapacity(maxSize) {
+    const message = 'The "maxSize" argument must be a positive integer.';
+    if (maxSize === undefined) return 1000;
+    if (typeof maxSize !== 'number') argumentType(message);
+    if (!isInt32(maxSize) || maxSize <= 0) fail('RangeError', 'ERR_OUT_OF_RANGE', message);
+    return maxSize;
+  }
+
+  function databaseNameOption(options) {
+    if (options === undefined) return 'main';
+    requireObject(options, 'options');
+    return stringOr(options.dbName, 'main', 'options.dbName');
+  }
+
+  const DATABASE_GETTERS = {
+    isOpen() { return states.get(this).id !== 0; },
+    isTransaction() { return nativeCall({ op: 'transaction', id: openState(this).id }); },
+    limits() { return states.get(this).limitsObject ??= limitsOf(this); },
+  };
   class DatabaseSync {
     constructor(path, options) {
       const location = locationOf(path);
       const settings = readOptions(arguments.length > 1, options);
-      states.set(this, { id: 0, location, ...settings });
+      states.set(this, { id: 0, location, authorizing: 0, opening: 0, extensions: settings.allowExtension, ...settings });
+      defineGetters(this, DATABASE_GETTERS);
+      this[Symbol.for('sqlite-type')] = 'node:sqlite';
       if (settings.open) this.open();
-    }
-    get isOpen() {
-      return states.get(this).id !== 0;
-    }
-    get isTransaction() {
-      return nativeCall({ op: 'transaction', id: openState(this).id });
-    }
-    location() {
-      const { location } = openState(this);
-      return location === ':memory:' ? null : location;
     }
     open() {
       const state = states.get(this);
@@ -289,41 +490,138 @@ const __sqlite = (() => {
       state.id = nativeCall({
         op: 'open', location: state.location, defensive: state.defensive, readOnly: state.readOnly, timeout: state.timeout,
         foreignKeys: state.enableForeignKeyConstraints, doubleQuotes: state.enableDoubleQuotedStringLiterals,
+        allowExtension: state.allowExtension, limits: state.limits,
       });
+      state.opening += 1;
     }
     close() {
       const state = openState(this);
       nativeCall({ op: 'close', id: state.id });
       state.id = 0;
     }
-    exec(sql) {
-      const { id } = openState(this);
-      requireSql(sql);
-      nativeCall({ op: 'exec', id, sql });
-    }
-    enableDefensive(active) {
-      const { id } = openState(this);
-      nativeCall({ op: 'defensive', id, active: requireBoolean(active, 'active') });
-    }
     prepare(sql, options) {
-      const state = openState(this);
-      requireSql(sql);
-      return new StatementSync(CONSTRUCT, state.id, sql, statementFlags(state, options));
+      const state = usableState(this);
+      requireString(sql, 'sql');
+      return new StatementSync(CONSTRUCT, state, sql, statementFlags(state, options));
+    }
+    exec(sql) {
+      const { id } = usableState(this);
+      nativeCall({ op: 'exec', id, sql: requireString(sql, 'sql') });
     }
     function(...args) {
-      const { id } = openState(this);
-      const [name] = args;
-      if (typeof name !== 'string') argumentType('The "name" argument must be a string.');
+      const { id } = usableState(this);
+      const name = requireString(args[0], 'name');
       const { varargs, ...options } = functionOptions(args);
       const callback = requireFunction(args[args.length < 3 ? 1 : 2], 'function');
-      nativeCall({ op: 'function', id, name, count: varargs ? -1 : callback.length, ...options }, undefined, callback);
+      nativeCall({ op: 'function', id, name, count: varargs ? -1 : argumentCount(callback), ...options }, undefined, callback);
+    }
+    createTagStore(...args) {
+      usableState(this);
+      return new SQLTagStore(CONSTRUCT, this, tagCapacity(args[0]));
+    }
+    location(...args) {
+      const { id } = openState(this);
+      return nativeCall({ op: 'location', id, name: stringOr(args[0], 'main', 'dbName') });
+    }
+    aggregate(...args) {
+      const { id } = usableState(this);
+      const [name, options] = args;
+      const { flags, callbacks } = aggregateOptions(options);
+      nativeCall({ op: 'aggregate', id, name: String(name), ...flags }, undefined, ...callbacks);
+    }
+    enableLoadExtension(...args) {
+      const state = usableState(this);
+      const allow = requireBoolean(args[0], 'allow');
+      if (allow && !state.allowExtension) invalidState('Cannot enable extension loading because it was disabled at database creation.');
+      state.extensions = allow;
+      nativeCall({ op: 'extensions', id: state.id, allow });
+    }
+    enableDefensive(...args) {
+      const { id } = usableState(this);
+      nativeCall({ op: 'defensive', id, active: requireBoolean(args[0], 'active') });
+    }
+    loadExtension(...args) {
+      if (!openState(this).extensions) invalidState('extension loading is not allowed');
+      const { id } = usableState(this);
+      const [path, entry] = args;
+      nativeCall({ op: 'load', id, path: requireString(path, 'path'), entry: typeof entry === 'string' ? entry : null });
+    }
+    serialize(...args) {
+      const { id } = usableState(this);
+      return revive(nativeCall({ op: 'serialize', id, name: stringOr(args[0], 'main', 'dbName') }));
+    }
+    deserialize(...args) {
+      const state = openState(this);
+      nativeCall({ op: 'deserialize', id: state.id });
+      const [buffer, options] = args;
+      if (!isBytes(buffer)) argumentType('The "buffer" argument must be a Uint8Array.');
+      if (buffer.byteLength === 0) fail('TypeError', 'ERR_INVALID_ARG_VALUE', 'The "buffer" argument must not be empty.');
+      const name = databaseNameOption(options);
+      state.opening += 1;
+      nativeCall({ op: 'deserialize', id: state.id, name, bytes: encode(buffer) });
+    }
+    setAuthorizer(...args) {
+      const state = usableState(this);
+      const [callback] = args;
+      if (callback !== null && typeof callback !== 'function') argumentType('The "callback" argument must be a function or null.');
+      const authorizer = callback && authorizerOf(state, callback);
+      nativeCall({ op: 'authorize', id: state.id }, undefined, authorizer);
     }
     // As in Node, this says nothing when the database is closed, or cannot close inside a callback.
     [Symbol.dispose]() {
       try { this.close(); } catch { /* it stays as it is */ }
     }
   }
+  showMethods(StatementSync, StatementSyncIterator, SQLTagStore, DatabaseSync);
 
+  const BACKUP_NAMES = { source: 'main', target: 'main' };
+  function backupRate(rate) {
+    if (rate === undefined) return 100;
+    if (!isInt32(rate)) argumentType('The "options.rate" argument must be an integer.');
+    if (rate <= 0) fail('RangeError', 'ERR_OUT_OF_RANGE', 'The "options.rate" argument must be a positive integer.');
+    return rate;
+  }
+  function backupOptions(options) {
+    const pages = backupRate(options.rate);
+    const names = Object.entries(BACKUP_NAMES).map(([key, name]) => [key, stringOr(options[key], name, `options.${key}`)]);
+    const { progress } = options;
+    if (progress !== undefined) requireFunction(progress, 'options.progress');
+    return { pages, progress, ...Object.fromEntries(names) };
+  }
+  // Node copies each part on another thread; here it is copied between turns of the event loop.
+  async function copyPages(backup, pages, progress) {
+    for (;;) {
+      await __realTick();
+      const state = nativeCall({ op: 'copy', backup, pages });
+      if (state.remainingPages === 0) return state.totalPages;
+      if (progress) Reflect.apply(progress, null, [state]);
+    }
+  }
+  async function runBackup(id, location, { pages, progress, source, target }) {
+    const backup = nativeCall({ op: 'backup', id, location, source, target });
+    try {
+      return await copyPages(backup, pages, progress);
+    } finally {
+      nativeCall({ op: 'endBackup', backup });
+    }
+  }
+  // The arguments are checked at once; what fails later rejects the promise.
+  function backup(sourceDb, path, ...rest) {
+    requireObject(sourceDb, 'sourceDb');
+    const { id } = openState(sourceDb);
+    const location = locationOf(path);
+    if (rest.length > 0) requireObject(rest[0], 'options');
+    return runBackup(id, location, backupOptions(rest[0] ?? {}));
+  }
+
+  // SQLite's authorizer actions, each at the index of its number (0 is no longer used).
+  const ACTIONS = [
+    'COPY', 'CREATE_INDEX', 'CREATE_TABLE', 'CREATE_TEMP_INDEX', 'CREATE_TEMP_TABLE', 'CREATE_TEMP_TRIGGER',
+    'CREATE_TEMP_VIEW', 'CREATE_TRIGGER', 'CREATE_VIEW', 'DELETE', 'DROP_INDEX', 'DROP_TABLE', 'DROP_TEMP_INDEX',
+    'DROP_TEMP_TABLE', 'DROP_TEMP_TRIGGER', 'DROP_TEMP_VIEW', 'DROP_TRIGGER', 'DROP_VIEW', 'INSERT', 'PRAGMA', 'READ',
+    'SELECT', 'TRANSACTION', 'UPDATE', 'ATTACH', 'DETACH', 'ALTER_TABLE', 'REINDEX', 'ANALYZE', 'CREATE_VTABLE',
+    'DROP_VTABLE', 'FUNCTION', 'SAVEPOINT', 'RECURSIVE',
+  ];
   const constants = {
     SQLITE_CHANGESET_OMIT: 0,
     SQLITE_CHANGESET_REPLACE: 1,
@@ -333,8 +631,12 @@ const __sqlite = (() => {
     SQLITE_CHANGESET_CONFLICT: 3,
     SQLITE_CHANGESET_CONSTRAINT: 4,
     SQLITE_CHANGESET_FOREIGN_KEY: 5,
+    SQLITE_OK: 0,
+    SQLITE_DENY: 1,
+    SQLITE_IGNORE: 2,
   };
-  return { DatabaseSync, StatementSync, constants };
+  ACTIONS.forEach((action, code) => { constants[`SQLITE_${action}`] = code; });
+  return { DatabaseSync, StatementSync, constants, backup };
 })();
 // What `require('node:sqlite')` returns: Node prints its ExperimentalWarning on each load,
 // here once per file (a file's loads share one `__loop.gen`).

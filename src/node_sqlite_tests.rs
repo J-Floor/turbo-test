@@ -683,9 +683,9 @@ fn ids_that_wrap_around_skip_the_ones_in_use() {
     let first = open_memory();
     let rows = start(first, "SELECT 1 UNION ALL SELECT 2", json!({}));
     REGISTRY.with(|registry| {
-        registry.next_database.set(first as u32);
+        registry.databases.set_next(first as u32);
         let statement = rows.0.as_u64().unwrap() as u32;
-        registry.next_statement.set(statement);
+        registry.statements.set_next(statement);
     });
     let second = open_memory();
     assert_ne!(second, first);
@@ -693,7 +693,7 @@ fn ids_that_wrap_around_skip_the_ones_in_use() {
     assert_ne!(other.0, rows.0);
     assert_eq!(pull(&rows)["ok"]["row"], json!([1]), "the first survives");
     assert_eq!(pull(&other)["ok"]["row"], json!([5]));
-    REGISTRY.with(|registry| registry.next_database.set(u32::MAX));
+    REGISTRY.with(|registry| registry.databases.set_next(u32::MAX));
     let last = open_memory();
     let wrapped = open_memory();
     assert_eq!(
@@ -701,4 +701,24 @@ fn ids_that_wrap_around_skip_the_ones_in_use() {
         (u32::MAX as u64, 3),
         "0 is never an id, and 1 and 2 are taken"
     );
+}
+
+#[test]
+fn closing_a_database_drops_only_its_statements() {
+    let (first, second) = (open_memory(), open_memory());
+    let kept = prepared(second, "SELECT 2")["ok"].clone();
+    for _ in 0..300 {
+        prepared(first, "SELECT 1");
+    }
+    let of = |id: u64| {
+        let database = REGISTRY.with(|registry| registry.databases.get(id as u32));
+        let count = database.unwrap().statements.borrow().len();
+        count
+    };
+    let select = prepared(first, "SELECT 1")["ok"].clone();
+    execute("finalize", &select, json!({}));
+    assert_eq!((of(first), of(second)), (300, 1));
+    assert_eq!(send(json!({"op": "close", "id": first}))["ok"], Json::Null);
+    let rows = execute("get", &kept, json!({}))["ok"]["rows"].clone();
+    assert_eq!(rows, json!([[2]]));
 }
