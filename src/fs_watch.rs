@@ -249,10 +249,12 @@ fn poll(args: &Value) -> Result<Value, String> {
     })
 }
 
+/// What is queued goes to the guest in one turn, as libuv reads all that inotify holds. The bound
+/// is for a writer that never stops.
 fn queued_events(
     events: &Receiver<notify::Result<Event>>,
 ) -> impl Iterator<Item = notify::Result<Event>> + '_ {
-    events.try_iter().take(256)
+    events.try_iter().take(QUEUE)
 }
 
 fn append_event(handle: &Handle, event: Event, out: &mut Vec<Value>) {
@@ -310,13 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn polling_keeps_the_batch_bounded_and_does_not_consume_later_events() {
+    fn a_poll_takes_all_that_is_queued_and_an_error_after_it() {
         let (sender, events) = mpsc::sync_channel(300);
         for _ in 0..300 {
             sender.send(Ok(Event::new(EventKind::Any))).unwrap();
         }
-        assert_eq!(queued_events(&events).count(), 256);
-        assert_eq!(queued_events(&events).count(), 44);
+        assert_eq!(queued_events(&events).count(), 300);
         assert!(queued_events(&events).next().is_none());
         sender
             .send(Err(notify::Error::generic("watch failed")))
