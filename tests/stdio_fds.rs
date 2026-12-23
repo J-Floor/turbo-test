@@ -109,10 +109,10 @@ fn over_pipes_in_a_kept_isolate() {
 #[cfg(target_os = "linux")]
 #[test]
 fn over_a_terminal() {
-    let source = "const tty = require('node:tty');\n\
+    let source = "const net = require('node:net');\n\
                   const { once } = require('node:events');\n\
                   test('terminal', async () => {\n\
-                  \u{20} const out = new tty.WriteStream(1);\n\
+                  \u{20} const out = new net.Socket({ fd: 1, readable: false });\n\
                   \u{20} out.end('[terminal]\\n');\n\
                   \u{20} await once(out, 'close');\n\
                   \u{20} require('node:fs').openSync('mine.txt', 'w');\n\
