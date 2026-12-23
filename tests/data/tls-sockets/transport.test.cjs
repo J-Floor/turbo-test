@@ -230,3 +230,18 @@ test('ca with text that is no certificate, and rejectUnauthorized against the en
     assert.equal(await ask({ rejectUnauthorized: undefined }), 'DEPTH_ZERO_SELF_SIGNED_CERT');
   } finally { delete process.env.NODE_TLS_REJECT_UNAUTHORIZED; }
 }));
+
+test('an error of a secure socket that nobody listens to', async () => {
+  const failures = [];
+  const server = tls.createServer(identity).on('tlsClientError', (error) => failures.push(error.message));
+  await using(server, async (port) => {
+    const accepted = event(server, 'secureConnection');
+    const client = quiet(connect(port));
+    const socket = await accepted;
+    const closed = event(socket, 'close');
+    socket.destroy(new Error('lost'));
+    assert.equal(await closed, true);
+    client.destroy();
+  });
+  assert.deepEqual(failures, []);
+});

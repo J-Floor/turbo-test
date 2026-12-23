@@ -102,19 +102,19 @@ function __tlsAccepted(socket, terms) {
   socket.authorized = terms.authorized; socket.authorizationError = terms.authorizationError ?? null; socket.servername = terms.servername ?? false;
   socket._tls.secured = true; socket.secureConnecting = false;
   __realTimers.clearTimeout(socket._tls.timer);
-  socket.removeListener('error', socket._tls.failed);
   server.emit('secureConnection', socket);
 }
 // A connection that ends before it is secure, or takes too long, is the server's
 // 'tlsClientError', once. As in Node, one that takes too long stays open.
 function __tlsWatchHandshake(server, socket) {
   let reported = false;
-  const failed = (error) => { if (!reported) { reported = true; server.emit('tlsClientError', error, socket); } };
-  Object.assign(socket._tls, { server, failed });
+  // The listener stays, as in Node: an error of a secure socket that nobody listens to is no crash.
+  const failed = (error) => { if (!reported && !socket._tls.secured) { reported = true; server.emit('tlsClientError', error, socket); } };
+  socket._tls.server = server;
   socket.on('error', failed);
   socket.on('close', () => {
     __realTimers.clearTimeout(socket._tls.timer);
-    if (!socket._tls.secured) failed(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+    failed(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
   });
   if (server._tlsTimeout) socket._tls.timer = __realTimers.setTimeout(() => failed(Object.assign(new Error('TLS handshake timeout'), { code: 'ERR_TLS_HANDSHAKE_TIMEOUT' })), server._tlsTimeout);
 }

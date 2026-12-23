@@ -41,7 +41,7 @@ fn trust_is_nodes() {
 #[test]
 fn bytes_ends_errors_and_options_are_nodes() {
     let source = include_str!("data/tls-sockets/transport.test.cjs");
-    as_in_node("tls-transport", source, 15);
+    as_in_node("tls-transport", source, 16);
 }
 
 #[test]

@@ -424,28 +424,42 @@ fn own_chain(args: &Value) -> Result<Certificates> {
         }
     }
 }
+/// A certificate and its key. OpenSSL compares only the keys, so a certificate that no peer will
+/// accept can still be sent.
 fn certified(args: &Value) -> Result<Arc<rustls::sign::CertifiedKey>> {
-    let provider = rustls::crypto::ring::default_provider();
-    rustls::sign::CertifiedKey::from_der(own_chain(args)?, private_key(&args["key"])?, &provider)
-        .map(Arc::new)
-        .map_err(key_error)
-}
-fn key_error(error: rustls::Error) -> super::Failure {
-    match error {
-        rustls::Error::InconsistentKeys(_) => fail(
+    let chain = own_chain(args)?;
+    let own = chain
+        .first()
+        .and_then(|own| certificate::Certificate::read(own))
+        .ok_or_else(no_certificate)?;
+    if !own.is_strong_key() {
+        return Err(fail(
+            "ERR_SSL_EE_KEY_TOO_SMALL",
+            "error:0A00018F:SSL routines::ee key too small",
+        ));
+    }
+    let key = rustls::crypto::ring::default_provider()
+        .key_provider
+        .load_private_key(private_key(&args["key"])?)
+        .map_err(config_error)?;
+    if key.public_key().is_some_and(|key| key != own.key()) {
+        return Err(fail(
             "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
             "error:05800074:x509 certificate routines::key values mismatch",
-        ),
-        other => config_error(other),
+        ));
     }
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, key)))
+}
+fn no_certificate() -> super::Failure {
+    fail(
+        "ERR_OSSL_PEM_NO_START_LINE",
+        "error:0480006C:PEM routines::no start line",
+    )
 }
 /// What `createSecureContext` can tell about its options: a certificate or a key may be alone.
 pub(crate) fn check_context(args: &Value) -> Result<()> {
     if args.get("cert").is_some() && certificates(&args["cert"])?.is_empty() {
-        return Err(fail(
-            "ERR_OSSL_PEM_NO_START_LINE",
-            "error:0480006C:PEM routines::no start line",
-        ));
+        return Err(no_certificate());
     }
     if args.get("key").is_some() {
         private_key(&args["key"])?;
@@ -554,9 +568,8 @@ fn identified(
     if !has_identity(args) {
         return Ok(builder.with_no_client_auth());
     }
-    builder
-        .with_client_auth_cert(own_chain(args)?, private_key(&args["key"])?)
-        .map_err(config_error)
+    let own = rustls::sign::SingleCertAndKey::from(certified(args)?);
+    Ok(builder.with_client_cert_resolver(Arc::new(own)))
 }
 /// How a client checks the server.
 fn server_check(
@@ -619,8 +632,8 @@ mod tests {
             versions(&json!({"maxVersion":"TLSv1.1"})).unwrap_err().code,
             "ERR_TLS_PROTOCOL_VERSION_CONFLICT"
         );
-        let other = rustls::Error::General("unusable".into());
-        assert_eq!(key_error(other).code, "ERR_TLS_CONFIG");
+        let nothing = certified(&json!({"cert":[],"key":[]})).unwrap_err();
+        assert_eq!(nothing.code, "ERR_OSSL_PEM_NO_START_LINE");
         assert!(matches_name("*.example.test", "a.example.test"));
         assert!(!matches_name("*.example.test", "example.test"));
         assert!(matches_name("*", "LOCALHOST"));
