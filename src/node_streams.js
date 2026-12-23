@@ -163,7 +163,7 @@ function __streamWatermark(options, mode, side) {
 // maybeReadMore, 'end' scheduled on the next tick when the buffer is empty.
 function __readableNewState(objectMode, highWaterMark) {
   return { buffer: [], length: 0, objectMode, highWaterMark,
-    flowing: false, reading: false, sync: false,
+    flowing: null, paused: false, reading: false, sync: false,
     needReadable: false, emittedReadable: false, readableListening: false,
     dataListening: false, readingMore: false, resumeScheduled: false,
     ended: false, endEmitted: false, endScheduled: false,
@@ -483,11 +483,15 @@ function __readableResumeNow(stream) {
   if (!state.reading) stream.read(0);
   stream.emit('resume');
   __readableFlow(stream);
+  if (state.flowing && !state.reading) stream.read(0);
 }
+// A 'readable' listener takes the chunks with read(), and a stream that has one does not flow: a
+// 'data' listener beside it gets each chunk as it is read.
 function __readableResume(stream) {
   const state = stream._rs;
-  if (stream.destroyed) return stream;
-  state.flowing = true;
+  state.paused = false;
+  if (stream.destroyed || state.flowing) return stream;
+  state.flowing = !state.readableListening;
   if (state.resumeScheduled) return stream;
   state.resumeScheduled = true;
   __streamTick(() => __readableResumeNow(stream));
@@ -496,30 +500,36 @@ function __readableResume(stream) {
 function __readablePause(stream) {
   const state = stream._rs;
   if (!stream.destroyed && state.flowing !== false) { state.flowing = false; stream.emit('pause'); }
+  state.paused = true;
   return stream;
 }
-// Node's on(): attaching 'data' turns on flowing; attaching 'readable' queues a read(0) to
-// deliver any buffered chunk and latches needReadable.
-function __readableUpdateListening(stream) {
-  const state = stream._rs;
-  state.dataListening = stream.listenerCount('data') > 0;
-  state.readableListening = stream.listenerCount('readable') > 0;
-}
+// Node's on(): attaching 'data' turns on flowing, unless the stream was paused; attaching the first
+// 'readable' stops it, latches needReadable and delivers what is buffered.
 function __readableOnData(stream) {
-  __readableUpdateListening(stream);
-  // Node's readable.js `on('data')` handler only resumes when `flowing !== false`, so a
-  // `pause()` followed by `on('data', …)` does NOT re-wake the stream; this port initialises
-  // `flowing` to false (not Node's null tri-state), so the same check would block the first
-  // listener's wake-up too. Resume unconditionally, matching the port's semantics where
-  // flowing=false is also the "not yet flowing" state (the gap to Node is acknowledged).
-  __readableResume(stream);
+  const state = stream._rs;
+  state.dataListening = true;
+  if (state.flowing !== false) __readableResume(stream);
 }
 function __readableOnReadable(stream) {
   const state = stream._rs;
-  __readableUpdateListening(stream);
-  state.needReadable = true;
-  state.emittedReadable = false;
-  if (!state.reading) __streamTick(() => { if (!stream.destroyed) stream.read(0); });
+  if (state.readableListening || state.endEmitted) return;
+  state.readableListening = state.needReadable = true;
+  state.flowing = state.emittedReadable = false;
+  if (state.length) __readableEmitReadable(stream);
+  else if (!state.reading) __streamTick(() => { if (!stream.destroyed) stream.read(0); });
+}
+// Node's updateReadableListening: without its last 'readable' listener the stream flows again for
+// the 'data' listeners.
+function __readableListenerGone(stream, event) {
+  const state = stream._rs;
+  state.dataListening = stream.listenerCount('data') > 0;
+  if (event === undefined || event === 'readable') __streamTick(() => __readableRelisten(stream, state));
+}
+function __readableRelisten(stream, state) {
+  state.readableListening = stream.listenerCount('readable') > 0;
+  if (state.resumeScheduled && !state.paused) state.flowing = true;
+  else if (state.dataListening) __readableResume(stream);
+  else if (!state.readableListening) state.flowing = null;
 }
 function __readableFrom(iterable, options) {
   if (typeof iterable === 'string' || Buffer.isBuffer(iterable)) {
@@ -622,7 +632,12 @@ function __readablePipe(source, destination, options = {}) {
   source.on('data', data);
   (source._pipes || (source._pipes = [])).push({ destination, cleanup });
   destination.emit('pipe', source);
+  __readablePipeStart(source, destination);
   return destination;
+}
+function __readablePipeStart(source, destination) {
+  if (destination.writableNeedDrain === true) source.pause?.();
+  else if (!source._rs?.flowing) source.resume?.();
 }
 // Readable#unpipe(dest): detach dest (every destination without one), pause the source once
 // none is left, and emit 'unpipe' on each detached destination.
@@ -720,13 +735,14 @@ class __ReadableMethods extends __Stream {
     return this;
   }
   addListener(event, listener) { return this.on(event, listener); }
-  removeListener(event, listener) { super.removeListener(event, listener); __readableUpdateListening(this); return this; }
+  removeListener(event, listener) { super.removeListener(event, listener); __readableListenerGone(this, event); return this; }
+  removeAllListeners(...events) { super.removeAllListeners(...events); __readableListenerGone(this, events[0]); return this; }
   off(event, listener) { return this.removeListener(event, listener); }
   pipe(destination, options) { return __readablePipe(this, destination, options); }
   unpipe(destination) { return __readableUnpipe(this, destination); }
   pause() { return __readablePause(this); }
   resume() { return __readableResume(this); }
-  isPaused() { return this._rs.flowing === false; }
+  isPaused() { return this._rs.paused || this._rs.flowing === false; }
   setEncoding(encoding) { return __readableSetEncoding(this, encoding); }
   destroy(error) { return __streamDestroy(this, error); }
   get readableLength() { return this._rs.length; }

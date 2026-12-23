@@ -269,7 +269,7 @@ function __httpServerUpgrade(state, head) {
   server.emit(name, request, socket, head);
 }
 // What arrives before the new owner listens waits for it.
-function __httpUnflow(socket) { if (socket._rs) socket._rs.flowing = false; }
+function __httpUnflow(socket) { if (socket._rs) socket._rs.flowing = null; }
 function __httpServerDrain({ socket, pending }) {
   if (socket._paused && pending <= socket.writableHighWaterMark) {
     socket._paused = false;
