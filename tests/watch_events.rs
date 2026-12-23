@@ -6,5 +6,5 @@ mod modes;
 #[test]
 fn the_events_of_a_watcher_match_node() {
     let source = include_str!("data/watch-events/events.test.cjs");
-    modes::matches_node("watch-events", &[("events.test.cjs", source)], 10);
+    modes::matches_node("watch-events", &[("events.test.cjs", source)], 16);
 }

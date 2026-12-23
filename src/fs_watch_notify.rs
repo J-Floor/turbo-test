@@ -134,7 +134,7 @@ fn system_error(error: notify::Error) -> io::Error {
     }
 }
 
-pub fn open(path: &Path, recursive: bool) -> io::Result<i64> {
+pub fn open(path: &Path, _given: &str, recursive: bool) -> io::Result<i64> {
     let path = crate::canon::canonicalize(path)?;
     let directory = path.is_dir();
     TABLE.with(|table| {

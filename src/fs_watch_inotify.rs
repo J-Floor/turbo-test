@@ -58,13 +58,13 @@ impl Table {
         Ok(self.inotify.insert(inotify).as_raw_fd())
     }
 
-    fn add(&mut self, path: &Path) -> io::Result<i32> {
+    fn add(&mut self, path: &Path, given: &str) -> io::Result<i32> {
         let text = CString::new(path.as_os_str().as_bytes())?;
         let inotify = self.descriptor()?;
         // SAFETY: `text` is a C string that outlives the call.
         let key = checked(unsafe { libc::inotify_add_watch(inotify, text.as_ptr(), EVENTS) })?;
         self.names.entry(key).or_insert_with(|| {
-            let bytes = text.as_bytes();
+            let bytes = given.as_bytes();
             let start = bytes.iter().rposition(|&byte| byte == b'/');
             byte_text(&bytes[start.map_or(0, |at| at + 1)..])
         });
@@ -162,8 +162,8 @@ pub fn reset() {
     TABLE.with(|table| *table.borrow_mut() = Table::default());
 }
 
-pub fn open(path: &Path, _recursive: bool) -> io::Result<i64> {
-    TABLE.with(|table| table.borrow_mut().add(path).map(i64::from))
+pub fn open(path: &Path, given: &str, _recursive: bool) -> io::Result<i64> {
+    TABLE.with(|table| table.borrow_mut().add(path, given).map(i64::from))
 }
 
 pub fn close(key: i64) {
@@ -234,8 +234,8 @@ mod tests {
     fn an_event_is_there_as_soon_as_the_call_that_caused_it_is_back() {
         let folder = std::env::temp_dir().join(format!("inotify-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let key = open(&folder, false).unwrap();
-        assert_eq!(open(&folder, false).unwrap(), key);
+        let key = open(&folder, "given/", false).unwrap();
+        assert_eq!(open(&folder, "later", false).unwrap(), key);
         assert!(has_pending_io() && descriptor().is_some() && !has_events());
         for at in 0..100 {
             let name = format!("made-{at}");
@@ -243,10 +243,13 @@ mod tests {
             assert!(has_events());
             assert_eq!(read(), [json!([key, "rename", name])]);
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+        // about the folder itself: the last part of the path given first, which is empty
+        assert!(has_events());
+        assert_eq!(read().pop(), Some(json!([key, "rename", ""])));
         close(key);
         close(key);
         assert!(!has_pending_io() && !has_events());
-        std::fs::remove_dir_all(&folder).unwrap();
         reset();
         assert!(descriptor().is_none());
     }

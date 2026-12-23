@@ -147,3 +147,83 @@ test('a tree of folders', within(async (folder, heard) => {
   const events = await heard(folder, tree, async () => { fs.rmSync(at('s'), { recursive: true }); });
   assert.deepEqual([...new Set(events)].sort(), ['rename:s', 'rename:s/old', 'rename:s/t', 'rename:s/t/a']);
 }));
+
+test('a folder that comes back is told again, with all that is in it', within(async (folder, heard) => {
+  const at = (...names) => path.join(folder, ...names);
+  const make = () => { fs.mkdirSync(at('s', 't'), { recursive: true }); fs.writeFileSync(at('s', 't', 'a'), ''); };
+  make();
+  fs.mkdirSync(at('st')); // begins like `s`, and stays
+  const events = await heard(folder, { recursive: true }, async () => {
+    fs.rmSync(at('s'), { recursive: true });
+    await immediate();
+    make();
+    await immediate();
+    fs.writeFileSync(at('st', 'b'), '');
+  });
+  const last = (name) => events.lastIndexOf(`rename:${name}`);
+  assert.deepEqual(events.slice(last('s')), ['rename:s', 'rename:s/t', 'rename:s/t/a', 'rename:st/b']);
+}));
+
+test('the flags of a recursive watcher are booleans', within((folder) => {
+  const refused = (options) => assert.throws(() => fs.watch(folder, options), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' });
+  for (const recursive of ['x', 1]) refused({ recursive });
+  refused({ recursive: true, persistent: 1 });
+  refused({ recursive: true, throwIfNoEntry: 0 });
+  for (const recursive of [0, null, '']) fs.watch(folder, { recursive, persistent: 'x' }).close();
+}));
+
+test('a relative path keeps its spelling after a change of folder', within(async (folder, heard) => {
+  const before = process.cwd(), sub = path.join(folder, 'sub');
+  fs.mkdirSync(sub);
+  process.chdir(folder);
+  try {
+    for (const [given, name] of [['sub', 'sub'], ['sub/', ''], ['./sub', 'sub']]) {
+      assert.deepEqual(await heard(given, {}, () => fs.chmodSync(sub, 0o700)), [`rename:${name}`]);
+    }
+    assert.throws(() => fs.watch('none'), { path: 'none', message: "ENOENT: no such file or directory, watch 'none'" });
+  } finally { process.chdir(before); }
+}));
+
+test('names to ignore', within(async (folder, heard) => {
+  const at = (...names) => path.join(folder, ...names);
+  let round = 0;
+  const left = async (ignore, recursive) => {
+    const base = at(`${round++}`);
+    fs.mkdirSync(path.join(base, 'sub'), { recursive: true });
+    const events = await heard(base, { ignore, recursive }, () => {
+      for (const name of ['a.log', 'b.txt', '.x.log', 'sub/a.log']) fs.mkdirSync(path.join(base, name));
+    });
+    return events.map((event) => event.slice('rename:'.length)).filter((name) => name !== 'sub');
+  };
+  assert.deepEqual(await left('*.log', false), ['b.txt', '.x.log']);
+  assert.deepEqual(await left(/^b/, false), ['a.log', '.x.log']);
+  assert.deepEqual(await left(['{a,c}.log', (name) => name.startsWith('.')], false), ['b.txt']);
+  assert.deepEqual((await left('*.log', true)).sort(), ['.x.log', 'b.txt']);
+  assert.deepEqual((await left('sub/*.log', true)).sort(), ['.x.log', 'a.log', 'b.txt']);
+  assert.throws(() => fs.watch(folder, { ignore: 1 }), { code: 'ERR_INVALID_ARG_TYPE' });
+  assert.throws(() => fs.watch(folder, { ignore: ['a', ''] }), { code: 'ERR_INVALID_ARG_VALUE' });
+}));
+
+test('a file that need not be there', within(async (folder) => {
+  const log = [];
+  for (const recursive of [false, true]) {
+    const watcher = fs.watch(path.join(folder, 'none'), { recursive, throwIfNoEntry: false });
+    watcher.on('close', () => log.push(recursive));
+    watcher.close();
+  }
+  await immediate();
+  assert.deepEqual(log, [true]);
+}));
+
+test('a recursive watcher is an async iterator', within(async (folder) => {
+  const events = fs.watch(folder, { recursive: true })[Symbol.asyncIterator]();
+  const first = events.next();
+  fs.mkdirSync(path.join(folder, 'a'));
+  assert.deepEqual((await first).value, { eventType: 'rename', filename: 'a' });
+  assert.equal(events.return().done, true);
+  assert.equal(events.next().done, true);
+  const stop = new AbortController();
+  const next = fs.watch(folder, { recursive: true, signal: stop.signal })[Symbol.asyncIterator]().next();
+  stop.abort();
+  await assert.rejects(next, { name: 'AbortError', code: 'ABORT_ERR' });
+}));

@@ -6,7 +6,7 @@ function __watchNative(operation, args = {}) {
   if (!result.error) return result.value;
   const { code, errno, message } = result.error;
   const text = code === 'ENOSPC' ? 'System limit for number of file watchers reached' : message;
-  throw Object.assign(new Error(`${code}: ${text}, watch '${args.path}'`), { errno, code, syscall: 'watch', path: args.path, filename: args.path });
+  throw Object.assign(new Error(`${code}: ${text}, watch '${args.given}'`), { errno, code, syscall: 'watch', path: args.given, filename: args.given });
 }
 // The open watchers by the key of their native watch. Those of one file share it.
 const __fsWatchers = new Map();
@@ -20,17 +20,31 @@ const __FSWatcher = class FSWatcher extends __EventEmitter {
   constructor(path, options) {
     super();
     this._encoding = options.encoding || 'utf8';
-    this._key = __watchNative('open', { path, recursive: !!options.recursive });
+    this._ignored = options.ignored;
+    this._key = this._open(path, options);
+    if (this._key === null) return;
     // as for a timer: a test run does not wait for a watcher, so only the flag is kept
     this._refed = options.persistent !== false;
     if (!__fsWatchers.has(this._key)) __fsWatchers.set(this._key, new Set());
     __fsWatchers.get(this._key).add(this);
     this._hear = __captureAsyncContext((kind, name) => this._tell(kind, name));
   }
+  // null for a file that need not be there; such a watcher has nothing to close
+  _open(path, { recursive, throwIfNoEntry }) {
+    // the system is asked for `path`, and events and errors name the path as it was given
+    const args = { path: __fsPath(path), given: path, recursive: Boolean(recursive) };
+    try { return __watchNative('open', args); } catch (error) {
+      if (error.code === 'ENOENT' && throwIfNoEntry !== undefined && !throwIfNoEntry) return null;
+      throw error;
+    }
+  }
   _tell(kind, name) {
-    if (kind !== 'error') return __deliverHostEvent(() => this.emit('change', kind, __watchedName(name, this._encoding)));
+    if (kind !== 'error') return this._change(kind, __watchedName(name, this._encoding));
     this._release();
     __deliverHostEvent(() => this.emit('error', new Error(name)));
+  }
+  _change(kind, name) {
+    __deliverHostEvent(() => { if (name === null || !this._ignored?.(name)) this.emit('change', kind, name); });
   }
   _release() {
     const key = this._key, sharing = __fsWatchers.get(key);
@@ -64,19 +78,24 @@ function __fsWatchReset() {
 // `recursive` where the system watches single folders (Linux). As Node does it: a watcher for each
 // folder and symbolic link, and a look at the file system to tell what an event is about.
 const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
-  #root; #persistent; #closed = false; #watchers = new Map(); #links = new Set();
+  #root; #persistent; #ignored; #signal; #closed = false; #watchers = new Map(); #links = new Set();
   #known = new Set(); // every path below the root that has been told, or was there at the start
+  #inside = new Map(); // the known paths right in a folder
   constructor(path, options) {
     super();
-    this.#root = __path.resolve(path);
+    this.#root = __path.resolve(__fsPath(path));
     this.#persistent = options.persistent;
-    try {
-      if (__fs.statSync(this.#root).isDirectory()) this.#scan(this.#root, true);
-      else this.#watchRootFile();
-    } catch (error) {
+    this.#ignored = options.ignored;
+    this.#signal = options.signal;
+    try { this.#start(); } catch (error) {
+      if (options.throwIfNoEntry === false && error.code === 'ENOENT') return;
       this.close();
       throw Object.assign(error, { filename: this.#root });
     }
+  }
+  #start() {
+    if (__fs.statSync(this.#root).isDirectory()) this.#scan(this.#root, true);
+    else this.#watchRootFile();
   }
   #tell(kind, file) { this.emit('change', kind, __path.relative(this.#root, file)); }
   #gone(file) { return __fs.statSync(file, { throwIfNoEntry: false }) === undefined; }
@@ -94,14 +113,24 @@ const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
       throw error;
     }
   }
-  #drop(file) {
-    this.#watchers.get(file)?.close();
-    for (const kept of [this.#watchers, this.#known, this.#links]) kept.delete(file);
+  #learn(file) {
+    this.#known.add(file);
+    const folder = __path.dirname(file);
+    if (!this.#inside.has(folder)) this.#inside.set(folder, new Set());
+    this.#inside.get(folder).add(file);
   }
+  // Drops `file` and all that is known below it.
   #forget(file) {
-    this.#drop(file);
-    for (const known of [...this.#known]) if (known.startsWith(file + __path.sep)) this.#drop(known);
+    this.#inside.get(__path.dirname(file))?.delete(file);
+    const gone = [file];
+    // the list grows as it is walked
+    for (const path of gone) {
+      for (const entry of this.#inside.get(path) ?? []) gone.push(entry);
+      this.#watchers.get(path)?.close();
+      for (const kept of [this.#watchers, this.#known, this.#links, this.#inside]) kept.delete(path);
+    }
   }
+  #skips(file) { return this.#known.has(file) || this.#ignored?.(__path.relative(this.#root, file)); }
   #entriesOf(folder, first) {
     try { return __fs.readdirSync(folder, { withFileTypes: true }); } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') { this.emit('error', error); return []; }
@@ -117,13 +146,13 @@ const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
     for (const entry of this.#entriesOf(folder, first)) {
       if (this.#closed) return undefined;
       const file = __path.join(folder, entry.name);
-      if (!this.#known.has(file)) this.#add(file, entry, first);
+      if (!this.#skips(file)) this.#add(file, entry, first);
     }
     return undefined;
   }
   // `entry` is a Dirent or the status of `file`.
   #add(file, entry, first) {
-    this.#known.add(file);
+    this.#learn(file);
     if (!first) this.#tell('rename', file);
     if (entry.isDirectory()) return this.#scan(file, first);
     if (!entry.isSymbolicLink()) return undefined;
@@ -136,6 +165,7 @@ const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
     // an event of the folder itself has its own name, which leads to no entry
     const file = __path.join(folder, name);
     if (this.#known.has(file)) return this.#entryEvent(file);
+    if (this.#skips(file)) return undefined;
     const entry = __fs.lstatSync(file, { throwIfNoEntry: false });
     if (entry) return this.#add(file, entry, false);
     if (folder !== this.#root || !this.#gone(folder)) return undefined;
@@ -150,7 +180,7 @@ const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
   }
   #watchRootFile() {
     const file = this.#root;
-    this.#known.add(file);
+    this.#learn(file);
     this.#watch(file, () => {
       if (!this.#gone(file)) return this.emit('change', 'change', __path.basename(file));
       this.#tell('rename', file);
@@ -161,12 +191,59 @@ const __FolderTreeWatcher = class FSWatcher extends __EventEmitter {
     if (this.#closed) return;
     this.#closed = true;
     for (const watcher of this.#watchers.values()) watcher.close();
-    for (const kept of [this.#watchers, this.#known, this.#links]) kept.clear();
+    for (const kept of [this.#watchers, this.#known, this.#links, this.#inside]) kept.clear();
     this.emit('close');
   }
   ref() { for (const watcher of this.#watchers.values()) watcher.ref(); return this; }
   unref() { for (const watcher of this.#watchers.values()) watcher.unref(); return this; }
+  #nextEvent() {
+    const signal = this.#signal;
+    return new Promise((resolve, reject) => {
+      const abort = () => { this.close(); reject(__eventsAbortError(signal)); };
+      if (signal?.aborted) { abort(); return; }
+      signal?.addEventListener('abort', abort, __abortListenOptions);
+      this.once('change', (eventType, filename) => {
+        signal?.removeEventListener('abort', abort);
+        resolve({ __proto__: null, value: { eventType, filename } });
+      });
+    });
+  }
+  // the next event after each call; one that comes in between is lost, in Node too
+  [Symbol.asyncIterator]() {
+    const over = { __proto__: null, done: true };
+    return {
+      next: () => (this.#closed ? over : this.#nextEvent()),
+      return: () => { this.close(); return over; },
+      [Symbol.asyncIterator]() { return this; },
+    };
+  }
 };
+// The `ignore` option: glob patterns, regular expressions and functions of the name.
+function __watchIgnores(ignore, name) {
+  if (typeof ignore === 'function' || ignore instanceof RegExp) return;
+  if (typeof ignore !== 'string') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" property must be one of type string or function or an instance of RegExp.${__usageReceived(ignore)}`);
+  if (!ignore) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The property '${name}' must be a non-empty string. Received ''`);
+}
+function __watchIgnored(ignore) {
+  if (ignore == null) return undefined;
+  if (Array.isArray(ignore)) ignore.forEach((one, at) => __watchIgnores(one, `options.ignore[${at}]`));
+  else __watchIgnores(ignore, 'options.ignore');
+  const tests = [ignore].flat().map((one) => {
+    if (typeof one === 'function') return one;
+    if (typeof one !== 'string') return (name) => one.exec(String(name)) !== null;
+    // a pattern without a slash is for the last part of the name
+    return (name) => __path.matchesGlob(one.includes('/') ? String(name) : __path.basename(String(name)), one);
+  });
+  return (name) => tests.some((matches) => matches(name));
+}
+// Node looks at the types of these only for a recursive watcher that is its own.
+function __watchFlags(options) {
+  if (!options.recursive) return;
+  for (const name of ['recursive', 'persistent', 'throwIfNoEntry']) {
+    const value = options[name];
+    if (value != null && typeof value !== 'boolean') throw __usageTypeError(`options.${name}`, 'property', 'boolean', value);
+  }
+}
 function __watchSignal(signal) {
   if (signal === undefined) return;
   if (signal === null || typeof signal !== 'object' || !('aborted' in signal)) {
@@ -189,13 +266,15 @@ function __watchOptions(options) {
   if (typeof options !== 'object') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'options must be a string or object');
   __watchEncoding(options);
   __watchSignal(options.signal);
-  return options;
+  __watchFlags(options);
+  return { ...options, ignored: __watchIgnored(options.ignore) };
 }
 function __watch(path, options, listener) {
   if (typeof options === 'function') { listener = options; options = {}; }
   else if (typeof options === 'string') options = { encoding: options };
   options = __watchOptions(options);
-  const file = __fsCheckedPath(path, 'filename');
+  __fsCheckedPath(path, 'filename');
+  const file = __fsPathValue(path);
   const Watcher = options.recursive && !__watchNative('recursive') ? __FolderTreeWatcher : __FSWatcher;
   const watcher = new Watcher(file, options);
   if (listener !== undefined) watcher.on('change', listener);
