@@ -105,7 +105,11 @@ type MakeView = for<'s> fn(
 ) -> Option<v8::Local<'s, v8::Object>>;
 macro_rules! typed {
     ($class:ident, $size:literal) => {
-        |scope, buffer, length| v8::$class::new(scope, buffer, 0, length / $size).map(Into::into)
+        |scope, buffer, length| {
+            let view = v8::$class::new(scope, buffer, 0, length / $size)?;
+            // SAFETY: a typed array is an object; the binding has no conversion of a Float16Array.
+            Some(unsafe { v8::Local::<v8::Object>::cast_unchecked(view) })
+        }
     };
 }
 /// The class of each index of Node's.
