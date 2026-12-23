@@ -19,6 +19,8 @@ fn an_inline_stylesheet_is_a_string() {
         p.file("package.json", r#"{"name":"css-inline","type":"module"}"#);
         p.file("a.css", ".a { color: red }\n");
         p.file("b.module.css", ".b { color: red }\n");
+        p.file("only.module.css", ".b { color: red }\n");
+        p.file("plain.css", ".c { color: red }\n");
         p.file(
             "app.js",
             "import css from './a.css?inline';\nexport const text = css;\n",
@@ -33,6 +35,9 @@ import { text } from './app.js';
 it('x', async () => {
   expect([css, moduleCss, text]).toEqual(['', '', '']);
   expect((await import('./a.css?inline')).default).toBe('');
+  expect(typeof (await import('./only.module.css')).default.b).toBe('string');
+  await import('./a.css');
+  await import('./plain.css');
   expect(typeof styles.b).toBe('string');
 });"#,
         );
