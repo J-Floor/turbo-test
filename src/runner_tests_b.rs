@@ -1073,23 +1073,27 @@ fn an_ipc_message_that_is_not_whole_is_an_error() {
             eval(
                 scope,
                 r#"(() => {
-                  const read = (...bytes) => {
+                  const decode = (bytes) => {
                     try {
-                      const value = __ttIpcDeserialize(new Uint8Array([255, 15, ...bytes]), Uint8Array.prototype);
+                      const value = __ttIpcDeserialize(bytes, Uint8Array.prototype);
                       return value.constructor.name + value.byteLength;
                     } catch (error) { return error.constructor.name; }
                   };
+                  const read = (...bytes) => decode(new Uint8Array([255, 15, ...bytes]));
+                  // a copy in a copy, 300000 times
+                  const deep = new Uint8Array(600002).map((_, at) => [92, 1][at % 2]);
+                  deep.set([255, 15]);
                   const huge = [255, 255, 255, 255, 15];
                   return JSON.stringify([
                     read(92, 0, 1, 2, 7, 7), read(92, 0, 4, 3, 1, 2, 3), read(92, 1, 111, 123, 0),
                     // no such class, no such tag, too long, no end, a copy that is no object
                     read(92, 0, 14, 1, 1), read(92, 0, ...huge, 0), read(92, 2, 1), read(92, 0, 8, ...huge, 1),
                     read(92, 0, 1, 2, 7), read(92, 0), read(92), read(), read(92, 1, 73, 2), read(92, 1),
-                    ...Array.from({ length: 1 }, () => read(...Array(300000).fill([92, 1]).flat())),
+                    decode(deep),
                   ]);
                 })()"#
             ),
-            r#"["Uint8Array2","Uint16Array2","Objectundefined","Error","Error","Error","Error","Error","Error","Error","Error","Error","Error","Error"]"#
+            r#"["Uint8Array2","Uint16Array2","Objectundefined","Error","Error","Error","Error","Error","Error","Error","Error","Error","Error","RangeError"]"#
         );
     });
 }
