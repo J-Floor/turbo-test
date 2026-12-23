@@ -61,6 +61,10 @@ struct Registry {
     jest_esm_module_scopes: Vec<HashMap<String, v8::Global<v8::Module>>>,
     propagated_cjs_errors: HashMap<PathBuf, Vec<v8::Global<v8::Value>>>,
     esm_by_path: HashMap<PathBuf, v8::Global<v8::Module>>,
+    /// Those of `esm_by_path` that import what could not be loaded.
+    esm_incomplete: std::collections::HashSet<PathBuf>,
+    /// What a `require()` gave of an ES module that V8 has linked, for `require.cache`.
+    required_esm: HashMap<PathBuf, v8::Global<v8::Value>>,
     coverage_scripts: HashMap<(PathBuf, i32), Arc<crate::coverage::CompiledScript>>,
     cjs_synth_by_path: HashMap<PathBuf, v8::Global<v8::Module>>,
     cjs_exports: HashMap<PathBuf, v8::Global<v8::Value>>,
@@ -5139,7 +5143,9 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v13: `./m.js?a` is a part of the bundle, `export *` keeps its place among the imports
     // v14: such a module names itself in its requests
     // v15: an `import()` is the host's (`__ttImportFrom`)
-    "native-dep-v15-bundle".hash(&mut h);
+    // v16: in Vite mode a relative require of an ES module is the host's
+    "native-dep-v16-bundle".hash(&mut h);
+    crate::vite_modules::enabled().hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)
@@ -9487,12 +9493,16 @@ fn require_load_for_kind(
 /// Whether a `require()` gives the module that an `import` of it gives, as in Node: one that Node
 /// loads, and in Vite mode every ES module of a package.
 fn is_nodes_own(abs: &Path) -> bool {
+    is_node_module(abs) || (is_packages_esm(abs) && !is_mocked(abs))
+}
+
+/// Whether `abs` is an ES module of a package, in Vite mode.
+pub(crate) fn is_packages_esm(abs: &Path) -> bool {
     let in_package = || {
         abs.components()
             .any(|part| part.as_os_str() == "node_modules")
     };
-    let in_vite_mode = || crate::vite_modules::enabled() && in_package() && !is_mocked(abs);
-    is_node_module(abs) || (in_vite_mode() && detect_kind(abs) == Kind::Esm)
+    crate::vite_modules::enabled() && in_package() && detect_kind(abs) == Kind::Esm
 }
 
 /// Set `rv` to the registered CJS exports of `key`; whether there were any.
@@ -9851,6 +9861,10 @@ fn require_load_esm(
             return;
         }
         if let Some(exports) = required_node_module(scope, module, abs, required) {
+            if required {
+                let value = v8::Global::new(scope, exports);
+                REGISTRY.with(|r| r.borrow_mut().required_esm.insert(abs.to_path_buf(), value));
+            }
             rv.set(exports);
         }
         return;
@@ -9895,16 +9909,21 @@ fn settle_evaluation(
     state == v8::PromiseState::Fulfilled || settle_required_module(scope, evaluation, abs)
 }
 
-/// Link the module a `require()` returns; whether it linked. A refused link has thrown its own
-/// error, any other failure gets the generic one.
+/// Link the module a `require()` returns; whether it linked. A failure without an error of its own
+/// gets the generic one.
 fn link_required(scope: &mut v8::PinScope, module: v8::Local<v8::Module>, spec: &str) -> bool {
     use v8::ModuleStatus::{Instantiating, Uninstantiated};
     if !matches!(module.get_status(), Uninstantiated | Instantiating) {
         return true;
     }
+    let caught = std::pin::pin!(v8::TryCatch::new(scope));
+    let scope = &mut caught.init();
     let linked = instantiate_guarded(scope, module);
-    if !linked && !LINK_REFUSED.get() {
+    if scope.has_caught() {
+        scope.rethrow();
+    } else if !linked {
         throw(scope, &format!("failed to instantiate ESM {spec}"));
+        scope.rethrow();
     }
     linked
 }
@@ -10644,9 +10663,11 @@ fn native_require_cache(
                     .cjs_exports
                     .keys()
                     .filter(|p| p.is_absolute())
+                    .chain(reg.required_esm.keys().filter(|p| reg.is_required(p)))
                     .cloned()
                     .collect();
                 keys.sort();
+                keys.dedup();
                 keys
             });
             let keys: Vec<v8::Local<v8::Value>> = keys
@@ -10656,13 +10677,29 @@ fn native_require_cache(
             rv.set(v8::Array::new_with_elements(scope, &keys).into());
         }
         "get" => {
-            if let Some(g) = REGISTRY.with(|r| r.borrow().cjs_exports.get(&path).cloned()) {
+            let exports = REGISTRY.with(|r| {
+                let reg = r.borrow();
+                let required = || {
+                    reg.required_esm
+                        .get(&path)
+                        .filter(|_| reg.is_required(&path))
+                };
+                reg.cjs_exports.get(&path).or_else(required).cloned()
+            });
+            if let Some(g) = exports {
                 rv.set(v8::Local::new(scope, &g));
             }
         }
         "delete" => REGISTRY.with(|r| {
-            CACHE_PUT.with(|c| c.borrow_mut().remove(&path));
+            let put = CACHE_PUT.with(|c| c.borrow_mut().remove(&path));
             let mut reg = r.borrow_mut();
+            // (the next require() gives the same ES module: Node keeps those apart)
+            if reg.required_esm.remove(&path).is_some() && reg.esm_by_path.contains_key(&path) {
+                if put {
+                    reg.cjs_exports.remove(&path);
+                }
+                return;
+            }
             reg.cjs_exports.remove(&path);
             reg.real_exports.remove(&path);
             reg.cjs_synth_by_path.remove(&path);
@@ -10678,6 +10715,13 @@ fn native_require_cache(
 }
 
 const UNLOADED: &str = "turbo-test: an imported module was unloaded before it was evaluated";
+
+impl Registry {
+    /// Whether `require.cache` has the ES module `path`: a `require()` gave it, and it is still loaded.
+    fn is_required(&self, path: &Path) -> bool {
+        self.required_esm.contains_key(path) && self.esm_by_path.contains_key(path)
+    }
+}
 
 /// `throw` for an `Option`-returning V8 callback: throws `msg`, then None.
 fn throw_none<T>(scope: &mut v8::PinScope, msg: &str) -> Option<T> {
@@ -11030,14 +11074,10 @@ fn load_graph<'s>(
     // A prior prepass may have used a CJS wrapper; the real ESM module has no prefix line.
     crate::location::set_offset(abs, 0);
     if let Some(g) = REGISTRY.with(|r| r.borrow().esm_by_path.get(id).cloned()) {
-        return Some(v8::Local::new(scope, &g));
+        let module = v8::Local::new(scope, &g);
+        return load_missing_requests(scope, id, module).map(|()| module);
     }
-    // A generated bundle in the cache dir has no node_modules beside it; resolve its externalized
-    // bare imports relative to the recorded source dir (set by esbuild_bundle_full).
-    let dir = REGISTRY
-        .with(|r| r.borrow().bundle_src_dir.get(abs).cloned())
-        .or_else(|| abs.parent().map(|p| p.to_path_buf()))
-        .unwrap();
+    let dir = graph_dir(abs);
     let hooked = node_source(id);
     let use_shared_esm = hooked.is_none()
         && !crate::coverage::enabled()
@@ -11078,8 +11118,54 @@ fn load_graph<'s>(
         reg.path_by_hash.insert(hash, id.to_path_buf());
     });
 
-    load_module_requests(scope, id, &dir, module)?;
+    if load_module_requests(scope, id, &dir, module).is_none() {
+        REGISTRY.with(|r| r.borrow_mut().esm_incomplete.insert(id.to_path_buf()));
+        return None;
+    }
     Some(module)
+}
+
+/// The folder that the imports of the file `abs` start from. A generated bundle in the cache dir has
+/// no node_modules beside it; resolve its externalized bare imports relative to the recorded source
+/// dir (set by esbuild_bundle_full).
+fn graph_dir(abs: &Path) -> PathBuf {
+    REGISTRY
+        .with(|r| r.borrow().bundle_src_dir.get(abs).cloned())
+        .or_else(|| abs.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// A module stays in the registry when one that it imports cannot be loaded. Another load of it, or
+/// of one that imports it, looks for what is missing again, and fails as the first one did.
+fn load_missing_requests(
+    scope: &mut v8::PinScope,
+    id: &Path,
+    module: v8::Local<v8::Module>,
+) -> Option<()> {
+    thread_local! {
+        /// The modules that the walk under way has come to.
+        static WALKED: RefCell<Option<std::collections::HashSet<PathBuf>>> = const { RefCell::new(None) };
+    }
+    let complete = REGISTRY.with(|r| r.borrow().esm_incomplete.is_empty());
+    if complete || module.get_status() != v8::ModuleStatus::Uninstantiated {
+        return Some(());
+    }
+    let first = WALKED.with(|walked| walked.borrow().is_none());
+    let unseen = |walked: &RefCell<Option<std::collections::HashSet<PathBuf>>>| {
+        let mut walked = walked.borrow_mut();
+        walked.get_or_insert_default().insert(id.to_path_buf())
+    };
+    if !WALKED.with(unseen) {
+        return Some(());
+    }
+    let loaded = load_module_requests(scope, id, &graph_dir(&file_of(id)), module);
+    if first {
+        WALKED.with(|walked| walked.borrow_mut().take());
+    }
+    if loaded.is_some() {
+        REGISTRY.with(|r| r.borrow_mut().esm_incomplete.remove(id));
+    }
+    loaded
 }
 
 fn remember_graph_coverage(
@@ -18321,6 +18407,8 @@ fn clear_registry() {
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         reg.esm_by_path.clear();
+        reg.esm_incomplete.clear();
+        reg.required_esm.clear();
         reg.cjs_synth_by_path.clear();
         reg.cjs_exports.clear();
         reg.cjs_lazy.clear();

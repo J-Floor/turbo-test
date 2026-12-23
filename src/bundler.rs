@@ -347,7 +347,9 @@ fn collect_edges(
 ) -> HashMap<String, PathBuf> {
     let mut edges = HashMap::new();
     for spec in collect_relative_specs(js) {
-        if let Some(abs) = resolve_rel(resolver, from, &spec) {
+        // (one ES module for import and require: the host's)
+        let bundled = |abs: &PathBuf| !crate::runner::is_packages_esm(abs);
+        if let Some(abs) = resolve_rel(resolver, from, &spec).filter(bundled) {
             if !id_of.contains_key(&abs) {
                 queue.push(abs.clone());
             }

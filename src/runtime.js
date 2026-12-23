@@ -4547,8 +4547,9 @@ const __notFoundFrom = (spec, importer) => {
   return Object.assign(new Error(`Cannot find module '${spec}'${__requireStackText(requireStack)}`), { code: 'MODULE_NOT_FOUND', requireStack });
 };
 globalThis.__ttRequireAsync = (path, importer) => {
+  const requireStack = __requireStack(importer);
   const text = 'require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.';
-  return Object.assign(new Error(`${text}\nRequired module: ${path}${__requireStackText(__requireStack(importer))}`), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
+  return Object.assign(new Error(`${text}\nRequired module: ${path}${__requireStackText(requireStack)}`), { code: 'ERR_REQUIRE_ASYNC_MODULE', requireStack });
 };
 // require.cache, shared by every require (Node's Module._cache): a module loaded from a file,
 // by its path; deleting one makes the next require() load it again
@@ -7064,9 +7065,21 @@ function __ttReexported(m) {
   if (!view) __ttReexports.set(m, view = Object.assign(Object.create(null), { default: m, 'module.exports': m }));
   return view;
 }
-// (Vitest reads one with a default export through)
+// Vitest reads a name that the namespace does not have from its default.
+const __ttReexportsRead = new WeakMap();
+function __ttReexportedThrough(m) {
+  let view = __ttReexportsRead.get(m);
+  if (!view) {
+    __ttReexportsRead.set(m, view = new Proxy(__ttReexported(m), {
+      get: (names, k) => (k in names ? names[k] : m[k]),
+      has: (names, k) => k in names || k in m,
+    }));
+  }
+  return view;
+}
+// (one with a default export of its own is its own namespace)
 const __ttReexportsPlain = (m) => !globalThis.__ttJestProject && __ttIsEsmExports(m) && !('default' in m);
-globalThis.__ttToESM = (m, cjs) => (cjs && __ttReexportsPlain(m) ? __ttReexported(m) : __ttInterop(m));
+globalThis.__ttToESM = (m, cjs) => (cjs && __ttReexportsPlain(m) ? __ttReexportedThrough(m) : __ttInterop(m));
 const __ttInterop = (m) => {
   m = __ttJestMockInterop(m);
   if (__ttToESMAsIs(m)) return m;
