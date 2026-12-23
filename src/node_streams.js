@@ -675,6 +675,11 @@ function __readableIteratorState(stream) {
   });
   return state;
 }
+// A server's request that a loop, a pipeline or stream.destroy() ends early gives its socket up
+// first: the answer still goes out on it.
+function __streamLetGo(stream) {
+  if (stream.socket && typeof stream._dumped === 'boolean' && stream.req === undefined) stream.socket = null;
+}
 function __readableIteratorAbort(stream) {
   if (stream.errored) return stream.errored;
   if (stream.readableEnded) return null;
@@ -685,7 +690,7 @@ function __readableIteratorAbort(stream) {
 function __readableIteratorFinish(stream, state, options) {
   if ((state.error || options.destroyOnReturn !== false) && (state.error === undefined || stream._autoDestroy)) {
     // Retain the finished observer to consume destroy's later error/close, as Node does.
-    if (!stream.destroyed) stream.destroy(__readableIteratorAbort(stream));
+    if (!stream.destroyed) { __streamLetGo(stream); stream.destroy(__readableIteratorAbort(stream)); }
   } else {
     stream.off('readable', state.readable);
     state.cleanup();
@@ -1312,7 +1317,7 @@ function __pipelineDestroy(streams, error, callback) {
   const closed = () => { if (--remaining === 0) __streamDefer(() => callback(error)); };
   streams.forEach((stream) => {
     if (stream.closed) closed();
-    else { stream.once('close', closed); stream.destroy(error); }
+    else { stream.once('close', closed); __streamLetGo(stream); stream.destroy(error); }
   });
 }
 const __streamPromises = { pipeline: __pipelinePromise, finished: __finishedPromise };

@@ -81,6 +81,7 @@ const __isStreamWritable = (stream) => {
 function __destroyStream(stream, error) {
   if (!stream || stream.destroyed) return;
   const finished = __finishedDone(stream, __finishedState(stream, {}));
+  __streamLetGo(stream);
   stream.destroy(error || (finished ? undefined : __abortError()));
 }
 // How a stream of any kind fails from the outside; undefined for what is no stream.

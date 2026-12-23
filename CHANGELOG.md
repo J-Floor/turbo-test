@@ -55,6 +55,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A relative path of `vi.importActual`, `vi.importMock`, `vi.doMock` and `vi.doUnmock` in a helper module
   belongs to the helper, as in Vitest. It was looked for beside the test file.
 - `node:http` publishes its events in `node:diagnostics_channel`.
+- A server can answer a request after a `for await` loop, a `pipeline` or `stream.destroy()` has stopped
+  reading its body, such as with a 413. The connection was cut.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`
