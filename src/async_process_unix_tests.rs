@@ -441,13 +441,6 @@ fn errno_mapping_retry_policy_and_invalid_descriptors_are_explicit() {
     assert!(!retry(&BrokenPipe.into()));
     assert!(nonblocking(-1).is_err());
     assert!(reserve_ipc_fd(-1).is_err());
-    assert!(inherit_ipc_fd(-1).is_err());
-    let (fd, _) = UnixStream::pair().unwrap();
-    inherit_ipc_fd(fd.as_raw_fd()).unwrap();
-    assert_eq!(
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
-        0
-    );
     assert_eq!(
         pending(&json!({"data":"A".repeat(MAX_BYTES * 4 / 3 + 5)}))
             .err()

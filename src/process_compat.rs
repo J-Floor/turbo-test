@@ -292,7 +292,7 @@ pub fn spawn(request: &Value, input: Vec<u8>) -> std::io::Result<Value> {
 #[cfg(unix)]
 fn spawn_command(request: &Value) -> std::io::Result<Child> {
     let mut command = command(request);
-    let _prepared = crate::child_stdio::prepare(&mut command, request)?;
+    let _prepared = crate::child_stdio::prepare(&mut command, request, None)?;
     command.spawn()
 }
 #[cfg(not(unix))]

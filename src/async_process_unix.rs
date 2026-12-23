@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -173,12 +173,6 @@ fn reserve_ipc_fd(fd: i32) -> std::io::Result<OwnedFd> {
     // stdio may be closed in the host; reserve outside 0..=3 before Command remaps it.
     child_stdio::reserve(fd, 4)
 }
-fn inherit_ipc_fd(fd: i32) -> std::io::Result<()> {
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 fn waitid_nowait(pid: u32, info: &mut libc::siginfo_t) -> std::io::Result<()> {
     loop {
         let result = unsafe {
@@ -242,26 +236,22 @@ fn encoded(args: &Value) -> Result<Vec<u8>> {
     Ok([&length.to_be_bytes()[..], &message].concat())
 }
 
-/// The channel's descriptor gets a number of at least `above`, clear of the ones `stdio` names.
-fn prepare_ipc(command: &mut Command, args: &Value, above: i32) -> Result<Option<UnixStream>> {
-    if args["ipc"].as_bool() != Some(true) {
+/// The two ends of the IPC channel. The child's gets the number of its place in `stdio`, as libuv
+/// gives it: a program between the parent and Node may keep only the descriptors it knows of.
+fn prepare_ipc(command: &mut Command, args: &Value) -> Result<Option<(UnixStream, OwnedFd)>> {
+    let Some(place) = child_stdio::channel(args) else {
         return Ok(None);
-    }
+    };
     let mode = if advanced(args) { "advanced" } else { "json" };
     let (parent_original, child_original) = UnixStream::pair().map_err(io_failure)?;
     let parent = UnixStream::from(reserve_ipc_fd(parent_original.as_raw_fd()).map_err(io_failure)?);
-    let child =
-        child_stdio::reserve(child_original.as_raw_fd(), above.max(4)).map_err(io_failure)?;
-    drop((parent_original, child_original));
+    let child = child_stdio::reserve(child_original.as_raw_fd(), child_stdio::count(args))
+        .map_err(io_failure)?;
     parent.set_nonblocking(true).map_err(io_failure)?;
     command
-        .env("NODE_CHANNEL_FD", child.as_raw_fd().to_string())
+        .env("NODE_CHANNEL_FD", place.to_string())
         .env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
-    // Never overwrite Command's internal error pipe, which may occupy fd 3.
-    unsafe {
-        command.pre_exec(move || inherit_ipc_fd(child.as_raw_fd()));
-    }
-    Ok(Some(parent))
+    Ok(Some((parent, child)))
 }
 fn collect_outputs(child: &mut Child) -> Result<Vec<Output>> {
     let mut outputs = Vec::new();
@@ -842,9 +832,8 @@ impl Table {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut command = crate::process_compat::command(args);
-        let above = child_stdio::count(args);
-        let channel = prepare_ipc(&mut command, args, above)?;
-        let prepared = child_stdio::prepare(&mut command, args).map_err(io_failure)?;
+        let (channel, child_end) = prepare_ipc(&mut command, args)?.unzip();
+        let prepared = child_stdio::prepare(&mut command, args, child_end).map_err(io_failure)?;
         match command.spawn() {
             Ok(child) => self.register(id, child, channel, (args, prepared.extras)),
             Err(error) => {

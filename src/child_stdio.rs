@@ -33,6 +33,11 @@ pub(crate) fn count(request: &Value) -> i32 {
     let modes = request["stdio"].as_array().map_or(0, Vec::len);
     i32::try_from(modes).unwrap_or(i32::MAX).max(3)
 }
+/// The number of the IPC channel in the child: its place in `stdio`.
+pub(crate) fn channel(request: &Value) -> Option<usize> {
+    let modes = request["stdio"].as_array()?;
+    modes.iter().position(|mode| mode == "ipc")
+}
 /// The parent's descriptor as a standard stream of the child.
 pub(crate) fn standard(fd: i64) -> Option<Stdio> {
     let fd = i32::try_from(fd).ok()?;
@@ -40,7 +45,12 @@ pub(crate) fn standard(fd: i64) -> Option<Stdio> {
 }
 /// Set the descriptors from 3 on. Command's own error pipe must not get one of their numbers,
 /// where the child would overwrite it: guards take the free ones.
-pub(crate) fn prepare(command: &mut Command, request: &Value) -> std::io::Result<Prepared> {
+/// `channel` is the child's end of the IPC channel.
+pub(crate) fn prepare(
+    command: &mut Command,
+    request: &Value,
+    mut channel: Option<OwnedFd>,
+) -> std::io::Result<Prepared> {
     let count = count(request);
     let mut prepared = Prepared::default();
     if count == 3 {
@@ -48,9 +58,12 @@ pub(crate) fn prepare(command: &mut Command, request: &Value) -> std::io::Result
     }
     let mut moves = Vec::new();
     for (fd, mode) in (0..).zip(request["stdio"].as_array().into_iter().flatten()) {
-        if fd >= 3 {
-            moves.extend(source(fd, mode, count, &mut prepared.extras)?.map(|from| (fd, from)));
-        }
+        let from = match mode.as_str() {
+            _ if fd < 3 => None,
+            Some("ipc") => channel.take(),
+            _ => source(fd, mode, count, &mut prepared.extras)?,
+        };
+        moves.extend(from.map(|from| (fd, from)));
     }
     prepared.guards = guards(count)?;
     unsafe {

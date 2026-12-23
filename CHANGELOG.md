@@ -50,6 +50,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A test can replace a stream in `child.stdio`: the pipe that was there still gets the data.
 - A process that a child left in the background lives on after the child has ended.
 - A child that lowers its own file size limit is ended by `SIGXFSZ` past it, as in Node.
+- The IPC channel of a child has the number of its place in `stdio`, so a wrapper that keeps only that
+  descriptor no longer cuts it.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
