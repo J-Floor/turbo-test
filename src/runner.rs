@@ -17307,6 +17307,7 @@ impl Sources {
     #[cfg(unix)]
     fn descriptors(&self) -> Vec<libc::pollfd> {
         let mut all: Vec<_> = crate::stdin_compat::descriptor().into_iter().collect();
+        all.extend(crate::fs_watch::descriptor());
         if self.children {
             all.extend(crate::async_process::descriptors());
         }

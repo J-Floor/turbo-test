@@ -39,6 +39,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands
   of files, took 4 GB more than in Vitest and more than twice the time. A listener can close another
   watcher that has an event too; that raised `Missing watch id`.
+- On Linux `fs.watch` reports what Node reports. An event is there in the first turn after a synchronous
+  call that caused it; one write is one `change` and a rename two events; the events of several watchers
+  keep their order; a file that was deleted and made anew can be watched while a watcher of the old one is
+  open. A failure has Node's code, `errno` and the call `watch`, and names come in every encoding of Node.
 - All timers that are due run before the event loop looks at its sockets and child processes again.
   It looked after each timer, so work that many timers started at once ran one after the other.
 - `crypto.subtle` and the callback forms of `scrypt`, `pbkdf2`, `hkdf` and `generateKeyPair` give timers
