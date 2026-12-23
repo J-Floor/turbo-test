@@ -42,6 +42,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `process.getActiveResourcesInfo()` names open file watchers, child processes, sockets and servers.
 - What a socket wrote right before `destroy()` reaches the peer, such as the answer that refuses an
   upgrade.
+- A test file may take more than two million turns of the event loop.
 - A loop that awaits `fs.promises` operations no longer keeps timers, sockets and watchers waiting.
 - A test can replace a stream in `child.stdio`: the pipe that was there still gets the data.
 - A process that a child left in the background lives on after the child has ended.

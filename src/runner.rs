@@ -15835,24 +15835,25 @@ fn eval_vite_promise(
     let code = v8::String::new(tc, call).ok_or("runFile call")?;
     let value = v8::Script::compile(tc, code, None).and_then(|s| s.run(tc));
     match value.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok()) {
-        Some(promise) => run_event_loop(tc, global, promise, 2_000_000).and_then(|()| {
-            if promise.state() == v8::PromiseState::Rejected {
-                let error = promise.result(tc);
-                note_load_error(tc, Some(error));
-                let message = error
-                    .to_object(tc)
-                    .and_then(|o| {
-                        let key = v8::String::new(tc, "stack")?;
-                        o.get(tc, key.into())
-                    })
-                    .filter(|v| !v.is_undefined())
-                    .unwrap_or(error)
-                    .to_rust_string_lossy(tc);
-                Err(message)
-            } else {
-                Ok(())
-            }
-        }),
+        Some(promise) => run_patient_loop(tc, global, promise, (2_000_000, FILE_PATIENCE))
+            .and_then(|()| {
+                if promise.state() == v8::PromiseState::Rejected {
+                    let error = promise.result(tc);
+                    note_load_error(tc, Some(error));
+                    let message = error
+                        .to_object(tc)
+                        .and_then(|o| {
+                            let key = v8::String::new(tc, "stack")?;
+                            o.get(tc, key.into())
+                        })
+                        .filter(|v| !v.is_undefined())
+                        .unwrap_or(error)
+                        .to_rust_string_lossy(tc);
+                    Err(message)
+                } else {
+                    Ok(())
+                }
+            }),
         None => {
             Err(caught_message(tc, "runFile failed").unwrap_or_else(|| "runFile failed".into()))
         }
@@ -16820,10 +16821,31 @@ fn run_event_loop(
     promise: v8::Local<v8::Promise>,
     max_turns: u32,
 ) -> Result<(), String> {
+    run_patient_loop(
+        scope,
+        global,
+        promise,
+        (max_turns, std::time::Duration::ZERO),
+    )
+}
+
+/// How long the loop of a test file may turn without end. The timeouts of its tests and hooks end
+/// such a loop before; this is for one that has none.
+const FILE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `run_event_loop`, given up only once both the turns and the time have passed: a test that counts
+/// the turns of the loop during slow work takes millions.
+fn run_patient_loop(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    promise: v8::Local<v8::Promise>,
+    (max_turns, patience): (u32, std::time::Duration),
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let mut guard = 0u32;
     loop {
-        guard += 1;
-        if guard > max_turns {
+        guard = guard.saturating_add(1);
+        if guard > max_turns && started.elapsed() >= patience {
             return Err("event loop did not settle (possible infinite timers)".into());
         }
         drain_microtasks(scope, global);
