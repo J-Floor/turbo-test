@@ -6,7 +6,6 @@ const os = require('node:os');
 const path = require('node:path');
 
 const immediate = () => new Promise((resolve) => setImmediate(resolve));
-const soon = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // `run` gets a folder and `heard(target, options, change)`: the events of a change, told as
 // `kind:name`, that are there in the first turn after it.
@@ -34,15 +33,15 @@ test('each write of a file is one change', within(async (folder, heard) => {
 test('an event is there in the first turn after its cause', within(async (folder) => {
   let events = 0;
   const watcher = fs.watch(folder, () => { events++; });
-  for (const [kind, turn] of Object.entries({ immediate, soon })) {
+  try {
     for (let at = 0; at < 100; at++) {
       events = 0;
-      fs.mkdirSync(path.join(folder, `${kind}-${at}`));
-      await turn();
-      assert.equal(events, 1, `${kind} ${at}`);
+      fs.mkdirSync(path.join(folder, `${at}`));
+      // (not a timer: on a busy machine it is due before the loop asks for events)
+      await immediate();
+      assert.equal(events, 1, `${at}`);
     }
-  }
-  watcher.close();
+  } finally { watcher.close(); }
 }));
 
 test('renames, removals and modes', within(async (folder, heard) => {

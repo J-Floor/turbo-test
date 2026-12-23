@@ -249,7 +249,8 @@ pub fn turbo_test(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
 /// Runs `file` of `p` under `node --test`, the control for a fixture that turbo-test runs too.
 pub fn node_passes(p: &Project, file: &str) {
     let output = Command::new("node")
-        .args(["--test", file])
+        // a failed test can leave something open, which would keep Node from ending
+        .args(["--test", "--test-force-exit", file])
         .current_dir(&p.dir)
         .output()
         .expect("Node is required as the control");
