@@ -64,6 +64,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - With `isolate: false`, a file's mock no longer stays in the modules that the next file uses.
 - A `?raw` or `?url` import works for a file with any extension, and no longer runs the file, also
   without esbuild.
+- `request.complete` stays false until the whole body has been read, also for a handler that waits for a
+  promise or a tick first.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.
 - `node:http` publishes its events in `node:diagnostics_channel`.

@@ -296,12 +296,17 @@ function __httpServerParser(state) {
       state.headed = true; state.began ||= __httpNow();
       return __httpServerRequest(state, request, message.keep);
     },
-    body: (bytes) => __httpBody(state.parser.incoming, state.socket, bytes),
+    body(bytes) { __httpBody(state.parser.incoming, state.socket, bytes); __httpBodyTurn(state.socket); },
     end(trailers) {
       state.headed = false; state.began = 0;
       __httpBodyEnd(state.parser.incoming, state.socket, trailers);
     },
   };
+}
+// Node's parser reads the server's socket by itself, and each piece of a body is an event of its own:
+// what the handler waits for runs before the next piece, and before the request is complete.
+function __httpBodyTurn(socket) {
+  if (socket instanceof __TcpSocket && __loop.callbackDepth === 1) __processTicksAndRejections();
 }
 function __httpIncomingOf(Incoming, socket, message, most, join) {
   const incoming = new Incoming(socket);
