@@ -17,11 +17,14 @@ mod revocation;
 mod signature;
 #[path = "http_tls_verifier.rs"]
 mod verifier;
+#[path = "http_tls_wire.rs"]
+mod wire;
 use super::{fail, io_error, Result};
 pub(crate) use errors::caused_code;
 use peers::terms;
 pub(crate) use peers::Judge;
 use rustls::crypto::CryptoProvider;
+use rustls::server::{Accepted, Acceptor};
 use rustls::{
     ClientConfig, ClientConnection, ConnectionCommon, ServerConfig, ServerConnection, SideData,
     StreamOwned, SupportedProtocolVersion,
@@ -29,21 +32,47 @@ use rustls::{
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::ops::Deref;
 use std::sync::Arc;
 use verifier::{AnyServer, Clients};
+pub(crate) use wire::Wire;
 
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 pub(crate) enum Socket {
     Plain(TcpStream),
     /// One of the runner's own three descriptors.
     #[cfg(unix)]
     Stdio(crate::stdio_fds::Stdio),
-    Secure(Box<TlsStream>),
-    Accepted(
-        Box<StreamOwned<ServerConnection, TcpStream>>,
-        Arc<Listening>,
-    ),
+    Secure(Box<StreamOwned<ClientConnection, Wire>>),
+    Accepted(Box<StreamOwned<ServerConnection, Wire>>, Arc<Listening>),
+    /// A server whose guest has its say about the certificate once the client has named a host.
+    Greeted(Box<Greeted>),
+}
+pub(crate) struct Greeted {
+    acceptor: Acceptor,
+    hello: Option<Accepted>,
+    wire: Wire,
+    options: Value,
+}
+impl Greeted {
+    /// The host the client asks for, once: None before it has, and after.
+    fn listen(&mut self) -> Result<Option<Value>> {
+        while self.hello.is_none() {
+            match self.acceptor.read_tls(&mut self.wire) {
+                Ok(0) => return Err(fail("ECONNRESET", HUNG_UP)),
+                Ok(_) => {}
+                Err(error) => return handshake_error(error).map(|()| None),
+            }
+            self.hello = self.acceptor.accept().map_err(|(error, mut alert)| {
+                let _ = alert.write_all(&mut self.wire);
+                let error = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+                handshake_error(error).err().unwrap_or_else(no_certificate)
+            })?;
+            if let Some(hello) = &self.hello {
+                let host = hello.client_hello().server_name().unwrap_or("").to_owned();
+                return Ok(Some(serde_json::json!({ "hello": host })));
+            }
+        }
+        Ok(None)
+    }
 }
 /// A server's TLS settings. `clients` judges a client certificate the handshake let through, and
 /// `named` does for the hosts of `server.addContext`.
@@ -51,6 +80,8 @@ pub(crate) struct Listening {
     config: Arc<ServerConfig>,
     clients: Option<Arc<Clients>>,
     named: Vec<(String, Option<Arc<Clients>>)>,
+    /// Without a `tls.Server`, nobody but the guest judges the client.
+    unjudged: bool,
 }
 impl Listening {
     /// The judge that belongs to the certificate which `ByName` chose.
@@ -61,11 +92,73 @@ impl Listening {
 }
 impl Socket {
     /// A server's TLS over an accepted connection; the handshake is driven by `handshake`.
-    pub fn accepted(listening: Arc<Listening>, tcp: TcpStream) -> Result<Self> {
-        tcp.set_nonblocking(true).map_err(io_error)?;
+    pub fn accepted(listening: Arc<Listening>, wire: Wire) -> Result<Self> {
+        if let Some(tcp) = wire.socket() {
+            tcp.set_nonblocking(true).map_err(io_error)?;
+        }
         let session = ServerConnection::new(Arc::clone(&listening.config)).map_err(config_error)?;
-        let stream = Box::new(StreamOwned::new(session, tcp));
+        let stream = Box::new(StreamOwned::new(session, wire));
         Ok(Self::Accepted(stream, listening))
+    }
+    /// The server's end of `new tls.TLSSocket(stream, { isServer: true })`.
+    pub fn serving(options: &Value, wire: Wire) -> Result<Self> {
+        // what is wrong with the options is told now, not when a client comes
+        let listening = server_config(options)?;
+        if options["asks"] != true {
+            return Self::accepted(listening, wire);
+        }
+        Ok(Self::Greeted(Box::new(Greeted {
+            acceptor: Acceptor::default(),
+            hello: None,
+            wire,
+            options: options.clone(),
+        })))
+    }
+    /// The answer to a `hello`: go on with the context that the guest chose, or with its own.
+    pub fn chosen(self, context: &Value) -> Result<Self> {
+        let Self::Greeted(greeted) = self else {
+            return Ok(self);
+        };
+        let Greeted {
+            hello: Some(hello),
+            mut wire,
+            options,
+            ..
+        } = *greeted
+        else {
+            return Err(fail("ERR_TLS_HANDSHAKE_FAILED", "No client has come yet"));
+        };
+        let listening = server_config(&in_context(options, context))?;
+        let session = hello
+            .into_connection(Arc::clone(&listening.config))
+            .map_err(|(error, mut alert)| {
+                let _ = alert.write_all(&mut wire);
+                let error = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+                handshake_error(error).err().unwrap_or_else(no_certificate)
+            })?;
+        let stream = Box::new(StreamOwned::new(session, wire));
+        Ok(Self::Accepted(stream, listening))
+    }
+    /// The socket of the system, unless a stream of the guest is in its place.
+    pub fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Plain(tcp) => Some(tcp),
+            #[cfg(unix)]
+            Self::Stdio(stdio) => Some(stdio),
+            Self::Secure(tls) => tls.sock.socket(),
+            Self::Accepted(tls, _) => tls.sock.socket(),
+            Self::Greeted(greeted) => greeted.wire.socket(),
+        }
+    }
+    pub fn wire(&mut self) -> Option<&mut Wire> {
+        match self {
+            Self::Plain(_) => None,
+            #[cfg(unix)]
+            Self::Stdio(_) => None,
+            Self::Secure(tls) => Some(&mut tls.sock),
+            Self::Accepted(tls, _) => Some(&mut tls.sock),
+            Self::Greeted(greeted) => Some(&mut greeted.wire),
+        }
     }
     /// What the handshake agreed on, or None while it goes on.
     pub fn handshake(&mut self) -> Result<Option<Value>> {
@@ -84,11 +177,23 @@ impl Socket {
                 if tls.conn.is_handshaking() {
                     return Ok(None);
                 }
-                let agreed = agreed(&tls.conn, listening.judge(tls.conn.server_name()))?;
+                let agreed = match listening.unjudged {
+                    true => unjudged(&tls.conn),
+                    false => agreed(&tls.conn, listening.judge(tls.conn.server_name()))?,
+                };
                 sent_or_blocked(push(&mut tls.conn, &mut tls.sock)).map_err(io_error)?;
                 Ok(Some(agreed))
             }
+            Self::Greeted(greeted) => greeted.listen(),
         }
+    }
+    /// An open connection on which nothing has come, not even an end.
+    pub fn is_quiet(&mut self) -> bool {
+        if let Some(wire) = self.wire() {
+            return wire.is_quiet();
+        }
+        let peeked = self.tcp().map(|tcp| tcp.peek(&mut [0]));
+        matches!(peeked, Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
     /// The runner's own descriptors: their flags and their other users stay as they are.
     pub fn is_shared(&self) -> bool {
@@ -106,8 +211,9 @@ impl Socket {
             Self::Plain(_) => false,
             #[cfg(unix)]
             Self::Stdio(_) => false,
-            Self::Secure(tls) => tls.conn.wants_write(),
-            Self::Accepted(tls, _) => tls.conn.wants_write(),
+            Self::Secure(tls) => tls.conn.wants_write() || !tls.sock.is_clear(),
+            Self::Accepted(tls, _) => tls.conn.wants_write() || !tls.sock.is_clear(),
+            Self::Greeted(greeted) => !greeted.wire.is_clear(),
         }
     }
     /// Announce the end of a side's data, so that the peer does not see a truncation: true once
@@ -119,6 +225,7 @@ impl Socket {
             Self::Stdio(_) => {}
             Self::Secure(tls) => tls.conn.send_close_notify(),
             Self::Accepted(tls, _) => tls.conn.send_close_notify(),
+            Self::Greeted(_) => {}
         }
         !matches!(self.flush(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
@@ -126,9 +233,9 @@ impl Socket {
 /// Hand every waiting record to the socket: `WouldBlock` once it takes no more. Unlike rustls's
 /// own streams, which take in records while they send, so that a side that is blocked on either
 /// one stops both.
-fn push<S: SideData>(conn: &mut ConnectionCommon<S>, tcp: &mut TcpStream) -> std::io::Result<()> {
+fn push<S: SideData>(conn: &mut ConnectionCommon<S>, wire: &mut Wire) -> std::io::Result<()> {
     while conn.wants_write() {
-        match conn.write_tls(tcp) {
+        match conn.write_tls(wire) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             step => drop(step?),
         }
@@ -145,39 +252,36 @@ fn sent_or_blocked(step: std::io::Result<()>) -> std::io::Result<()> {
 /// as a dead socket: the records before these go out first.
 fn send<S: SideData>(
     conn: &mut ConnectionCommon<S>,
-    tcp: &mut TcpStream,
+    wire: &mut Wire,
     bytes: &[u8],
 ) -> std::io::Result<usize> {
-    push(conn, tcp)?;
+    push(conn, wire)?;
     let taken = conn.writer().write(bytes)?;
-    sent_or_blocked(push(conn, tcp)).map(|()| taken)
+    sent_or_blocked(push(conn, wire)).map(|()| taken)
 }
 /// Decrypted bytes, whether or not this side's own records can go out.
 fn receive<S: SideData>(
     conn: &mut ConnectionCommon<S>,
-    tcp: &mut TcpStream,
+    wire: &mut Wire,
     bytes: &mut [u8],
 ) -> std::io::Result<usize> {
     loop {
         match conn.reader().read(bytes) {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => take_in(conn, tcp)?,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => take_in(conn, wire)?,
             read => return read,
         };
     }
 }
 /// Take in what the peer sent; what is wrong with it goes back as an alert.
-fn take_in<S: SideData>(
-    conn: &mut ConnectionCommon<S>,
-    tcp: &mut TcpStream,
-) -> std::io::Result<usize> {
+fn take_in<S: SideData>(conn: &mut ConnectionCommon<S>, wire: &mut Wire) -> std::io::Result<usize> {
     let size = loop {
-        match conn.read_tls(tcp) {
+        match conn.read_tls(wire) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             step => break step?,
         }
     };
     conn.process_new_packets().map_err(|error| {
-        let _ = push(conn, tcp);
+        let _ = push(conn, wire);
         std::io::Error::new(std::io::ErrorKind::InvalidData, error)
     })?;
     Ok(size)
@@ -185,25 +289,22 @@ fn take_in<S: SideData>(
 /// A handshake up to this side's last flight, which stays unsent until the peer is judged: a
 /// peer that is refused must not take the handshake for done (as in Node). `complete_io` would
 /// send it.
-fn unanswered<S: SideData>(
-    conn: &mut ConnectionCommon<S>,
-    tcp: &mut TcpStream,
-) -> std::io::Result<()> {
+fn unanswered<S: SideData>(conn: &mut ConnectionCommon<S>, wire: &mut Wire) -> std::io::Result<()> {
     while conn.is_handshaking() {
         if conn.wants_write() {
-            push(conn, tcp)?;
-        } else if take_in(conn, tcp)? == 0 {
+            push(conn, wire)?;
+        } else if take_in(conn, wire)? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
     }
     Ok(())
 }
-/// A client TLS session over `tcp`, which may still be connecting, and its judge. The host
+/// A client TLS session over `wire`, which may still be connecting, and its judge. The host
 /// matters to `servername` only, which is empty when the client names none.
-pub(crate) fn connecting(args: &Value, tcp: TcpStream) -> Result<(Socket, Judge)> {
+pub(crate) fn connecting(args: &Value, wire: Wire) -> Result<(Socket, Judge)> {
     let mut open = args.clone();
     open["rejectUnauthorized"] = Value::Bool(false);
-    let stream = StreamOwned::new(session(&open, "localhost")?, tcp);
+    let stream = StreamOwned::new(session(&open, "localhost")?, wire);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let judge = Judge::new(args, provider)?;
     Ok((Socket::Secure(Box::new(stream)), judge))
@@ -221,6 +322,30 @@ fn agreed(session: &ServerConnection, clients: Option<&Clients>) -> Result<Value
     agreed["authorizationError"] = refused.into();
     Ok(agreed)
 }
+/// The same for a client that nobody has judged: it has shown that its certificate is its own.
+fn unjudged(session: &ServerConnection) -> Value {
+    let mut agreed = terms(session);
+    agreed["servername"] = session.server_name().into();
+    agreed["authorized"] = false.into();
+    agreed
+}
+/// The options of a server, with the certificate, the trust and the versions of `context`.
+fn in_context(options: Value, context: &Value) -> Value {
+    let Some(context) = context.as_object() else {
+        return options;
+    };
+    let mut own = Value::Object(context.clone());
+    for name in [
+        "requestCert",
+        "rejectUnauthorized",
+        "extraCa",
+        "alpn",
+        "unjudged",
+    ] {
+        own[name] = options[name].clone();
+    }
+    own
+}
 const HUNG_UP: &str = "socket hang up";
 /// The server's words for a client that left.
 fn hung_up(mut failure: super::Failure) -> super::Failure {
@@ -232,18 +357,6 @@ fn hung_up(mut failure: super::Failure) -> super::Failure {
 impl From<TcpStream> for Socket {
     fn from(value: TcpStream) -> Self {
         Self::Plain(value)
-    }
-}
-impl Deref for Socket {
-    type Target = TcpStream;
-    fn deref(&self) -> &TcpStream {
-        match self {
-            Self::Plain(tcp) => tcp,
-            #[cfg(unix)]
-            Self::Stdio(stdio) => stdio,
-            Self::Secure(tls) => &tls.sock,
-            Self::Accepted(tls, _) => &tls.sock,
-        }
     }
 }
 /// `net.Socket({ fd })` also takes a pipe or a terminal, which refuse a socket's calls.
@@ -299,6 +412,7 @@ impl Read for Socket {
             #[cfg(unix)]
             Self::Stdio(stdio) => stdio.read(bytes),
             Self::Secure(tls) => receive(&mut tls.conn, &mut tls.sock, bytes),
+            Self::Greeted(_) => Err(std::io::ErrorKind::WouldBlock.into()),
             // a client that closes without close_notify has still closed
             Self::Accepted(tls, _) => match receive(&mut tls.conn, &mut tls.sock, bytes) {
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
@@ -315,6 +429,7 @@ impl Write for Socket {
             Self::Stdio(stdio) => stdio.write(bytes),
             Self::Secure(tls) => send(&mut tls.conn, &mut tls.sock, bytes),
             Self::Accepted(tls, _) => send(&mut tls.conn, &mut tls.sock, bytes),
+            Self::Greeted(_) => Err(std::io::ErrorKind::WouldBlock.into()),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -322,8 +437,15 @@ impl Write for Socket {
             Self::Plain(tcp) => tcp.flush(),
             #[cfg(unix)]
             Self::Stdio(stdio) => stdio.flush(),
-            Self::Secure(tls) => push(&mut tls.conn, &mut tls.sock),
-            Self::Accepted(tls, _) => push(&mut tls.conn, &mut tls.sock),
+            Self::Secure(tls) => {
+                push(&mut tls.conn, &mut tls.sock)?;
+                tls.sock.flush()
+            }
+            Self::Accepted(tls, _) => {
+                push(&mut tls.conn, &mut tls.sock)?;
+                tls.sock.flush()
+            }
+            Self::Greeted(greeted) => greeted.wire.flush(),
         }
     }
 }
@@ -583,6 +705,7 @@ pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
         config: Arc::new(config),
         clients,
         named,
+        unjudged: args["unjudged"] == true,
     }))
 }
 /// The client's own certificate, when it has one.

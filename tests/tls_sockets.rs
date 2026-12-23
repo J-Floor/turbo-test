@@ -49,6 +49,15 @@ fn bytes_ends_errors_and_options_are_nodes() {
 }
 
 #[test]
+fn tls_runs_over_any_stream() {
+    let source = include_str!("data/tls-sockets/streams.test.cjs");
+    let p = project("tls-streams", source);
+    p.file(CERTIFICATES.0, CERTIFICATES.1);
+    node_passes(&p, "tls.test.cjs");
+    passes(&p, 14);
+}
+
+#[test]
 fn options_without_a_meaning_here_are_refused_by_name() {
     let source = include_str!("data/tls-sockets/refused.test.cjs");
     let p = project("tls-refused", source);

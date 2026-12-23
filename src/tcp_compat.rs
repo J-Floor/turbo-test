@@ -194,8 +194,8 @@ const ROUND_PIECES: u8 = 32;
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, connecting: bool) -> Result<Self> {
         let socket = socket.into();
-        if !socket.is_shared() {
-            socket.set_nonblocking(true).map_err(io_error)?;
+        if let Some(tcp) = socket.tcp().filter(|_| !socket.is_shared()) {
+            tcp.set_nonblocking(true).map_err(io_error)?;
         }
         Ok(Self {
             socket,
@@ -217,19 +217,24 @@ impl Connection {
             pieces: 0,
         })
     }
+    /// The socket of the system, which a connection over a stream of the guest has not.
+    fn tcp(&self) -> Result<&TcpStream> {
+        self.socket
+            .tcp()
+            .ok_or_else(|| fail("ERR_INVALID_HANDLE_TYPE", "This handle type cannot be sent"))
+    }
     fn connected(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
         if !self.connecting {
             return Ok(true);
         }
-        if let Some(error) = self.socket.take_error().map_err(io_error)? {
+        if let Some(error) = self.tcp()?.take_error().map_err(io_error)? {
             return Err(io_error(error));
         }
-        match crate::unix_socket::peer_ready(&self.socket) {
+        match crate::unix_socket::peer_ready(self.tcp()?) {
             Ok(_) => {
                 self.connecting = false;
-                events.push(
-                    json!({"id":id,"kind":"connect","address":connection_address(&self.socket)?}),
-                );
+                let address = connection_address(self.tcp()?)?;
+                events.push(json!({"id":id,"kind":"connect","address":address}));
                 Ok(true)
             }
             Err(error) => self.connect_failure(error),
@@ -247,6 +252,10 @@ impl Connection {
         let Some(mut terms) = self.socket.handshake().map_err(tls_error)? else {
             return Ok(false);
         };
+        if let Some(host) = terms.get("hello") {
+            events.push(json!({"id":id,"kind":"hello","host":host}));
+            return Ok(false);
+        }
         if let Some(judge) = &self.judge {
             judge.complete(&self.socket, &mut terms);
             self.held = true;
@@ -258,7 +267,7 @@ impl Connection {
     fn connect_failure(&self, peer_error: std::io::Error) -> Result<bool> {
         // The handshake can fail between SO_ERROR and getpeername. Preserve the
         // kernel's connection error instead of reporting that peer-state race.
-        if let Some(error) = self.socket.take_error().map_err(io_error)? {
+        if let Some(error) = self.tcp()?.take_error().map_err(io_error)? {
             return Err(io_error(error));
         }
         if pending(&peer_error) {
@@ -284,13 +293,16 @@ impl Connection {
         }
         self.finish(id, events)
     }
+    /// Whether the test file waits for it. A stream of the guest does that itself.
+    fn holds_open(&self) -> bool {
+        self.referenced && self.socket.tcp().is_some()
+    }
     fn opening(&self) -> bool {
         self.connecting || self.handshaking || self.held
     }
     fn is_plain_and_idle(&self) -> bool {
         matches!(self.socket, tls::Socket::Plain(_))
-            && !(self.connecting || self.finishing || self.ack)
-            && !(self.read_closed || self.write_closed)
+            && !(self.connecting || self.finishing || self.ack || self.write_closed)
     }
     fn owes(&self) -> bool {
         self.sent < self.output.len() || self.socket.unsent()
@@ -396,7 +408,10 @@ fn shut_down(socket: &tls::Socket) -> std::io::Result<()> {
     if socket.is_shared() {
         return Ok(());
     }
-    match socket.shutdown(Shutdown::Write) {
+    let Some(tcp) = socket.tcp() else {
+        return Ok(());
+    };
+    match tcp.shutdown(Shutdown::Write) {
         Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
         // a pipe has one direction, which ends when it is closed
         #[cfg(unix)]
@@ -447,7 +462,7 @@ const LINGER: Duration = Duration::from_secs(2);
 /// A connection the guest is done with, read on until the peer closes: closing it with bytes
 /// unread would reset it, and the peer could lose the answer.
 struct Lingering {
-    socket: tls::Socket,
+    socket: TcpStream,
     deadline: Instant,
 }
 impl Lingering {
@@ -544,14 +559,53 @@ impl Transport {
     /// Whether the peer has closed or sent something nobody asked for: an idle connection that
     /// can carry no further request.
     fn spent(&mut self, args: &Value) -> Result<Value> {
-        let Some(connection) = self.connections.get(&number(args, "id")?) else {
+        let Some(connection) = self.connections.get_mut(&number(args, "id")?) else {
             return Ok(Value::Bool(true));
         };
-        let quiet = matches!(connection.socket.peek(&mut [0]), Err(error) if retryable(&error));
+        let quiet = connection.socket.is_quiet();
         Ok(Value::Bool(connection.read_closed || !quiet))
     }
-    /// `tls.connect({ socket })`: a plain connection goes on as the client's end of a TLS one.
-    fn wrap(&mut self, args: &Value) -> Result<Value> {
+    /// TLS over a stream of the guest: `feed` brings what it reads, and `step` gives the events and
+    /// what to write, whose end `written` tells.
+    fn over(&mut self, args: &Value) -> Result<Value> {
+        let connection = secured_over(&args["tls"], tls::Wire::of_stream())?;
+        let id = self.id()?;
+        self.connections.insert(id, connection);
+        Ok(json!({"id":id}))
+    }
+    fn wire(&mut self, args: &Value) -> Result<&mut tls::Wire> {
+        self.connection(args)?.socket.wire().ok_or_else(invalid)
+    }
+    fn feed(&mut self, args: &Value, bytes: &[u8]) -> Result<Value> {
+        self.wire(args)?.feed(bytes);
+        Ok(Value::Null)
+    }
+    fn feed_end(&mut self, args: &Value) -> Result<Value> {
+        self.wire(args)?.end();
+        Ok(Value::Null)
+    }
+    fn written(&mut self, args: &Value) -> Result<Value> {
+        self.wire(args)?.written();
+        Ok(Value::Null)
+    }
+    fn step(&mut self, args: &Value) -> Result<Value> {
+        let mut events = Vec::new();
+        self.poll_connection(number(args, "id")?, &mut events);
+        Ok(Value::Array(events))
+    }
+    /// The guest's answer to a `hello`.
+    fn choose(&mut self, args: &Value) -> Result<Value> {
+        let id = number(args, "id")?;
+        self.connection(args)?;
+        if let Some(mut connection) = self.connections.remove(&id) {
+            connection.socket = connection.socket.chosen(&args["tls"]).map_err(tls_error)?;
+            self.connections.insert(id, connection);
+        }
+        Ok(Value::Null)
+    }
+    /// `tls.connect({ socket })` and `new tls.TLSSocket(socket)`: a plain connection goes on as one
+    /// end of a TLS one, with what the guest had read of it already.
+    fn wrap(&mut self, args: &Value, ahead: &[u8]) -> Result<Value> {
         let id = number(args, "id")?;
         if !self.connection(args)?.is_plain_and_idle() {
             return Err(fail(
@@ -561,9 +615,10 @@ impl Transport {
         }
         let plain = self.connections.remove(&id);
         if let Some(tls::Socket::Plain(tcp)) = plain.map(|connection| connection.socket) {
-            let mut connection = secure_connection(&args["tls"], tcp)?;
-            connection.connecting = false;
-            self.connections.insert(id, connection);
+            let mut wire = tls::Wire::from(tcp);
+            wire.feed(ahead);
+            self.connections
+                .insert(id, secured_over(&args["tls"], wire)?);
         }
         Ok(Value::Null)
     }
@@ -591,16 +646,17 @@ impl Transport {
     }
     fn nodelay(&mut self, args: &Value) -> Result<Value> {
         let enabled = flag(args, "enabled")?;
-        crate::unix_socket::set_nodelay(&self.connection(args)?.socket, enabled)
-            .map_err(io_error)?;
+        if let Some(tcp) = self.connection(args)?.socket.tcp() {
+            crate::unix_socket::set_nodelay(tcp, enabled).map_err(io_error)?;
+        }
         Ok(Value::Null)
     }
     fn keepalive(&mut self, args: &Value) -> Result<Value> {
         let enabled = flag(args, "enabled")?;
         let delay = u32::try_from(number(args, "delay")?).map_err(|_| invalid())?;
-        let socket: &TcpStream = &self.connection(args)?.socket;
-        if !crate::unix_socket::is_unix(socket) {
-            set_keepalive(socket, enabled, delay)?;
+        let tcp = self.connection(args)?.socket.tcp();
+        if let Some(tcp) = tcp.filter(|tcp: &&TcpStream| !crate::unix_socket::is_unix(*tcp)) {
+            set_keepalive(tcp, enabled, delay)?;
         }
         Ok(Value::Null)
     }
@@ -619,7 +675,7 @@ impl Transport {
     }
     /// `socket.resetAndDestroy()`: the close that follows sends a RST.
     fn reset_on_close(&mut self, args: &Value) -> Result<Value> {
-        let socket: &TcpStream = &self.connection(args)?.socket;
+        let socket = self.connection(args)?.tcp()?;
         if crate::unix_socket::is_unix(socket) {
             return Err(fail(
                 "ERR_INVALID_HANDLE_TYPE",
@@ -691,7 +747,10 @@ impl Transport {
     }
     fn begin_round(&mut self, events: &mut Vec<Value>) {
         // the order in which they were opened, and none that this round accepts
-        let mut ids = self.connections.keys().copied().collect::<Vec<_>>();
+        // (the guest steps through the ones over its streams itself)
+        let polled = self.connections.iter();
+        let polled = polled.filter(|(_, connection)| connection.socket.tcp().is_some());
+        let mut ids = polled.map(|(id, _)| *id).collect::<Vec<_>>();
         ids.sort_unstable();
         self.round = ids.into();
         for connection in self.connections.values_mut() {
@@ -706,9 +765,16 @@ impl Transport {
         let Some(connection) = self.connections.get_mut(&id) else {
             return;
         };
-        match connection.poll(id, events) {
+        let polled = connection.poll(id, events);
+        // also the alert that says why it failed
+        if let Some(bytes) = connection.socket.wire().and_then(tls::Wire::outgoing) {
+            events.push(json!({"id":id,"kind":"wire","data":base64::engine::general_purpose::STANDARD.encode(bytes)}));
+        }
+        match polled {
             Ok(false) => {
-                if std::mem::take(&mut connection.more) && connection.pieces < ROUND_PIECES {
+                let more =
+                    std::mem::take(&mut connection.more) && connection.socket.tcp().is_some();
+                if more && connection.pieces < ROUND_PIECES {
                     connection.pieces += 1;
                     self.round.push_front(id);
                 }
@@ -725,7 +791,7 @@ impl Transport {
     }
     fn referenced(&self) -> bool {
         self.listeners.values().any(|h| h.referenced)
-            || self.connections.values().any(|h| h.referenced)
+            || self.connections.values().any(Connection::holds_open)
             || self.datagrams.referenced()
     }
     fn is_empty(&self) -> bool {
@@ -783,8 +849,9 @@ fn descriptor(_: &Value) -> Result<tls::Socket> {
 /// Only an answer that is complete is worth waiting for, and only while the peer may still send.
 fn lingering(connection: Connection) -> Option<Lingering> {
     let ended = connection.write_closed && !connection.read_closed;
-    ended.then(|| Lingering {
-        socket: connection.socket,
+    let tcp = connection.socket.tcp().filter(|_| ended)?;
+    Some(Lingering {
+        socket: tcp.try_clone().ok()?,
         deadline: Instant::now() + LINGER,
     })
 }
@@ -803,17 +870,30 @@ fn client_connection(args: &Value, tcp: TcpStream) -> Result<Connection> {
 }
 fn secure_connection(options: &Value, tcp: TcpStream) -> Result<Connection> {
     tcp.set_nonblocking(true).map_err(io_error)?;
-    let (socket, judge) = tls::connecting(options, tcp).map_err(tls_error)?;
-    let mut connection = Connection::new(socket, true)?;
+    let mut connection = secured_over(options, tcp.into())?;
+    connection.connecting = true;
+    Ok(connection)
+}
+/// Either end of TLS over a connection that is there. A client judges the server, unless the guest
+/// says that it does so itself.
+fn secured_over(options: &Value, wire: tls::Wire) -> Result<Connection> {
+    let (socket, judge) = if options["isServer"] == true {
+        (tls::Socket::serving(options, wire), None)
+    } else {
+        let (socket, judge) = tls::connecting(options, wire).map_err(tls_error)?;
+        (Ok(socket), Some(judge))
+    };
+    let mut connection = Connection::new(socket.map_err(tls_error)?, false)?;
     connection.handshaking = true;
-    connection.judge = Some(judge);
+    connection.judge = judge.filter(|_| options["unjudged"] != true);
+    connection.held = options["waits"] == true;
     Ok(connection)
 }
 fn accepted_secure(
     listening: std::sync::Arc<tls::Listening>,
     tcp: TcpStream,
 ) -> Result<Connection> {
-    let socket = tls::Socket::accepted(listening, tcp).map_err(tls_error)?;
+    let socket = tls::Socket::accepted(listening, tcp.into()).map_err(tls_error)?;
     let mut connection = Connection::new(socket, false)?;
     connection.handshaking = true;
     connection.held = true;
@@ -837,7 +917,11 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("send", Transport::send),
     ("proceed", Transport::proceed),
     ("spent", Transport::spent),
-    ("wrap", Transport::wrap),
+    ("over", Transport::over),
+    ("feedEnd", Transport::feed_end),
+    ("written", Transport::written),
+    ("step", Transport::step),
+    ("choose", Transport::choose),
     ("secure", Transport::secure),
     ("context", |_, args| {
         tls::check_context(args)
@@ -891,7 +975,7 @@ pub fn native_tcp(
     let name = args.get(0).to_rust_string_lossy(scope);
     let encoded = args.get(1).to_rust_string_lossy(scope);
     let value = match crate::node_compat::bytes(args.get(2)) {
-        Some(bytes) => sent(&encoded, bytes),
+        Some(bytes) => sent(&name, &encoded, bytes),
         None => response(&name, &encoded),
     };
     rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
@@ -924,11 +1008,19 @@ pub fn native_datagram_payload(
     let bytes = TRANSPORT.with(|table| table.borrow_mut().datagrams.payload(number));
     crate::node_compat::return_bytes(scope, &mut rv, bytes);
 }
-/// `__ttTcp('send', args, bytes)`: a write whose bytes come as they are.
-fn sent(encoded: &str, bytes: Vec<u8>) -> Value {
+/// `__ttTcp(name, args, bytes)`: a write, or what a stream has read, whose bytes come as they are.
+fn sent(name: &str, encoded: &str, bytes: Vec<u8>) -> Value {
     crate::io_wait::stir();
-    let result = parsed(encoded)
-        .and_then(|args| TRANSPORT.with(|table| table.borrow_mut().send_bytes(&args, bytes)));
+    let result = parsed(encoded).and_then(|args| {
+        TRANSPORT.with(|table| {
+            let mut table = table.borrow_mut();
+            match name {
+                "wrap" => table.wrap(&args, &bytes),
+                "feed" => table.feed(&args, &bytes),
+                _ => table.send_bytes(&args, bytes),
+            }
+        })
+    });
     answer(result)
 }
 /// TLS belongs to the Node environment, whatever the guest makes of its own checks.
@@ -970,8 +1062,11 @@ pub fn descriptors() -> Vec<libc::pollfd> {
         // one that is paused would end every wait at once after its peer has gone
         let wanted = |connection: &&Connection| interests(connection) != 0;
         for connection in table.connections.values().filter(wanted) {
+            let Some(tcp) = connection.socket.tcp() else {
+                continue;
+            };
             descriptors.push(libc::pollfd {
-                fd: connection.socket.as_raw_fd(),
+                fd: tcp.as_raw_fd(),
                 events: interests(connection),
                 revents: 0,
             });
@@ -1290,7 +1385,10 @@ mod tests {
             assert!(table.referenced());
             use std::os::fd::AsRawFd;
             let flags = unsafe {
-                libc::fcntl(table.connections[&client].socket.as_raw_fd(), libc::F_GETFD)
+                libc::fcntl(
+                    table.connections[&client].tcp().unwrap().as_raw_fd(),
+                    libc::F_GETFD,
+                )
             };
             assert_ne!(flags & libc::FD_CLOEXEC, 0);
             for enabled in [false, true] {
@@ -1301,7 +1399,7 @@ mod tests {
                 let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
                 let result = unsafe {
                     libc::getsockopt(
-                        table.connections[&client].socket.as_raw_fd(),
+                        table.connections[&client].tcp().unwrap().as_raw_fd(),
                         libc::SOL_SOCKET,
                         libc::SO_KEEPALIVE,
                         (&mut value as *mut libc::c_int).cast(),
@@ -1316,7 +1414,7 @@ mod tests {
                     .nodelay(&json!({"id":client,"enabled":enabled}))
                     .unwrap();
                 assert_eq!(
-                    table.connections[&client].socket.nodelay().unwrap(),
+                    table.connections[&client].tcp().unwrap().nodelay().unwrap(),
                     enabled
                 );
             }
@@ -1456,14 +1554,14 @@ mod tests {
         let mut table = Transport::default();
         let (_, client, peer) = pair(&mut table, "127.0.0.1");
         socket_option(
-            &table.connections[&client].socket,
+            table.connections[&client].tcp().unwrap(),
             libc::SOL_SOCKET,
             libc::SO_SNDBUF,
             4096,
         )
         .unwrap();
         socket_option(
-            &table.connections[&peer].socket,
+            table.connections[&peer].tcp().unwrap(),
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             65536,
@@ -1480,14 +1578,14 @@ mod tests {
         assert!(connection.ack);
         assert!(immediate.is_empty());
         socket_option(
-            &table.connections[&client].socket,
+            table.connections[&client].tcp().unwrap(),
             libc::SOL_SOCKET,
             libc::SO_SNDBUF,
             1024 * 1024,
         )
         .unwrap();
         socket_option(
-            &table.connections[&peer].socket,
+            table.connections[&peer].tcp().unwrap(),
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             1024 * 1024,

@@ -236,7 +236,6 @@ class __TcpSocket extends __Duplex {
     this._tcpNoDelay = options.noDelay === undefined ? null : Boolean(options.noDelay); this._tcpKeepAlive = null; this._tcpNativeClosed = false; this._tcpTimeout = 0; this._tcpTimeoutId = null; this._tcpTimeoutDue = null;
     this.connecting = false; this.pending = true; this.allowHalfOpen = Boolean(options.allowHalfOpen);
     this.bytesRead = 0; this._tcpSentBytes = 0; this._tcpPaused = false; this._tcpHeld = false; this._tcpLingers = false; this.timeout = 0;
-    this.on('end', () => __tcpLater(() => { if (!this.allowHalfOpen && !this.writableEnded) this.end(); }));
     this.on('close', () => { this._tcpClearTimeout(); __tcpOwnedSockets.delete(this); __tcpDestroyResource(this); });
     if (options.signal) __tcpFollow(this, options.signal);
     if (options.fd !== undefined) __tcpFromDescriptor(this, options);

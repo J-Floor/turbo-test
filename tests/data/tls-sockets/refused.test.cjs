@@ -14,9 +14,8 @@ test('contexts', () => {
 });
 
 test('either end', () => {
-  for (const name of ['socket', 'session', 'pskCallback', 'requestOCSP']) refused(() => tls.connect({ port: 1, [name]: {} }), name);
+  for (const name of ['session', 'pskCallback', 'requestOCSP']) refused(() => tls.connect({ port: 1, [name]: {} }), name);
   for (const name of ['SNICallback', 'ALPNCallback', 'pskCallback', 'pskIdentityHint']) refused(() => tls.createServer({ [name]: () => {} }), name);
-  refused(() => new tls.TLSSocket({}, {}), 'socket');
   assert.throws(() => https.createServer({ ALPNCallback() {} }), { code: 'ERR_TLS_UNSUPPORTED_OPTION' });
 });
 

@@ -28,10 +28,37 @@ function __tlsLink(certificates, legacy, at) {
 }
 class __TlsSocketState extends __TcpSocket {
   constructor(socket, options = {}) {
-    if (socket) __tlsRefuse({ socket }, ['socket']);
     super(__tlsPick(options, __TLS_SOCKET_OPTIONS));
     this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = null; this.secureConnecting = true;
-    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '' };
+    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '', stream: null, below: null, events: [], pumping: false, alone: false };
+    if (socket) { this._tlsOptions = options; __tlsAlone(this, socket, options); }
+  }
+  _tcpEvent(event) {
+    const own = __tlsOwnEvents[event.kind];
+    if (own) own(this, event);
+    else super._tcpEvent(event);
+  }
+  _tcpPause(enabled) {
+    const { stream } = this._tls, before = this._tcpPaused;
+    super._tcpPause(enabled);
+    if (!stream || this._tcpPaused === before) return;
+    if (enabled) { stream.pause(); return; }
+    stream.resume(); __tlsPump(this);
+  }
+  _tlsBegin() {
+    if (this._tls.context?.waits && !__tlsGone(this)) { this._tls.context.waits = false; __tcpNative('proceed', { id: this._tcpId }); }
+    __tlsPump(this);
+  }
+  _tcpSend() { super._tcpSend(); this._tlsBegin(); }
+  _tcpFinish() { super._tcpFinish(); this._tlsBegin(); }
+  // what is below closes first
+  _destroy(error, callback) {
+    super._destroy(error, (failure) => {
+      const { below } = this._tls;
+      if (!below || below.closed) { callback(failure); return; }
+      below.once('close', () => callback(failure));
+      below.destroy();
+    });
   }
   _tcpConnectOptions(options) { return { ...options, tls: this._tls.context }; }
   // Before it is secure, a server's connection has no 'error': the server tells of it.
@@ -45,7 +72,8 @@ class __TlsSocketState extends __TcpSocket {
   // the native side waits for `proceed` before it answers the server
   _tlsSecured(terms) {
     this._tlsTerms(terms);
-    if (this._tls.server) __tlsAccepted(this, terms);
+    if (this._tls.alone) __tlsAloneSecured(this, terms);
+    else if (this._tls.server) __tlsAccepted(this, terms);
     else this._tlsConnected(terms);
     this.emit('secure');
   }

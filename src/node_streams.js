@@ -453,6 +453,7 @@ function __readableEndNow(stream) {
   stream.readableEnded = true;
   stream.readable = false;
   stream.emit('end');
+  if (stream.allowHalfOpen === false && stream._ws) __streamTick(() => { if (!stream.writableEnded && !stream.destroyed) stream.end(); });
   __streamAutoDestroy(stream);
 }
 function __readableEndSchedule(stream) {
@@ -1110,6 +1111,7 @@ class __DuplexMethods extends __Readable {
 function __Duplex(options = {}) {
   if (!(this instanceof __Duplex)) return new __Duplex(options);
   __Readable.call(this, options); __writableInit(this, options);
+  this.allowHalfOpen = options.allowHalfOpen !== false;
 }
 Object.setPrototypeOf(__Duplex, __Readable);
 __Duplex.prototype = __DuplexMethods.prototype;
@@ -1133,6 +1135,7 @@ function __Transform(options = {}) {
   __streamInit(this, options);
   __readableInit(this, options);
   __writableInit(this, options);
+  this.allowHalfOpen = options.allowHalfOpen !== false;
   // functions only, as in Node: zlib's `flush` option is a number
   if (typeof options.transform === 'function') this._transform = options.transform;
   if (typeof options.flush === 'function') this._flush = options.flush;

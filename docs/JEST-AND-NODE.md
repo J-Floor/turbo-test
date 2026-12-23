@@ -309,7 +309,7 @@ callbacks, abort-signal options and other unlisted file-stream options are not a
 `secureProtocol` and `addContext`; requests take `cert`, `key`, `crl` and the version options.
 Only TLS 1.2 and 1.3 exist. Requests and servers also take `pfx`, `passphrase` (PKCS#12 and
 encrypted PKCS#8 keys), `ciphers` and `secureContext`; requests take `checkServerIdentity`,
-`lookup` and `socketPath`. `SNICallback`, `ALPNCallback`, TLS sessions and encrypted
+`lookup` and `socketPath`. A server's `SNICallback`, `ALPNCallback`, TLS sessions and encrypted
 PKCS#1 keys are not added.
 
 `tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
@@ -317,10 +317,12 @@ with the same certificate and version options, plus `checkServerIdentity`, `serv
 `secureContext`, `allowPartialTrustChain`, `handshakeTimeout` (none unless it is given),
 `addContext` (each context judges the clients that name it, by its own `ca` and `crl`) and
 `setSecureContext`; the options of the TCP connection go to it. The `socket` of
-`tls.connect` can be a `net.Socket`, for a tunnel through a proxy; other streams, and
-`session`, `pskCallback`, `pskIdentityHint`, `requestOCSP`, `SNICallback`, `ALPNCallback`,
-`sigalgs`, `ecdhCurve`, `dhparam`, `ticketKeys`, `secureOptions` and the
-engine options throw `ERR_TLS_UNSUPPORTED_OPTION`. `honorCipherOrder`, `minDHSize`,
+`tls.connect` can be a `net.Socket`, for a tunnel through a proxy, or any other `Duplex`, also
+another TLS socket. `new tls.TLSSocket(stream, options)` makes either end over such a stream; with
+`isServer` it takes `SNICallback`. As in Node, it shows the certificate of the other end and does
+not judge it: `authorized` stays false. `session`, `pskCallback`, `pskIdentityHint`, `requestOCSP`,
+`ALPNCallback`, `sigalgs`, `ecdhCurve`, `dhparam`, `ticketKeys`, `secureOptions`, the
+engine options and the `SNICallback` of a server throw `ERR_TLS_UNSUPPORTED_OPTION`. `honorCipherOrder`, `minDHSize`,
 `sessionTimeout`, `sessionIdContext` and `enableTrace` have no effect. The server's `connection`
 event gives the TLS socket itself, and no session is resumed. Unsupported configured HTTPS options
 fail with an explicit error. No TLS handshake or certificate store is created for ordinary
