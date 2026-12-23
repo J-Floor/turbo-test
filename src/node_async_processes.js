@@ -4,6 +4,7 @@ let __asyncChildTimer = null;
 let __asyncChildSerial = 0;
 function __asyncChildError(data) { return Object.assign(new Error(data.message), data); }
 function __asyncChildNative(operation, args = {}) {
+  if (operation === 'spawn') __loop.outside = true;
   const result = JSON.parse(globalThis.__ttAsyncProcess(operation, JSON.stringify(args)));
   if (result.error) throw __asyncChildError(result.error);
   return result.value;

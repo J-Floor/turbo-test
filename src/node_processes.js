@@ -152,6 +152,7 @@ function __spawnSync(file, args = [], options = {}) {
   const encoding = __processEncoding(options.encoding);
   const request = __processRequest(file, args, options);
   const input = __processInput(options.input, encoding);
+  __loop.outside = true;
   const result = JSON.parse(globalThis.__ttSpawnSync(JSON.stringify(request), input));
   return __processResult(result, { file, args, stdio: request.stdio }, encoding);
 }

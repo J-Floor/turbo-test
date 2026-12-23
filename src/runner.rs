@@ -13607,7 +13607,8 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     run_js(scope, &process_ids_js(std::process::id(), host_parent_id()));
     run_js(scope, &crate::process_compat::identity_js());
     // the clock origins are per run, not the cached snapshot's creation time (#447, #448)
-    run_js(scope, "globalThis.__ttRunStart();");
+    let started = crate::process_usage::started_at();
+    run_js(scope, &format!("globalThis.__ttRunStart({started});"));
     if crate::runtime_profile::is_node() {
         install_backend_natives(scope, global);
         crate::runtime_profile::install_backend(scope);
@@ -16989,6 +16990,7 @@ fn step_macrotask(
     }
     if crate::napi_host::keeps_loop_alive(scope) {
         let timeout = native_task_timeout(scope, global);
+        call_global_bool(scope, global, "__ttPaced");
         if crate::loop_idle::during(|| crate::napi_host::wait_native_task(scope, timeout)) {
             return true;
         }
@@ -17030,10 +17032,24 @@ fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (
     pace_stdin(scope, global);
     // every environment: a DOM test can hold handles too, and each pace returns at once without
     pace_http_io(scope, global);
-    (
+    let progress = (
         pace_async_process_io(scope, global),
         pace_tcp_io(scope, global),
-    )
+    );
+    pace_real_wait(scope, global);
+    progress
+}
+
+/// A file that has started a process or read a file's times waits in real time also when nothing
+/// else paces the loop.
+fn pace_real_wait(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
+    let delay = call_global_number(scope, global, "__ttRealWait");
+    if delay.is_nan() || delay <= 0.0 {
+        return;
+    }
+    call_global_bool(scope, global, "__ttPaced");
+    let wait = std::time::Duration::from_secs_f64(delay.min(10.0) / 1000.0);
+    crate::loop_idle::during(|| std::thread::sleep(wait));
 }
 
 // Every active provider gets a poll phase, then timers get a bounded turn. Drain the

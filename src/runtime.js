@@ -164,16 +164,17 @@ const __loop = {
   // ms the real-mode drive loop jumped its clock instead of sleeping: a duration is the real
   // time plus the jumps in it, what the code would take on Node (turbo-test#95)
   waited: 0,
+  outside: false, // the file has met another clock (a process, a file's times): waits take real time
   lastWall: Date.now(),
   elapsed() { return __loop.realNow() + __loop.waited; },
 };
-// the real clock's origin (performance.timeOrigin): when the run started. The runtime is
+// the real clock's origin (performance.timeOrigin): when the process started, as in Node. The runtime is
 // evaluated into the cached framework snapshot, so the runner resets it at each run through
 // __ttRunStart (#448); a value captured here alone would be the snapshot's creation time.
 let __perfOrigin = __loop.realNow();
-globalThis.__ttRunStart = () => {
-  __perfOrigin = __loop.realNow();
-  __loop.lastWall = __perfOrigin;
+globalThis.__ttRunStart = (started) => {
+  __loop.lastWall = __loop.realNow();
+  __perfOrigin = started ?? __loop.lastWall;
   if (globalThis.performance && !__loop.fake) globalThis.performance.timeOrigin = __perfOrigin;
   __perfReset();
 };
@@ -388,6 +389,10 @@ globalThis.__ttPaced = () => {
   __loop.pacedSince ??= __loop.realNow();
   __loop.paced = true;
 };
+// The next wait of a file that has met the real clock, in ms, for the drive loop to sleep; -1 when
+// the clock may jump, or already follows a handle this turn. A jumped clock runs ahead of the times
+// the system gives to files and processes, which the file could compare with its own.
+globalThis.__ttRealWait = () => (__loop.outside && !__loop.paced ? globalThis.__ttNextMacroDelay() : -1);
 function __followRealClock(due) {
   if (!__loop.paced) { __loop.pacedSince = null; return false; }
   __loop.paced = false;
@@ -2095,7 +2100,7 @@ for (const [name, bits] of Object.entries(__kinds)) {
 }
 const __statFields = ['dev', 'mode', 'nlink', 'uid', 'gid', 'rdev', 'blksize', 'ino', 'size', 'blocks', 'atimeMs', 'mtimeMs', 'ctimeMs', 'birthtimeMs'];
 class Stats extends StatsBase {
-  constructor(values) { super(); __statFields.forEach((k, i) => { this[k] = values[i]; }); }
+  constructor(values) { super(); __loop.outside = true; __statFields.forEach((k, i) => { this[k] = values[i]; }); }
 }
 for (const t of ['atime', 'mtime', 'ctime', 'birthtime']) {
   Object.defineProperty(Stats.prototype, t, { get() { return new Date(Math.round(this[t + 'Ms'])); }, configurable: true, enumerable: false });
@@ -2104,6 +2109,7 @@ for (const t of ['atime', 'mtime', 'ctime', 'birthtime']) {
 class BigIntStats extends StatsBase {
   constructor(values) {
     super();
+    __loop.outside = true;
     const times = __statFields.slice(10);
     __statFields.slice(0, 10).forEach((k, i) => { this[k] = values[i]; });
     times.forEach((k, i) => { this[k] = values[10 + i] / 1000000n; });
@@ -11597,6 +11603,8 @@ globalThis.__ttResetForNextFile = () => {
   // file's own pending one-shots. Do NOT clear macro/nextTicks or reset the clock here (that
   // broke ~40 async tests).
   __loop.gen++;
+  __loop.outside = false;
+  __loop.waited = 0;
   __resetProcessWarnings();
   __runtimeResetBackend();
   __portReset();

@@ -12,6 +12,14 @@ pub fn mark_start() {
     LazyLock::force(&START);
 }
 
+/// When the process started, in ms since the epoch.
+pub fn started_at() -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    now.saturating_sub(START.elapsed()).as_secs_f64() * 1000.0
+}
+
 fn set_numbers(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, values: &[f64]) {
     let elements: Vec<v8::Local<v8::Value>> = values
         .iter()

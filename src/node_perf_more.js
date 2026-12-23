@@ -6,7 +6,7 @@ const __Performance = class Performance extends globalThis.EventTarget {
 let __idleAtStart = 0;
 const __loopIdle = () => (globalThis.__ttLoopIdle?.() ?? 0) + __loop.waited - __idleAtStart;
 const __runStart = globalThis.__ttRunStart;
-globalThis.__ttRunStart = () => { __runStart(); __idleAtStart = 0; __idleAtStart = __loopIdle(); };
+globalThis.__ttRunStart = (started) => { __runStart(started); __idleAtStart = 0; __idleAtStart = __loopIdle(); };
 const __loadBetween = (now, before) => {
   const idle = now.idle - before.idle, active = now.active - before.active;
   return { idle, active, utilization: active / (idle + active) };
