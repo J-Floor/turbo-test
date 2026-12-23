@@ -330,6 +330,7 @@ impl Connection {
         Ok(())
     }
     fn read(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
+        self.more = false;
         if self.paused || self.read_closed {
             return Ok(());
         }
@@ -379,7 +380,14 @@ impl Connection {
             None => self.flush(id, events),
         };
         self.read(id, events)?;
-        flushed?;
+        match flushed {
+            // it comes after the last piece
+            Err(error) if self.more => {
+                self.failed = Some(error);
+                return Ok(false);
+            }
+            flushed => flushed?,
+        }
         Ok(self.read_closed && self.write_closed)
     }
 }

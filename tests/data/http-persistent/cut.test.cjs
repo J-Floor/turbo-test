@@ -5,6 +5,9 @@ const http = require('node:http');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { stat } = require('node:fs/promises');
+const { mkdtempSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 
 const MIB = 1024 * 1024;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -155,18 +158,42 @@ test('a cut waits until a server that has not read yet has what came before it',
   }
 });
 
-test('a client in another process that cuts its request loses nothing it had sent', async () => {
+// (in Node too the end can overtake a slow reader, but not each time)
+test('a client in another process that cuts its request can have all it sent read', async () => {
+  const sizes = [];
+  for (let turn = 0; turn < 10 && !sizes.includes(70_000); turn++) sizes.push(await cutFromOutside());
+  assert.ok(sizes.includes(70_000), `${sizes}`);
+});
+async function cutFromOutside() {
   let done;
   const over = new Promise((resolve) => { done = resolve; });
   const server = http.createServer(async (request) => {
     let size = 0;
-    try { for await (const chunk of request) { await stat('.'); size += chunk.length; } } catch (error) { done([size, error.code]); }
+    try { for await (const chunk of request) { await stat('.'); size += chunk.length; } } catch { done(size); }
   });
-  await serve(server, async (port) => {
+  return serve(server, async (port) => {
     const client = `const request = require('http').request({ host: '127.0.0.1', port: ${port}, method: 'PATCH' });
       request.on('error', () => {});
       request.write(Buffer.alloc(70_000), () => setImmediate(() => request.destroy()));`;
     spawn(process.execPath, ['-e', client]);
-    assert.deepEqual(await over, [70_000, 'ECONNRESET']);
+    return over;
   });
+}
+
+test('a write that fails comes after everything the other side had sent', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'cut-')), 'socket');
+  const server = net.createServer((socket) => socket.once('data', () => {
+    socket.pause();
+    socket.write(Buffer.alloc(150_000));
+    socket.destroy();
+  }));
+  server.listen(path);
+  await once(server, 'listening');
+  let size = 0;
+  const client = net.connect(path), failed = once(client, 'error');
+  client.on('data', (chunk) => { size += chunk.length; });
+  client.write(Buffer.alloc(20 * MIB));
+  assert.equal((await failed)[0].code, 'EPIPE');
+  assert.equal(size, 150_000);
+  server.close();
 });

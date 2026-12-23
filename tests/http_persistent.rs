@@ -23,7 +23,7 @@ fn https_keeps_connections_and_takes_the_options_of_tls() {
 #[test]
 fn what_is_cut_off_is_told_and_what_was_complete_stays_so() {
     let source = include_str!("data/http-persistent/cut.test.cjs");
-    modes::matches_node("http-persistent-cut", &[("cut.test.cjs", source)], 9);
+    modes::matches_node("http-persistent-cut", &[("cut.test.cjs", source)], 10);
 }
 /// Two files that leave a server, an idle and a busy connection open: neither the end of a file
 /// nor the next one in the same worker is held up or sees them.
