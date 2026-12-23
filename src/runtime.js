@@ -140,6 +140,7 @@ const __loop = {
   legacyJobs: false,
   realJobFunctions: null,
   seq: 1,
+  phase: null,     // the timers phase that runs: {end, seq}, see __ttTimerPhase
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
   inImmediate: false,
@@ -456,8 +457,23 @@ __loop.stepMacro = function () {
   __loop.now += wallDelta;
   if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
   if (pick.useInternal) __fireInternalTimer(it);
-  else __fireMacroTimer(m);
+  else __fireInPhase(m);
   return true;
+};
+function __fireInPhase(m) {
+  if (!m.immediate) __loop.phase ??= { end: __loop.now, seq: __loop.seq };
+  __fireMacroTimer(m);
+}
+// Node runs all the timers that are due before it looks at its handles again. True while one is left of
+// those that were set and due when the first of them ran; one set since waits for the next round.
+globalThis.__ttTimerPhase = () => {
+  const { phase } = __loop;
+  if (!phase) return false;
+  __dropStaleTimers();
+  const [next] = __loop.macro.sort(__byOrd);
+  if (next && !next.immediate && next.due <= phase.end && next.seq < phase.seq) return true;
+  __loop.phase = null;
+  return false;
 };
 // Fake mode: advance the fake clock, firing the fake timers in order (synchronous).
 // sinon's tick: every timer due in the range runs, also when one throws; the first error is
@@ -2305,6 +2321,13 @@ function __settleSome() {
 function __settleLater(job) {
   if (__fsSettling.push(job) === 1) __scheduleInternal(__settleSome, 0);
 }
+// What Node's pool computes, a hash or a signature, takes it microseconds: all that is asked for in
+// one turn comes back together in the next.
+let __computed = [];
+function __settleComputed(job) {
+  if (__computed.push(job) > 1) return;
+  __scheduleInternal(() => { for (const next of __computed.splice(0)) next(); }, 0);
+}
 // The file operations that a test left running settle before the file's result is told, so that an
 // error of theirs counts. The bounds are for a program that never stops starting new ones: a loop
 // that reads a large file has long turns.
@@ -2669,7 +2692,7 @@ for (const name of ['digest', 'sign', 'verify', 'encrypt', 'decrypt', 'deriveBit
   const run = __subtleCrypto[name];
   __subtleCrypto[name] = { async [name](...args) {
     const result = await run.apply(this, args);
-    return new Promise((resolve) => __settleLater(() => resolve(result)));
+    return new Promise((resolve) => __settleComputed(() => resolve(result)));
   } }[name];
 }
 for (const name of ['wrapKey', 'unwrapKey']) {

@@ -35,6 +35,17 @@ test('results of crypto.subtle come from the event loop', async () => {
   assert.deepStrictEqual(new Uint8Array(await calls.decrypt()), bytes);
 });
 
+test('digests that are asked for together come back in one turn', async () => {
+  let turn = 0, on = true;
+  const count = () => { turn++; if (on) setImmediate(count); };
+  setImmediate(count);
+  const seen = new Set();
+  await Promise.all(Array.from({ length: 100 }, () => subtle.digest('SHA-256', bytes).then(() => seen.add(turn))));
+  on = false;
+  // the pool of Node can need a second one
+  assert.ok(seen.size <= 2, String(seen.size));
+});
+
 test('the callback forms call back from the event loop', async () => {
   const calls = {
     scrypt: () => promisify(crypto.scrypt)('a', 'b', 16, { N: 2 }),

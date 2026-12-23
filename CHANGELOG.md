@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- All timers that are due run before the event loop looks at its sockets and child processes again.
+  It looked after each timer, so work that many timers started at once ran one after the other.
 - `crypto.subtle` and the callback forms of `scrypt`, `pbkdf2`, `hkdf` and `generateKeyPair` give timers
   and sockets their turn before the result is there. A chain of them held up the event loop.
 - An import of a stylesheet with `?inline` gives its text; it gave an empty object. `import()` of a

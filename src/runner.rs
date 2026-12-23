@@ -16966,6 +16966,9 @@ fn step_macrotask(
     global: v8::Local<v8::Object>,
     promise: v8::Local<v8::Promise>,
 ) -> bool {
+    if call_global_bool(scope, global, "__ttTimerPhase") {
+        return call_global_bool(scope, global, "__stepMacro");
+    }
     let tasks = pump_v8_platform(scope);
     if tasks == V8Tasks::All || crate::napi_host::run_native_task(scope) {
         return true;
