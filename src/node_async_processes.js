@@ -285,7 +285,7 @@ function __spawnAsync(file, args, options) {
   const normalized = __asyncChildNormalize(file, args, options);
   const request = __processRequest(normalized.file, normalized.args, normalized.options);
   request.stdio = __asyncChildStdio(normalized.original); request.ipc = request.stdio.includes('ipc');
-  request.detached = normalized.options.detached === true;
+  request.detached = normalized.options.detached === true; request.serialization = normalized.options.serialization;
   return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
 }
 function __forkAsync(module, args, options) {
@@ -294,7 +294,7 @@ function __forkAsync(module, args, options) {
   const execArgs = __asyncChildArguments(normalized.options.execArgv || []);
   const request = __processRequest(__processString(executable, 'execPath'), [...execArgs, normalized.file, ...normalized.args], { ...normalized.options, shell: false });
   request.ipc = true; request.stdio = __asyncChildStdio({ stdio: __asyncChildForkStdio(normalized.original) });
-  request.detached = normalized.options.detached === true;
+  request.detached = normalized.options.detached === true; request.serialization = normalized.options.serialization;
   return __asyncChildFollow(new __AsyncChildProcess(__asyncChildNative('spawn', request), request), normalized.original.signal, normalized.original.killSignal);
 }
 __childProcess.spawn = __spawnAsync;
