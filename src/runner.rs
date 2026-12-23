@@ -3770,11 +3770,11 @@ fn run_entry_mocks(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String>
         }
         return run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks);
     }
-    let Some(root) = project_root(entry) else {
-        return run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks);
-    };
     mark_hoisted_mocks(entry, dir, &mocks);
-    let prepass = run_project_mock_prepass(scope, entry, &src, &root, &mocks);
+    let prepass = match project_root(entry) {
+        Some(root) => run_project_mock_prepass(scope, entry, &src, &root, &mocks),
+        None => run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks),
+    };
     keep_running_mocks(scope);
     prepass
 }

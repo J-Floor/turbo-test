@@ -36,9 +36,11 @@ const PAIR: &[(&str, &str)] = &[
 ];
 
 fn passes(name: &str, modules: &[(&str, &str)], source: &str) {
-    for mode in ["TURBO_DEFAULT_MODE", "TURBO_VITE_HOST"] {
+    for mode in ["NO_ESBUILD", "TURBO_DEFAULT_MODE", "TURBO_VITE_HOST"] {
         let p = Project::new(name);
-        p.with_esbuild();
+        if mode != "NO_ESBUILD" {
+            p.with_esbuild();
+        }
         p.file(
             "package.json",
             r#"{"name":"mock-originals","type":"module"}"#,
