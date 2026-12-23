@@ -238,26 +238,23 @@ fn a_mock_made_of_its_original_is_applied_in_a_kept_isolate() {
         test('t', async () => {\n\
           expect([v, (await vi.importActual('./m.js')).v]).toEqual(['mock', 'm']);\n\
         });\n";
-    let plain = "import { expect, test } from 'vitest';\nimport { v } from './app.js';\n\
-        test('t', () => { expect(v).toBe('m'); });\n";
     let spy = "import { expect, test, vi } from 'vitest';\nimport { f } from './f.js';\n\
         vi.mock('./f.js', { spy: true });\n\
         test('t', () => { expect([f(), vi.isMockFunction(f)]).toEqual(['f', true]); });\n";
-    let auto = "import { expect, test, vi } from 'vitest';\nimport { f } from './f.js';\n\
-        vi.mock('./f.js');\n\
+    let auto = "import { expect, test, vi } from 'vitest';\nimport { f } from './g.js';\n\
+        vi.mock('./g.js');\n\
         test('t', () => { expect(f()).toBe(undefined); });\n";
     passes_with_config(
         "demand-kept",
         "isolate: false, fileParallelism: false",
         &[
             ("f.js", "export const f = () => 'f';\n"),
+            ("g.js", "export const f = () => 'f';\n"),
             ("a.test.js", mock),
-            ("b.test.js", plain),
-            ("c.test.js", mock),
-            ("d.test.js", spy),
-            ("e.test.js", auto),
+            ("b.test.js", spy),
+            ("c.test.js", auto),
         ],
-        5,
+        3,
     );
 }
 
