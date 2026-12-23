@@ -97,6 +97,9 @@ impl Socket {
         #[cfg(not(unix))]
         return false;
     }
+    pub fn is_secure(&self) -> bool {
+        matches!(self, Self::Secure(_) | Self::Accepted(..))
+    }
     /// TLS records still waiting for the peer to read: written here, not yet sent.
     pub fn unsent(&self) -> bool {
         match self {

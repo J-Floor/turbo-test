@@ -106,3 +106,27 @@ test('fetch does not go through a replaced http.request', () => serve(http.creat
   http.request = http.get = () => { throw new Error('replaced'); };
   try { assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), 'real'); } finally { Object.assign(http, { request, get }); }
 }));
+
+test('a server that reads slowly gets what a client sent before it cut the request', async () => {
+  let done;
+  const over = new Promise((resolve) => { done = resolve; });
+  const server = http.createServer(async (request) => {
+    let size = 0, code = null;
+    try {
+      for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        await new Promise(setImmediate);
+        size += chunk.length;
+      }
+    } catch (error) { code = error.code; }
+    done([size, code]);
+  });
+  await serve(server, async (port) => {
+    const request = http.request({ host: '127.0.0.1', port, method: 'PATCH' });
+    request.on('error', () => {});
+    request.write(Buffer.alloc(200_000, 1), () => setImmediate(() => request.destroy(new Error('cut'))));
+    const [size, code] = await over;
+    assert.equal(code, 'ECONNRESET');
+    // (more than a socket's buffer and a request's: the reader was behind when the end came)
+    assert.ok(size >= 65_000, `${size} bytes`);
+  });
+});

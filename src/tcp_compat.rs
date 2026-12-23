@@ -181,7 +181,16 @@ struct Connection {
     finishing: bool,
     /// Why a write failed at once; the next poll reports it.
     failed: Option<Failure>,
+    /// Why a read failed right behind some data; the next read reports it.
+    broken: Option<Failure>,
+    /// The last read took a full piece, so there can be more.
+    more: bool,
+    /// The pieces read in this round.
+    pieces: u8,
 }
+/// The size of libuv's read buffer, and how many it fills before the other connections' turn.
+const READ_PIECE: usize = 65536;
+const ROUND_PIECES: u8 = 32;
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, connecting: bool) -> Result<Self> {
         let socket = socket.into();
@@ -203,6 +212,9 @@ impl Connection {
             ack: false,
             finishing: false,
             failed: None,
+            broken: None,
+            more: false,
+            pieces: 0,
         })
     }
     fn connected(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -321,14 +333,40 @@ impl Connection {
         if self.paused || self.read_closed {
             return Ok(());
         }
-        let mut bytes = [0u8; 16384];
-        for _ in 0..16 {
-            match io_result(closed_is_end(self.socket.read(&mut bytes)))? {
-                Some(0) => { self.read_closed=true; events.push(json!({"id":id,"kind":"end"})); return Ok(()); }
-                Some(size) => events.push(json!({"id":id,"kind":"data","data":base64::engine::general_purpose::STANDARD.encode(&bytes[..size])})),
-                None => return Ok(()),
+        if let Some(error) = self.broken.take() {
+            return Err(error);
+        }
+        // As libuv: one piece, and the next one, or the end, only after the guest has had this one,
+        // as it may refuse more. An abort drops what a server has not read, so the end of a
+        // connection must not come together with its last bytes.
+        let mut bytes = [0u8; READ_PIECE];
+        let mut left = READ_PIECE;
+        while left > 0 {
+            match io_result(closed_is_end(self.socket.read(&mut bytes[..left]))) {
+                Ok(None) => return Ok(()),
+                Ok(Some(0)) if left == READ_PIECE => {
+                    self.read_closed = true;
+                    events.push(json!({"id":id,"kind":"end"}));
+                    return Ok(());
+                }
+                Err(error) if left == READ_PIECE => return Err(error),
+                // (an end is read again; an error is told only once)
+                Ok(Some(0)) => return Ok(()),
+                Err(error) => {
+                    self.broken = Some(error);
+                    return Ok(());
+                }
+                Ok(Some(size)) => {
+                    events.push(json!({"id":id,"kind":"data","data":base64::engine::general_purpose::STANDARD.encode(&bytes[..size])}));
+                    left -= size;
+                    // a TLS socket gives a record at a time
+                    if !self.socket.is_secure() && left > 0 {
+                        return Ok(());
+                    }
+                }
             }
         }
+        self.more = true;
         Ok(())
     }
     fn poll(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
@@ -648,6 +686,9 @@ impl Transport {
         let mut ids = self.connections.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         self.round = ids.into();
+        for connection in self.connections.values_mut() {
+            connection.pieces = 0;
+        }
         self.lingering.retain_mut(Lingering::drain);
         for server in self.listeners.keys().copied().collect::<Vec<_>>() {
             accept_completed(server, self.accept(server, events), events);
@@ -658,7 +699,12 @@ impl Transport {
             return;
         };
         match connection.poll(id, events) {
-            Ok(false) => {}
+            Ok(false) => {
+                if std::mem::take(&mut connection.more) && connection.pieces < ROUND_PIECES {
+                    connection.pieces += 1;
+                    self.round.push_front(id);
+                }
+            }
             Ok(true) => {
                 self.connections.remove(&id);
                 events.push(json!({"id":id,"kind":"closed"}));
