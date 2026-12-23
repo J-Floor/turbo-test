@@ -34,3 +34,14 @@ it('a timer that throws leaves the clock at rest', () => { setTimeout(() => { th
         assert_eq!(r.code, Some(0), "{environment}: {}", r.all());
     }
 }
+
+/// A tick that throws, or that is still running when the clock goes, leaves nothing behind for the
+/// next one, and the jobs of a timer belong to its tick.
+#[test]
+fn a_tick_ends_with_its_call() {
+    let source = include_str!("data/fake-clock/ticks.test.js");
+    for env in modes::MODES {
+        let files = [("ticks.test.js", source)];
+        modes::passes_in(&modes::project("fake-clock-ticks", &files), env, 11);
+    }
+}

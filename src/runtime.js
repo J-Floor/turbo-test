@@ -267,10 +267,16 @@ function __fireFake(t) {
   if (t.interval == null) __clearTimer(t.id);
   else t.due = __loop.fnow + t.interval;
   // a callback's error goes to the advance call (sinon rethrows it, turbo-test#177)
-  const during = __loop.duringTick;
-  __loop.duringTick = true;
-  try { t.cb(); } finally { __loop.duringTick = during; }
+  t.cb();
 }
+// sinon's duringTick: code that the moving clock runs, its jobs included. It ends with the call that
+// moved the clock, also when that call threw.
+function __whileTicking(run) {
+  __loop.duringTick = true;
+  try { return run(); } finally { __loop.duringTick = false; }
+}
+// sinon's next: one timer and the jobs it leaves
+function __fireFakeAndJobs(t) { __whileTicking(() => { __fireFake(t); __loop.drainFakeJobs(); }); }
 __loop.drainNextTicks = function () {
   let ran = false;
   while (__loop.nextTicks.length) {
@@ -300,8 +306,7 @@ function __automaticFakeStep() {
   try {
     __loop.drainFakeJobs();
     const next = __loop.fmacro.slice().sort(__byDue)[0];
-    if (next) __fireFake(next);
-    __loop.drainFakeJobs();
+    if (next) __fireFakeAndJobs(next);
   } catch (error) { __reportUncaught(error); }
   __loop.drainNextTicks();
 }
@@ -452,10 +457,9 @@ __loop.stepMacro = function () {
 // Fake mode: advance the fake clock, firing the fake timers in order (synchronous).
 // sinon's tick: every timer due in the range runs, also when one throws; the first error is
 // rethrown once the clock reached the target (turbo-test#177)
-__loop.advance = function (ms) {
+__loop.advance = (ms) => __whileTicking(() => {
   __dropStaleTimers();
   const target = __loop.fnow + Math.max(0, ms | 0);
-  __loop.duringTick = true;
   __loop.drainFakeJobs();
   let guard = 0;
   let first = null;
@@ -466,9 +470,8 @@ __loop.advance = function (ms) {
     __loop.drainFakeJobs();
   }
   __loop.fnow = target;
-  __loop.duringTick = false;
   if (first) throw first.e;
-};
+});
 // sinon's tickAsync: a real macrotask before the first timer and after each one, so the
 // promise callbacks a timer starts run (and may set timers due within the range)
 __loop.advanceAsync = async function (ms) {
@@ -476,6 +479,9 @@ __loop.advanceAsync = async function (ms) {
   __dropStaleTimers();
   const target = __loop.fnow + Math.max(0, ms | 0);
   __loop.duringTick = true;
+  try { await __advanceTo(target); } finally { __loop.duringTick = false; }
+};
+async function __advanceTo(target) {
   __loop.drainFakeJobs();
   let guard = 0;
   let first = null;
@@ -487,9 +493,8 @@ __loop.advanceAsync = async function (ms) {
     __loop.drainFakeJobs();
   }
   __loop.fnow = Math.max(__loop.fnow, target);
-  __loop.duringTick = false;
   if (first) throw first.e;
-};
+}
 // sinon's runAll / runAllAsync: fire the earliest timer until none is left, at most `loopLimit`
 // of them (vitest's default 10000, `useFakeTimers({ loopLimit })`): a timer chain or an
 // interval that never ends aborts (turbo-test#172)
@@ -500,8 +505,7 @@ __loop.runAll = function () {
   __loop.drainFakeJobs();
   for (let i = 0; i < __loop.loopLimit; i++) {
     if (!__loop.fmacro.length) return;
-    __fireFake(__loop.fmacro.sort(__byDue)[0]);
-    __loop.drainFakeJobs();
+    __fireFakeAndJobs(__loop.fmacro.sort(__byDue)[0]);
   }
   if (__loop.fmacro.length) throw __loopLimitError();
 };
@@ -511,7 +515,7 @@ __loop.runAllAsync = async function () {
     __dropStaleTimers();
     __loop.drainFakeJobs();
     if (!__loop.fmacro.length) return;
-    __fireFake(__loop.fmacro.sort(__byDue)[0]);
+    __fireFakeAndJobs(__loop.fmacro.sort(__byDue)[0]);
   }
   await __realTick();
   if (__loop.fmacro.length) throw __loopLimitError();
@@ -537,8 +541,7 @@ __loop.toNext = function () {
   __loop.drainFakeJobs();
   const n = __loop.fmacro.slice().sort(__byDue)[0];
   if (!n) return;
-  __fireFake(n);
-  __loop.drainFakeJobs();
+  __fireFakeAndJobs(n);
   __loop.advance(0);
 };
 __loop.toNextAsync = async function () {
@@ -546,7 +549,7 @@ __loop.toNextAsync = async function () {
   const n = __loop.fmacro.slice().sort(__byDue)[0];
   if (!n) { await __loop.advanceAsync(0); return; }
   let err = null;
-  try { __fireFake(n); } catch (e) { err = { e }; }
+  try { __whileTicking(() => __fireFake(n)); } catch (e) { err = { e }; }
   await __realTick();
   if (err) throw err.e;
   __loop.advance(0);
@@ -770,6 +773,7 @@ function __installFake(cfg) {
   __saveRealTimers();
   __loop.dateMocked = false;
   __loop.fake = true;
+  __loop.duringTick = false;
   __loop.faked = new Set(__fakeToFake(c));
   __loop.loopLimit = c.loopLimit || 1000;
   __loop.systemTime = start - __loop.fnow;
@@ -862,6 +866,7 @@ function __uninstallFake() {
   const wasFake = __loop.fake;
   __v5RestoreTemporal();
   __loop.fake = false;
+  __loop.duringTick = false;
   __loop.dateMocked = false;
   __loop.dropFake();
   __restoreFakeJobs();
@@ -11725,6 +11730,7 @@ globalThis.__ttResetForNextFile = () => {
   __ttAutomockResetForNextFile();
   // each file starts on real timers (vitest's fresh environment per file): fake timers or mocked
   // Date a file left on would otherwise hold timers or pin Date for the next one (turbo-test#168)
+  __loop.duringTick = false; // an async advance that the file left running
   if (__loop.fake) __uninstallFake();
   else if (__loop.dateMocked) { __loop.dateMocked = false; __restoreDate(); }
   __jestLegacy = false;
