@@ -53,6 +53,9 @@ test('each watcher hears of its own file alone', withFiles(async (files, watcher
 
 test('a listener closes a watcher that has an event too', withFiles(async (files, watchers) => {
   const heard = [];
+  const errors = [];
+  const uncaught = (error) => errors.push(error.message);
+  process.on('uncaughtException', uncaught);
   await new Promise((resolve) => {
     for (const file of files.slice(0, 2)) {
       const watcher = fs.watch(file, () => {
@@ -60,10 +63,13 @@ test('a listener closes a watcher that has an event too', withFiles(async (files
         for (const other of watchers) if (other !== watcher) other.close();
         setTimeout(resolve, 50);
       });
+      watcher.on('error', uncaught);
       watchers.push(watcher);
     }
     fs.writeFileSync(files[0], 'two');
     fs.writeFileSync(files[1], 'two');
   });
+  process.off('uncaughtException', uncaught);
   assert.equal(new Set(heard).size, 1);
+  assert.deepEqual(errors, []);
 }));
