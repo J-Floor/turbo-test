@@ -142,8 +142,11 @@ it('inherit and descriptor numbers at their own index reach the parent', () => {
   expect([numeric.status, numeric.stderr]).toEqual([0, null]);
   const mixed = spawnSync('/bin/sh', ['-c', 'printf piped'], { stdio: [0, 'pipe', 'pipe'], encoding: 'utf8' });
   expect(mixed.stdout).toBe('piped');
-  expect(() => spawnSync('/bin/sh', ['-c', ':'], { stdio: [1, 'pipe', 'pipe'] })).toThrow(/stdio/);
-  expect(() => spawnSync('/bin/sh', ['-c', ':'], { stdio: [0, 1, 5] })).toThrow(/stdio/);
+  // any other open descriptor of the parent serves too; one that is not open is the result's error
+  const other = spawnSync('/bin/sh', ['-c', 'printf piped'], { stdio: [1, 'pipe', 'pipe'], encoding: 'utf8' });
+  expect(other.output).toEqual([null, 'piped', '']);
+  const closed = spawnSync('/bin/sh', ['-c', ':'], { stdio: [0, 1, 977] });
+  expect([closed.status, (closed.error as any).code]).toEqual([null, 'EBADF']);
 });
 it('execSync and execFileSync pass the child stderr on unless stdio is given', () => {
   expect(execSync('echo relay-default >&2; printf out', { encoding: 'utf8' })).toBe('out');

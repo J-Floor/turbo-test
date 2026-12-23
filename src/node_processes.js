@@ -88,7 +88,6 @@ function __processStdio(stdio) {
   return modes;
 }
 function __processExecOptions(options) {
-  __processStdio(options.stdio);
   if (options.uid !== undefined || options.gid !== undefined) __processUnsupported('uid/gid');
   __processShellOption(options.shell);
 }
@@ -150,18 +149,24 @@ function __processResult(result, { file, args, stdio }, encoding) {
   else delete result.error;
   return result;
 }
+// A descriptor that is not open is the result's error; a wrong argument is thrown.
+function __processNeverStarted({ file, args }, error) {
+  if (error.code !== 'EBADF') throw error;
+  return { error: __processSpawnError('spawnSync', file, args, error), status: null, signal: null, output: null, pid: 0, stdout: undefined, stderr: undefined };
+}
+function __processRunSync(file, args, options) {
+  const encoding = __processEncoding(options.encoding);
+  let request;
+  try { request = __processRequest(file, args, options); } catch (error) { return __processNeverStarted(__processShell(file, args, options.shell), error); }
+  const input = __processInput(options.input, encoding);
+  __loop.outside = true;
+  return __processResult(JSON.parse(globalThis.__ttSpawnSync(__nativeJson(request), input)), request, encoding);
+}
 function __spawnSync(file, args = [], options = {}) {
   file = __processString(file, 'file');
   if (!file) throw Object.assign(new TypeError('file must not be empty'), { code: 'ERR_INVALID_ARG_VALUE' });
   if (!Array.isArray(args) && args && typeof args === 'object') { options = args; args = []; }
-  args = __processArguments(args);
-  options = __processOptions(options);
-  const encoding = __processEncoding(options.encoding);
-  const request = __processRequest(file, args, options);
-  const input = __processInput(options.input, encoding);
-  __loop.outside = true;
-  const result = JSON.parse(globalThis.__ttSpawnSync(__nativeJson(request), input));
-  return __processResult(result, request, encoding);
+  return __processRunSync(file, __processArguments(args), __processOptions(options));
 }
 function __processChecked(result, command) {
   if (!result.error && result.status === 0) return result.stdout;
