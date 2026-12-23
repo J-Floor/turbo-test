@@ -34,6 +34,14 @@ class __TlsSocketState extends __TcpSocket {
     this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '' };
   }
   _tcpConnectOptions(options) { return { ...options, tls: this._tls.context }; }
+  // Before it is secure, a server's connection has no 'error': the server tells of it.
+  _tcpEvent(event) {
+    const { failed, secured } = this._tls;
+    if (event.kind !== 'error' || !failed || secured) { super._tcpEvent(event); return; }
+    this._tcpNativeClosed = true;
+    this.destroy();
+    failed(__tcpFailure(event.error));
+  }
   // the native side waits for `proceed` before it answers the server
   _tlsSecured(terms) {
     this._tlsTerms(terms);
@@ -112,7 +120,7 @@ function __tlsWatchHandshake(server, socket) {
   let reported = false;
   // The listener stays, as in Node: an error of a secure socket that nobody listens to is no crash.
   const failed = (error) => { if (!reported && !socket._tls.secured) { reported = true; server.emit('tlsClientError', error, socket); } };
-  socket._tls.server = server;
+  Object.assign(socket._tls, { server, failed });
   socket.on('error', failed);
   socket.on('close', () => {
     __realTimers.clearTimeout(socket._tls.timer);

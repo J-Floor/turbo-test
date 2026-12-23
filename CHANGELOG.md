@@ -49,6 +49,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:sqlite` opens databases with the defensive flag, as Node 24 does, and has the `defensive` option
   and `enableDefensive()`.
 - `spawnSync` and `execFileSync` collect the pipes beyond stderr; they were refused.
+- `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.
+- A connection that fails before it is secure raises no `error` on the server's socket, only the server's
+  `tlsClientError`.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`

@@ -483,6 +483,7 @@ class __TcpServer extends __EventEmitter {
   _tcpAccepted() { return new __TcpSocket(this._tcpOptions); }
   _tcpEvent(event) {
     if (event.kind === 'serverError') { this.emit('error', __tcpFailure(event.error)); return; }
+    if (this._tcpConnections.size >= (this.maxConnections ?? Infinity)) { __tcpNative('close', { id: event.id }); this.emit('drop', event.address); return; }
     const socket = this._tcpAccepted(); __tcpResource(socket, 'TCPWRAP'); socket._tcpAttach(event.id);
     Object.assign(socket, event.address, { server: this, _server: this }); socket.pending = false; this._tcpConnections.add(socket);
     socket.once('close', () => { this._tcpConnections.delete(socket); this._tcpCheckClosed(); });
