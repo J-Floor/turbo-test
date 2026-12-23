@@ -1363,7 +1363,7 @@ fn unreferenced_tcp_listener_does_not_keep_an_idle_loop_polling() {
     with_context(|scope, global| {
         eval(scope, "globalThis.__idleServer = __mkRequire('/')('node:net').createServer(); __idleServer.listen(0); __idleServer.unref();");
         assert!(crate::tcp_compat::has_pending_io());
-        assert!(!pace_tcp_io(scope, global));
+        assert!(!pace_backend_io(scope, global));
         eval(
             scope,
             "__idleServer.close(); __tcpReset(); delete globalThis.__idleServer;",
