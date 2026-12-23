@@ -49,10 +49,16 @@ fn comparable_value(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
         .collect();
     words.join(" ").to_ascii_lowercase().into_bytes()
 }
-/// Whether each string of the name is what its type says.
+/// The types that OpenSSL reads in a name: the strings of `TEXTS` but the visible one, numbers, and
+/// two that are no text.
+const IN_NAMES: [u32; 9] = [3, 12, 16, 18, 19, 20, 22, 28, 30];
+/// Whether each value of the name has a type that belongs there, and is what the type says.
 pub(super) fn has_texts(name: &X509Name<'_>) -> bool {
     let mut values = name.iter().flat_map(|part| part.iter());
-    values.all(|one| !TEXTS.contains(&one.attr_value().tag().0) || text(one).is_some())
+    values.all(|one| {
+        let tag = one.attr_value().tag().0;
+        IN_NAMES.contains(&tag) && (!TEXTS.contains(&tag) || text(one).is_some())
+    })
 }
 fn attribute_type(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
     value.attr_type().as_bytes().to_vec()

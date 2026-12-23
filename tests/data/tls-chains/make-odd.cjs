@@ -75,6 +75,7 @@ for (const [name, base, subject] of [['Same', both(A, B), both(A, B)], ['Turned'
 certificate('setRoot', both(A, B), both(A, B), 'authority', [CA, SIGNS]);
 peer('setIssuerTurned', [HOST], { issuer: both(B, A), ca: 'setRoot' });
 constrained('directoryUnreadable', limits(null, [tree(NAME(organization([79, 255])))]), [HOST], [...only, ...LOCAL]);
+for (const [type, tag] of [['Visible', 26], ['General', 27], ['Octets', 4], ['Bits', 3]]) constrained('directoryType' + type, limits(null, [tree(NAME(organization([0, 79], tag)))]), [HOST], [...only, ...LOCAL]);
 const uris = ['https://good.test/a:b', 'https://u:p@good.test:80?x', 'a:b://good.test/', 'ht tp://good.test', '://good.test', 'https://a@b@good.test/', 'https://good.test:x/', 'https://evil.test/@good.test', 'https://[::1]/', 'https:///good.test'];
 uris.forEach((uri, index) => {
   constrained('uriPermitted' + index, limits([tree(PLACE('good.test'))]), [names(DNS('localhost'), PLACE(uri))]);
