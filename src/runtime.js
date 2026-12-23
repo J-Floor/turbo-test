@@ -6973,10 +6973,14 @@ function __ttLoadOriginal(dir, spec) {
 // The original for a factory (or a test). The mocks being made that it imports come first, but for
 // those of the factories that wait for this one.
 function __ttOriginal(dir, spec) {
-  const below = globalThis.__ttMocksBelow(dir, String(spec)).filter((key) => globalThis.__ttFactoryUse(key) !== 'own');
-  if (!below.length) return Promise.resolve(__ttLoadOriginal(dir, spec));
-  return Promise.all(below.map((key) => globalThis.__ttMockWait(key))).then(() => __ttLoadOriginal(dir, spec));
+  const wait = __ttWaitBelow(dir, String(spec));
+  return wait ? wait.then(() => __ttLoadOriginal(dir, spec)) : Promise.resolve(__ttLoadOriginal(dir, spec));
 }
+function __ttWaitBelow(dir, spec) {
+  const below = globalThis.__ttMocksBelow(dir, spec).filter((key) => globalThis.__ttFactoryUse(key) !== 'own');
+  return below.length ? Promise.all(below.map((key) => globalThis.__ttMockWait(key))).then(() => false) : null;
+}
+globalThis.__ttMocksBelowWait = (file) => __ttWaitBelow(globalThis.__dirnameOf(file), file);
 globalThis.__ttMockWait = (key) => new Promise((done) => {
   const keys = __ttFactoryKeys();
   const over = __ttFactoriesWait(key);

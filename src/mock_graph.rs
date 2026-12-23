@@ -2,7 +2,7 @@
 //!
 //! Vitest evaluates a module after what it imports, and an import of a mocked module waits for the
 //! mock's factory. Here a module and its static imports load in one go, so a factory that asks for
-//! an original waits for those mocks first (runtime.js `__ttOriginal`).
+//! an original waits for those mocks first (runtime.js `__ttOriginal`), and so does an `import()`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,20 @@ fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// Whether an `import()` of `abs` can have mocks to wait for: some are being made, and the module is
+/// not there yet.
+pub(super) fn may_wait(abs: &Path) -> bool {
+    let making = MOCKS_IN_MAKING.with(|making| !making.borrow().is_empty());
+    making && is_followed(abs) && !is_mocked(abs) && !is_loaded(abs)
+}
+
+fn is_loaded(abs: &Path) -> bool {
+    REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        registry.esm_by_path.contains_key(abs) || registry.cjs_exports.contains_key(abs)
+    })
 }
 
 /// A package's own imports are Node's: no mock applies to them.

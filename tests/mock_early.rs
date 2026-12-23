@@ -5,8 +5,16 @@
 mod common;
 use common::{json_report, turbo_test, Project};
 
+const MODES: [&str; 3] = ["TURBO_DEFAULT_MODE", "TURBO_VITE_HOST", "NO_ESBUILD"];
+
 fn passes(name: &str, files: &[(&str, &str)]) {
-    for mode in ["NO_ESBUILD", "TURBO_DEFAULT_MODE", "TURBO_VITE_HOST"] {
+    // (without esbuild the factories run outside the file, where a `let` is never there)
+    let modes = if name.contains("let") {
+        &MODES[..2]
+    } else {
+        &MODES[..]
+    };
+    for &mode in modes {
         let p = Project::new(name);
         if mode != "NO_ESBUILD" {
             p.with_esbuild();

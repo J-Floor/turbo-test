@@ -3878,7 +3878,32 @@ fn await_mock<'s>(
     is_builtin: bool,
     in_factory_body: bool,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let wait = mock_wait_promise(scope, abs)?;
+    let wait = mock_wait_promise(scope, "__ttMockWait", abs)?;
+    import_after(scope, wait, referrer, abs, [is_builtin, in_factory_body])
+}
+
+/// The promise of an `import()` of a module that waits for the mocks being made that it imports;
+/// `None` when there are none.
+fn await_mocks_below<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    referrer: &str,
+    abs: &Path,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if !mock_graph::may_wait(abs) {
+        return None;
+    }
+    let wait = mock_wait_promise(scope, "__ttMocksBelowWait", abs)?;
+    import_after(scope, wait, referrer, abs, [false, true])
+}
+
+/// The namespace of `abs` once `wait` has settled.
+fn import_after<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    wait: v8::Local<'s, v8::Promise>,
+    referrer: &str,
+    abs: &Path,
+    [is_builtin, in_factory_body]: [bool; 2],
+) -> Option<v8::Local<'s, v8::Value>> {
     let data = pack_mock_wait(scope, referrer, abs, [is_builtin, in_factory_body])?;
     let then = v8::Function::builder(import_after_mock)
         .data(data)
@@ -3888,10 +3913,11 @@ fn await_mock<'s>(
 
 fn mock_wait_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    hook: &str,
     abs: &Path,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let wait = format!(
-        "globalThis.__ttMockWait({})",
+        "globalThis.{hook}({})",
         js_string_literal(&abs.to_string_lossy())
     );
     let code = v8::String::new(scope, &wait)?;
@@ -11806,7 +11832,8 @@ fn settle_dynamic_import(
 ) -> Option<()> {
     let ns = prepare_selected_legacy(scope, abs, spec).and_then(|_| match mock_wait(scope, abs) {
         Some(body) => await_mock(scope, referrer, abs, is_builtin, body),
-        None => dynamic_import_namespace(scope, abs, is_builtin),
+        None => await_mocks_below(scope, referrer, abs)
+            .or_else(|| dynamic_import_namespace(scope, abs, is_builtin)),
     });
     match ns {
         Some(ns) => {
