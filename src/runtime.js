@@ -90,7 +90,7 @@ globalThis.process = {
   // the real clock (real time plus the drive loop's jumps) since the runtime started
   // (turbo-test#178; it was a constant [0, 0])
   hrtime: __realHrtime,
-  exit: () => {},
+  exit: (code) => __processExit(code),
   on: () => globalThis.process,
   off: () => globalThis.process,
   once: () => globalThis.process,
@@ -2065,8 +2065,8 @@ const __ttMetaFormatResolved = (r, spec) => {
   if (spec !== 'vitest' && spec !== '@jest/globals') return 'node:' + r.replace(/^node:/, '');
   return null;
 };
-const __ttMetaResolve = globalThis.__ttMetaResolve = (specifier, parent) => {
-  const spec = String(specifier);
+const __ttMetaResolve = globalThis.__ttMetaResolve = (specifier, importer) => {
+  const spec = String(specifier), parent = String(importer); // (a URL can be the importer)
   const hooked = parent.includes('/node_modules/') && __ttHooksResolve(spec, parent, 'import');
   if (hooked) return hooked;
   const trivial = __ttMetaTrivial(spec, parent);
@@ -2210,6 +2210,12 @@ const __fsPath = (p) => {
   const path = __fsPathValue(p);
   return globalThis.__ttChdirActive && !__path.isAbsolute(path) ? __path.resolve(path) : path;
 };
+// Vitest's: a test that ends its process has failed. (Jest ends the run there, which is not done here.)
+function __processExit(code = globalThis.process.exitCode || 0) {
+  if (globalThis.__ttJestProject) return;
+  const file = globalThis.__ttFile;
+  throw new Error(`process.exit unexpectedly called with "${code}"${file ? ` (test file: ${file})` : ''}`);
+}
 function __processChdir(directory) {
   if (typeof directory !== 'string') throw Object.assign(new TypeError('The directory argument must be a string'), { code: 'ERR_INVALID_ARG_TYPE' });
   const path = __path.resolve(directory);
