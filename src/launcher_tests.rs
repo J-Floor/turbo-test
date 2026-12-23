@@ -2523,3 +2523,14 @@ fn quoted_keys_and_ssr_no_external_are_read() {
         );
     }
 }
+
+#[test]
+fn the_project_folder_is_the_last_root_or_dir_named() {
+    let cwd = std::env::current_dir().unwrap();
+    let of = |argv: &[&str]| project_folder(&args(argv));
+    assert_eq!(of(&["run", "a.test.js"]), cwd);
+    assert_eq!(of(&["--root", "one"]), cwd.join("one"));
+    assert_eq!(of(&["-r", "one", "--dir=two"]), cwd.join("two"));
+    assert_eq!(of(&["--root", "--globals"]), cwd);
+    assert_eq!(of(&["--root", "/abs"]), PathBuf::from("/abs"));
+}

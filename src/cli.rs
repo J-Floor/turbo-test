@@ -2318,11 +2318,9 @@ pub fn main_with_args(raw: Vec<String>) -> i32 {
         return print_meta(&text, code);
     }
     let jobs = default_jobs(std::env::var("TURBO_JOBS").ok().as_deref());
-    let find_esbuild = || std::env::current_dir().map(|cwd| crate::esbuild_path::choose_for(&cwd));
-    let _ = find_esbuild();
+    let root = crate::launcher::project_folder(&raw);
+    crate::esbuild_path::choose_for(&root);
     let args = crate::launcher::prepare(raw);
-    // (`--root` can have moved to another project)
-    let _ = find_esbuild();
     run(parse_args(args, jobs))
 }
 

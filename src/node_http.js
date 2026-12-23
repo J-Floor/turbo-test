@@ -244,7 +244,9 @@ function __httpRefuse(socket, error) {
 function __httpCutShort(socket, error) {
   if (!__httpRefuse(socket, error)) __realTimers.setImmediate(() => socket.destroy(error));
 }
+// A connection closed while its bytes are read hands over the rest of them first.
 function __httpServerClosed(state) {
+  if (state.reading) { state.closed = true; return; }
   __httpForgetState(state);
   for (const message of [...state.incoming.splice(0), ...state.outgoing.splice(0)]) message.destroy(__httpLost('aborted'));
 }
@@ -258,12 +260,19 @@ function __httpServerEnd(state) {
 }
 function __httpServerData(state, bytes) {
   const { socket, parser } = state;
-  const taken = parser.execute(bytes);
+  const taken = __httpServerRead(state, bytes);
   if (!parser.idle) { state.began ||= __httpNow(); state.unused = false; }
   if (taken instanceof Error) {
     taken.rawPacket = bytes;
     __httpSocketError.call(socket, taken);
   } else if (parser.incoming?.upgrade) __httpServerUpgrade(state, bytes.subarray(taken));
+}
+function __httpServerRead(state, bytes) {
+  state.reading = true;
+  try { return state.parser.execute(bytes); } finally {
+    state.reading = false;
+    if (state.closed) __realTimers.setImmediate(() => __httpServerClosed(state));
+  }
 }
 // The connection leaves HTTP: its new owner gets a socket no request listens on.
 function __httpServerUpgrade(state, head) {
@@ -326,7 +335,7 @@ function __httpBody(incoming, socket, bytes) {
 function __httpBodyEnd(incoming, socket, trailers) {
   if (incoming) {
     incoming.complete = true;
-    if (trailers.length) incoming.rawTrailers = trailers;
+    if (trailers.length) __httpTrailersCame(incoming, trailers);
     incoming.push(null);
   }
   __httpReadStart(socket);

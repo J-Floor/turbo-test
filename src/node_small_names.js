@@ -95,11 +95,20 @@ function __randomIntBelow(range) {
     if (drawn < limit) return drawn % range;
   }
 }
-__crypto.randomInt = function randomInt(...given) {
-  const [min, max, callback, name] = __randomIntArguments(...given);
+// Node draws 1024 numbers at once: the callback waits for a turn only when none is left.
+let __randomIntsLeft = 0;
+function __randomIntDrawn() {
+  const ready = __randomIntsLeft > 0;
+  __randomIntsLeft = (__randomIntsLeft || 1024) - 1;
+  return ready;
+}
+__crypto.randomInt = function randomInt(from, to, done) {
+  const [min, max, callback, name] = __randomIntArguments(from, to, done);
   if (callback !== undefined) __operatorFunction('callback', callback);
   __randomIntBounds(min, max, name);
   const drawn = min + __randomIntBelow(max - min);
+  const ready = __randomIntDrawn();
   if (callback === undefined) return drawn;
-  __realTimers.setImmediate(() => callback(undefined, drawn));
+  if (ready) __realJobs.nextTick(() => callback(undefined, drawn));
+  else __realTimers.setImmediate(() => callback(undefined, drawn));
 };

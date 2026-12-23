@@ -18,6 +18,10 @@ fn of_a_dependency(from: &Path) -> Option<PathBuf> {
 
 /// A run of the binary without its npm launcher, which names an esbuild, uses the project's.
 pub fn choose_for(cwd: &Path) {
+    // (empty is unset, as for the launcher)
+    if std::env::var_os("TURBO_ESBUILD").is_some_and(|path| path.is_empty()) {
+        std::env::remove_var("TURBO_ESBUILD");
+    }
     if std::env::var_os("TURBO_ESBUILD").is_none() {
         if let Some(path) = of_a_dependency(cwd) {
             std::env::set_var("TURBO_ESBUILD", path);

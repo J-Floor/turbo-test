@@ -12,6 +12,11 @@ test('randomInt', async () => {
   }
   assert.ok(Array.from({ length: 50 }, () => crypto.randomInt(2 ** 40)).some((n) => n > 2 ** 32));
   assert.equal(crypto.randomInt(4, 9, () => {}), undefined);
+  assert.equal(crypto.randomInt.length, 3);
+  const order = [];
+  crypto.randomInt(5);
+  await new Promise((resolve) => { setImmediate(() => { order.push('turn'); resolve(); }); crypto.randomInt(5, () => order.push('drawn')); });
+  assert.deepEqual(order, ['drawn', 'turn']);
   const range = (name, rule, value) => ['RangeError', 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${rule}. Received ${value}`];
   const type = (name, value) => ['TypeError', 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be a safe integer. Received ${value}`];
   for (const [bad, expected] of [

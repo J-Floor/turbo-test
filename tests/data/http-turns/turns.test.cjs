@@ -32,6 +32,48 @@ for (const [name, bytes, expected] of cases) {
     assert.deepEqual(log, expected);
   });
 }
+// What a client sends in one write, given to `handler`, until the request is closed.
+async function served(bytes, handler) {
+  const log = [];
+  let done;
+  const over = new Promise((resolve) => { done = resolve; });
+  const server = http.createServer((request, response) => {
+    for (const name of ['aborted', 'end', 'error']) request.on(name, (error) => log.push(`${name} ${error?.code ?? ''}`.trim()));
+    request.on('close', () => { log.push(`close ${request.complete}`); done(); });
+    handler(request, response, log);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const client = net.connect(server.address().port, '127.0.0.1');
+  client.on('error', () => {});
+  client.write(bytes);
+  await over;
+  client.destroy(); server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+  return log;
+}
+const closers = { response: (request, response) => response.destroy(), socket: (request) => request.socket.destroy() };
+// (Node 26 drops the body when the handler closes before it returns)
+for (const [what, close] of Object.entries(closers)) for (const wait of ['a promise', 'a tick']) {
+  test(`a ${what} destroyed after ${wait}: the body that is here still arrives`, async () => {
+    const log = await served(cases[1][1], (request, response, seen) => {
+      request.on('data', (data) => seen.push(`data ${data}`));
+      if (wait === 'a tick') process.nextTick(close, request, response);
+      else Promise.resolve().then(() => close(request, response));
+    });
+    assert.deepEqual(log, ['data aaaaa', 'end', 'close true']);
+  });
+}
+test('trailers come into the object that was read before them', async () => {
+  const bytes = `${head}Transfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n2\r\naa\r\n0\r\nX-T: 1\r\n\r\n`;
+  const log = await served(bytes, async (request, response, seen) => {
+    await null;
+    const early = request.trailers;
+    seen.push(JSON.stringify(early));
+    request.resume();
+    request.on('end', () => { seen.push(JSON.stringify(request.trailers), request.trailers === early); response.end(); });
+  });
+  assert.deepEqual(log, ['{}', 'end', '{"x-t":"1"}', true, 'close true']);
+});
 test('a handler that destroys the request between two pieces hears nothing after it', async () => {
   const seen = [];
   let done;

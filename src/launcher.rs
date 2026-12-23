@@ -2373,6 +2373,23 @@ pub fn prepare(raw: Vec<String>) -> Vec<String> {
     }
 }
 
+/// The folder of the project that a command line runs: `--root` or `--dir` (the last one wins),
+/// else the working directory.
+pub(crate) fn project_folder(raw: &[String]) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let args = canonical_argv(raw);
+    let named = args.iter().enumerate().rev().find_map(|(i, a)| {
+        let (key, value) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+        let next = args.get(i + 1).map(String::as_str);
+        matches!(key, "--root" | "-r" | "--dir")
+            .then(|| value.or(next.filter(|v| !v.starts_with('-'))))
+            .flatten()
+    });
+    named.map_or_else(|| cwd.clone(), |folder| cwd.join(folder))
+}
+
 /// The config file a canonical argv names (the last one wins, as in the plan).
 fn named_config(args: &[String]) -> Option<String> {
     args.iter().enumerate().rev().find_map(|(i, a)| {

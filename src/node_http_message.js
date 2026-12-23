@@ -63,11 +63,17 @@ function __httpLazy(name, make) {
   Object.defineProperty(__HttpIncoming.prototype, name, {
     get() { return (this[slot] ??= make(this)); }, set(value) { this[slot] = value; }, configurable: true,
   });
+  return slot;
 }
 __httpLazy('headers', (message) => __httpHeaderObject(message.rawHeaders, message.joinDuplicateHeaders));
-__httpLazy('trailers', (message) => __httpHeaderObject(message.rawTrailers, message.joinDuplicateHeaders));
+const __kHttpTrailers = __httpLazy('trailers', (message) => __httpHeaderObject(message.rawTrailers, message.joinDuplicateHeaders));
 __httpLazy('headersDistinct', (message) => __httpDistinct(message.rawHeaders));
 __httpLazy('trailersDistinct', (message) => __httpDistinct(message.rawTrailers));
+// An object read before the trailers came gets them too.
+function __httpTrailersCame(message, trailers) {
+  message.rawTrailers = trailers;
+  if (message[__kHttpTrailers]) Object.assign(message[__kHttpTrailers], __httpHeaderObject(trailers, message.joinDuplicateHeaders));
+}
 // `signal` aborts when the message is cut off, or its connection closes before the answer is out.
 const __kHttpAbort = Symbol('kAbortController');
 __httpLazy('signal', (message) => {
