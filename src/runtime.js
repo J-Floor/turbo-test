@@ -7779,16 +7779,14 @@ globalThis.__ttImportFrom = (importer, specifier, options) => {
     return Promise.reject(error);
   }
 };
-globalThis.__ttTrackImport = (p) => {
-  __ttPendingImports.add(p);
-  const done = () => { __ttPendingImports.delete(p); };
-  p.then(done, done);
-  return p;
-};
+// (kept as they are: a handler of ours would hide a rejected one that the test does not handle)
+globalThis.__ttTrackImport = (p) => { __ttPendingImports.add(p); };
 async function __ttImportsSettled() {
   await new Promise((resolve) => __scheduleInternal(resolve, 0));
   if (!__ttPendingImports.size) return;
-  await Promise.allSettled([...__ttPendingImports]);
+  const pending = [...__ttPendingImports];
+  __ttPendingImports.clear();
+  await Promise.allSettled(pending);
   return __ttImportsSettled();
 }
 // vi.waitFor / vi.waitUntil (turbo-test#174): vitest's, polling on the real clock (its safe
@@ -12181,6 +12179,8 @@ globalThis.__ttResetForNextFile = () => {
   // mock-prepass scratch (turbo-test specific) — must be empty before the next file hoists.
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
+  __ttPendingImports.clear();
+  __ttPendingImports.clear();
   __ttDeferredMocks.clear(); __ttNeededMocks.length = 0; __ttNeededNow = []; __ttScopeFile = undefined;
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear(); __ttOpenWaits.clear();

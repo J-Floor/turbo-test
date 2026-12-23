@@ -128,6 +128,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   fails now and then as an outdated pre-bundle.
 - `--mode` sets `MODE`, and with a Vite host also the `mode` of the config function and the `.env` files
   that are read. It was ignored.
+- An `import()` that fails and that nobody handles fails the run, as in Vitest. The run passed without a word.
 - `import()` in a package is Node's: it follows the package's `import` condition, loads a module with a
   top-level await, gives Node's namespace, and runs the module after the code that calls it. It was a
   `require()` in disguise.

@@ -223,7 +223,11 @@ const __viteRunner = (() => {
     let nextStack;
     const getStack = () => nextStack || (nextStack = callstack.length === 0 ? [reply.id] : callstack.concat(reply.id));
     const ssrImport = (url) => runImport(url, reply.id, getStack());
-    const ssrDynamicImport = (url) => runImport(url, reply.id, getStack(), true);
+    const ssrDynamicImport = (url) => {
+      const loading = runImport(url, reply.id, getStack(), true);
+      globalThis.__ttTrackImport(loading);
+      return loading;
+    };
     const ssrExportAll = (source) => exportAll(exports, source);
     const ssrExportName = (name, getter) => defineExport(exports, name, getter);
     const cjs = cjsGlobals(exports, file);
