@@ -275,11 +275,13 @@ function __keyDigestFor(record, algorithm) {
   if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return ''; }
   return (algorithm === null || algorithm === undefined ? 'sha256' : __keyAlgorithm(algorithm)) + ':';
 }
-function __keySignOptions(input) {
-  if (input && input.padding !== undefined) __keyUnsupported('ECDSA padding options');
+// The padding counts for an RSA key only, as in Node: PKCS#1 v1.5 (1) is what is done here.
+function __keyCheckPadding(input, record) {
+  if (record.algorithm !== 'rsa' || __keyRecords.has(input) || input?.padding === undefined || input.padding === 1) return;
+  if (typeof input.padding !== 'number') throw __keyInvalidOption('padding', input.padding, 'is invalid');
+  __keyUnsupported('RSA signature padding ' + input.padding);
 }
 function __privateRecord(input) {
-  __keySignOptions(input);
   if (__keyRecords.has(input)) {
     const record = __keyRecords.get(input);
     if (record.type !== 'private') throw new TypeError('A private key is required');
@@ -289,7 +291,6 @@ function __privateRecord(input) {
   return __keyRecords.get(__createPrivateKey(input));
 }
 function __publicRecord(input) {
-  __keySignOptions(input);
   const record = __keyObjectRecord(input);
   if (record && record.type === 'public') return record;
   return __keyRecords.get(__createPublicKey(input));
@@ -298,12 +299,14 @@ function __keyBufferSource(data) { return data instanceof ArrayBuffer ? new Uint
 function __sign(algorithm, data, key, callback) {
   if (callback !== undefined) __keyUnsupported('Asynchronous signing');
   const record = __privateRecord(key);
+  __keyCheckPadding(key, record);
   const operation = __keyDigestFor(record, algorithm) + 'sign' + __keyDsaEncoding(key, record);
   return Buffer.from(__keyBackend(record.algorithm)(operation, __keyBufferSource(data), record.der));
 }
 function __verify(algorithm, data, key, signature, callback) {
   if (callback !== undefined) __keyUnsupported('Asynchronous verification');
   const record = __publicRecord(key);
+  __keyCheckPadding(key, record);
   const operation = __keyDigestFor(record, algorithm) + 'verify' + __keyDsaEncoding(key, record);
   return __keyBackend(record.algorithm)(operation, __keyBufferSource(data), record.der, __keyBufferSource(signature));
 }
