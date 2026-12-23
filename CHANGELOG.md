@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `v8.getHeapStatistics()` gives the numbers of the heap; it gave zeros. After
+  `v8.setFlagsFromString('--expose-gc')` a new VM context has `gc`, which collects.
 - A bundled package may assign `__dirname` or `__filename`. In the esbuild bundle that was a syntax
   error.
 - `vi.mock(path, { spy: true })` and `vi.doMock` with it spy on the module's functions and keep what

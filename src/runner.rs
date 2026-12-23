@@ -13211,6 +13211,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttHeapStatistics",
+        crate::heap_compat::native_heap_statistics,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttCollectGarbage",
+        crate::heap_compat::native_collect_garbage,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttV8Deserialize",
         crate::node_compat::native_deserialize,
     );

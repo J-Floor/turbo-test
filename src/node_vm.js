@@ -31,7 +31,12 @@ function __vmEvaluate(code, sandbox, options) {
   if (typeof code === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
   return globalThis.__ttVmRun(String(code), __vmContexts.get(sandbox), sandbox, filename, timeout);
 }
-function __vmRunInNewContext(code, sandbox = {}, options) {
+let __vmGc = null; // `gc`, after v8.setFlagsFromString('--expose-gc')
+function __vmExposeGc(exposed) {
+  const collect = globalThis.__ttCollectGarbage;
+  __vmGc = exposed ? function gc() { collect(); } : null;
+}
+function __vmRunInNewContext(code, sandbox = __vmGc ? Object.defineProperty({}, 'gc', { value: __vmGc, writable: true, configurable: true }) : {}, options) {
   __vmCreateContext(sandbox);
   return __vmEvaluate(code, sandbox, options);
 }

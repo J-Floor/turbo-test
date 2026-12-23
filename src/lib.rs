@@ -36,6 +36,7 @@ mod fs_watch;
 #[cfg(windows)]
 pub mod fs_windows;
 pub mod graph;
+mod heap_compat;
 pub mod heap_guard;
 pub mod highlight;
 pub mod human;

@@ -126,7 +126,21 @@ const __http2 = { connect: () => new __EventEmitter(), createServer: __mkServer,
 const __readline = {}; __readline.default = __readline;
 /* __TT_NODE_READLINE__ */
 /* __TT_NODE_TTY__ */
-const __v8 = { serialize: (value) => Buffer.from(globalThis.__ttV8Serialize(value)), deserialize: (bytes) => { if (!ArrayBuffer.isView(bytes)) throw new TypeError('buffer must be a TypedArray or DataView'); return globalThis.__ttV8Deserialize(bytes); }, getHeapStatistics: () => ({ total_heap_size: 0, used_heap_size: 0 }), setFlagsFromString: () => {} }; __v8.default = __v8;
+const __heapNames = ['total_heap_size', 'total_heap_size_executable', 'total_physical_size', 'total_available_size', 'used_heap_size', 'heap_size_limit', 'malloced_memory', 'peak_malloced_memory', 'does_zap_garbage', 'number_of_native_contexts', 'number_of_detached_contexts', 'total_global_handles_size', 'used_global_handles_size', 'external_memory'];
+function __heapStatistics() {
+  const values = globalThis.__ttHeapStatistics();
+  return Object.fromEntries(__heapNames.map((name, index) => [name, values[index]]));
+}
+// V8 takes no flag after its start here. --expose-gc works as in Node: a context made from then on
+// has `gc`; the others have no effect.
+function __setV8Flags(flags) {
+  if (typeof flags !== 'string') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "flags" argument must be of type string.${__usageReceived(flags)}`);
+  for (const flag of flags.trim().split(/\s+/)) {
+    if (/^--no[-_]?expose[-_]gc$/.test(flag)) __vmExposeGc(false);
+    else if (/^--expose[-_]gc$/.test(flag)) __vmExposeGc(true);
+  }
+}
+const __v8 = { serialize: (value) => Buffer.from(globalThis.__ttV8Serialize(value)), deserialize: (bytes) => { if (!ArrayBuffer.isView(bytes)) throw new TypeError('buffer must be a TypedArray or DataView'); return globalThis.__ttV8Deserialize(bytes); }, getHeapStatistics: __heapStatistics, setFlagsFromString: (flags) => __setV8Flags(flags) }; __v8.default = __v8;
 /* __TT_NODE_DNS__ */
 /* __TT_NODE_TLS_CA__ */
 /* __TT_NODE_ASYNC_CONTEXT__ */
