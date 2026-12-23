@@ -79,3 +79,18 @@ for (const [name, fn] of [['getActiveResourcesInfo', __processActiveResourcesInf
   Object.defineProperty(fn, 'name', { value: name, configurable: true });
   process[name] = fn;
 }
+
+// ---- process.report.getReport ----
+// What is run as `process.execPath` is Node, so its libraries are Node's: asked of it once, and only
+// when read, because native packages take a report at load for `header.glibcVersionRuntime` alone.
+let __nodeSharedObjects;
+const __NODE_SHARED_OBJECTS = 'JSON.stringify(process.report.getReport().sharedObjects)';
+function __processReport() {
+  return {
+    header: { glibcVersionRuntime: globalThis.__ttGlibc || undefined },
+    get sharedObjects() {
+      __nodeSharedObjects ??= __execFileSync(process.execPath, ['-p', __NODE_SHARED_OBJECTS], { env: {}, encoding: 'utf8' });
+      return JSON.parse(__nodeSharedObjects);
+    },
+  };
+}

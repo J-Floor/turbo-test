@@ -71,7 +71,7 @@ globalThis.process = {
   arch: globalThis.__ttArch || 'arm64',
   // glibcVersionRuntime truthy => glibc (gnu); falsy => musl. __ttGlibc is the glibc
   // version for a gnu build, '' for a musl build.
-  report: { getReport: () => ({ header: { glibcVersionRuntime: globalThis.__ttGlibc || undefined } }) },
+  report: { getReport: () => __processReport() },
   version: 'v24.0.0',
   release: { name: 'node' },
   // napi: the Node-API version the native host implements (src/napi_host.rs NAPI_VERSION)

@@ -22,6 +22,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `new net.Socket({ fd })` for sockets, pipes and terminals.
 - `node:tty`: `ReadStream` and `WriteStream` read and write a terminal, `isatty` tells one, and raw
   mode, the window size and the color depth work. An addon that opens terminals runs.
+- `process.report.getReport().sharedObjects`: the libraries of the Node that `process.execPath` names.
 
 ### Fixed
 
