@@ -22,13 +22,18 @@ function __wsProtocols(protocols) {
   if (!valid || new Set(protocols).size !== protocols.length) throw __wsSyntax('Invalid Sec-WebSocket-Protocol value');
   return protocols;
 }
-class __CloseEvent extends __NodeEvent {
+// The client is loaded after the page of a DOM environment is there. There it is a target of the page
+// and its events are the page's, as jsdom's own client.
+const __wsPage = typeof document === 'undefined' ? null : { EventTarget, Event, MessageEvent };
+const __WsTarget = __wsPage?.EventTarget ?? __NodeEventTarget, __WsEvent = __wsPage?.Event ?? __NodeEvent, __WsMessageEvent = __wsPage?.MessageEvent ?? __NodeMessageEvent;
+class __CloseEvent extends __WsEvent {
   constructor(type, init = {}) {
     super(type, init);
     this.code = init.code ?? 0; this.reason = init.reason ?? ''; this.wasClean = !!init.wasClean;
   }
 }
 Object.defineProperty(__CloseEvent, 'name', { value: 'CloseEvent' });
+const __WsCloseEvent = (__wsPage && globalThis.CloseEvent) || __CloseEvent;
 // Node 23 made CloseEvent a global and newer versions report a dropped connection as an error
 // too; both follow --node-features.
 const __wsNewer = () => globalThis.__ttNodeFeatures >= 24;
@@ -133,9 +138,9 @@ function __wsRefused(response, key, protocols) {
   return null;
 }
 function __wsError(message, error = new TypeError(message)) {
-  return Object.assign(new __NodeEvent('error'), { message, error });
+  return Object.assign(new __WsEvent('error'), { message, error });
 }
-class __WebSocket extends __NodeEventTarget {
+class __WebSocket extends __WsTarget {
   #url; #state = 0; #protocol = ''; #binaryType = 'blob'; #buffered = 0; #queue = Promise.resolve();
   #request = null; #socket = null; #input = new __WsInput(); #fragments = []; #opcode = 0; #status = null;
   #handlers = {};
@@ -198,7 +203,7 @@ class __WebSocket extends __NodeEventTarget {
     this.#state = 1;
     socket.on('data', (bytes) => this.#receive(bytes));
     socket.on('end', () => socket.end());
-    this.dispatchEvent(new __NodeEvent('open'));
+    this.dispatchEvent(new __WsEvent('open'));
   }
   // the connection failed: an error event, then close 1006
   #fail(message, error) {
@@ -215,7 +220,7 @@ class __WebSocket extends __NodeEventTarget {
     const status = this.#status ?? { code: 1006, reason: '' };
     this.#state = 3;
     if (failure) this.dispatchEvent(failure);
-    this.dispatchEvent(new __CloseEvent('close', { ...status, wasClean: this.#status !== null }));
+    this.dispatchEvent(new __WsCloseEvent('close', { ...status, wasClean: this.#status !== null }));
   }
   #receive(bytes) {
     this.#input.push(bytes);
@@ -262,7 +267,7 @@ class __WebSocket extends __NodeEventTarget {
     this.#opcode = 0; this.#fragments = [];
     if (this.#state !== 1) return;
     const data = text ? __wsText(bytes) : this.#binary(bytes);
-    this.dispatchEvent(new __NodeMessageEvent('message', { data, origin: new URL(this.#url).origin }));
+    this.dispatchEvent(new __WsMessageEvent('message', { data, origin: new URL(this.#url).origin }));
   }
   #binary(bytes) {
     const copy = new Uint8Array(bytes).buffer;

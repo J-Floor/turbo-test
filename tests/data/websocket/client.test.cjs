@@ -130,15 +130,21 @@ test('messages, protocols, binary types and a clean close', () => withServer(asy
   assert.deepEqual([Buffer.from(first).toString(), second], ['blob', 'after']);
   const long = 'x'.repeat(300);
   socket.send(long);
-  assert.equal((await next(socket, 'message')).data, long);
+  const message = await next(socket, 'message');
+  assert.deepEqual([message.data, message instanceof MessageEvent], [long, true]);
   assert.throws(() => socket.close(1001), { name: 'InvalidAccessError' });
   assert.throws(() => socket.close(1000, 'x'.repeat(124)), { name: 'SyntaxError' });
   const closing = next(socket, 'close');
   socket.close(3000, 'finished');
   assert.equal(socket.readyState, WebSocket.CLOSING);
+  // an event of the program's own, whose class is the page's in a DOM environment
+  const own = next(socket, 'own');
+  assert.equal(socket.dispatchEvent(new Event('own')), true);
+  assert.ok(await own instanceof Event);
   const event = await closing;
+  assert.ok(event instanceof Event);
   assert.equal(event.constructor.name, 'CloseEvent');
-  assert.equal(newer && typeof document === 'undefined' && !(event instanceof CloseEvent), false);
+  assert.equal(newer && !(event instanceof CloseEvent), false);
   assert.deepEqual([event.code, event.wasClean, socket.readyState], [3000, true, WebSocket.CLOSED]);
 }));
 
