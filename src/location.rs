@@ -175,13 +175,13 @@ pub fn begin(path: &Path, src: &str) {
     });
 }
 
-/// Whether `path` is the test file being run and its call sites are needed (test locations on,
-/// or the file uses inline snapshots).
+/// Whether `path` is the test file being run and its call sites are needed (test locations or
+/// failure frames on, or the file uses inline snapshots).
 pub fn is_entry(path: &Path) -> bool {
     ENTRY.with(|e| {
         e.borrow()
             .as_ref()
-            .is_some_and(|e| e.path == path && (e.inline || enabled()))
+            .is_some_and(|e| e.path == path && (e.inline || enabled() || frames_enabled()))
     })
 }
 

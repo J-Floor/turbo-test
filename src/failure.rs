@@ -88,6 +88,47 @@ pub fn parse_stack(stack: &str) -> Vec<Frame> {
         .collect()
 }
 
+/// `stack` with the positions of the source files (`resolve`: script, line, column), as Node gives
+/// them for a module with a source map, and without the frames of the runtime's own scripts.
+pub fn source_stack(
+    stack: &str,
+    resolve: impl Fn(&str, usize, usize) -> Option<(u32, u32)>,
+) -> String {
+    let lines: Vec<String> = stack
+        .split('\n')
+        .filter(|line| !is_runtime_frame(line))
+        .map(|line| source_line(line, &resolve).unwrap_or_else(|| line.to_string()))
+        .collect();
+    lines.join("\n")
+}
+
+/// `at fn (<anonymous>:3:9)`: a position in a script without a name. (`at new Promise
+/// (<anonymous>)`, V8's own code, has none.)
+fn is_runtime_frame(line: &str) -> bool {
+    line.trim_start().strip_prefix("at ").is_some_and(|rest| {
+        !rest.contains("(eval ") && method_and_location(rest).1.starts_with("<anonymous>:")
+    })
+}
+
+/// A stack line whose position `resolve` knows, with the source's.
+fn source_line(
+    line: &str,
+    resolve: &impl Fn(&str, usize, usize) -> Option<(u32, u32)>,
+) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("at ")?;
+    let (_, location) = method_and_location(rest);
+    let (file_line, column) = location.rsplit_once(':')?;
+    let (file, at) = file_line.rsplit_once(':')?;
+    let script = file.strip_prefix("file://").unwrap_or(file);
+    let (new_line, new_column) = resolve(script, at.parse().ok()?, column.parse().ok()?)?;
+    let start = line.rfind(location)?;
+    let end = &line[start + location.len()..];
+    Some(format!(
+        "{}{file}:{new_line}:{new_column}{end}",
+        &line[..start]
+    ))
+}
+
 /// Parse one stack line into a `Frame`, or return `None` for an anonymous / runtime frame.
 fn parse_frame(rest: &str) -> Option<Frame> {
     let (method, loc) = method_and_location(rest);

@@ -2896,6 +2896,9 @@ fn reporter_env(reporter: Reporter, human: bool) -> crate::colors::Colors {
         // a load failure's `at:` (turbo-test#166)
         std::env::set_var("TURBO_TASK_LOCATION", "1");
         std::env::set_var("TURBO_ERROR_FRAMES", "1");
+    } else if matches!(reporter, Reporter::Json) {
+        // the source lines in `failureMessages`
+        std::env::set_var("TURBO_ERROR_FRAMES", "1");
     }
     colors
 }

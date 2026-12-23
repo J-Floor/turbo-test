@@ -17442,6 +17442,9 @@ fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Objec
         failure_messages: js_array(scope, o, "failure_messages")
             .into_iter()
             .map(|v| (!v.is_null()).then(|| v.to_rust_string_lossy(scope)))
+            .map(|stack| {
+                stack.map(|s| crate::failure::source_stack(&s, crate::location::resolve_frame))
+            })
             .collect(),
         location: location_of(scope, o),
         not_run: flag(scope, "not_run"),
