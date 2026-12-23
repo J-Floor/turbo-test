@@ -998,10 +998,12 @@ mod tests {
             std::thread::yield_now();
         }
     }
-    fn write(table: &mut Transport, id: u64, bytes: &[u8]) {
+    /// True when the kernel took all of it at once; otherwise a `write` event follows.
+    fn write(table: &mut Transport, id: u64, bytes: &[u8]) -> bool {
         table
             .send(&json!({"id":id,"data":base64::engine::general_purpose::STANDARD.encode(bytes)}))
-            .unwrap();
+            .unwrap()
+            == true
     }
     fn data(events: &[Value], id: u64) -> Vec<u8> {
         events
@@ -1053,13 +1055,9 @@ mod tests {
                 );
             }
             table.pause(&json!({"id":peer,"enabled":true})).unwrap();
-            write(&mut table, client, &[0, 255, 128, 1]);
-            let events = until(&mut table, |events| {
-                events
-                    .iter()
-                    .any(|e| e["id"] == client && e["kind"] == "write")
-            });
-            assert!(data(&events, peer).is_empty());
+            assert!(write(&mut table, client, &[0, 255, 128, 1]));
+            let events = table.poll(&Value::Null).unwrap();
+            assert_eq!(events, json!([]), "a paused peer reads nothing");
             table.pause(&json!({"id":peer,"enabled":false})).unwrap();
             let events = until(&mut table, |events| !data(events, peer).is_empty());
             assert_eq!(data(&events, peer), [0, 255, 128, 1]);
@@ -1316,7 +1314,8 @@ mod tests {
     fn pending_write_and_ended_write_are_rejected_without_silencing_errors() {
         let mut table = Transport::default();
         let (_, client, _) = pair(&mut table, "127.0.0.1");
-        write(&mut table, client, b"queued");
+        // more than the kernel takes from a peer that does not read
+        assert!(!write(&mut table, client, &vec![0; 32 * 1024 * 1024]));
         assert_eq!(
             table
                 .send(&json!({"id":client,"data":""}))
