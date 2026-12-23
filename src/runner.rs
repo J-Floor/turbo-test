@@ -10916,6 +10916,8 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
         throw_with_code(scope, &message, code);
         return None;
     };
+    // (`./a.md?raw` is a module of its own: the file is not one)
+    let dep = query_mock_variant(spec, dep);
     add_import_edge(&dep, abs);
     load_requested_dependency(scope, &dep, spec)
 }
@@ -10939,7 +10941,8 @@ fn graph_interop(abs: &Path, dir: &Path, src: &str) -> Option<String> {
         if is_test_api_module(spec) || is_node_builtin(spec) || lazy_stub_match(spec).is_some() {
             return Target::Other;
         }
-        match resolve_spec(spec, dir) {
+        match resolve_spec(spec, dir).map(|p| query_mock_variant(spec, p)) {
+            Some(p) if crate::vite_asset::is_asset_id(&p) => Target::Other,
             Some(p) if is_asset(&p) || p.extension().and_then(|e| e.to_str()) == Some("json") => {
                 Target::Other
             }
