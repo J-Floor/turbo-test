@@ -1065,6 +1065,35 @@ fn native_binary_boundaries_reject_non_views_and_malformed_clone_frames() {
     });
 }
 
+/// The bytes come from another process, so nothing about them is certain.
+#[test]
+fn an_ipc_message_that_is_not_whole_is_an_error() {
+    with_context(|scope, _| {
+        assert_eq!(
+            eval(
+                scope,
+                r#"(() => {
+                  const read = (...bytes) => {
+                    try {
+                      const value = __ttIpcDeserialize(new Uint8Array([255, 15, ...bytes]), Uint8Array.prototype);
+                      return value.constructor.name + value.byteLength;
+                    } catch (error) { return error.constructor.name; }
+                  };
+                  const huge = [255, 255, 255, 255, 15];
+                  return JSON.stringify([
+                    read(92, 0, 1, 2, 7, 7), read(92, 0, 4, 3, 1, 2, 3), read(92, 1, 111, 123, 0),
+                    // no such class, no such tag, too long, no end, a copy that is no object
+                    read(92, 0, 14, 1, 1), read(92, 0, ...huge, 0), read(92, 2, 1), read(92, 0, 8, ...huge, 1),
+                    read(92, 0, 1, 2, 7), read(92, 0), read(92), read(), read(92, 1, 73, 2), read(92, 1),
+                    ...Array.from({ length: 1 }, () => read(...Array(300000).fill([92, 1]).flat())),
+                  ]);
+                })()"#
+            ),
+            r#"["Uint8Array2","Uint16Array2","Objectundefined","Error","Error","Error","Error","Error","Error","Error","Error","Error","Error","Error"]"#
+        );
+    });
+}
+
 #[test]
 fn native_zlib_handles_return_bytes_and_throw_node_errors() {
     with_context(|scope, _| {

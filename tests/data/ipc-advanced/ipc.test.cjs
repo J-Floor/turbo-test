@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { once, EventEmitter } = require('node:events');
 const { fork } = require('node:child_process');
+const { MessageChannel } = require('node:worker_threads');
+const views = require('./views.cjs');
 
 const start = (serialization) => fork(path.join(__dirname, 'child.cjs'), [serialization], { serialization, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [] });
 async function answer(child, message) {
@@ -30,6 +32,32 @@ test('advanced messages keep their types both ways', async () => {
   for (let i = 0; i < 50; i++) child.send(i);
   child.send(long);
   assert.deepEqual(await all, [...Array(50).keys(), long]);
+  child.disconnect();
+  await once(child, 'exit');
+});
+
+test('every byte view keeps its class and its identity both ways', async () => {
+  const child = start('advanced');
+  assert.equal(await answer(child, views.message()), 'nothing');
+  assert.equal(views.problem(await answer(child, 'views')), 'nothing');
+  child.disconnect();
+  await once(child, 'exit');
+});
+
+test('another host object is sent as a plain copy', async () => {
+  const child = start('advanced');
+  const { env, again, port, itself, ...rest } = await answer(child, 'hosts');
+  assert.equal(env.PATH, process.env.PATH);
+  assert.equal(again, env);
+  assert.equal(Object.getPrototypeOf(port), Object.prototype);
+  assert.equal(itself.env, env);
+  assert.deepEqual(rest, {});
+  const { port1, port2 } = new MessageChannel();
+  const { message } = await answer(child, { port: port1, env: process.env, ports: [port1] });
+  assert.equal(message.port, message.ports[0]);
+  assert.deepEqual([Object.getPrototypeOf(message.port), message.env.PATH], [Object.prototype, process.env.PATH]);
+  port1.close();
+  port2.close();
   child.disconnect();
   await once(child, 'exit');
 });
