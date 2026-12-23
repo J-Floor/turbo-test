@@ -1,19 +1,77 @@
 // DOM-only fallback APIs; evaluate after the shared runtime and browser environment.
-// ---- minimal Web Storage. A real `Storage` class (not an object literal) so the methods live on
-// `Storage.prototype` — tests do `vi.spyOn(Storage.prototype, 'setItem')`, which only intercepts
-// localStorage/sessionStorage calls when those are genuine Storage instances. ----
-class __Storage {
-  constructor() { this._m = new Map(); }
-  getItem(k) { return this._m.has(String(k)) ? this._m.get(String(k)) : null; }
-  setItem(k, v) { this._m.set(String(k), String(v)); }
-  removeItem(k) { this._m.delete(String(k)); }
-  clear() { this._m.clear(); }
-  key(i) { return Array.from(this._m.keys())[i] ?? null; }
-  get length() { return this._m.size; }
+// ---- Web Storage. The methods live on `Storage.prototype`, where tests spy on them; the items are
+// also properties of the storage object (`storage.key`, `Object.keys(storage)`, `delete`), except
+// under the name of a member. ----
+{
+  const QUOTA = 5_000_000; // code units, all keys and values
+  const areas = new WeakMap(); // storage object: its items
+  const itemsOf = (storage) => {
+    const items = areas.get(storage);
+    if (!items) throw new TypeError("'this' is not a valid instance of Storage.");
+    return items;
+  };
+  const need = (count, name, given) => {
+    if (given < count) throw new TypeError(`Failed to execute '${name}' on 'Storage': ${count} argument${count > 1 ? 's' : ''} required, but only ${given} present.`);
+  };
+  const sizeWithout = (items, name) => {
+    let size = 0;
+    for (const [key, value] of items) if (key !== name) size += key.length + value.length;
+    return size;
+  };
+  const store = (items, key, value) => {
+    if (sizeWithout(items, key) + key.length + value.length > QUOTA) {
+      throw new DOMException(`The ${QUOTA}-code unit storage quota has been exceeded.`, 'QuotaExceededError');
+    }
+    items.set(key, value);
+  };
+  let open = false; // while the runner makes its own two
+  class Storage {
+    constructor() { if (!open) throw new TypeError('Illegal constructor'); }
+    get length() { return itemsOf(this).size; }
+    key(index) { need(1, 'key', arguments.length); return [...itemsOf(this).keys()][index >>> 0] ?? null; }
+    getItem(key) { need(1, 'getItem', arguments.length); return itemsOf(this).get(`${key}`) ?? null; }
+    setItem(key, value) { need(2, 'setItem', arguments.length); store(itemsOf(this), `${key}`, `${value}`); }
+    removeItem(key) { need(1, 'removeItem', arguments.length); itemsOf(this).delete(`${key}`); }
+    clear() { itemsOf(this).clear(); }
+  }
+  for (const name of ['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear']) Object.defineProperty(Storage.prototype, name, { enumerable: true });
+  Object.defineProperty(Storage.prototype, Symbol.toStringTag, { value: 'Storage', configurable: true });
+
+  const make = () => {
+    open = true;
+    const target = new Storage();
+    open = false;
+    const items = new Map();
+    const names = (key) => typeof key === 'string' && items.has(key) && !(key in target);
+    const storage = new Proxy(target, {
+      get: (_, key, receiver) => (names(key) ? items.get(key) : Reflect.get(target, key, receiver)),
+      has: (_, key) => names(key) || Reflect.has(target, key),
+      ownKeys: () => [...new Set([...[...items.keys()].filter(names), ...Reflect.ownKeys(target)])],
+      getOwnPropertyDescriptor: (_, key) => (names(key)
+        ? { value: items.get(key), writable: true, enumerable: true, configurable: true }
+        : Reflect.getOwnPropertyDescriptor(target, key)),
+      set(_, key, value, receiver) {
+        if (typeof key === 'symbol' || receiver !== storage) return Reflect.set(target, key, value, receiver);
+        store(items, key, `${value}`);
+        return true;
+      },
+      defineProperty(_, key, descriptor) {
+        if (typeof key === 'symbol') return Reflect.defineProperty(target, key, descriptor);
+        if (descriptor.get || descriptor.set) return false;
+        store(items, key, `${descriptor.value}`);
+        return true;
+      },
+      deleteProperty: (_, key) => (names(key) ? items.delete(key) : Reflect.deleteProperty(target, key)),
+      preventExtensions: () => false,
+    });
+    areas.set(target, items);
+    areas.set(storage, items);
+    return storage;
+  };
+  Object.defineProperty(globalThis, 'Storage', { value: Storage, writable: true, configurable: true });
+  globalThis.localStorage = make();
+  globalThis.sessionStorage = make();
 }
-globalThis.Storage = __Storage;
-globalThis.localStorage = new __Storage();
-globalThis.sessionStorage = new __Storage();
 
 // FileReader as jsdom's (turbo-test#132, #139): a read reads the Blob's bytes, sets readyState
 // LOADING at once, then (asynchronously) fires loadstart, progress (a non-empty Blob), load and
