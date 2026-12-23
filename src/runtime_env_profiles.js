@@ -15,6 +15,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
   __ttInstallDOMRect(g);
   __ttInstallCssEscape(g);
   __ttVitestDomUrl(g);
+  __ttDomNavigator(g, env);
   __ttWindowScrollProps(g);
   __ttPreserveRawViewTransitionName(g);
   // Document.currentScript is null (not undefined) in browsers, jsdom, and happy-dom.
@@ -348,6 +349,45 @@ function __ttHappyDomResourceEvents(g) {
       return origPfs.call(this, html, type);
     };
   }
+}
+
+// `navigator` as each environment answers it (jsdom 29, happy-dom 21): getters of the prototype, which
+// a test can replace with `vi.spyOn(navigator, 'onLine', 'get')`.
+const __ttNavigatorAgent = (system, name) => `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) ${name}`;
+const __ttNavigatorPlatform = () => process.platform[0].toUpperCase() + process.platform.slice(1) + ' ' + process.arch;
+const __ttNavigators = {
+  jsdom: {
+    userAgent: () => __ttNavigatorAgent(process.platform, 'jsdom/29.1.1'), platform: () => '', appVersion: () => '4.0',
+    productSub: () => '20030107', vendor: () => 'Apple Computer, Inc.', hardwareConcurrency: () => __os.cpus().length,
+  },
+  'happy-dom': {
+    userAgent: () => __ttNavigatorAgent('X11; ' + __ttNavigatorPlatform(), 'HappyDOM/21.0.4'), platform: () => 'X11; ' + __ttNavigatorPlatform(),
+    appVersion: () => __ttNavigators['happy-dom'].userAgent().slice('Mozilla/'.length),
+    productSub: () => '20100101', vendor: () => '', hardwareConcurrency: () => 8,
+    maxTouchPoints: () => 0, webdriver: () => true, doNotTrack: () => 'unspecified',
+  },
+};
+const __ttNavigatorShared = {
+  appCodeName: () => 'Mozilla', appName: () => 'Netscape', product: () => 'Gecko', vendorSub: () => '',
+  onLine: () => true, cookieEnabled: () => true, language: () => 'en-US',
+};
+function __ttDomNavigator(g, env) {
+  const navigator = g.navigator;
+  if (!navigator) return;
+  class Navigator { constructor() { throw new TypeError('Illegal constructor'); } }
+  const languages = Object.freeze(['en-US', 'en']);
+  const answers = { ...__ttNavigatorShared, languages: () => languages, ...__ttNavigators[env] };
+  for (const [name, get] of Object.entries(answers)) {
+    delete navigator[name];
+    Object.defineProperty(Navigator.prototype, name, { get: { get() { return get(); } }.get, enumerable: true, configurable: true });
+  }
+  Object.defineProperty(Navigator.prototype, Symbol.toStringTag, { value: 'Navigator', configurable: true });
+  if (env === 'jsdom') {
+    delete navigator.maxTouchPoints;
+    Navigator.prototype.javaEnabled = function javaEnabled() { return false; };
+  }
+  Object.setPrototypeOf(navigator, Navigator.prototype);
+  Object.defineProperty(g, 'Navigator', { value: Navigator, writable: true, configurable: true });
 }
 
 // Vitest opens both DOM environments at http://localhost:3000/ (its jsdom `url` default and

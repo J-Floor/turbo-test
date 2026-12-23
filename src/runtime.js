@@ -4182,7 +4182,8 @@ const __navigatorPlatforms = {
   linux: () => 'Linux ' + (__navigatorLinuxArch[process.arch] || process.arch),
 };
 const __navigatorToken = Symbol('navigator');
-class Navigator {
+// (an expression: a class declared here would hide a DOM environment's own `Navigator`)
+const __NodeNavigator = class Navigator {
   constructor(token) {
     if (token !== __navigatorToken) throw Object.assign(new TypeError('Illegal constructor'), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
   }
@@ -4194,9 +4195,9 @@ class Navigator {
     return known ? known() : process.platform[0].toUpperCase() + process.platform.slice(1);
   }
   get userAgent() { return 'Node.js/' + process.version.slice(1).split('.')[0]; }
-}
-const __navigator = new Navigator(__navigatorToken);
-Object.defineProperty(globalThis, 'Navigator', { value: Navigator, writable: true, configurable: true });
+};
+const __navigator = new __NodeNavigator(__navigatorToken);
+Object.defineProperty(globalThis, 'Navigator', { value: __NodeNavigator, writable: true, configurable: true });
 Object.defineProperty(globalThis, 'navigator', { get: () => __navigator, enumerable: true, configurable: true });
 
 // Module imports fail explicitly instead of initializing backend code in a DOM context.
