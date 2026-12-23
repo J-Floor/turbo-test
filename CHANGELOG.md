@@ -118,6 +118,14 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   fails now and then as an outdated pre-bundle.
 - `--mode` sets `MODE`, and with a Vite host also the `mode` of the config function and the `.env` files
   that are read. It was ignored.
+- `import()` in a package is Node's: it follows the package's `import` condition, loads a module with a
+  top-level await, gives Node's namespace, and runs the module after the code that calls it. It was a
+  `require()` in disguise.
+- `process.exit()` in a test throws `process.exit unexpectedly called with "0"`, as in Vitest. It did nothing,
+  so a test that ended its process passed.
+- With `TURBO_VITE_MODULES=1`, `import.meta.resolve()` works. It threw an error.
+- `util.promisify()` of `setTimeout` and `setImmediate` resolves, and their callbacks have the timer as `this`:
+  `clearInterval(this)` had no effect.
 - `import('data:text/javascript,...')` loads the module in the URL.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.
