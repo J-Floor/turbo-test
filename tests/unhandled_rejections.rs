@@ -146,3 +146,20 @@ test('one that never ends',()=>{(async()=>{for(;;)await fs.promises.stat('.')})(
         assert!(run.all().contains(text), "{text}: {}", run.all());
     }
 }
+
+/// A loop of large reads that never ends does not hold its file up.
+#[test]
+fn an_endless_loop_of_reads_does_not_hold_the_file() {
+    let p = project(false, "node");
+    let large = std::fs::File::create(p.path("large.bin")).unwrap();
+    large.set_len(50_000_000).unwrap();
+    p.file(
+        "endless.test.cjs",
+        "const fs = require('node:fs');\n\
+         test('left', () => { (async () => { for (;;) await fs.promises.readFile('large.bin'); })(); });\n",
+    );
+    let start = std::time::Instant::now();
+    let run = turbo_test(&p.dir, &["--environment", "node"], &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

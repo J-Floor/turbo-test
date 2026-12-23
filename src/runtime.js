@@ -2273,9 +2273,12 @@ function __settleLater(job) {
   if (__fsSettling.push(job) === 1) __scheduleInternal(__settleSome, 0);
 }
 // The file operations that a test left running settle before the file's result is told, so that an
-// error of theirs counts. The bound is for a program that never stops starting new ones.
+// error of theirs counts. The bounds are for a program that never stops starting new ones: a loop
+// that reads a large file has long turns.
+const __leftFilesMs = 250;
 async function __settleLeftFiles() {
-  for (let turn = 0; __fsSettling.length && turn < 1000; turn++) await __realTick();
+  const end = __loop.realNow() + __leftFilesMs;
+  for (let turn = 0; __fsSettling.length && turn < 1000 && __loop.realNow() < end; turn++) await __realTick();
 }
 const __promisedCall = (operation) => new Promise((resolve, reject) => {
   try { const value = operation(); __settleLater(() => resolve(value)); }

@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A test that leaves an endless loop of file reads running holds its file for a quarter of a second,
+  not for the length of a thousand turns.
 - In the Vite module mode with `isolate: false`, the mocks of a file end with it.
 - With `isolate: false` every file keeps what a setup file has defined on the window: a
   `ResizeObserver`, properties of `navigator`, sizes of elements. It was gone from the second file on.
