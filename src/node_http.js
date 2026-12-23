@@ -246,7 +246,9 @@ function __httpServerEnd(state) {
   const { socket, server, parser, outgoing } = state;
   const failure = parser.finish();
   const last = outgoing.at(-1) ?? socket._httpMessage;
-  if (failure) __httpSocketError.call(socket, failure);
+  // (a turn later: the reader of the body has what it waited for by then, as Node closes a socket
+  // at the end of a turn)
+  if (failure) __realTimers.setImmediate(() => { if (!socket.destroyed) __httpSocketError.call(socket, failure); });
   else if (server.httpAllowHalfOpen && last) last._last = true;
   else socket.end();
 }

@@ -3,6 +3,8 @@ const test = globalThis.it ?? require('node:test').test;
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
+const { spawn } = require('node:child_process');
+const { stat } = require('node:fs/promises');
 
 const MIB = 1024 * 1024;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -151,4 +153,20 @@ test('a cut waits until a server that has not read yet has what came before it',
       assert.deepEqual(await over, [70_000, [], ['aborted', 'ECONNRESET']]);
     });
   }
+});
+
+test('a client in another process that cuts its request loses nothing it had sent', async () => {
+  let done;
+  const over = new Promise((resolve) => { done = resolve; });
+  const server = http.createServer(async (request) => {
+    let size = 0;
+    try { for await (const chunk of request) { await stat('.'); size += chunk.length; } } catch (error) { done([size, error.code]); }
+  });
+  await serve(server, async (port) => {
+    const client = `const request = require('http').request({ host: '127.0.0.1', port: ${port}, method: 'PATCH' });
+      request.on('error', () => {});
+      request.write(Buffer.alloc(70_000), () => setImmediate(() => request.destroy()));`;
+    spawn(process.execPath, ['-e', client]);
+    assert.deepEqual(await over, [70_000, 'ECONNRESET']);
+  });
 });
