@@ -1724,8 +1724,25 @@ globalThis.__b64decodeToBytes = (str) => {
   return bytes;
 };
 if (typeof globalThis.btoa === 'undefined') {
-  globalThis.btoa = (s) => { const str = String(s); const b = new Array(str.length); for (let i = 0; i < str.length; i++) b[i] = str.charCodeAt(i) & 255; return globalThis.__b64encodeBytes(b); };
-  globalThis.atob = (s) => String.fromCharCode.apply(null, globalThis.__b64decodeToBytes(s));
+  const invalid = (message) => new DOMException(message, 'InvalidCharacterError');
+  const missing = () => Object.assign(new TypeError('The "input" argument must be specified'), { code: 'ERR_MISSING_ARGS' });
+  globalThis.btoa = function btoa(input) {
+    if (arguments.length === 0) throw missing();
+    const text = `${input}`;
+    if (/[^\0-\xff]/.test(text)) throw invalid('Invalid character');
+    return globalThis.__b64encodeBytes(Array.from(text, (c) => c.charCodeAt(0)));
+  };
+  globalThis.atob = function atob(input) {
+    if (arguments.length === 0) throw missing();
+    let text = `${input}`.replace(/[\t\n\f\r ]/g, '');
+    if (text.length % 4 === 0) text = text.replace(/={1,2}$/, '');
+    if (/[^A-Za-z0-9+/]/.test(text)) throw invalid('Invalid character');
+    if (text.length % 4 === 1) throw invalid('The string to be decoded is not correctly encoded.');
+    const bytes = globalThis.__b64decodeToBytes(text);
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.slice(i, i + 8192));
+    return out;
+  };
 }
 if (typeof globalThis.fetch === 'undefined') {
 /* __TT_PLUGIN_MOCKS__ */
@@ -1793,10 +1810,6 @@ if (typeof globalThis.Buffer === 'undefined') {
 }
 /* __TT_NODE_PORTS__ */
 /* __TT_NODE_PERF__ */
-if (typeof globalThis.btoa === 'undefined') {
-  globalThis.btoa = (s) => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let o = '', i = 0; s = String(s); while (i < s.length) { const a = s.charCodeAt(i++), b = s.charCodeAt(i++), d = s.charCodeAt(i++); o += c[a >> 2] + c[((a & 3) << 4) | (b >> 4)] + (isNaN(b) ? '=' : c[((b & 15) << 2) | (d >> 6)]) + (isNaN(d) ? '=' : c[d & 63]); } return o; };
-  globalThis.atob = (s) => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; s = String(s).replace(/=+$/, ''); let o = ''; for (let bc = 0, bs = 0, bu, i = 0; (bu = s.charAt(i++)); ) { const ci = c.indexOf(bu); if (ci < 0) continue; bs = bc % 4 ? bs * 64 + ci : ci; if (bc++ % 4) o += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6))); } return o; };
-}
 
 // ---- node builtin shims (so turbo-dom's loader reaches its native .node) ----
 // node:url's fileURLToPath / pathToFileURL (Node 26, posix; turbo-test#84)
