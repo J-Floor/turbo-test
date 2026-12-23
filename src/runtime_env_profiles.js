@@ -31,7 +31,7 @@ function __ttReplaceInstalled(g, name, value) {
 globalThis.__ttApplyEnvProfile = (env) => {
   if (env !== 'jsdom' && env !== 'happy-dom') return;
   if (__ttAppliedProfile !== env) __ttInstallEnvProfile(globalThis, env);
-  else __ttVitestDomUrl(globalThis);
+  else __ttFollowPageUrl(globalThis);
   __ttAppliedProfile = env;
 };
 function __ttInstallEnvProfile(g, env) {
