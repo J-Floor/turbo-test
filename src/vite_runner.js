@@ -392,7 +392,7 @@ const __viteRunner = (() => {
   }
 
   function callerFile() {
-    return state.stack[state.stack.length - 1] || state.entry;
+    return state.stack[state.stack.length - 1] || globalThis.__ttCallerFile() || state.entry;
   }
 
   function resolveMockKey(raw, importer) {

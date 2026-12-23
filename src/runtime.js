@@ -7929,7 +7929,7 @@ globalThis.vi = {
 
 // A path given to these belongs to the module that makes the call, which can be a helper of the test
 // file: vitest finds it in the stack too. The frames of the runtime itself have no file.
-function __ttCallerDir() {
+globalThis.__ttCallerFile = () => {
   const { prepareStackTrace, stackTraceLimit } = Error;
   let files;
   try {
@@ -7937,12 +7937,13 @@ function __ttCallerDir() {
     Error.prepareStackTrace = (error, sites) => sites.map((site) => site.getFileName());
     files = new Error().stack;
   } finally { Object.assign(Error, { prepareStackTrace, stackTraceLimit }); }
-  const file = Array.isArray(files) && files.find((name) => name && __nodeBuiltins.path.isAbsolute(name));
-  return file ? __nodeBuiltins.path.dirname(file) : undefined;
-}
+  return Array.isArray(files) ? files.find((name) => name && __nodeBuiltins.path.isAbsolute(name)) : undefined;
+};
 const __ttFromCaller = (call) => (...args) => {
+  const file = globalThis.__ttCallerFile(), dir = file && __nodeBuiltins.path.dirname(file);
+  if (!dir || dir === __ttMockDir()) return call(...args);
   const before = globalThis.__ttDir;
-  globalThis.__ttDir = __ttCallerDir() ?? before;
+  globalThis.__ttDir = dir;
   try { return call(...args); } finally { globalThis.__ttDir = before; }
 };
 for (const name of ['importActual', 'importMock', 'doMock', 'doUnmock']) globalThis.vi[name] = __ttFromCaller(globalThis.vi[name]);
