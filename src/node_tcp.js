@@ -243,7 +243,7 @@ class __TcpSocket extends __Duplex {
     if (options.keepAlive !== undefined) this.setKeepAlive(options.keepAlive, options.keepAliveInitialDelay);
   }
   emit(event, ...args) {
-    if (event === 'close') args = [Boolean(this.errored)];
+    if (event === 'close') args = [Boolean(this._tcpHadError)];
     return super.emit(event, ...args);
   }
   connect(...args) {
@@ -306,9 +306,10 @@ class __TcpSocket extends __Duplex {
   }
   _destroy(error, callback) {
     this.connecting = false; this.pending = false;
-    if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId, linger: this._tcpLingers, data: __tcpUnwritten(this) }); __tcpSockets.delete(this._tcpId); }
+    if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId, linger: this._tcpLingers }); __tcpSockets.delete(this._tcpId); }
     this._tcpId = null; this._tcpNativeClosed = true;
-    this._tcpClearTimeout(); __tcpPreparePoll(); callback(error);
+    this._tcpHadError = Boolean(error);
+    this._tcpClearTimeout(); __tcpPreparePoll(); __tcpCancelWrite(this); callback(error);
   }
   // Everything that was written, also what still waits to be sent.
   get bytesWritten() {
@@ -425,21 +426,24 @@ function __tcpSendPart(socket, pending) {
   socket._tcpActivity(); __tcpPreparePoll();
   return taken;
 }
-// What waits behind the write that the native side has: Node had already made these writes.
-function __tcpUnwritten(socket) {
-  if (!socket._tcpWrite?.sent) return '';
-  return Buffer.concat([socket._tcpWrite.bytes, ...socket._ws.buffered.map((job) => __tcpBytes(job.chunk, job.encoding))]).toString('base64');
+// A socket that is destroyed before its write is over: as in Node the callback still comes, ahead
+// of 'close', and the writes behind it get the same error.
+function __tcpCancelWrite(socket) {
+  const pending = socket._tcpWrite;
+  if (!pending) return;
+  socket._tcpWrite = null;
+  if (!pending.sent) { socket.once('close', () => pending.callback(__streamError('ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'Socket closed before the connection was established'))); return; }
+  socket._tcpSentBytes += pending.bytes.length;
+  __tcpLater(() => pending.callback(Object.assign(new Error('write ECANCELED'), { errno: -__os.constants.errno.ECANCELED, code: 'ECANCELED', syscall: 'write' })));
 }
-// As libuv completes a dying handle's write requests (Node calls every write callback once): a
-// write the retired handle never sent fails with `error` (the connection's error, or EPIPE
-// after a clean close), which destroys the socket; one it sent completes with null, after the
-// destroy a fatal error causes (Node's onWriteComplete on a destroyed stream).
+// The connection ended by itself. A write that was never sent fails with `error` (the connection's
+// error, or EPIPE after a clean close), and so does one that failed itself; a write that the end
+// cut off is cancelled by the destroy, and one that was all sent is simply over.
 function __tcpRetirePendingWrite(socket, error, fatal) {
   const pending = socket._tcpWrite;
-  socket._tcpWrite = null;
-  if (pending && !pending.sent) pending.callback(error);
+  if (pending && (!pending.sent || (fatal && error.code === 'EPIPE'))) { socket._tcpWrite = null; pending.callback(error); }
   if (fatal) socket.destroy(error);
-  if (pending && pending.sent) pending.callback(null);
+  if (socket._tcpWrite) { socket._tcpWrite = null; pending.callback(null); }
 }
 class __TcpServer extends __EventEmitter {
   constructor(options = {}, listener) {

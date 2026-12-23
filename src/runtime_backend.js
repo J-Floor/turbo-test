@@ -89,7 +89,8 @@ Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writabl
   const headers = Object.fromEntries(init.headers);
   headers['accept-encoding'] = __fetchAcceptEncoding(headers);
   let fail = null;
-  const request = __http.request(url, { method: init.method || 'GET', headers, agent: __httpFetchAgent() }, (incoming) => {
+  // (not the public one, which a test can replace)
+  const request = __httpRequest(url, { method: init.method || 'GET', headers, agent: __httpFetchAgent() }, (incoming) => {
     try {
       const opened = __fetchResponse(init, incoming);
       fail = opened.fail; resolve(opened.response);

@@ -587,9 +587,6 @@ impl Transport {
         let id = number(args, "id")?;
         self.listeners.remove(&id);
         if let Some(mut connection) = self.connections.remove(&id) {
-            if args["data"].is_string() {
-                connection.output.extend(decoded_write(args)?);
-            }
             connection.last_write();
             if args["linger"] == true {
                 self.lingering.extend(lingering(connection));

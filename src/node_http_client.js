@@ -315,9 +315,9 @@ function __httpClientParser(request, socket) {
   };
 }
 function __httpClientHead(request, socket, message) {
-  // a second response nobody asked for
-  if (request.res) { socket.destroy(); return 0; }
   const response = socket.parser.incoming = __httpIncomingOf(__HttpIncoming, socket, message, request.maxHeadersCount, request.joinDuplicateHeaders);
+  // a second response nobody asked for: its body goes nowhere, and the first one is left alone
+  if (request.res) { socket.destroy(); return 0; }
   request.res = response;
   response.upgrade ||= request.method === 'CONNECT';
   if (response.upgrade) return 2;
