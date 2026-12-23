@@ -1,3 +1,4 @@
+use crate::child_spawn::{self, Channel, Spawned};
 use crate::child_stdio::{self, Extra};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -7,7 +8,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ChildStdin, Command, ExitStatus};
+use std::process::{ChildStdin, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -238,22 +239,19 @@ fn encoded(args: &Value) -> Result<Vec<u8>> {
 
 /// The two ends of the IPC channel. The child's gets the number of its place in `stdio`, as libuv
 /// gives it: a program between the parent and Node may keep only the descriptors it knows of.
-fn prepare_ipc(command: &mut Command, args: &Value) -> Result<Option<(UnixStream, OwnedFd)>> {
-    let Some(place) = child_stdio::channel(args) else {
+fn prepare_ipc(args: &Value) -> Result<Option<(UnixStream, Channel)>> {
+    if child_stdio::channel(args).is_none() {
         return Ok(None);
-    };
+    }
     let mode = if advanced(args) { "advanced" } else { "json" };
     let (parent_original, child_original) = UnixStream::pair().map_err(io_failure)?;
     let parent = UnixStream::from(reserve_ipc_fd(parent_original.as_raw_fd()).map_err(io_failure)?);
-    let child = child_stdio::reserve(child_original.as_raw_fd(), child_stdio::count(args))
+    let end = child_stdio::reserve(child_original.as_raw_fd(), child_stdio::count(args))
         .map_err(io_failure)?;
     parent.set_nonblocking(true).map_err(io_failure)?;
-    command
-        .env("NODE_CHANNEL_FD", place.to_string())
-        .env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
-    Ok(Some((parent, child)))
+    Ok(Some((parent, Channel { end, mode })))
 }
-fn collect_outputs(child: &mut Child) -> Result<Vec<Output>> {
+fn collect_outputs(child: &mut Spawned) -> Result<Vec<Output>> {
     let mut outputs = Vec::new();
     if let Some(pipe) = child.stdout.take() {
         nonblocking(pipe.as_raw_fd())?;
@@ -311,7 +309,7 @@ impl ExtraInput {
 }
 struct Process {
     id: u64,
-    child: Child,
+    child: Spawned,
     /// Readable once the child has ended. None where the system has no such descriptor: the loop
     /// then sees the end at its next look.
     ended: Option<OwnedFd>,
@@ -339,7 +337,7 @@ struct Process {
     detached: bool,
 }
 impl Process {
-    fn new(id: u64, child: Child, channel: Option<UnixStream>, args: &Value) -> Result<Self> {
+    fn new(id: u64, child: Spawned, channel: Option<UnixStream>, args: &Value) -> Result<Self> {
         let mut process = Self {
             id,
             ended: exit_descriptor(child.id()),
@@ -851,11 +849,9 @@ impl Table {
     fn spawn(&mut self, args: &Value) -> Result<Value> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut command = crate::process_compat::command(args);
-        let (channel, child_end) = prepare_ipc(&mut command, args)?.unzip();
-        let prepared = child_stdio::prepare(&mut command, args, child_end).map_err(io_failure)?;
-        match command.spawn() {
-            Ok(child) => self.register(id, child, channel, (args, prepared.extras)),
+        let (channel, child_end) = prepare_ipc(args)?.unzip();
+        match child_spawn::start(args, child_end) {
+            Ok((child, extras)) => self.register(id, child, channel, (args, extras)),
             Err(error) => {
                 let code = -error.raw_os_error().unwrap_or(1);
                 self.pending.push(event(
@@ -872,7 +868,7 @@ impl Table {
     fn register(
         &mut self,
         id: u64,
-        child: Child,
+        child: Spawned,
         channel: Option<UnixStream>,
         (args, extras): (&Value, Vec<Extra>),
     ) -> Result<Value> {

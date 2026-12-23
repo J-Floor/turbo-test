@@ -6,6 +6,10 @@ fn shell(source: &str) -> Value {
     json!({"file":"/bin/sh", "args":["-c",source], "timeout":1000,"maxBuffer":1024,"killSignal":15})
 }
 
+fn start(request: &Value) -> Child {
+    crate::child_spawn::start(request, None).unwrap().0
+}
+
 #[test]
 fn timeout_kills_child_group_and_closes_inherited_pipes() {
     let mut request = shell("sleep 60 & wait");
@@ -94,7 +98,7 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
     fn reader() -> Reader {
         std::thread::spawn(|| Ok(Vec::new()))
     }
-    let child = command(&shell("sleep 60")).spawn().unwrap();
+    let child = start(&shell("sleep 60"));
     let pid = child.id();
     let writer = std::thread::spawn(|| Ok(()));
     let error = finish_child(
@@ -109,7 +113,7 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
     .unwrap_err();
     assert_eq!(error.to_string(), "synthetic wait failure");
 
-    let mut child = command(&shell("exit 0")).spawn().unwrap();
+    let mut child = start(&shell("exit 0"));
     let pid = child.id();
     let status = child.wait().unwrap();
     let writer = std::thread::spawn(|| Err(std::io::Error::from_raw_os_error(libc::EPIPE)));
@@ -153,7 +157,7 @@ fn executable_discovery_rejects_nonfiles_and_files_without_execute_permission() 
 
 #[test]
 fn dropping_live_child_guard_reaps_the_process() {
-    let child = command(&shell("sleep 60")).spawn().unwrap();
+    let child = start(&shell("sleep 60"));
     let pid = child.id() as libc::pid_t;
     drop(ChildGuard(child));
     let mut status = 0;
@@ -171,11 +175,9 @@ fn dropping_live_child_guard_reaps_the_process() {
 #[test]
 fn resistant_child_escalates_to_sigkill_after_grace_period() {
     use std::io::BufRead;
-    let mut child = command(&shell(
+    let mut child = start(&shell(
         "trap '' TERM; printf 'ready\n'; while :; do sleep 1; done",
-    ))
-    .spawn()
-    .unwrap();
+    ));
     let stdout = child.stdout.take().unwrap();
     let mut ready = String::new();
     std::io::BufReader::new(stdout)
@@ -192,7 +194,7 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
     fn reader() -> Reader {
         std::thread::spawn(|| Ok(Vec::new()))
     }
-    let mut child = command(&shell("exit 0")).spawn().unwrap();
+    let mut child = start(&shell("exit 0"));
     let status = child.wait().unwrap();
     let pid = child.id();
     let result = finish_child(
@@ -206,7 +208,7 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
     )
     .unwrap();
     assert_eq!(result["error"]["code"], "ENOBUFS");
-    let mut child = command(&shell("exit 0")).spawn().unwrap();
+    let mut child = start(&shell("exit 0"));
     let status = child.wait().unwrap();
     let pid = child.id();
     let result = finish_child(

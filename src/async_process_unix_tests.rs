@@ -11,7 +11,7 @@ fn exited_request() -> Value {
 }
 fn socket_process() -> (Process, UnixStream) {
     let args = request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let (host, peer) = UnixStream::pair().unwrap();
     host.set_nonblocking(true).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -179,7 +179,7 @@ fn complete_ipc_frames_respect_the_limit_before_json_deserialization() {
 #[test]
 fn cleanup_signals_only_a_pid_that_is_still_an_owned_unreaped_child() {
     let args = exited_request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     let _ = process.child.wait().unwrap();
     let mut signals = 0;
@@ -192,7 +192,7 @@ fn cleanup_signals_only_a_pid_that_is_still_an_owned_unreaped_child() {
 #[test]
 fn exit_observation_retains_the_pid_until_owned_group_cleanup_and_reaping() {
     let args = exited_request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut events = Vec::new();
@@ -311,7 +311,7 @@ fn exited_leader_keeps_ownership_until_inherited_pipe_holders_are_terminated() {
     args["file"] = json!("/bin/sh");
     args["args"] = json!(["-c", "printf ready; /bin/sleep 60 & exit 0"]);
     args["stdio"] = json!(["pipe", "pipe", "ignore"]);
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut events = Vec::new();
@@ -362,7 +362,7 @@ fn peer_handle_transfer_reports_an_explicit_unsupported_capability() {
 #[test]
 fn all_signal_paths_fail_closed_after_an_external_reap_without_touching_a_pid() {
     let args = exited_request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     process.child.wait().unwrap();
     let mut signals = Vec::new();
@@ -381,7 +381,7 @@ fn all_signal_paths_fail_closed_after_an_external_reap_without_touching_a_pid() 
 #[test]
 fn public_kill_targets_the_leader_while_owned_timeout_cleanup_targets_its_group() {
     let args = request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     let pid = process.child.id() as i32;
     let mut signals = Vec::new();
@@ -541,7 +541,7 @@ fn ipc_read_os_failure_is_reported_and_closes_the_channel() {
 #[test]
 fn externally_reaped_child_exit_query_reports_an_error_without_signalling() {
     let args = exited_request();
-    let child = crate::process_compat::command(&args).spawn().unwrap();
+    let child = child_spawn::start(&args, None).unwrap().0;
     let mut process = Process::new(1, child, None, &args).unwrap();
     process.child.wait().unwrap();
     let mut events = Vec::new();
@@ -552,10 +552,10 @@ fn externally_reaped_child_exit_query_reports_an_error_without_signalling() {
 }
 
 fn piped_process(args: &Value) -> Process {
-    let mut command = crate::process_compat::command(args);
-    Process::new(5, command.spawn().unwrap(), None, args).unwrap()
+    let (child, _) = child_spawn::start(args, None).unwrap();
+    Process::new(5, child, None, args).unwrap()
 }
-// Command's child can be reaped while a concurrent fork still holds a pre-exec
+// The child can be reaped while a concurrent spawn still holds a pre-exec
 // alias of its stdin reader. Poll only terminal readiness, not writable capacity.
 fn wait_for_stdin_reader_close(input: &std::process::ChildStdin) {
     let deadline = Instant::now() + Duration::from_secs(3);

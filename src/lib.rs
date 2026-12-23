@@ -92,6 +92,7 @@ pub mod zstd_stream;
 
 pub mod message_port;
 
+mod child_spawn;
 #[cfg(unix)]
 mod child_stdio;
 mod platform_constants;

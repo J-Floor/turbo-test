@@ -2,11 +2,16 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use crate::child_spawn::Spawned as Child;
+#[cfg(not(unix))]
+use std::process::Child;
 
 type Reader = JoinHandle<std::io::Result<Vec<u8>>>;
 
@@ -30,86 +35,13 @@ fn spawn_error(error: &std::io::Error) -> Value {
 }
 
 /// The mode of one standard stream: `stdio` is a single mode or one mode per descriptor.
-fn stdio_mode(request: &Value, fd: usize) -> &str {
+pub(crate) fn stdio_mode(request: &Value, fd: usize) -> &str {
     match &request["stdio"] {
         Value::String(mode) => mode,
         Value::Array(modes) => modes.get(fd).and_then(Value::as_str).unwrap_or("pipe"),
         _ => "pipe",
     }
 }
-
-/// A mode that is a number is a descriptor of this process.
-#[cfg(unix)]
-fn given(request: &Value, fd: usize) -> Option<Stdio> {
-    request["stdio"][fd]
-        .as_i64()
-        .and_then(crate::child_stdio::standard)
-}
-#[cfg(not(unix))]
-fn given(_request: &Value, _fd: usize) -> Option<Stdio> {
-    None
-}
-
-fn stdio(request: &Value, fd: usize) -> Stdio {
-    given(request, fd).unwrap_or_else(|| standard_stdio(request, fd))
-}
-
-fn standard_stdio(request: &Value, fd: usize) -> Stdio {
-    match stdio_mode(request, fd) {
-        "ignore" => Stdio::null(),
-        "inherit" => Stdio::inherit(),
-        _ => Stdio::piped(),
-    }
-}
-
-pub(crate) fn command(request: &Value) -> Command {
-    let mut command = Command::new(request["file"].as_str().unwrap_or_default());
-    if let Some(arguments) = request["args"].as_array() {
-        command.args(arguments.iter().map(|arg| arg.as_str().unwrap_or_default()));
-    }
-    if let Some(cwd) = request["cwd"].as_str() {
-        command.current_dir(cwd);
-    }
-    configure_environment(&mut command, &request["env"]);
-    command
-        .stdin(stdio(request, 0))
-        .stdout(stdio(request, 1))
-        .stderr(stdio(request, 2));
-    configure_process_group(&mut command, request["detached"].as_bool().unwrap_or(false));
-    command
-}
-
-fn configure_environment(command: &mut Command, environment: &Value) {
-    if let Some(environment) = environment.as_object() {
-        command.env_clear();
-        for (key, value) in environment {
-            command.env(key, value.as_str().unwrap_or_default());
-        }
-    }
-}
-
-#[cfg(unix)]
-fn configure_process_group(command: &mut Command, detached: bool) {
-    use std::os::unix::process::CommandExt;
-    if detached {
-        // setsid creates a fresh session + process group AND detaches from the
-        // controlling terminal, matching Node's { detached: true } semantics
-        // (see child_process.spawn / fork). The parent can exit and the child
-        // keeps running — Drop skips cleanup when the handle was also unref'd.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    } else {
-        command.process_group(0);
-    }
-}
-#[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command, _detached: bool) {}
 
 #[cfg(unix)]
 fn terminate(child: &mut Child, signal: i32) {
@@ -294,11 +226,9 @@ type ExtraPipe = (i32, Box<dyn Read + Send>);
 
 #[cfg(unix)]
 fn spawn_command(request: &Value) -> std::io::Result<(Child, Vec<ExtraPipe>)> {
-    let mut command = command(request);
-    let prepared = crate::child_stdio::prepare(&mut command, request, None)?;
-    let child = command.spawn()?;
+    let (child, extras) = crate::child_spawn::start(request, None)?;
     let mut pipes: Vec<ExtraPipe> = Vec::new();
-    for extra in prepared.extras {
+    for extra in extras {
         extra.pipe.set_nonblocking(false)?;
         pipes.push((extra.fd, Box::new(extra.pipe)));
     }
@@ -306,7 +236,7 @@ fn spawn_command(request: &Value) -> std::io::Result<(Child, Vec<ExtraPipe>)> {
 }
 #[cfg(not(unix))]
 fn spawn_command(request: &Value) -> std::io::Result<(Child, Vec<ExtraPipe>)> {
-    Ok((command(request).spawn()?, Vec::new()))
+    Ok((crate::child_spawn::command(request).spawn()?, Vec::new()))
 }
 
 /// What the child wrote to its pipes beyond stderr, by descriptor.
