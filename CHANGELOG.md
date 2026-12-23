@@ -62,6 +62,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   the event loop for as long as it took.
 - `readFile`, `writeFile` and `appendFile` of `node:fs` obey `signal`, and the promised writes take an
   iterable. The signal was ignored, and an iterable was written as `[object AsyncGenerator]`.
+- `vi.importActual` of a module that throws or is missing rejects, and `vi.unmock` comes before the file's imports.
+- With `isolate: false` a mock made from its original (`importOriginal`, `vi.importActual`, automocks, `{ spy: true }`) is applied.
+- An `import()` that comes before the file's own `vi.mock` call gets the mock, also when the factory reads a variable of the file. Where the variable is not there yet, the import fails as in Vitest and no longer gets the original.
+- An async `vi.mock` factory that does not settle no longer holds a file that never imports its module, and a test can let go on the factory its `import()` waits for.
 - With `isolate: false` a file that closes descriptor 1 or 2 closes it for itself only.
 - A test that leaves an endless loop of file reads running holds its file for a quarter of a second,
   not for the length of a thousand turns.
