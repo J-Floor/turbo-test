@@ -11,7 +11,7 @@ const bytes = Buffer.alloc(1_500_000);
 for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + (i >> 8) * 7 + (i >> 16)) & 255;
 const file = join(dir, 'bytes');
 writeFileSync(file, bytes);
-process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+(globalThis.afterAll ?? require('node:test').after)(() => rmSync(dir, { recursive: true, force: true }));
 
 test('one read takes what the pipe holds, up to 64 KB', async () => {
   const marker = join(dir, 'written');

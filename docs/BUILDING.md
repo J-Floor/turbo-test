@@ -27,7 +27,7 @@ archive/SDK/binary hashes; earlier test and coverage receipts keep their own gra
 The SQLite of `node:sqlite` is built with the options of Node's when this is set, as in CI:
 
 ```sh
-export LIBSQLITE3_FLAGS="-DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_GEOPOLY"
+export LIBSQLITE3_FLAGS="-DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_GEOPOLY"
 ```
 
 Without it, `createSession()`, `applyChangeset()` and a few SQL functions are missing.

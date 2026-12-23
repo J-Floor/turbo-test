@@ -13,11 +13,12 @@ test('a timer is cleared as what it is', async () => {
   clearInterval(setImmediate(() => ran.push('immediate')));
   clearImmediate(setTimeout(() => ran.push('timeout'), 1));
   clearInterval(setTimeout(() => ran.push('never'), 1));
+  clearImmediate(Number(setTimeout(() => ran.push('timeout'), 1)));
   clearTimeout(Number(setTimeout(() => ran.push('never'), 1)));
   clearImmediate(setImmediate(() => ran.push('never')));
   for (const nothing of [undefined, null, 'x', {}]) for (const clear of [clearTimeout, clearInterval, clearImmediate]) clear(nothing);
   await later(20);
-  assert.deepEqual(ran.sort(), ['immediate', 'immediate', 'timeout']);
+  assert.deepEqual(ran.sort(), ['immediate', 'immediate', 'timeout', 'timeout']);
 });
 test('a timer or job needs a function', () => {
   for (const start of [setTimeout, setInterval, setImmediate, queueMicrotask, process.nextTick]) {
@@ -36,6 +37,8 @@ test('a child that did not start has the error as its exit code', async () => {
 test('spawnSync keeps the read that is more than maxBuffer', () => {
   const child = spawnSync(process.execPath, ['-e', 'process.stdout.write("x".repeat(5000)); setTimeout(() => {}, 5000)'], { maxBuffer: 100 });
   assert.deepEqual([child.status, child.signal, child.stdout.length, child.error.code], [null, 'SIGTERM', 5000, 'ENOBUFS']);
+  const both = (maxBuffer) => spawnSync('sh', ['-c', 'printf 1234; printf 56 >&2'], { maxBuffer }).error?.code;
+  assert.deepEqual([both(0), both(5), both(6)], [undefined, 'ENOBUFS', undefined]);
 });
 test('what a package does not export', () => {
   const file = (name) => join(__dirname, 'node_modules', name, 'package.json');
@@ -54,4 +57,8 @@ test('what a package does not export', () => {
   assert.equal(thrown(() => require.resolve('node:nope')).code, 'MODULE_NOT_FOUND');
   assert.equal(thrown(() => require('small2')).code, 'MODULE_NOT_FOUND');
 });
-test('the module-sync condition', () => assert.equal(require('small').kind, 'sync'));
+test('a required file has its own packages', () => {
+  const inner = require('node:module').createRequire(join(__dirname, 'inner', 'file.js'));
+  assert.equal(thrown(() => inner('only/hidden')).code, 'ERR_PACKAGE_PATH_NOT_EXPORTED');
+  assert.equal(thrown(() => inner.resolve('only/hidden')).code, 'ERR_PACKAGE_PATH_NOT_EXPORTED');
+});

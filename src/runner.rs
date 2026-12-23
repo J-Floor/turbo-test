@@ -628,17 +628,11 @@ fn export_conditions(
         // environment.
         return match (esm, require_fallback) {
             (true, true) => (
-                &["node", "import", "module-sync", "default", "require"],
+                &["node", "import", "default", "require"],
                 &["main", "module"],
             ),
-            (true, false) => (
-                &["node", "import", "module-sync", "default"],
-                &["main", "module"],
-            ),
-            (false, _) => (
-                &["node", "require", "module-sync", "default"],
-                &["main", "module"],
-            ),
+            (true, false) => (&["node", "import", "default"], &["main", "module"]),
+            (false, _) => (&["node", "require", "default"], &["main", "module"]),
         };
     }
     if NODE_ENV_RESOLUTION.with(|c| c.get()) {
@@ -676,10 +670,7 @@ fn node_env_conditions(
             mains,
         ),
         (true, false) => (&["development", "node", "import", "default"], mains),
-        (false, _) => (
-            &["development", "node", "require", "module-sync", "default"],
-            mains,
-        ),
+        (false, _) => (&["development", "node", "require", "default"], mains),
     }
 }
 
@@ -9639,7 +9630,7 @@ fn require_unresolved(
     } else {
         let importer = importer_path.and_then(|f| v8::String::new(scope, &f));
         let importer = importer.map_or(args.get(3), Into::into);
-        throw_module_not_found(scope, spec, importer);
+        throw_module_not_found(scope, spec, importer, dir);
     }
 }
 
@@ -10162,7 +10153,7 @@ fn native_import_actual_scoped(
             let (message, code) = import_not_found(&spec, &importer, &root, true);
             throw_with_code(scope, &message, code);
         } else {
-            throw_module_not_found(scope, &spec, args.get(0));
+            throw_module_not_found(scope, &spec, args.get(0), "");
         }
         return;
     };
@@ -10495,14 +10486,21 @@ fn native_restore_modules(
 
 /// Throw Node's MODULE_NOT_FOUND error for `spec` required by `importer` (runtime.js
 /// `__ttModuleNotFound` builds it: the message names the require stack).
-fn throw_module_not_found(scope: &mut v8::PinScope, spec: &str, importer: v8::Local<v8::Value>) {
+/// `dir`: the folder it is looked for from, where the importer does not say it.
+fn throw_module_not_found(
+    scope: &mut v8::PinScope,
+    spec: &str,
+    importer: v8::Local<v8::Value>,
+    dir: &str,
+) {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__ttModuleNotFound").unwrap();
     let spec = v8::String::new(scope, spec).unwrap();
     let make = global.get(scope, key.into()).unwrap();
     let make = v8::Local::<v8::Function>::try_from(make).unwrap();
     let recv = v8::undefined(scope).into();
-    if let Some(err) = make.call(scope, recv, &[spec.into(), importer]) {
+    let dir = v8::String::new(scope, dir).unwrap();
+    if let Some(err) = make.call(scope, recv, &[spec.into(), importer, dir.into()]) {
         scope.throw_exception(err);
     }
 }
@@ -11669,7 +11667,7 @@ fn import_actual_asset(
     }
     match asset_exports(scope, id) {
         Some(exports) => rv.set(v8::Local::new(scope, &exports)),
-        None => throw_module_not_found(scope, spec, importer),
+        None => throw_module_not_found(scope, spec, importer, ""),
     }
     true
 }
@@ -12037,26 +12035,49 @@ fn dynamic_import_callback<'s>(
     }
     let resource_name =
         module_hooks::importer_id(scope, host_defined_options).unwrap_or(resource_name);
-    import_later(scope, resource_name, specifier, import_attributes)
+    let attributes = vmimport_attributes(scope, import_attributes)?;
+    import_later(scope, resource_name, specifier, attributes.into())
 }
 
-/// runtime.js `__ttImportFrom`: the load starts in a later job, as in Node and Vitest.
+/// The load of an `import()` starts in a later job, as in Node and Vitest. (Not through JavaScript: a
+/// test can replace `Promise`, and the context of `node:vm` has none of the runtime.)
 fn import_later<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     importer: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
-    attributes: v8::Local<'s, v8::FixedArray>,
+    attributes: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    let global = scope.get_current_context().global(scope);
-    let key = v8::String::new(scope, "__ttImportFrom")?;
-    let import: v8::Local<v8::Function> = global.get(scope, key.into())?.try_into().ok()?;
-    let options = v8::Object::new(scope);
-    let with = v8::String::new(scope, "with")?;
-    let attributes = vmimport_attributes(scope, attributes)?;
-    options.set(scope, with.into(), attributes.into());
-    let arguments = [importer, specifier.into(), options.into()];
+    let resolver = v8::PromiseResolver::new(scope)?;
     let undefined = v8::undefined(scope).into();
-    import.call(scope, undefined, &arguments)?.try_into().ok()
+    resolver.resolve(scope, undefined);
+    let data = v8::Array::new_with_elements(scope, &[importer, specifier.into(), attributes]);
+    let start = v8::Function::builder(import_started)
+        .data(data.into())
+        .build(scope)?;
+    resolver.get_promise(scope).then(scope, start)
+}
+
+fn import_started<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue,
+) {
+    if let Some(promise) = start_import(scope, args.data()) {
+        rv.set(promise.into());
+    }
+}
+
+fn start_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let data = v8::Local::<v8::Array>::try_from(data).ok()?;
+    let importer = data.get_index(scope, 0)?;
+    let specifier: v8::Local<v8::String> = data.get_index(scope, 1)?.try_into().ok()?;
+    let attributes = data.get_index(scope, 2)?;
+    let _flags = resolver_runtime_flags(scope)?;
+    module_hooks::set_attributes(scope, attributes.try_into().ok());
+    import_from(scope, importer, specifier)
 }
 
 /// `__ttNativeImport(importer, specifier, attributes)`: the `import()` of a module in a package's
@@ -12069,11 +12090,7 @@ fn native_import<'s>(
     let Ok(specifier) = v8::Local::<v8::String>::try_from(args.get(1)) else {
         return;
     };
-    if resolver_runtime_flags(scope).is_none() {
-        return;
-    }
-    module_hooks::set_attributes(scope, v8::Local::<v8::Object>::try_from(args.get(2)).ok());
-    if let Some(promise) = import_from(scope, args.get(0), specifier) {
+    if let Some(promise) = import_later(scope, args.get(0), specifier, args.get(2)) {
         rv.set(promise.into());
     }
 }

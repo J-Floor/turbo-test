@@ -39,6 +39,11 @@ it('a file in __mocks__ runs again', async () => {
   vi.resetModules();
   const second = await import('./filed.js');
   expect([first.value, second.value, second === first]).toEqual(['mock', 'mock', false]);
+  let calls = 0;
+  vi.doMock('./filed.js', () => ({ value: ++calls }));
+  await import('./filed.js');
+  vi.resetModules();
+  expect((await import('./filed.js')).value).toBe(1);
 });
 ";
 

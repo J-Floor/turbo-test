@@ -5,7 +5,6 @@
 //! because a file name need not be text; it is null when the system gave none.
 use serde_json::{json, Value};
 use std::io;
-use std::path::Path;
 
 #[cfg(target_os = "linux")]
 #[path = "fs_watch_inotify.rs"]

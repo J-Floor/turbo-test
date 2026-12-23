@@ -90,9 +90,8 @@ test('aggregate() checks its options in the order of Node', () => {
 });
 
 test('SQL has the functions of the SQLite in Node', () => {
-  const db = numbers(1, 2, 6);
+  const db = numbers();
   assert.deepEqual(['sqrt(9)', 'pow(2, 3)', 'ceil(1.2)', "geopoly_area('[[0,0],[2,0],[2,1],[0,0]]')"].map((sql) => value(db, sql)), [3, 8, 2, 1]);
-  assert.deepEqual(values(db, 'SELECT median(n) AS v FROM numbers'), [2]);
 });
 
 test('a session records changes, which another database applies', () => {

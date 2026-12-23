@@ -322,7 +322,8 @@ function __dropStaleTimers() {
 }
 function __clearTimer(id) {
   __loop.macro.remove(__loop.macro.withId(id));
-  if (__loop.fmacro.length) __loop.fmacro = __loop.fmacro.filter((t) => t.id !== id);
+  const at = __loop.fmacro.findIndex((timer) => timer.id === id);
+  if (at >= 0) __loop.fmacro.splice(at, 1);
 }
 // Internal one-shot timer (test-timeout). Separate queue → invisible to the fake-timer API.
 function __scheduleInternal(cb, delay) {
@@ -716,8 +717,9 @@ function __cancelTimer(x) {
 }
 // Node leaves a timer alone that is cleared as one of the other kind (an immediate, or not); the fake
 // clock (sinon) refuses it.
+// (an immediate has no id that a test can know)
 function __clearsTimer(immediate) {
-  return (x) => { if (!__isTimerObject(x) || (x instanceof __Immediate) === immediate) __cancelTimer(x); };
+  return (x) => { if (!__isTimerObject(x) ? !immediate : (x instanceof __Immediate) === immediate) __cancelTimer(x); };
 }
 const __isTimerObject = (x) => x !== null && typeof x === 'object';
 function __waitingFakeTimer(x) {
@@ -745,7 +747,7 @@ function __requireFakeCallback(callback) {
 const __timerApply = Reflect.apply;
 function __timerFns(fake, handles) {
   const out = (spec, Handle) => (handles ? new Handle(spec) : spec.id);
-  const clears = fake ? __clearsFakeTimer : __clearsTimer;
+  const clears = fake ? __clearsFakeTimer : handles ? __clearsTimer : () => __cancelTimer;
   const requires = fake ? __requireFakeCallback : __requireCallback;
   // Node calls a callback with its handle as `this`, the fake clock (sinon) without one
   const start = (Handle, cb, a, ...how) => {
@@ -4509,10 +4511,11 @@ globalThis.__keys = (o) =>
 // Node's MODULE_NOT_FOUND error for `spec`: the message lists the require stack (the requiring
 // module, the modules loading it, the test file)
 // (require.resolve() looks for a file, also of an unknown `node:` module)
-const __resolveNotFound = (spec, importer) => (spec.startsWith('node:') ? __notFoundFrom : globalThis.__ttModuleNotFound)(spec, importer);
+const __resolveNotFound = (spec, importer, dir) => (spec.startsWith('node:') ? __notFoundFrom : globalThis.__ttModuleNotFound)(spec, importer, dir);
 const __refusalError = (refusal) => refusal && Object.assign(new Error(refusal[0]), { code: refusal[1] });
-const __requireRefusal = (spec, importer) => __refusalError(globalThis.__ttPackageRefusal(spec, importer || globalThis.__ttFile || '', false));
-globalThis.__ttModuleNotFound = (spec, importer) => __requireRefusal(spec, importer) || __notFoundFrom(spec, importer);
+const __requireRefusal = (spec, from) => __refusalError(globalThis.__ttPackageRefusal(spec, from || globalThis.__ttFile || '', false));
+// (`dir`: the folder of the require, where it has no importer: createRequire)
+globalThis.__ttModuleNotFound = (spec, importer, dir) => __requireRefusal(spec, dir || importer) || __notFoundFrom(spec, importer);
 const __notFoundFrom = (spec, importer) => {
   const stack = [];
   const add = (p) => { if (p && !stack.includes(p)) stack.push(p); };
@@ -4768,7 +4771,7 @@ globalThis.__mkRequire = (dir, isEsm, importer, caller = importer) => {
     const hooked = caller && __ttHooksResolve(String(spec), caller, 'require');
     if (hooked) return hooked;
     const r = globalThis.__ttRequireResolve(dir, String(spec), isEsm === undefined ? true : !!isEsm);
-    if (r === undefined) throw __resolveNotFound(String(spec), importer);
+    if (r === undefined) throw __resolveNotFound(String(spec), importer, dir);
     return r;
   };
   req.cache = __requireCache;
@@ -7821,18 +7824,11 @@ function __ttMockRegister(spec, factory, vitest, isDoMock, dir, key, exports) {
 // clock (vitest's safe timers, so fake timers do not hold it), then for every import() still
 // pending — the loader's import() hook tracks them — and again until none is left.
 const __ttPendingImports = new Set();
-// The import() of the module `importer` (dynamic_import_callback, and esm_cjs.rs for one in a package's
-// bundle). The load
+// The import() of a module in a package's bundle (esm_cjs.rs), whose id is `importer`. The load
 // starts in a later job, as in Node: what calls import() goes on first, and an importer that is
 // still running is there when the module asks for it.
-globalThis.__ttImportFrom = (importer, specifier, options) => {
-  try {
-    const name = `${specifier}`, attributes = { __proto__: null, ...options?.with };
-    return Promise.resolve().then(() => globalThis.__ttNativeImport(importer, name, attributes));
-  } catch (error) {
-    return Promise.reject(error);
-  }
-};
+globalThis.__ttImportFrom = async (importer, specifier, options) =>
+  globalThis.__ttNativeImport(importer, `${specifier}`, { __proto__: null, ...options?.with });
 // (kept as they are: a handler of ours would hide a rejected one that the test does not handle)
 globalThis.__ttTrackImport = (p) => { __ttPendingImports.add(p); };
 async function __ttImportsSettled() {
@@ -12233,7 +12229,6 @@ globalThis.__ttResetForNextFile = () => {
   // mock-prepass scratch (turbo-test specific) — must be empty before the next file hoists.
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
-  __ttPendingImports.clear();
   __ttPendingImports.clear();
   __ttDeferredMocks.clear(); __ttNeededMocks.length = 0; __ttNeededNow = []; __ttScopeFile = undefined;
   __ttDoMockWaits.clear();

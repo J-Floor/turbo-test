@@ -12,9 +12,12 @@ fn details_match_node() {
         ),
         (
             "node_modules/small/package.json",
-            r#"{"name":"small","exports":{"module-sync":"./sync.mjs","default":"./other.js"}}"#,
+            r#"{"name":"small","exports":"./other.js"}"#,
         ),
-        ("node_modules/small/sync.mjs", "export const kind = 'sync';"),
+        (
+            "inner/node_modules/only/package.json",
+            r#"{"name":"only","exports":"./index.js"}"#,
+        ),
         ("node_modules/small/other.js", "exports.kind = 'other';"),
         ("node_modules/small/hidden.js", "exports.kind = 'hidden';"),
         (

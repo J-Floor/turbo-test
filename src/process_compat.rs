@@ -114,7 +114,7 @@ fn drain_pipe(
             continue; // Node has closed the pipes
         }
         bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() > maximum {
+        if overflow.exceeds(count, maximum) {
             overflow.found();
         }
     }
@@ -136,12 +136,18 @@ fn write_input(
 /// as Node does: a child that is about to end would look like one that ended by itself.
 #[derive(Default)]
 struct Overflow {
+    read: AtomicUsize,
     seen: AtomicBool,
     /// The child has its signal, or gets none for this.
     settled: AtomicBool,
     child: Option<(u32, i32)>,
 }
 impl Overflow {
+    /// Whether the child has written more than `maximum` to all of its pipes; 0 is no limit.
+    fn exceeds(&self, count: usize, maximum: usize) -> bool {
+        let before = self.read.fetch_add(count, Ordering::AcqRel);
+        maximum > 0 && before + count > maximum
+    }
     fn of(pid: u32, signal: i32) -> Self {
         Self {
             child: Some((pid, signal)),

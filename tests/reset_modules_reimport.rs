@@ -170,9 +170,11 @@ fn an_import_of_a_running_module_settles_across_a_reset() {
         let p = project("reset-running", esbuild);
         p.file(
             "self.ts",
-            "const g = globalThis as any;\nexport const v = 1;\ng.again = import('./self');\ng.vi.resetModules();\n",
+            "const g = globalThis as any;\nexport const v = 1;\ng.again ??= import('./self');\ng.vi.resetModules();\n",
         );
         let test = r#"test('the import of the running module settles', async () => {
+  // (the import comes after the reset, so it runs the module again: only the first may import)
+  (globalThis as any).again = undefined;
   const first: any = await import('./self');
   const again: any = await (globalThis as any).again;
   expect([first.v, again.v]).toEqual([1, 1]);

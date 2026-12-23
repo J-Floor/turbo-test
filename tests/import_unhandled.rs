@@ -11,6 +11,12 @@ it('passes', async () => {
   await new Promise((resolve) => setTimeout(resolve, 30));
 });
 ";
+const SETTLED: &str = "import { it, vi } from 'vitest';
+it('passes', async () => {
+  import('./throws-late.js');
+  await vi.dynamicImportSettled();
+});
+";
 const HANDLED: &str = "import { expect, it, vi } from 'vitest';
 it('at once', async () => { await expect(import('./throws.js')).rejects.toThrow('from the module'); });
 it('waits for what is still loading', async () => {
@@ -27,6 +33,10 @@ fn runs(test: &str, code: i32, text: &str) {
             ("a.test.mjs", test),
             ("throws.js", "throw new Error('from the module');"),
             (
+                "throws-late.js",
+                "await new Promise((done) => setTimeout(done, 20)); throw new Error('from the module');",
+            ),
+            (
                 "slow.js",
                 "export const slow = await new Promise((done) => setTimeout(done, 20, 'slow'));",
             ),
@@ -41,6 +51,7 @@ fn runs(test: &str, code: i32, text: &str) {
 #[test]
 fn a_lost_import_fails_the_run() {
     runs(LOST, 1, "from the module");
+    runs(SETTLED, 1, "from the module");
 }
 
 #[test]

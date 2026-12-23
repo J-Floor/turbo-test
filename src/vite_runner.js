@@ -4,7 +4,7 @@
 // same code Vitest runs. Externalized modules load through the runner's native loader; `vitest`
 // is the runtime's own API. Mocks follow Vitest's mocker for factory mocks, importOriginal /
 // importActual, doMock / doUnmock and resetModules; automocking fails explicitly.
-const __viteRunner = (() => {
+const __viteRunner = ((Promise) => { // (a test can replace the global one)
   const CODE_DEFINITION = "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{";
   const state = { project: '', env: 'ssr', entry: '', stack: [], viteDebug: false };
   // id -> { exports, promise, evaluated, file, url }
@@ -225,13 +225,7 @@ const __viteRunner = (() => {
     let nextStack;
     const getStack = () => nextStack || (nextStack = callstack.length === 0 ? [reply.id] : callstack.concat(reply.id));
     const ssrImport = (url) => runImport(url, reply.id, getStack());
-    // (the load starts in a later job, as Vitest asks its server first)
-    const ssrDynamicImport = (url) => {
-      const stack = getStack();
-      const loading = Promise.resolve().then(() => runImport(url, reply.id, stack, true));
-      globalThis.__ttTrackImport(loading);
-      return loading;
-    };
+    const ssrDynamicImport = (url) => importLater(url, reply.id, getStack());
     const ssrExportAll = (source) => exportAll(exports, source);
     const ssrExportName = (name, getter) => defineExport(exports, name, getter);
     const cjs = cjsGlobals(exports, file);
@@ -453,6 +447,15 @@ const __viteRunner = (() => {
     }
   }
 
+  // The load of an import() starts in a later job, as Vitest asks its server first. (Followed is what
+  // it waits for: a handler on its own promise would hide a failure that the test does not handle.)
+  async function importLater(url, importer, callstack) {
+    await undefined;
+    const loading = runImport(url, importer, callstack, true);
+    globalThis.__ttTrackImport(loading);
+    return loading;
+  }
+
   function callerFile() {
     return globalThis.__ttCallerFile() || state.stack[state.stack.length - 1] || state.entry;
   }
@@ -466,6 +469,7 @@ const __viteRunner = (() => {
     const importer = callerFile();
     const key = resolveMockKey(raw, importer);
     const factory = typeof factoryOrOptions === 'function' ? factoryOrOptions : undefined;
+    mockFiles.delete(key);
     mocks.set(key, { raw: String(raw), factory, spy: !factory && Boolean(factoryOrOptions?.spy), importer });
     mockExports.delete(key);
     pendingFactories.delete(mockIdOf(key));
@@ -555,5 +559,5 @@ const __viteRunner = (() => {
   }
 
   return { runFile, runSetup, runEntry, CODE_DEFINITION };
-})();
+})(globalThis.Promise);
 globalThis.__viteRunner = __viteRunner;
