@@ -192,9 +192,12 @@ function __realHrtime(prev) { return __hrtimeOf(__loop.elapsed() - __perfOrigin,
 __realHrtime.bigint = () => { const [s, n] = __realHrtime(); return BigInt(s) * 1000000000n + BigInt(n); };
 // One scheduled timer: where it runs (`fake` clock or real), its delay, interval and captured
 // callback. A Node-style handle (Timeout / Immediate, below) keeps it so refresh() can re-arm it.
+// sinon: a timer of 0 ms or an immediate set while the clock ticks is due 1 ms later, so that a chain
+// of them moves one step at each ms of the clock.
+const __fakeDelay = (delay) => Math.max(0, delay | 0) || (__loop.duringTick ? 1 : 0);
 function __arm(s) {
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
-  if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + Math.max(0, s.delay | 0), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
+  if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + __fakeDelay(s.delay), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   else {
     __catchUpClock();
     const due = __loop.now + Math.max(0, s.delay | 0);
@@ -263,7 +266,9 @@ function __fireFake(t) {
   if (t.interval == null) __clearTimer(t.id);
   else t.due = __loop.fnow + t.interval;
   // a callback's error goes to the advance call (sinon rethrows it, turbo-test#177)
-  t.cb();
+  const during = __loop.duringTick;
+  __loop.duringTick = true;
+  try { t.cb(); } finally { __loop.duringTick = during; }
 }
 __loop.drainNextTicks = function () {
   let ran = false;
@@ -451,6 +456,7 @@ __loop.stepMacro = function () {
 __loop.advance = function (ms) {
   __dropStaleTimers();
   const target = __loop.fnow + Math.max(0, ms | 0);
+  __loop.duringTick = true;
   __loop.drainFakeJobs();
   let guard = 0;
   let first = null;
@@ -461,6 +467,7 @@ __loop.advance = function (ms) {
     __loop.drainFakeJobs();
   }
   __loop.fnow = target;
+  __loop.duringTick = false;
   if (first) throw first.e;
 };
 // sinon's tickAsync: a real macrotask before the first timer and after each one, so the
@@ -469,6 +476,7 @@ __loop.advanceAsync = async function (ms) {
   await __realTick();
   __dropStaleTimers();
   const target = __loop.fnow + Math.max(0, ms | 0);
+  __loop.duringTick = true;
   __loop.drainFakeJobs();
   let guard = 0;
   let first = null;
@@ -480,6 +488,7 @@ __loop.advanceAsync = async function (ms) {
     __loop.drainFakeJobs();
   }
   __loop.fnow = Math.max(__loop.fnow, target);
+  __loop.duringTick = false;
   if (first) throw first.e;
 };
 // sinon's runAll / runAllAsync: fire the earliest timer until none is left, at most `loopLimit`
