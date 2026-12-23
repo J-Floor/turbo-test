@@ -11,10 +11,18 @@ use std::path::{Path, PathBuf};
 
 use super::{detect_kind, in_node_modules, inlined_dep, resolve_spec, Kind};
 
+/// The source that `module.registerHooks` gave a module, and its format.
+#[derive(Clone)]
+pub(super) struct NodeSource {
+    pub(super) format: String,
+    pub(super) text: String,
+}
+
 struct Queried {
     file: PathBuf,
     /// Its URL, for a module that Node loads: Vite gives a module the URL of its file.
     url: Option<String>,
+    source: Option<NodeSource>,
 }
 
 thread_local! {
@@ -38,6 +46,58 @@ pub(super) fn file_of(id: &Path) -> Cow<'_, Path> {
 /// The URL of a module that Node loads with a query; `None` for any other.
 pub(super) fn node_url(id: &Path) -> Option<String> {
     queried(id, |module| module.url.clone()).flatten()
+}
+
+/// What the hooks gave as the source of `id`.
+pub(super) fn node_source(id: &Path) -> Option<NodeSource> {
+    queried(id, |module| module.source.clone()).flatten()
+}
+
+/// The kind of the module that the hooks made of `id`.
+pub(super) fn node_kind(id: &Path) -> Option<Kind> {
+    let common = |source: &NodeSource| !source.format.starts_with("module");
+    let common = queried(id, |module| module.source.as_ref().map(common)).flatten()?;
+    Some(if common { Kind::Cjs } else { Kind::Esm })
+}
+
+/// The URL that Node has for `id`.
+pub(super) fn url(id: &Path) -> Option<String> {
+    node_url(id).or_else(|| url::Url::from_file_path(file_of(id)).ok().map(Into::into))
+}
+
+/// The id of the module at `url`, which Node loads. A CommonJS file has one, whatever the query.
+pub(super) fn id_of_url(url: &str, format: Option<&str>) -> PathBuf {
+    let file = url::Url::parse(url)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok());
+    let Some(file) = file else {
+        return format!("<{}>", url.replace('/', "%2F")).into();
+    };
+    let common = match format {
+        Some(format) => !format.starts_with("module") && format != "json",
+        None => detect_kind(&file) == Kind::Cjs,
+    };
+    match url.find(['?', '#']) {
+        Some(at) if !common => register(&file, &url[at..], true),
+        _ => file,
+    }
+}
+
+pub(super) fn set_source(id: &Path, url: &str, source: NodeSource) {
+    let file = file_of(id).into_owned();
+    let module = Queried {
+        file,
+        url: Some(url.to_string()),
+        source: Some(source),
+    };
+    ANY.set(true);
+    QUERIED.with(|known| known.borrow_mut().insert(id.to_path_buf(), module));
+}
+
+pub(super) fn clear() {
+    ANY.set(false);
+    QUERIED.with(|known| known.borrow_mut().clear());
 }
 
 /// Whether Node loads `id` as a module of its own, so that it is not part of a package's bundle.
@@ -72,7 +132,7 @@ pub(super) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> 
 }
 
 /// A package that Vitest leaves to Node.
-fn external(path: &Path) -> bool {
+pub(super) fn external(path: &Path) -> bool {
     in_node_modules(path) && !inlined_dep(path)
 }
 
@@ -130,6 +190,7 @@ fn register(file: &Path, suffix: &str, by_node: bool) -> PathBuf {
             .or_insert_with(|| Queried {
                 file: file.to_path_buf(),
                 url,
+                source: None,
             });
     });
     id

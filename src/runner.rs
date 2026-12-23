@@ -45,10 +45,14 @@ mod async_modules;
 mod jest_esm_mocks;
 #[path = "mock_graph.rs"]
 mod mock_graph;
+#[path = "module_hooks.rs"]
+mod module_hooks;
 #[path = "module_ids.rs"]
 mod module_ids;
 pub(crate) use module_ids::is_queried_script;
-use module_ids::{file_of, is_node_module, node_url, resolve_id, script_id};
+use module_ids::{
+    file_of, is_node_module, node_kind, node_source, node_url, resolve_id, script_id,
+};
 
 #[derive(Default)]
 struct Registry {
@@ -997,6 +1001,9 @@ fn nearest_pkg_type_uncached(path: &Path) -> Option<&'static str> {
 /// detection: ES module syntax makes it ESM, anything else is CommonJS (turbo-test#79 item 5:
 /// a comment mentioning "import " no longer makes tsc's CJS output an ES module).
 fn detect_kind(path: &Path) -> Kind {
+    if let Some(kind) = node_kind(path) {
+        return kind;
+    }
     let path = &*file_of(path);
     let in_nm = path.components().any(|c| c.as_os_str() == "node_modules");
     if in_nm {
@@ -8109,6 +8116,9 @@ fn compile_cjs_wrapper<'s>(
     abs: &Path,
     prefer_metadata: bool,
 ) -> Option<v8::Local<'s, v8::Function>> {
+    if let Some(source) = node_source(abs) {
+        return compile_node_wrapper(scope, &file_of(abs), &source);
+    }
     let abs = &*file_of(abs);
     let Some(module) = module_source_for(abs, prefer_metadata) else {
         throw_transform_failure(scope, abs);
@@ -8123,6 +8133,37 @@ fn compile_cjs_wrapper<'s>(
     throw_compile_exc(scope, abs, compile_exc);
     let script = v8::Local::new(scope, &script?);
     v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()
+}
+
+/// The wrapper of a CommonJS module with the source that `module.registerHooks` gave it.
+fn compile_node_wrapper<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    file: &Path,
+    source: &module_ids::NodeSource,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let text = node_script(scope, file, source)?;
+    let code = v8::String::new(scope, &wrap_cjs_source(file, &text))?;
+    let origin = cjs_script_origin(scope, file);
+    let script = v8::Script::compile(scope, code, origin.as_ref())?;
+    v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()
+}
+
+/// The JavaScript of a source that `module.registerHooks` gave.
+fn node_script(
+    scope: &mut v8::PinScope,
+    file: &Path,
+    source: &module_ids::NodeSource,
+) -> Option<String> {
+    if !source.format.ends_with("-typescript") {
+        return Some(source.text.clone());
+    }
+    match crate::transform::transform(&file.with_extension("ts"), &source.text) {
+        Ok(code) => Some(code),
+        Err(error) => {
+            throw(scope, &error);
+            None
+        }
+    }
 }
 
 /// A module's `exports`, its `module`, and the key `"exports"`.
@@ -9029,10 +9070,19 @@ fn native_require_scoped(
     if settle_mock_now(scope, &spec, Path::new(&dir), &dir).is_none() {
         return;
     }
-    if require_pre_resolve(scope, &mut rv, &dir, &spec) {
+    let hooked = match hooked_require(scope, &args, &spec, esm) {
+        Some(Err(())) => return,
+        found => found.and_then(Result::ok),
+    };
+    if let Some(name) = hooked.as_deref().and_then(module_hooks::builtin) {
+        // (a mock of an app module's import is not here: hooks do not see it)
+        require_node_builtin(scope, &mut rv, "/node_modules/", &name);
         return;
     }
-    let Some(abs) = resolve_required(&spec, Path::new(&dir), esm) else {
+    if hooked.is_none() && require_pre_resolve(scope, &mut rv, &dir, &spec) {
+        return;
+    }
+    let Some(abs) = hooked.or_else(|| resolve_required(&spec, Path::new(&dir), esm)) else {
         require_unresolved(scope, &mut rv, &args, &dir, &spec);
         return;
     };
@@ -9063,6 +9113,28 @@ fn native_require_scoped(
 fn resolve_required(spec: &str, dir: &Path, esm: bool) -> Option<PathBuf> {
     let abs = resolve_spec_as(spec, dir, esm)?;
     Some(query_mock_variant(spec, abs, dir))
+}
+
+/// The module that `module.registerHooks` gives a `require`, or the static import that one stands
+/// for.
+fn hooked_require(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+    spec: &str,
+    esm: bool,
+) -> Option<Result<PathBuf, ()>> {
+    if !module_hooks::on() || !args.get(4).is_string() {
+        return None;
+    }
+    let importer = PathBuf::from(args.get(4).to_rust_string_lossy(scope));
+    let created = args.get(3).is_undefined(); // module.createRequire
+    let import = !created && (esm || !is_commonjs_file(&file_of(&importer)));
+    let kind = if import {
+        module_hooks::Request::Import
+    } else {
+        module_hooks::Request::Require
+    };
+    module_hooks::request(scope, &importer, spec, kind, None)
 }
 
 /// Whether loading has already returned exports or thrown an error to the caller.
@@ -9570,6 +9642,9 @@ fn require_special(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, abs: &Pat
 }
 
 fn is_asset_like(abs: &Path) -> bool {
+    if let Some(source) = node_source(abs) {
+        return source.format == "json";
+    }
     is_asset(abs)
         || crate::vite_asset::is_asset_id(abs)
         || abs.extension().and_then(|e| e.to_str()) == Some("json")
@@ -10789,7 +10864,9 @@ fn load_graph<'s>(
         .with(|r| r.borrow().bundle_src_dir.get(abs).cloned())
         .or_else(|| abs.parent().map(|p| p.to_path_buf()))
         .unwrap();
-    let use_shared_esm = !crate::coverage::enabled()
+    let hooked = node_source(id);
+    let use_shared_esm = hooked.is_none()
+        && !crate::coverage::enabled()
         && !jest_esm_mocks::native_mode()
         && abs.components().any(|c| c.as_os_str() == "node_modules");
     let module = if use_shared_esm {
@@ -10798,7 +10875,10 @@ fn load_graph<'s>(
         let origin = module_origin(scope, name);
         compile_shared_esm_module(scope, abs, &shared, &origin)?
     } else {
-        let raw = graph_transformed_source(scope, abs)?;
+        let raw = match &hooked {
+            Some(source) => node_script(scope, abs, source)?,
+            None => graph_transformed_source(scope, abs)?,
+        };
         let (raw, coverage) = graph_source_with_coverage(scope, id, &dir, raw);
         let code = v8::String::new(scope, &raw)?;
         let name = v8::String::new(scope, &abs.to_string_lossy())?;
@@ -10965,7 +11045,10 @@ fn load_module_requests(
         let req =
             v8::Local::<v8::ModuleRequest>::try_from(requests.get(scope, i).unwrap()).unwrap();
         let spec = req.get_specifier().to_rust_string_lossy(scope);
-        load_module_request(scope, abs, dir, &spec)?;
+        match module_hooks::load_import(scope, abs, req, &spec) {
+            Some(loaded) => loaded?,
+            None => load_module_request(scope, abs, dir, &spec)?,
+        }
     }
     Some(())
 }
@@ -11455,6 +11538,10 @@ fn import_actual_asset(
 /// already-loaded one is served by the mocked branch above; reaching here means it is not
 /// loaded yet. JSON is a real cached CommonJS value, separate from user mocks.
 fn load_asset_stub(scope: &mut v8::PinScope, dep: &Path) -> Option<Option<()>> {
+    if let Some(source) = node_source(dep) {
+        let json = source.format == "json";
+        return json.then(|| register_json(scope, dep, &source.text));
+    }
     // vite's asset imports (turbo-test#148): `default` is the `?raw` text / the URL / the inline
     // svg; any other name reads as itself, as the asset stub below
     if let Some(exports) = asset_exports(scope, dep) {
@@ -11488,7 +11575,11 @@ fn load_json_value(scope: &mut v8::PinScope, dep: &Path) -> Option<()> {
         return Some(());
     }
     let text = std::fs::read_to_string(dep).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    register_json(scope, dep, &text)
+}
+
+fn register_json(scope: &mut v8::PinScope, dep: &Path, text: &str) -> Option<()> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let source = v8::String::new(scope, text)?;
     let global = scope.get_current_context().global(scope);
     let value = parse_runtime_json(scope, global, source)?;
@@ -11602,8 +11693,14 @@ fn resolve_spec_lookup<'s>(
         return Some(vitest_key());
     }
     let ref_hash = referrer.get_identity_hash().get();
+    let from = REGISTRY.with(|r| r.borrow().path_by_hash.get(&ref_hash).cloned());
+    if let Some(linked) = from
+        .as_deref()
+        .and_then(|from| module_hooks::link(scope, from, spec))
+    {
+        return Some(linked);
+    }
     if is_node_builtin(spec) {
-        let from = REGISTRY.with(|r| r.borrow().path_by_hash.get(&ref_hash).cloned());
         return Some(builtin_import_key(scope, from.as_deref(), spec));
     }
     REGISTRY
@@ -11789,6 +11886,7 @@ fn dynamic_import_callback<'s>(
         return vm_dynamic_import(scope, id, resource_name, specifier, import_attributes);
     }
     let _flags = resolver_runtime_flags(scope)?;
+    module_hooks::keep_attributes(scope, import_attributes);
     // vitest awaits a vi.doMock's async factory before an import() of its module resolves
     // (turbo-test#42 item 6): while one is pending (runtime.js __ttImportWait), the import runs
     // once it is registered
@@ -12163,7 +12261,13 @@ fn dynamic_import<'s>(
         }
     }
     let _import_resolution = ImportResolution::enter();
-    let (abs, is_builtin) = dynamic_import_target(scope, &spec, from_dir.as_deref());
+    let Some(hooked) = hooked_import(scope, &resolver, &referrer, &spec) else {
+        return Some(promise);
+    };
+    let (abs, is_builtin) = match hooked {
+        Some((abs, is_builtin)) => (Some(abs), is_builtin),
+        None => dynamic_import_target(scope, &spec, from_dir.as_deref()),
+    };
     let Some(abs) = abs else {
         reject_not_found(scope, &resolver, &spec, &referrer)?;
         return Some(promise);
@@ -12176,6 +12280,30 @@ fn dynamic_import<'s>(
     let scope = &mut tc.init();
     settle_dynamic_import(scope, &resolver, (&abs, is_builtin), &referrer, &spec)?;
     Some(promise)
+}
+
+/// The target that `module.registerHooks` gives an `import()`, if it sees it. `None` when that
+/// failed: the import is rejected with the error.
+#[allow(clippy::option_option)]
+fn hooked_import(
+    scope: &mut v8::PinScope,
+    resolver: &v8::PromiseResolver,
+    referrer: &str,
+    spec: &str,
+) -> Option<Option<(PathBuf, bool)>> {
+    if !module_hooks::on() {
+        return Some(None);
+    }
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    match module_hooks::import_target(tc, referrer, spec) {
+        Some(Err(())) => {
+            let error = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            resolver.reject(tc, error);
+            None
+        }
+        found => Some(found.and_then(Result::ok)),
+    }
 }
 
 /// Resolve or reject the import()'s promise with the namespace of `abs` (or its load error).
@@ -13277,6 +13405,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         native_load_benchmark_engine,
     );
     bind_fn(scope, global, "__nativeRequire", native_require);
+    module_hooks::bind(scope, global);
     bind_fn(scope, global, "__ttRegBundled", native_reg_bundled);
     bind_fn(scope, global, "__ttRegisterMock", native_register_mock);
     bind_fn(scope, global, "__ttMockMaking", native_mock_making);
@@ -17732,6 +17861,7 @@ pub fn forget_registry() {
         }
     });
     clear_deferred_imports(true);
+    module_hooks::clear();
     DOM_INSTALLED.with(|d| d.set(false));
     SETUP_MOCKS.with(|s| s.borrow_mut().clear());
     SETUP_MOCK_SNAPSHOT.with(|s| s.borrow_mut().clear());
@@ -17739,6 +17869,7 @@ pub fn forget_registry() {
 }
 
 fn clear_registry() {
+    module_hooks::clear();
     clear_deferred_imports(false);
     MOCKS_IN_MAKING.with(|making| making.borrow_mut().clear());
     REGISTRY.with(|r| {

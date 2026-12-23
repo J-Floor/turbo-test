@@ -1990,6 +1990,8 @@ const __ttMetaFormatResolved = (r, spec) => {
 };
 const __ttMetaResolve = (specifier, parent) => {
   const spec = String(specifier);
+  const hooked = parent.includes('/node_modules/') && __ttHooksResolve(spec, parent, 'import');
+  if (hooked) return hooked;
   const trivial = __ttMetaTrivial(spec, parent);
   if (trivial !== null) return trivial;
   const from = __ttMetaFrom(parent);
@@ -2001,8 +2003,10 @@ const __ttMetaResolve = (specifier, parent) => {
 globalThis.__ttFillImportMeta = (m, filename, nodeUrl) => {
   const url = nodeUrl || globalThis.__pathToFileURL(filename).href;
   const dirname = globalThis.__dirnameOf(filename);
-  m.filename = filename;
-  m.dirname = dirname;
+  if (!nodeUrl || nodeUrl.startsWith('file:')) {
+    m.filename = filename;
+    m.dirname = dirname;
+  }
   m.url = url;
   m.env = globalThis.__ttImportMetaEnv;
   m.resolve = { resolve(specifier, parent) { return __ttMetaResolve(specifier, parent ?? url); } }.resolve;
@@ -2480,7 +2484,10 @@ const __fs = {
 /* __TT_NODE_FS_ABORT__ */
 const __module = {
   // a require(): the `require` export condition (turbo-test#134)
-  createRequire: (url) => globalThis.__mkRequire(globalThis.__dirnameOf(String(url).startsWith('file:') ? globalThis.__fileURLToPath(url) : String(url)), false),
+  createRequire: (url) => {
+    const file = String(url).startsWith('file:') ? globalThis.__fileURLToPath(url) : String(url);
+    return globalThis.__mkRequire(globalThis.__dirnameOf(file), false, undefined, file);
+  },
   Module: function () {},
   builtinModules: [],
 };
@@ -4354,6 +4361,7 @@ __runtimeBackendSlot(globalThis.__nodeBuiltins, 'dns/promises');
 __runtimeBackendSlot(globalThis.__nodeBuiltins, 'node:dns/promises');
 /* __TT_NODE_URL_RESOLVE__ */
 /* __TT_NODE_SURFACE__ */
+/* __TT_NODE_MODULE_HOOKS__ */
 /* __TT_NODE_SURFACE_MORE__ */
 /* __TT_NODE_SMALL_NAMES__ */
 
@@ -4601,10 +4609,11 @@ function __ttAutomockResetForNextFile() {
   __ttAutomockResolveCache.clear();
 }
 const __ttRequireModes = new WeakMap();
-globalThis.__mkRequire = (dir, isEsm, importer) => {
+// `caller`: the module it belongs to, where that is not the importer that an error names
+globalThis.__mkRequire = (dir, isEsm, importer, caller = importer) => {
   const req = (spec) => {
     __ttJestLazyRun && __ttJestLazyRun(dir, spec);
-    const raw = globalThis.__nativeRequire(dir, spec, isEsm, importer);
+    const raw = globalThis.__nativeRequire(dir, spec, isEsm, importer, caller);
     const real = isEsm === false ? __ttRequireEsm(raw) : raw;
     if (!__ttAutomockShould(dir, spec)) return real;
     const mp = __ttManualMockPath(dir, spec);
@@ -4613,6 +4622,8 @@ globalThis.__mkRequire = (dir, isEsm, importer) => {
   };
   // as Node: the resolved path (a builtin stays its name); MODULE_NOT_FOUND when nothing resolves
   req.resolve = (spec) => {
+    const hooked = caller && __ttHooksResolve(String(spec), caller, 'require');
+    if (hooked) return hooked;
     const r = globalThis.__ttRequireResolve(dir, String(spec), isEsm === undefined ? true : !!isEsm);
     if (r === undefined) throw globalThis.__ttModuleNotFound(String(spec), importer);
     return r;
@@ -12049,6 +12060,7 @@ globalThis.__ttResetForNextFile = () => {
   globalThis.__TT_JEST_RETRY = undefined;
   // jest automock state is per-file (turbo-test#184): clear it so the next file starts fresh.
   __ttAutomockResetForNextFile();
+  __resetModuleHooks();
   // each file starts on real timers (vitest's fresh environment per file): fake timers or mocked
   // Date a file left on would otherwise hold timers or pin Date for the next one (turbo-test#168)
   __loop.duringTick = false; // an async advance that the file left running

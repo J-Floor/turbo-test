@@ -155,6 +155,10 @@ pub(crate) fn shared_runtime_source() -> String {
             ),
             ("/* __TT_NODE_SURFACE__ */", include_str!("node_surface.js")),
             (
+                "/* __TT_NODE_MODULE_HOOKS__ */",
+                include_str!("node_module_hooks.js"),
+            ),
+            (
                 "/* __TT_NODE_SURFACE_MORE__ */",
                 include_str!("node_surface_more.js"),
             ),

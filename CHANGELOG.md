@@ -29,6 +29,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - HTTPS and TLS accept `pfx`, `passphrase` and `ciphers`; HTTPS requests accept
   `checkServerIdentity`, `lookup`, `socketPath` and `secureContext`.
 - `tls.connect` takes a connected `net.Socket` as `socket`, so HTTPS goes through a proxy's tunnel.
+- `module.registerHooks`: resolve and load hooks as in Node 24, for what Vitest leaves to Node, which is
+  packages, built-in modules and `require()`. Vite's `loadConfigFromFile` and `createServer` use one for
+  the native config loader.
 
 ### Fixed
 
