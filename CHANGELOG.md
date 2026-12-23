@@ -32,6 +32,23 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- An import of a stylesheet with `?inline` gives its text; it gave an empty object. `import()` of a
+  stylesheet loads it as an asset.
+- `atob` takes large input, which overflowed the stack, and refuses what Node refuses.
+- The items of `localStorage` and `sessionStorage` are properties of them, as in a browser.
+- `expect.poll` takes its interval and timeout from the config, also with the project's own Vite. A
+  matcher that passes settles as many promise steps later as in Vitest.
+- The time that work takes counts for the timers already set: a chain of short timers with work in
+  between held up all others. An immediate runs before the timers of the turn that set it.
+- A failed child process has Node's error: the message with the whole command and what the child wrote
+  to stderr, the system's code and number, and the shell's name when a shell was started.
+  `os.constants.errno` has all numbers of Linux and macOS.
+- `server.listen(otherServer)` takes over the open socket of the other server.
+- The global `WebSocket` works in a DOM environment again.
+- The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`
+  and links.
+- In the `jsdom` environment, selectors with characters outside ASCII match, computed styles follow the
+  focus, and style values are spelled as jsdom spells them.
 - A paused socket hears that the other side has ended, so a socket whose pipe is gone closes. Its
   server's `close()` never came back.
 - A `data` listener no longer takes the chunks from an async iterator or a `readable` listener of the
