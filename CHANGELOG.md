@@ -44,6 +44,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   zero-delay timers of later tests by 1 ms. Jobs that a timer leaves belong to its tick, as in Vitest.
 - An error thrown by a listener of `fs.watch` is an uncaught exception, as in Node. It was lost, and
   the watcher with it. With `isolate: false` a watcher left open ends with its file.
+- `import()` of an app module with a top-level await, or of one that imports it, uses the modules
+  that are loaded already. It loaded second copies of them, and could wait forever.
 - `v8.getHeapStatistics()` gives the numbers of the heap; it gave zeros. After
   `v8.setFlagsFromString('--expose-gc')` a new VM context has `gc`, which collects.
 - A bundled package may assign `__dirname` or `__filename`. In the esbuild bundle that was a syntax

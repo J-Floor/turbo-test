@@ -39,6 +39,8 @@ enum Variant {
     Node,
 }
 
+#[path = "async_modules.rs"]
+mod async_modules;
 #[path = "jest_esm_mocks.rs"]
 mod jest_esm_mocks;
 #[path = "mock_graph.rs"]
@@ -76,6 +78,10 @@ struct Registry {
     /// CJS modules currently executing (path -> their `module` object). A circular require()
     /// returns the in-progress module's live `exports` (Node behavior) instead of reloading.
     loading: HashMap<PathBuf, v8::Global<v8::Object>>,
+    /// Modules that an `import()` has reached on its way to or past a top-level await.
+    unfinished: HashMap<PathBuf, async_modules::Unfinished>,
+    /// Which load of `async_modules` waits for the end of which other.
+    load_waits: HashMap<u64, u64>,
     /// Named imports requested from a mock path by bundle code — so the synthetic module
     /// exposes them even if the mock factory omitted them (vitest's lenient behavior:
     /// missing named exports read as undefined rather than a link-time SyntaxError).
@@ -373,6 +379,8 @@ fn reset_app_registry(stale: &[PathBuf], flipped: bool) {
         reg.mocks.retain(|p, _| setup_mocks.contains(p));
         reg.extra_exports.clear();
         reg.loading.clear();
+        reg.unfinished.clear();
+        reg.load_waits.clear();
         reg.propagated_cjs_errors.clear();
         reg.lazy_stub_ns.clear();
         reg.legacy_esm.clear();
@@ -3490,8 +3498,12 @@ fn has_top_level_await(file: &Path) -> bool {
     };
     let alloc = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&alloc, &source, ty).parse();
+    awaits_at_top_level(&parsed.program)
+}
+
+fn awaits_at_top_level(program: &oxc_ast::ast::Program) -> bool {
     let mut found = TopLevelAwait(false);
-    oxc_ast_visit::Visit::visit_program(&mut found, &parsed.program);
+    oxc_ast_visit::Visit::visit_program(&mut found, program);
     found.0
 }
 
@@ -3505,6 +3517,11 @@ impl<'a> oxc_ast_visit::Visit<'a> for TopLevelAwait {
     fn visit_for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'a>) {
         self.0 |= statement.r#await;
         oxc_ast_visit::walk::walk_for_of_statement(self, statement);
+    }
+
+    fn visit_variable_declaration(&mut self, found: &oxc_ast::ast::VariableDeclaration<'a>) {
+        self.0 |= found.kind == oxc_ast::ast::VariableDeclarationKind::AwaitUsing;
+        oxc_ast_visit::walk::walk_variable_declaration(self, found);
     }
 
     fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_semantic::ScopeFlags) {}
@@ -4041,7 +4058,9 @@ fn import_after_mock(
         throw_never_mocked(scope, "import()", &wait.abs, &wait.referrer);
         return;
     }
-    if let Some(namespace) = dynamic_import_namespace(scope, &wait.abs, wait.is_builtin) {
+    let namespace = async_modules::import(scope, &wait.referrer, &wait.abs)
+        .or_else(|| dynamic_import_namespace(scope, &wait.abs, wait.is_builtin));
+    if let Some(namespace) = namespace {
         rv.set(namespace);
     }
 }
@@ -7902,7 +7921,8 @@ fn load_cjs_inner<'s>(
         return done;
     }
     let wrapper = compile_cjs_wrapper(scope, abs, prefer_metadata)?;
-    let (exports_obj, module_obj, exports_key) = build_cjs_module_object(scope)?;
+    let (exports_obj, module_obj, exports_key) =
+        async_modules::begun_module(scope, abs).or_else(|| build_cjs_module_object(scope))?;
     let ctx = build_cjs_call_ctx(scope, abs)?;
     let prev_dir = swap_in_tt_dir(scope, ctx.global, ctx.dir_str);
     let (call_ok, body_exc) = run_cjs_body_scope(
@@ -8026,14 +8046,15 @@ fn compile_cjs_wrapper<'s>(
     v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()
 }
 
-/// Build the CJS `module` / `module.exports` object pair plus the `"exports"` key.
-fn build_cjs_module_object<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> Option<(
+/// A module's `exports`, its `module`, and the key `"exports"`.
+type CjsModuleObject<'s> = (
     v8::Local<'s, v8::Object>,
     v8::Local<'s, v8::Object>,
     v8::Local<'s, v8::String>,
-)> {
+);
+
+/// Build the CJS `module` / `module.exports` object pair plus the `"exports"` key.
+fn build_cjs_module_object<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<CjsModuleObject<'s>> {
     let exports_obj = v8::Object::new(scope);
     let module_obj = v8::Object::new(scope);
     let exports_key = v8::String::new(scope, "exports")?;
@@ -9888,6 +9909,7 @@ fn remove_cached_mock(registry: &mut Registry, path: &Path) {
     registry.cjs_synth_by_path.remove(path);
     registry.cjs_export_names.remove(path);
     registry.esm_by_path.remove(path);
+    async_modules::forget(registry, path);
 }
 
 fn native_unmock_scoped(
@@ -9961,6 +9983,7 @@ fn native_reset_modules(
             .keys()
             .chain(registry.cjs_exports.keys())
             .chain(registry.esm_by_path.keys())
+            .chain(registry.unfinished.keys())
             .filter(|path| isolated_registry_path(path, &registry, virtual_scope))
             .cloned()
             .collect();
@@ -11881,8 +11904,13 @@ fn import_load_regular(scope: &mut v8::PinScope, abs: &Path) -> Option<()> {
     // project esbuild. Elsewhere, and for a module with a top-level await, the ES module graph
     // loads them (a project without esbuild keeps native ESM mock semantics).
     let in_node_modules = abs.components().any(|c| c.as_os_str() == "node_modules");
-    if crate::vite_modules::enabled() && in_node_modules {
-        load_dep(scope, abs)?;
+    // what the runner has loaded stays the one instance, also a module with a top-level await
+    let loaded = !in_node_modules
+        && REGISTRY.with(|registry| registry.borrow().cjs_synth_by_path.contains_key(abs));
+    if loaded || (crate::vite_modules::enabled() && in_node_modules) {
+        if !loaded {
+            load_dep(scope, abs)?;
+        }
         if let Some(e) = mock_factory_error(scope, abs) {
             scope.throw_exception(e);
             return None;
@@ -11992,6 +12020,7 @@ fn settle_dynamic_import(
     let ns = prepare_selected_legacy(scope, abs, spec).and_then(|_| match mock_wait(scope, abs) {
         Some(body) => await_mock(scope, referrer, abs, is_builtin, body),
         None => await_mocks_below(scope, referrer, abs)
+            .or_else(|| async_modules::import(scope, referrer, abs))
             .or_else(|| dynamic_import_namespace(scope, abs, is_builtin)),
     });
     match ns {
@@ -13106,6 +13135,9 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         "__ttMocksBelow",
         mock_graph::native_mocks_below,
     );
+    bind_fn(scope, global, "__ttAsyncStep", async_modules::native_step);
+    bind_fn(scope, global, "__ttAsyncDone", async_modules::native_done);
+    bind_fn(scope, global, "__ttAsyncEnd", async_modules::native_end);
     bind_fn(scope, global, "__ttResetModules", native_reset_modules);
     bind_fn(scope, global, "__ttSaveModules", native_save_modules);
     bind_fn(scope, global, "__ttRestoreModules", native_restore_modules);
@@ -17514,6 +17546,8 @@ fn clear_registry() {
         reg.mocks.clear();
         reg.extra_exports.clear();
         reg.loading.clear();
+        reg.unfinished.clear();
+        reg.load_waits.clear();
         reg.propagated_cjs_errors.clear();
         reg.lazy_stub_ns.clear();
         reg.import_edges.clear();

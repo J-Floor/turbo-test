@@ -7095,6 +7095,40 @@ function __ttWaitBelow(dir, spec) {
   const below = globalThis.__ttMocksBelow(dir, spec).filter((key) => globalThis.__ttFactoryUse(key) !== 'own');
   return below.length ? Promise.all(below.map((key) => globalThis.__ttMockWait(key))).then(() => false) : null;
 }
+// import() of a module with a top-level await at or below it (async_modules.rs). A load ends for the
+// others when it is over, also when it has failed: they look again.
+const __ttAsyncLoads = new Map();
+let __ttAsyncLoadId = 0;
+async function __ttAsyncBody(load, [file, body]) {
+  try { await body; } catch (error) { globalThis.__ttAsyncDone(load, file, error); throw error; }
+  globalThis.__ttAsyncDone(load, file);
+}
+globalThis.__ttLoadAsync = async (target, referrer) => {
+  const load = ++__ttAsyncLoadId;
+  let over;
+  __ttAsyncLoads.set(load, new Promise((done) => { over = done; }));
+  try {
+    for (;;) {
+      const step = globalThis.__ttAsyncStep(load, target, referrer);
+      if (step === undefined) return;
+      await (typeof step === 'number' ? __ttAsyncLoads.get(step) : __ttAsyncBody(load, step));
+    }
+  } finally { globalThis.__ttAsyncEnd(load); __ttAsyncLoads.delete(load); over(); }
+};
+// The names of a module's exports before its body runs. The body then defines them anew, or gives
+// the module another object, which these read.
+globalThis.__ttDeclareExports = (module, names) => {
+  const early = module.exports;
+  const define = (name, how) => Object.defineProperty(early, name, { configurable: true, ...how });
+  define('__esModule', { value: true });
+  for (const name of names) {
+    define(name, {
+      enumerable: true,
+      get: () => (module.exports === early ? undefined : module.exports[name]),
+      set: (value) => define(name, { value, enumerable: true, writable: true }),
+    });
+  }
+};
 globalThis.__ttMocksBelowWait = (file) => __ttWaitBelow(globalThis.__dirnameOf(file), file);
 // The waits not over yet. One that a factory's code makes ends before the import() that waits for
 // this factory does, so the import() sees what comes of it; first of all one for the factory's own

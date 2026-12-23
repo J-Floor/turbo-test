@@ -264,7 +264,6 @@ pub(super) fn resolve<'s>(
 }
 
 pub(super) fn direct_dependencies(path: &Path) -> Vec<String> {
-    use oxc_ast::ast::{ImportOrExportKind, Statement};
     if !matches!(detect_kind(path), Kind::Esm) {
         return Vec::new();
     }
@@ -273,8 +272,13 @@ pub(super) fn direct_dependencies(path: &Path) -> Vec<String> {
     };
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::mjs()).parse();
-    parsed
-        .program
+    static_imports(&parsed.program)
+}
+
+/// The specifiers of a module's static imports and re-exports, in their order.
+pub(super) fn static_imports(program: &oxc_ast::ast::Program) -> Vec<String> {
+    use oxc_ast::ast::{ImportOrExportKind, Statement};
+    program
         .body
         .iter()
         .filter_map(|statement| match statement {
