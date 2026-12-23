@@ -368,3 +368,18 @@ fn a_module_to_mock_can_be_given_as_an_import() {
         &[],
     );
 }
+
+#[test]
+fn a_slow_factory_has_the_time_of_the_test() {
+    passes(
+        "demand-slow",
+        "vi.mock('./m.js', async () => { const b = await import('./b.js'); return { v: 'm' + b.v }; });\n\
+         vi.mock('./low.js', async () => { await sleep2(2700); return { v: 'low' }; });\n\
+         const sleep2 = vi.hoisted(() => (ms) => new Promise((r) => setTimeout(r, ms)));\n\
+         test('t', async () => { expect((await import('./m.js')).v).toBe('mlow'); }, 3000);",
+        &[
+            ("b.js", "export { v } from './low.js';\n"),
+            ("low.js", "export const v = 'real';\n"),
+        ],
+    );
+}

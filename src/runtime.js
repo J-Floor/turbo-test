@@ -7080,10 +7080,15 @@ function __ttForgetFactory(dir, spec) {
   globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => m.early?.making !== key);
 }
 let __ttBodyTimeout; // of the test that started last; none while the file loads
-function __ttMockWaitLimit() {
+let __ttBodyStart = 0;
+// How long a wait for a mock may take from now: to just before the test's own timeout, so that the
+// test sees the outcome. What an import() waits for ends before it does (`steps` before the end).
+function __ttMockWaitLimit(steps) {
   const limit = Number(__ttBodyTimeout);
-  // inside the test's own timeout, so that the test sees the outcome
-  return limit > 0 && limit < Infinity ? limit * 0.9 : 30000;
+  if (!(limit > 0 && limit < Infinity)) return 30000 - 500 * steps;
+  const step = Math.min(50, limit / 20) * steps;
+  const left = __ttBodyStart + limit - __loop.now - step;
+  return left > 0 ? left : limit - step;
 }
 // A factory still running keeps its mock in the making after the prepass: an import of the module
 // must not get the original.
@@ -7177,15 +7182,15 @@ globalThis.__ttMocksBelowWait = (file) => __ttWaitBelow(globalThis.__dirnameOf(f
 // this factory does, so the import() sees what comes of it; first of all one for the factory's own
 // mock, which can only end so.
 const __ttOpenWaits = new Set();
-function __ttWaitShare(keys, key) {
-  if (keys.includes(key)) return 0.6;
-  return keys.length ? 0.8 : 1;
+function __ttWaitTime(keys, key) {
+  if (keys.includes(key)) return __ttMockWaitLimit(0) * 0.6;
+  return __ttMockWaitLimit(keys.length ? 2 : 1);
 }
 // The import() of `key` starts to wait: the waits it depends on, from before, get its limit.
 function __ttHurryWaits(key) {
-  const limit = __ttMockWaitLimit();
+  const end = __loop.now + __ttMockWaitLimit(1);
   for (const wait of __ttOpenWaits) {
-    if (wait.limit > limit && wait.keys.some((one) => one === key || __ttWaitsForAny(key, [one]))) wait.start();
+    if (wait.end > end && wait.keys.some((one) => one === key || __ttWaitsForAny(key, [one]))) wait.start();
   }
 }
 globalThis.__ttMockWait = (key) => new Promise((done) => {
@@ -7198,8 +7203,9 @@ globalThis.__ttMockWait = (key) => new Promise((done) => {
   wait.start = () => {
     if (!__ttOpenWaits.has(wait)) return;
     __realTimers.clearTimeout(timer);
-    wait.limit = __ttMockWaitLimit();
-    timer = __realTimers.setTimeout(expire, wait.limit * __ttWaitShare(keys, key));
+    const time = __ttWaitTime(keys, key);
+    wait.end = __loop.now + time;
+    timer = __realTimers.setTimeout(expire, time);
   };
   __ttOpenWaits.add(wait);
   wait.start();
@@ -11239,7 +11245,7 @@ function __resetTestSnap(t, label) {
 // clock to it and rejects even a test that never resolves (e.g. `await new Promise(() => {})`) —
 // otherwise that hangs the whole worker — while staying invisible to vi.runAllTimers etc.
 function __runTestBody(t, ctx, timeoutMs) {
-  __ttBodyTimeout = timeoutMs;
+  __ttBodyTimeout = timeoutMs; __ttBodyStart = __loop.now;
   // Reset real wall-clock anchor before arming this test's timeout so module import / setup time
   // cannot retroactively consume this test's timeout budget in __loop.stepMacro.
   __startClockHere();
