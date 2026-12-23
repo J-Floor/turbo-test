@@ -2,6 +2,7 @@
 //! its key's strength and who can have signed it.
 use super::der::{self, NameLimits, Point};
 use rustls::pki_types::{SubjectPublicKeyInfoDer, UnixTime};
+use x509_parser::asn1_rs::{Any, Tag};
 use x509_parser::prelude::{
     ASN1Time, AlgorithmIdentifier, AttributeTypeAndValue, AuthorityKeyIdentifier, BasicConstraints,
     ExtendedKeyUsage, FromDer, GeneralName, KeyUsage, NSCertType, ParsedExtension, X509Certificate,
@@ -52,12 +53,23 @@ fn comparable_value(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
 /// The types that OpenSSL reads in a name: the strings of `TEXTS` but the visible one, numbers, and
 /// two that are no text.
 const IN_NAMES: [u32; 9] = [3, 12, 16, 18, 19, 20, 22, 28, 30];
+/// A tag number means its type only in the universal class. A sequence has parts, and nothing else
+/// has; the first byte of a bit string counts the unused bits of the last one.
+fn is_sound_value(value: &Any<'_>) -> bool {
+    let has_parts = value.header.is_constructed();
+    let bits = || value.data.first().is_some_and(|unused| *unused <= 7);
+    value.header.is_universal()
+        && has_parts == (value.tag() == Tag::Sequence)
+        && (value.tag() != Tag::BitString || bits())
+}
 /// Whether each value of the name has a type that belongs there, and is what the type says.
 pub(super) fn has_texts(name: &X509Name<'_>) -> bool {
     let mut values = name.iter().flat_map(|part| part.iter());
     values.all(|one| {
         let tag = one.attr_value().tag().0;
-        IN_NAMES.contains(&tag) && (!TEXTS.contains(&tag) || text(one).is_some())
+        IN_NAMES.contains(&tag)
+            && is_sound_value(one.attr_value())
+            && (!TEXTS.contains(&tag) || text(one).is_some())
     })
 }
 fn attribute_type(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
@@ -380,7 +392,34 @@ fn is_step_up(oid: &x509_parser::der_parser::Oid<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use x509_parser::asn1_rs::{Any, Tag};
+    #[test]
+    fn a_name_holds_only_well_formed_values() {
+        let accepts = |value: &[u8]| {
+            let wrap = |tag: u8, body: &[u8]| [&[tag, body.len() as u8][..], body].concat();
+            let attribute = wrap(0x30, &[&[6, 3, 0x55, 4, 3][..], value].concat());
+            let der = wrap(0x30, &wrap(0x31, &attribute));
+            X509Name::from_der(&der).is_ok_and(|(_, name)| has_texts(&name))
+        };
+        for good in [
+            &[0x0c, 1, b'a'][..],
+            &[0x13, 1, b'a'],
+            &[3, 2, 0, 1],
+            &[0x30, 0],
+        ] {
+            assert!(accepts(good), "{good:x?}");
+        }
+        for bad in [
+            &[0x8c, 1, b'a'][..],
+            &[0x4c, 1, b'a'],
+            &[0xd3, 1, b'a'],
+            &[0x2c, 1, b'a'],
+            &[3, 0],
+            &[3, 2, 9, 1],
+            &[0x10, 0],
+        ] {
+            assert!(!accepts(bad), "{bad:x?}");
+        }
+    }
     #[test]
     fn strings_of_every_type_have_a_text_or_are_none() {
         let read = |tag: u32, bytes: &[u8]| {

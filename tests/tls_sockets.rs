@@ -54,7 +54,7 @@ fn tls_runs_over_any_stream() {
     let p = project("tls-streams", source);
     p.file(CERTIFICATES.0, CERTIFICATES.1);
     node_passes(&p, "tls.test.cjs");
-    passes(&p, 14);
+    passes(&p, 18);
 }
 
 #[test]

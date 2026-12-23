@@ -77,8 +77,18 @@ function __tcpRound() {
 function __tcpDeliver(events) {
   const previous = __tcpTerminalBatch;
   __tcpTerminalBatch = __tcpTerminalIds(events);
-  try { for (const event of events) __deliverHostEvent(__tcpEvent, event); }
-  finally { __tcpTerminalBatch = previous; }
+  const outer = __tcpBatch;
+  __tcpBatch = events;
+  try { for (let event = events.shift(); event; event = events.shift()) __deliverHostEvent(__tcpEvent, event); }
+  finally { __tcpTerminalBatch = previous; __tcpBatch = outer; }
+}
+// What has been read of a connection and not been told yet, for the one that takes it over.
+let __tcpBatch = [];
+function __tcpTakeData(id) {
+  const isIts = (event) => event.id === id && event.kind === 'data';
+  const data = __tcpBatch.filter(isIts).map((event) => Buffer.from(event.data, 'base64'));
+  __tcpBatch.splice(0, Infinity, ...__tcpBatch.filter((event) => !isIts(event)));
+  return data;
 }
 function __tcpTerminalIds(events) {
   const retired = new Set();
@@ -251,6 +261,7 @@ class __TcpSocket extends __Duplex {
     if (this._tcpId !== null) throw __streamError('ERR_SOCKET_CONNECTING', 'TCP socket already has a connection');
     if (callback) this.once('connect', callback);
     this.connecting = true; this._tcpTarget = options; __tcpResource(this, 'TCPWRAP');
+    if (options.path === undefined && !globalThis.__ttIsIP(options.host)) this._host = options.host; // whom a TLS socket over it asks for
     if (__tcpNeedsLookup(options)) __tcpLookup(this, options);
     else this._tcpOpen(options);
     return this;

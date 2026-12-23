@@ -30,7 +30,7 @@ class __TlsSocketState extends __TcpSocket {
   constructor(socket, options = {}) {
     super(__tlsPick(options, __TLS_SOCKET_OPTIONS));
     this.encrypted = true; this.authorized = false; this.authorizationError = null; this.alpnProtocol = null; this.secureConnecting = true;
-    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '', stream: null, below: null, events: [], pumping: false, alone: false };
+    this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '', stream: null, below: null, events: [], pumping: false, alone: false, left: false };
     if (socket) { this._tlsOptions = options; __tlsAlone(this, socket, options); }
   }
   _tcpPause(enabled) {
@@ -45,7 +45,10 @@ class __TlsSocketState extends __TcpSocket {
     __tlsPump(this);
   }
   _tcpSend() { super._tcpSend(); this._tlsBegin(); }
-  _tcpFinish() { super._tcpFinish(); this._tlsBegin(); }
+  _tcpFinish() {
+    if (this._tls.left && !this.destroyed) { __tlsWireEnd(this); return; }
+    super._tcpFinish(); this._tlsBegin();
+  }
   // what is below closes first
   _destroy(error, callback) {
     super._destroy(error, (failure) => {
@@ -122,7 +125,7 @@ function __tlsTarget(options) {
   if (target.remote && target.host !== 'localhost') target.lookup ??= __dns.lookup;
   return target;
 }
-const __tlsName = ({ servername, host }) => servername || host || 'localhost';
+const __tlsName = ({ servername, host, socket }) => servername || host || socket?._host || 'localhost';
 function __tlsConnect(...args) {
   const { options, callback } = __tlsConnectArguments(args);
   const context = __tlsClientContext(options);

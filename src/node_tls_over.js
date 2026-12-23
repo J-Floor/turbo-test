@@ -14,7 +14,7 @@ function __tlsUnread(raw) {
 function __tlsTakeOver(socket, raw) {
   if (socket.destroyed) return;
   if (__tlsGone(raw)) { socket.destroy(__streamError('ERR_SOCKET_CLOSED', 'TCP socket is closed')); return; }
-  const id = raw._tcpId, unread = __tlsUnread(raw);
+  const id = raw._tcpId, unread = Buffer.concat([__tlsUnread(raw), ...__tcpTakeData(id)]);
   try { __tcpNative('wrap', { id, tls: socket._tls.context }, unread); }
   catch (error) { socket.destroy(error); return; }
   raw._tcpId = null; raw._tcpNativeClosed = true; raw._tcpClearTimeout();
@@ -51,6 +51,7 @@ function __tlsCarry(socket, raw) {
   raw.on('data', (chunk) => __tlsStreamRead(socket, raw, chunk));
   if (raw.readableEnded) __tcpLater(() => __tlsStreamEnd(socket));
   else raw.on('end', () => __tlsStreamEnd(socket));
+  raw.resume(); // also one that was paused
 }
 // The events of the connection, until there are none: what a listener does can bring more, which
 // come after the ones that are there.
@@ -166,7 +167,7 @@ function __tlsAloneSecured(socket, terms) {
 function __tlsLeft(socket, { error }) {
   const { alone, isServer, secured } = socket._tls;
   if (!alone || !isServer || secured || error.code !== 'ECONNRESET') return false;
-  socket._tcpNativeClosed = true;
+  socket._tcpNativeClosed = true; socket._tls.left = true;
   __tcpEnd(socket);
   return true;
 }

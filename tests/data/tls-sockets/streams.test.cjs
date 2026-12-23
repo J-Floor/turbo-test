@@ -301,3 +301,52 @@ test('HTTPS through a proxy that ends TLS itself', async () => {
   await event(raw, 'close');
   proxy.close();
 });
+
+test('the raw socket says whom it was opened for', async () => {
+  const server = tls.createServer(own, (served) => { served.on('error', () => {}); served.end(); });
+  server.on('tlsClientError', () => {});
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const lookup = (host, options, answer) => (options.all ? answer(null, [{ address: '127.0.0.1', family: 4 }]) : answer(null, '127.0.0.1', 4));
+  const told = {};
+  for (const host of ['other.test', 'localhost', '127.0.0.1']) {
+    const raw = net.connect({ port: server.address().port, host, lookup });
+    const socket = tls.connect({ socket: raw, ca: trust.ca });
+    told[host] = await new Promise((resolve) => { socket.on('secureConnect', () => resolve(socket.authorized)); socket.on('error', (error) => resolve(error.code)); });
+    socket.destroy();
+  }
+  assert.deepEqual(told, { 'other.test': 'ERR_TLS_CERT_ALTNAME_INVALID', localhost: true, '127.0.0.1': true });
+  await new Promise((resolve) => server.close(resolve));
+});
+test('a stream that was paused runs again', async () => {
+  const [near, far] = pair();
+  near.pause(); far.pause();
+  const served = new tls.TLSSocket(far, { isServer: true, ...own }), socket = tls.connect({ socket: near, ...trust });
+  served.on('data', (data) => served.end('got ' + data));
+  socket.write('hi');
+  assert.equal(String(await event(socket, 'data')), 'got hi');
+  socket.destroy();
+});
+test('a client that leaves before it says anything', async () => {
+  const log = [];
+  const server = net.createServer((raw) => watch(log, 'server', new tls.TLSSocket(raw, { isServer: true, ...own })));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  net.connect(server.address().port, '127.0.0.1', function () { this.end(); }).resume();
+  await event(server, 'connection');
+  await new Promise((resolve) => server.close(resolve));
+  await pause(20);
+  assert.deepEqual(log, ['server end', 'server finish', 'server close']);
+});
+test('a server on a connection that this side opened, with a client that was faster', async () => {
+  const peer = net.createServer((raw) => { tls.connect({ socket: raw, ...trust }).on('error', () => {}).write('hi'); });
+  await new Promise((resolve) => peer.listen(0, '127.0.0.1', resolve));
+  const raw = net.connect(peer.address().port, '127.0.0.1');
+  const heard = new Promise((resolve, reject) => {
+    raw.on('connect', () => {
+      const served = new tls.TLSSocket(raw, { isServer: true, ...own });
+      served.on('error', reject);
+      served.on('data', (data) => { resolve(String(data)); served.destroy(); });
+    });
+  });
+  assert.equal(await heard, 'hi');
+  await new Promise((resolve) => peer.close(resolve));
+});
