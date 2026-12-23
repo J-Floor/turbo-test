@@ -30,9 +30,10 @@ fn project() -> Project {
 }
 
 /// The run's stdout, over a pipe or a socket, and its stderr.
-fn output(p: &Project, env: &[(&str, &str)], socket: bool) -> [String; 2] {
+fn output(p: &Project, env: &[(&str, &str)], socket: bool, isolate: &str) -> [String; 2] {
     let exe = env!("CARGO_BIN_EXE_turbo-test");
-    let mut command = command(exe, &p.dir, &ARGS, env, &[]);
+    let args = [&ARGS[..], &[isolate]].concat();
+    let mut command = command(exe, &p.dir, &args, env, &[]);
     let (mut out, theirs) = UnixStream::pair().unwrap();
     let stdout = if socket {
         Stdio::from(OwnedFd::from(theirs))
@@ -65,9 +66,9 @@ fn in_order(text: &str, parts: &[&str]) {
     }
 }
 
-fn the_runner_keeps_them(env: &[(&str, &str)], socket: bool) {
+fn the_runner_keeps_them(env: &[(&str, &str)], socket: bool, isolate: &str) {
     let p = project();
-    let [out, err] = output(&p, env, socket);
+    let [out, err] = output(&p, env, socket, isolate);
     in_order(
         &out,
         &[
@@ -90,13 +91,19 @@ fn the_runner_keeps_them(env: &[(&str, &str)], socket: bool) {
 #[test]
 fn over_pipes() {
     for env in modes::MODES {
-        the_runner_keeps_them(env, false);
+        the_runner_keeps_them(env, false, "--isolate");
     }
 }
 
 #[test]
 fn over_a_socket() {
-    the_runner_keeps_them(&[], true);
+    the_runner_keeps_them(&[], true, "--isolate");
+}
+
+/// A worker that keeps its isolate gives them back to the next file too.
+#[test]
+fn over_pipes_in_a_kept_isolate() {
+    the_runner_keeps_them(&[], false, "--no-isolate");
 }
 
 #[cfg(target_os = "linux")]

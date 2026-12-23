@@ -15782,6 +15782,8 @@ fn prepare_reused_context(
     global: v8::Local<v8::Object>,
     first_file: bool,
 ) {
+    #[cfg(unix)]
+    crate::stdio_fds::reset();
     run_js(scope, "globalThis.__ttReuseWorker=true;");
     let flipped = node_env_flipped();
     if first_file {
