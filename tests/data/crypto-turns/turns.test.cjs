@@ -46,6 +46,17 @@ test('digests that are asked for together come back in one turn', async () => {
   assert.ok(seen.size <= 2, String(seen.size));
 });
 
+test('what waits for one result runs before the next result', async () => {
+  const order = [];
+  const one = async (name) => {
+    await subtle.digest('SHA-256', bytes);
+    for (let i = 0; i < 3; i++) { order.push(name + i); await null; }
+  };
+  await Promise.all(['a', 'b', 'c'].map(one));
+  assert.deepStrictEqual(order.toSorted(), ['a0', 'a1', 'a2', 'b0', 'b1', 'b2', 'c0', 'c1', 'c2']);
+  for (let i = 0; i < 9; i += 3) assert.strictEqual(new Set(order.slice(i, i + 3).map((step) => step[0])).size, 1, order.join());
+});
+
 test('the callback forms call back from the event loop', async () => {
   const calls = {
     scrypt: () => promisify(crypto.scrypt)('a', 'b', 16, { N: 2 }),

@@ -6,5 +6,5 @@ mod modes;
 #[test]
 fn async_crypto_results_come_from_the_event_loop() {
     let source = include_str!("data/crypto-turns/turns.test.cjs");
-    modes::matches_node("crypto-turns", &[("turns.test.cjs", source)], 4);
+    modes::matches_node("crypto-turns", &[("turns.test.cjs", source)], 5);
 }

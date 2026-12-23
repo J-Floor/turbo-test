@@ -33,11 +33,6 @@ class __TlsSocketState extends __TcpSocket {
     this._tls = { context: null, server: null, secured: false, protocol: null, cipher: undefined, sent: [], issuers: [], required: true, identity: null, host: '', stream: null, below: null, events: [], pumping: false, alone: false };
     if (socket) { this._tlsOptions = options; __tlsAlone(this, socket, options); }
   }
-  _tcpEvent(event) {
-    const own = __tlsOwnEvents[event.kind];
-    if (own) own(this, event);
-    else super._tcpEvent(event);
-  }
   _tcpPause(enabled) {
     const { stream } = this._tls, before = this._tcpPaused;
     super._tcpPause(enabled);
@@ -64,10 +59,15 @@ class __TlsSocketState extends __TcpSocket {
   // Before it is secure, a server's connection has no 'error': the server tells of it.
   _tcpEvent(event) {
     const { failed, secured } = this._tls;
-    if (event.kind !== 'error' || !failed || secured) { super._tcpEvent(event); return; }
+    if (event.kind !== 'error' || !failed || secured) { this._tlsEvent(event); return; }
     this._tcpNativeClosed = true;
     this.destroy();
     failed(__tcpFailure(event.error));
+  }
+  _tlsEvent(event) {
+    const own = __tlsOwnEvents[event.kind];
+    if (own) own(this, event);
+    else super._tcpEvent(event);
   }
   // the native side waits for `proceed` before it answers the server
   _tlsSecured(terms) {

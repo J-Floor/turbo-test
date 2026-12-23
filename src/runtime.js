@@ -140,6 +140,7 @@ const __loop = {
   legacyJobs: false,
   realJobFunctions: null,
   seq: 1,
+  handing: [],     // results that come in one turn, see __settleComputed
   phase: null,     // the timers phase that runs: {end, seq}, see __ttTimerPhase
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
@@ -467,7 +468,8 @@ function __fireInPhase(m) {
 // Node runs all the timers that are due before it looks at its handles again. True while one is left of
 // those that were set and due when the first of them ran; one set since waits for the next round.
 globalThis.__ttTimerPhase = () => {
-  const { phase } = __loop;
+  const { phase, handing } = __loop;
+  if (handing.length) return true;
   if (!phase) return false;
   __dropStaleTimers();
   const [next] = __loop.macro.sort(__byOrd);
@@ -1054,9 +1056,8 @@ globalThis.__ttDropOwnMocks = () => {
 globalThis.__drainNextTicks = () => __loop.drainNextTicks();
 // Run one due macrotask (used while pumping the loop to resolve async vi.mock factories that
 // `await import(...)` — dynamic imports can resolve across macrotask turns, not just microtasks).
-globalThis.__stepMacro = () => __loop.stepMacro();
 globalThis.__hasNextTicks = () => __loop.nextTicks.length > 0;
-globalThis.__stepMacro = () => __loop.stepMacro();
+globalThis.__stepMacro = () => __handOver() || __loop.stepMacro();
 // ms until the earliest macrotask (user or internal) is due, -1 when none is queued: how long
 // the Rust drive loop waits for native addon work before firing it
 globalThis.__ttNextMacroDelay = () => __nextMacroDelay(() => false);
@@ -2322,11 +2323,17 @@ function __settleLater(job) {
   if (__fsSettling.push(job) === 1) __scheduleInternal(__settleSome, 0);
 }
 // What Node's pool computes, a hash or a signature, takes it microseconds: all that is asked for in
-// one turn comes back together in the next.
+// one turn comes back together in the next. Each result has its promise jobs done before the next one
+// is handed over.
 let __computed = [];
 function __settleComputed(job) {
   if (__computed.push(job) > 1) return;
-  __scheduleInternal(() => { for (const next of __computed.splice(0)) next(); }, 0);
+  __scheduleInternal(() => { __loop.handing.push(...__computed.splice(0)); __handOver(); }, 0);
+}
+function __handOver() {
+  const next = __loop.handing.shift();
+  next?.();
+  return Boolean(next);
 }
 // The file operations that a test left running settle before the file's result is told, so that an
 // error of theirs counts. The bounds are for a program that never stops starting new ones: a loop
