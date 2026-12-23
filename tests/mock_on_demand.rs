@@ -218,6 +218,11 @@ fn an_original_that_fails_rejects() {
 
 /// The config is read by the Vite host.
 fn passes_with_config(name: &str, config: &str, files: &[(&str, &str)], tests: u64) {
+    passes_in_modes(&modes::MODES[1..], name, config, files, tests);
+}
+
+type Mode = &'static [(&'static str, &'static str)];
+fn passes_in_modes(modes: &[Mode], name: &str, config: &str, files: &[(&str, &str)], tests: u64) {
     let config = format!("export default {{ test: {{ {config} }} }};\n");
     let mut all = vec![
         ("package.json", r#"{"name":"on-demand","type":"module"}"#),
@@ -226,7 +231,7 @@ fn passes_with_config(name: &str, config: &str, files: &[(&str, &str)], tests: u
         M,
     ];
     all.extend(files);
-    for env in &modes::MODES[1..] {
+    for env in modes {
         modes::passes_in(&modes::project(name, &all), env, tests);
     }
 }
@@ -414,7 +419,8 @@ fn a_waiting_factory_does_not_start_one_that_reads_a_variable_too_early() {
     }
 }
 
-/// Vitest keeps a module that a kept isolate has loaded, so the file with the mock may see either.
+/// Vitest keeps a module as the first file of a kept isolate loaded it, so the file with the mock may
+/// see either. Vite's module runner keeps it even when that file is the one with the mock, as Vitest.
 #[test]
 fn a_files_mock_does_not_stay_in_a_module_that_the_next_file_uses() {
     let late =
@@ -432,7 +438,8 @@ fn a_files_mock_does_not_stay_in_a_module_that_the_next_file_uses() {
              vi.mock('./m.js', () => ({{ v: 'file' }}));\n\
              test('t', () => {{ expect(['{value}', 'file']).toContain(v); }});\n"
         );
-        passes_with_config(
+        passes_in_modes(
+            &modes::MODES[1..2],
             name,
             "isolate: false, fileParallelism: false, setupFiles: ['./setup.js']",
             &[
