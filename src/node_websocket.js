@@ -181,7 +181,11 @@ class __WebSocket extends __NodeEventTarget {
     } catch (error) { this.#fail(error.message, error); return; }
     this.#request.on('error', (error) => this.#fail(error.message, error));
     this.#request.on('response', (response) => { this.#request.destroy(); this.#fail('Received network error or non-101 status code.'); });
-    this.#request.on('upgrade', (response, socket) => this.#open(response, socket, key, protocols));
+    this.#request.on('upgrade', (response, socket, head) => {
+      // what the server sent right behind its answer
+      if (head.length) socket.unshift(head);
+      this.#open(response, socket, key, protocols);
+    });
     this.#request.end();
   }
   #open(response, socket, key, protocols) {

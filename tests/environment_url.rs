@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod common;
+mod modes;
 use common::{json_report, turbo_test, Project};
 
 /// Every place that names the page's address says `$URL`, before and after the page moves on.
@@ -35,8 +36,7 @@ fn page(pragma: &str, url: &str) -> String {
 }
 
 fn project(name: &str, config: &str) -> Project {
-    let p = Project::new(name);
-    p.with_esbuild();
+    let p = modes::project(name, &[]);
     p.file("package.json", r#"{"name":"fixture","type":"module"}"#);
     p.file(
         "vitest.config.mjs",
