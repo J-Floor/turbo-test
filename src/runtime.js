@@ -376,8 +376,11 @@ function __fireMacroTimer(m) {
 }
 function __stepMacroPick(m, it) {
   if (!m && !it) return null;
-  // earliest-due wins; ties favor the user timer (matches scheduling order intent).
-  const useInternal = it && (!m || it.due < m.due);
+  // The earliest due wins, and the user's timer on a tie. An immediate, or a timer of 0 ms, goes in
+  // the order of the calls: Node polls for finished I/O between two immediates, so a program that
+  // sets one after the other does not hold up its file operations.
+  const inCallOrder = m && (m.immediate || m.ord > m.due);
+  const useInternal = it && (!m || it.due < m.due || (inCallOrder && it.due === m.due && it.id < m.seq));
   return { useInternal, due: useInternal ? it.due : m.due };
 }
 // While the drive loop waits on a real handle (a socket, a child process) the clock follows real
@@ -2200,15 +2203,18 @@ const __busySleepMs = (ms) => {
   while (Date.now() < end) { /* spin */ }
 };
 // An fs.promises operation is done at the call, and its promise settles from the event loop, as in
-// Node: a loop that awaits file operations lets timers, sockets and watchers have their turn. The
-// operations of one turn settle together, in their order.
-let __fsSettling = { gen: -1, jobs: [] };
+// Node: a loop that awaits file operations lets timers, sockets and watchers have their turn. They
+// settle in their order, a few in one turn: Node's pool hands them over as its threads finish them,
+// so what a program does after each never adds up to one long turn.
+const __fsSettledPerTurn = 16;
+let __fsSettling = [];
+function __settleSome() {
+  const jobs = __fsSettling.splice(0, __fsSettledPerTurn);
+  if (__fsSettling.length) __scheduleInternal(__settleSome, 0);
+  for (const next of jobs) next();
+}
 function __settleLater(job) {
-  if (__fsSettling.gen !== __loop.gen || !__fsSettling.jobs.length) {
-    const batch = __fsSettling = { gen: __loop.gen, jobs: [] };
-    __scheduleInternal(() => { for (const next of batch.jobs.splice(0)) next(); }, 0);
-  }
-  __fsSettling.jobs.push(job);
+  if (__fsSettling.push(job) === 1) __scheduleInternal(__settleSome, 0);
 }
 const __promisedCall = (operation) => new Promise((resolve, reject) => {
   try { const value = operation(); __settleLater(() => resolve(value)); }

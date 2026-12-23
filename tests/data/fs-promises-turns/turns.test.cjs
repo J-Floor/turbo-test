@@ -42,3 +42,14 @@ test('many operations at once keep their results', async () => {
   assert.deepEqual(sizes.slice(0, 3), [0, 1, 2]);
   assert.equal(sizes.length, new Set(sizes).size);
 });
+test('a program that sets one immediate after the other does not hold up its file operations', async () => {
+  let turns = 0;
+  let spinning = true;
+  const spin = () => { turns += 1; if (spinning) setImmediate(spin); };
+  setImmediate(spin);
+  const started = performance.now();
+  for (let i = 0; i < 3000; i++) await fs.stat(__filename);
+  spinning = false;
+  assert.ok(turns > 100, `${turns} turns`);
+  assert.ok(performance.now() - started < 2500, `${performance.now() - started} ms`);
+});
