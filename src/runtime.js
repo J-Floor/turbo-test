@@ -2216,6 +2216,11 @@ function __settleSome() {
 function __settleLater(job) {
   if (__fsSettling.push(job) === 1) __scheduleInternal(__settleSome, 0);
 }
+// The file operations that a test left running settle before the file's result is told, so that an
+// error of theirs counts. The bound is for a program that never stops starting new ones.
+async function __settleLeftFiles() {
+  for (let turn = 0; __fsSettling.length && turn < 1000; turn++) await __realTick();
+}
 const __promisedCall = (operation) => new Promise((resolve, reject) => {
   try { const value = operation(); __settleLater(() => resolve(value)); }
   catch (error) { __settleLater(() => reject(error)); }
@@ -11513,6 +11518,7 @@ globalThis.__tt = {
     const waited = __loop.waited;
     this.concurrent = false;
     await runSuite(root, [], summary);
+    await __settleLeftFiles();
     // concurrent tests finish out of order: the reports list them as declared (vitest's tree)
     if (this.concurrent) summary.tests.sort((a, b) => a.seq - b.seq);
     summary.waited_ms = __loop.waited - waited;
@@ -11558,6 +11564,7 @@ function __ttApplyConfigBaseline() {
 // ~100 files into a shared isolate — vitest proves none of that is needed.
 globalThis.__ttResetForNextFile = () => {
   __ttResetUnhandled();
+  __fsSettling = []; // their turns went with the timers of the file before
   __perfReset();
   // a file stopped mid-run holds no limiter slot into the next one (turbo-test#256)
   __maxLimiter = __testLimiter = undefined;

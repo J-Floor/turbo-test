@@ -127,3 +127,22 @@ fn reused_files_do_not_inherit_the_previous_files_unhandled_state() {
         );
     }
 }
+
+/// A file operation nobody waits for settles before the file's result is told.
+#[test]
+fn errors_of_file_operations_left_running_are_reported() {
+    let source = r#"
+const fs = require('node:fs');
+test('an error after a read',()=>{fs.promises.readFile('package.json').then(()=>{throw new Error('left read')})});
+test('a missing file',()=>{fs.promises.readFile('/nope')});
+test('the end of a chain',()=>{(async()=>{for(let i=0;i<50;i++)await fs.promises.stat('.');throw new Error('left chain')})()});
+test('one that never ends',()=>{(async()=>{for(;;)await fs.promises.stat('.')})()});
+"#;
+    let p = project(false, "node");
+    p.file("errors.test.cjs", source);
+    let run = turbo_test(&p.dir, &["--environment", "node"], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.all());
+    for text in ["left read", "ENOENT", "left chain"] {
+        assert!(run.all().contains(text), "{text}: {}", run.all());
+    }
+}
