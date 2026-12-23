@@ -2,13 +2,13 @@
 #![cfg(unix)]
 
 mod common;
-use common::{json_report, turbo_test, Project};
+mod modes;
+use common::{json_report, turbo_test};
 
 #[test]
 fn navigator_answers_as_the_environment_does() {
     for environment in ["jsdom", "happy-dom"] {
-        let p = Project::new("navigator-answers-as-the-envir");
-        p.with_esbuild();
+        let p = modes::project("navigator-answers-as-the-envir", &[]);
         p.file("package.json", r#"{"name":"fixture","type":"module"}"#);
         p.file(
             "vitest.config.mjs",

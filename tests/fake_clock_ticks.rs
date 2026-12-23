@@ -2,13 +2,13 @@
 #![cfg(unix)]
 
 mod common;
-use common::{json_report, turbo_test, Project};
+mod modes;
+use common::{json_report, turbo_test};
 
 #[test]
 fn a_chain_of_timers_moves_one_step_each_ms() {
     for environment in ["node", "jsdom", "happy-dom"] {
-        let p = Project::new("a-chain-of-timers-moves-one-st");
-        p.with_esbuild();
+        let p = modes::project("a-chain-of-timers-moves-one-st", &[]);
         p.file("package.json", r#"{"name":"fixture","type":"module"}"#);
         p.file(
             "vitest.config.mjs",

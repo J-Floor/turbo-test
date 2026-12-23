@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 mod common;
+mod modes;
 use common::{json_report, turbo_test, Project};
 
 const CHAIN: &[(&str, &str)] = &[
@@ -37,8 +38,11 @@ const PAIR: &[(&str, &str)] = &[
 
 fn passes(name: &str, modules: &[(&str, &str)], source: &str) {
     for mode in ["NO_ESBUILD", "TURBO_DEFAULT_MODE", "TURBO_VITE_HOST"] {
-        let p = Project::new(name);
-        if mode != "NO_ESBUILD" {
+        let p = match mode {
+            "TURBO_VITE_HOST" => modes::project(name, &[]),
+            _ => Project::new(name),
+        };
+        if mode == "TURBO_DEFAULT_MODE" {
             p.with_esbuild();
         }
         p.file(

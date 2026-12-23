@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 mod common;
+mod modes;
 use common::{json_report, turbo_test, Project};
 
 const MODES: [&str; 3] = ["TURBO_DEFAULT_MODE", "TURBO_VITE_HOST", "NO_ESBUILD"];
@@ -15,8 +16,11 @@ fn passes(name: &str, files: &[(&str, &str)]) {
         &MODES[..]
     };
     for &mode in modes {
-        let p = Project::new(name);
-        if mode != "NO_ESBUILD" {
+        let p = match mode {
+            "TURBO_VITE_HOST" => modes::project(name, &[]),
+            _ => Project::new(name),
+        };
+        if mode == "TURBO_DEFAULT_MODE" {
             p.with_esbuild();
         }
         p.file("package.json", r#"{"name":"mock-early","type":"module"}"#);
