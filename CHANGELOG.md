@@ -65,6 +65,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - Each failed `expect.soft` is an error of its own, with its message, diff and stack, in every report. All
   but the first were lines in the message of one error. Outside a test `expect.soft` throws, as in Vitest.
   The JSON report also has the errors of a test that passed in a retry.
+- The output of a child process is read up to 64 KB at a time, as in Node, and no longer passes through
+  base64 and JSON.
 - The time that work takes counts for the timers already set: a chain of short timers with work in
   between held up all others. An immediate runs before the timers of the turn that set it.
 - A failed child process has Node's error: the message with the whole command and what the child wrote

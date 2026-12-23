@@ -33,6 +33,8 @@ globalThis.__ttAsyncProcessPreparePoll = __asyncChildEnsurePoll;
 __loop.pollers.push(() => __asyncChildTimer);
 function __asyncChildDrainEvents() {
   const events = __asyncChildNative('poll');
+  // taken before the first callback, which may poll again
+  for (const event of events) if (event.kind === 'data') event.data = Buffer.from(globalThis.__ttAsyncProcessOutput());
   for (const event of events) {
     const child = __asyncChildren.get(event.id);
     if (child) __deliverHostEvent(() => child._dispatch(event));
@@ -128,7 +130,7 @@ function __asyncChildSpawnError(child, data) {
 function __asyncChildData(child, event) {
   const stream = child._pipes[event.fd];
   if (!stream || stream.destroyed) return;
-  if (!stream.push(Buffer.from(event.data, 'base64'))) __asyncChildControl(child, 'pause', { fd: event.fd });
+  if (!stream.push(event.data)) __asyncChildControl(child, 'pause', { fd: event.fd });
 }
 function __asyncChildExit(child, event) {
   child.exitCode = event.code; child.signalCode = event.signal;

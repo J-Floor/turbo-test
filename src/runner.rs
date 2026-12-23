@@ -14089,6 +14089,8 @@ fn install_backend_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Objec
         "__ttAsyncProcess",
         crate::async_process::native_async_process,
     );
+    let output = crate::async_process::native_output;
+    bind_fn(scope, global, "__ttAsyncProcessOutput", output);
     bind_fn(scope, global, "__ttTcp", crate::tcp_compat::native_tcp);
     bind_fn(
         scope,

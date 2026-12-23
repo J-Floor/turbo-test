@@ -25,6 +25,15 @@ pub fn reset() {
 pub fn reset() {}
 
 #[cfg(unix)]
+fn next_output() -> Option<Vec<u8>> {
+    platform::next_output()
+}
+#[cfg(not(unix))]
+fn next_output() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(unix)]
 fn operation(name: &str, args: &Value) -> Value {
     platform::operation(name, args)
 }
@@ -61,6 +70,18 @@ pub fn native_async_process(
     if let Some(text) = v8::String::new(scope, &result.to_string()) {
         rv.set(text.into());
     }
+}
+
+/// native __ttAsyncProcessOutput(): the bytes of the next `data` event of the last poll. They do not
+/// go through the event's JSON, which would need them as text.
+pub fn native_output(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let bytes = next_output().unwrap_or_default();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    rv.set(v8::ArrayBuffer::with_backing_store(scope, &store).into());
 }
 
 fn parse_operation(name: &str, encoded: &str) -> Value {

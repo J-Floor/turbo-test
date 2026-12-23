@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 1_048_576;
 const CHUNK: usize = 8192;
+/// What one turn reads of an output: libuv's buffer, and what a Linux pipe holds.
+const OUTPUT_CHUNK: usize = 65_536;
 /// The IPC messages one poll moves in each direction, so that a burst leaves room for timers.
 const BURST: usize = 64;
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -145,18 +147,19 @@ fn read_output(id: u64, output: &mut Output, events: &mut Vec<Value>) -> bool {
     if output.paused {
         return true;
     }
-    let mut bytes = [0; CHUNK];
-    match output.pipe.read(&mut bytes) {
-        Ok(0) => {
+    let read = OUTPUT_BUFFER.with_borrow_mut(|bytes| {
+        bytes.resize(OUTPUT_CHUNK, 0);
+        let count = output.pipe.read(bytes)?;
+        Ok(bytes[..count].to_vec())
+    });
+    match read {
+        Ok(bytes) if bytes.is_empty() => {
             events.push(event(id, "end", json!({"fd":output.fd})));
             false
         }
-        Ok(count) => {
-            events.push(event(
-                id,
-                "data",
-                json!({"fd":output.fd,"data":BASE64.encode(&bytes[..count])}),
-            ));
+        Ok(bytes) => {
+            events.push(event(id, "data", json!({"fd":output.fd})));
+            OUTPUTS.with_borrow_mut(|outputs| outputs.push_back(bytes));
             true
         }
         Err(error) if retry(&error) => true,
@@ -889,6 +892,7 @@ impl Table {
     }
     fn poll(&mut self) -> Value {
         let mut events = std::mem::take(&mut self.pending);
+        OUTPUTS.with_borrow_mut(VecDeque::clear);
         self.children
             .retain(|_, process| !process.poll(&mut events));
         json!(events)
@@ -915,6 +919,9 @@ impl Table {
 thread_local! {
     static TABLE: RefCell<Table> = RefCell::new(Table::default());
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// The bytes of the `data` events of the last poll, in their order.
+    static OUTPUTS: RefCell<VecDeque<Vec<u8>>> = const { RefCell::new(VecDeque::new()) };
+    static OUTPUT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 pub fn operation(name: &str, args: &Value) -> Value {
     let result = TABLE.with(|table| {
@@ -936,7 +943,11 @@ pub fn reset() {
         table.children.clear();
         table.pending.clear();
     });
+    OUTPUTS.with_borrow_mut(VecDeque::clear);
     ACTIVE.set(false);
+}
+pub fn next_output() -> Option<Vec<u8>> {
+    OUTPUTS.with_borrow_mut(VecDeque::pop_front)
 }
 pub fn has_pending_io() -> bool {
     ACTIVE.get()
