@@ -15997,6 +15997,7 @@ fn prepare_reused_context(
                 s.run(scope);
             }
         }
+        run_js(scope, "globalThis.__ttRestoreSetupFactories();");
         if crate::legacy_addon_bridge::enabled() {
             let _ = call_global_bool(scope, global, "__ttLegacyAddonResume");
         }
@@ -16020,7 +16021,8 @@ fn run_setup_files_once(scope: &mut v8::PinScope, plan: &EntryPlan) {
         "globalThis.__ttCaptureHookBaseline && globalThis.__ttCaptureHookBaseline(); \
          globalThis.__ttCaptureConfigBaseline && globalThis.__ttCaptureConfigBaseline(); \
          globalThis.__ttCaptureVirtualMockBaseline && globalThis.__ttCaptureVirtualMockBaseline(); \
-         globalThis.__ttCaptureJestEsmMockBaseline && globalThis.__ttCaptureJestEsmMockBaseline();",
+         globalThis.__ttCaptureJestEsmMockBaseline && globalThis.__ttCaptureJestEsmMockBaseline(); \
+         globalThis.__ttCaptureSetupFactories();",
     ) {
         if let Some(s) = v8::Script::compile(scope, code, None) {
             s.run(scope);

@@ -1016,6 +1016,8 @@ const __ttEarlyReads = new WeakSet();
 // others are left running, for the import() that wants them: the test itself may have to let one go on.
 globalThis.__resolvePendingMocks = () => {
   const needed = __ttNeededMocks.splice(0);
+  // (one of the test file itself runs at the import: its variables are not there before)
+  for (const key of needed) if (!__ttDeferredMocks.has(key) || __ttDeferredMocks.get(key).setup) __ttStartDeferred(key);
   const waiting = (globalThis.__pendingMocks || [])
     .filter((m) => typeof m.exports?.then === 'function' && (!m.early || needed.includes(m.early.making)));
   return waiting.length ? Promise.all(waiting.map(__ttSettled)) : Promise.resolve();
@@ -7054,8 +7056,21 @@ function __ttRunDeferred({ spec, factory, dir, key, making }) {
   const [, made] = __ttFactoryExports(spec, factory, true, true, dir);
   if (typeof made?.then !== 'function') return __ttRegisterMockNow(dir, spec, __ttStrictMock(made, key, spec, true), key);
   __ttQueueMock(spec, made, true, key);
-  globalThis.__pendingMocks.at(-1).early = { dir, making };
+  globalThis.__pendingMocks.at(-1).early = { dir, making, mock: { spec, factory, dir, key, making } };
 }
+// A kept isolate runs its setup files once, where vitest runs them for every file: the factories
+// they left for later are left for later again in each file.
+let __ttSetupFactories = [];
+globalThis.__ttCaptureSetupFactories = () => {
+  const running = (globalThis.__pendingMocks || []).filter((m) => m.early).map(({ early }) => early.mock || early);
+  __ttSetupFactories = [...running, ...__ttDeferredMocks.values()].map((mock) => ({ ...mock, setup: true }));
+};
+globalThis.__ttRestoreSetupFactories = () => {
+  for (const mock of __ttSetupFactories) {
+    __ttDeferredMocks.set(mock.making, mock);
+    globalThis.__ttMockMaking(mock.dir, mock.spec);
+  }
+};
 // A later mock or unmock of the module takes the place of a factory that has not finished.
 function __ttForgetFactory(dir, spec) {
   if (!__ttDeferredMocks.size && !__ttAsyncFactories.size) return;

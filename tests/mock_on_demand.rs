@@ -282,3 +282,40 @@ fn an_unmock_comes_before_the_imports() {
         2,
     );
 }
+
+#[test]
+fn a_setup_files_late_mock_is_there_in_every_file_of_a_kept_isolate() {
+    let dynamic = "import { expect, test } from 'vitest';\n\
+        test('t', async () => {\n\
+          expect((await import('./app.js')).v).toBe('setup');\n\
+          expect((await import('./m.js')).v).toBe('setup');\n\
+        });\n";
+    let fixed = "import { expect, test } from 'vitest';\nimport { v } from './app.js';\n\
+        test('t', async () => { expect([v, (await import('./m.js')).v]).toEqual(['setup', 'setup']); });\n";
+    for (name, mock) in [
+        (
+            "demand-setup-timer",
+            "async () => { await new Promise((r) => setTimeout(r, 20)); return { v: 'setup' }; }",
+        ),
+        (
+            "demand-setup-reads",
+            "async () => { const y = x; return { v: y }; }",
+        ),
+        ("demand-setup-sync", "() => ({ v: x })"),
+    ] {
+        let setup = format!(
+            "import {{ vi }} from 'vitest';\nconst x = 'setup';\nvi.mock('./m.js', {mock});\n"
+        );
+        passes_with_config(
+            name,
+            "isolate: false, fileParallelism: false, setupFiles: ['./setup.js']",
+            &[
+                ("setup.js", setup.as_str()),
+                ("a.test.js", dynamic),
+                ("b.test.js", dynamic),
+                ("c.test.js", fixed),
+            ],
+            3,
+        );
+    }
+}
