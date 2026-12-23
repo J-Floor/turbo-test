@@ -29,13 +29,18 @@ class __FSWatcher extends __EventEmitter {
     }
   }
   _poll() {
-    try {
-      for (const item of __watchNative('poll', { id: this._id })) {
-        if (this._id === null) break;
-        const name = item.filename === null || this._encoding !== 'buffer' ? item.filename : Buffer.from(item.filename);
-        this.emit('change', item.event, name);
-      }
-    } catch (error) { this.close(); this.emit('error', error); }
+    let items;
+    try { items = __watchNative('poll', { id: this._id }); }
+    catch (error) {
+      this.close();
+      __deliverHostEvent(() => this.emit('error', error));
+      return;
+    }
+    for (const item of items) {
+      if (this._id === null) return;
+      const name = item.filename === null || this._encoding !== 'buffer' ? item.filename : Buffer.from(item.filename);
+      __deliverHostEvent(() => this.emit('change', item.event, name));
+    }
   }
   close() {
     if (this._id === null) return;
@@ -50,9 +55,15 @@ class __FSWatcher extends __EventEmitter {
 }
 // An event has come in while the drive loop waited.
 globalThis.__ttFsWatchPump = () => {
-  for (const watcher of [...__fsWatchers]) __hostCallback(watcher._look);
+  for (const watcher of [...__fsWatchers]) watcher._look();
   return true;
 };
+// The native watchers of a file end with it: the next file finds none, and closing one later does
+// nothing.
+function __fsWatchReset() {
+  for (const watcher of __fsWatchers) watcher._id = null;
+  __fsWatchers.clear();
+}
 function __watchSignal(signal) {
   if (signal === undefined) return;
   if (signal === null || typeof signal !== 'object' || !('aborted' in signal)) {

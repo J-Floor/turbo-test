@@ -3370,7 +3370,7 @@ pub unsafe extern "C" fn napi_get_last_error_info(
 
 /// Hand `err` to the runtime's uncaught-exception report (what an exception thrown by a timer
 /// callback gets), as Node's TriggerUncaughtException.
-fn report_uncaught(s: &mut v8::PinScope, err: v8::Local<v8::Value>) {
+pub(crate) fn report_uncaught(s: &mut v8::PinScope, err: v8::Local<v8::Value>) {
     let global = s.get_current_context().global(s);
     let key = v8::String::new(s, "__reportUncaught").unwrap();
     if let Some(Ok(report)) = global

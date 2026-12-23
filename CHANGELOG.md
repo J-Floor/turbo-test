@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- An error thrown by a listener of `fs.watch` is an uncaught exception, as in Node. It was lost, and
+  the watcher with it. With `isolate: false` a watcher left open ends with its file.
 - `v8.getHeapStatistics()` gives the numbers of the heap; it gave zeros. After
   `v8.setFlagsFromString('--expose-gc')` a new VM context has `gc`, which collects.
 - A bundled package may assign `__dirname` or `__filename`. In the esbuild bundle that was a syntax

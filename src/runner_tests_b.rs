@@ -620,10 +620,12 @@ fn call_global_bool_tolerates_missing_and_throwing_hooks() {
         assert!(call_global_bool(scope, global, "__yes"));
         assert!(!call_global_bool(scope, global, "__notFn"));
         assert!(!call_global_bool(scope, global, "__absent"));
-        let tc = std::pin::pin!(v8::TryCatch::new(scope));
-        let tc = &mut tc.init();
-        assert!(!call_global_bool(tc, global, "__throws"));
-        assert!(tc.has_caught());
+        eval(
+            scope,
+            "globalThis.__reportUncaught = (error) => { globalThis.__told = error.message; }; 1",
+        );
+        assert!(!call_global_bool(scope, global, "__throws"));
+        assert_eq!(eval(scope, "globalThis.__told"), "x");
     });
 }
 

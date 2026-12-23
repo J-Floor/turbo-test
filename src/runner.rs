@@ -17316,7 +17316,6 @@ fn string_array<'s>(
         .unwrap_or_default()
 }
 
-/// Call a no-arg global JS function and coerce its result to bool.
 /// Call the global function `name` with no arguments: its number result (-1 when it is
 /// missing, throws or returns no number).
 fn call_global_number(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, name: &str) -> f64 {
@@ -17330,6 +17329,8 @@ fn call_global_number(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, n
         .unwrap_or(-1.0)
 }
 
+/// Call the global function `name` with no arguments, its result as a bool: false when it is
+/// missing. What it throws is reported as an uncaught exception.
 fn call_global_bool(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, name: &str) -> bool {
     let key = v8::String::new(scope, name).unwrap();
     let Some(f) = global
@@ -17338,11 +17339,19 @@ fn call_global_bool(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, nam
     else {
         return false;
     };
-    let recv = v8::undefined(scope).into();
-    match f.call(scope, recv, &[]) {
-        Some(v) => v.boolean_value(scope),
-        None => false,
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let recv = v8::undefined(tc).into();
+    if let Some(v) = f.call(tc, recv, &[]) {
+        return v.boolean_value(tc);
     }
+    if tc.has_terminated() {
+        tc.rethrow();
+    } else if let Some(error) = tc.exception() {
+        tc.reset();
+        crate::napi_host::report_uncaught(tc, error);
+    }
+    false
 }
 
 /// Panic recovery: after a caught panic the isolate is gone but its Global handles still

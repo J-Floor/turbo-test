@@ -11668,6 +11668,7 @@ function __ttApplyConfigBaseline() {
 globalThis.__ttResetForNextFile = () => {
   __ttResetUnhandled();
   __fsSettling = []; // their turns went with the timers of the file before
+  __fsWatchReset();
   __perfReset();
   // a file stopped mid-run holds no limiter slot into the next one (turbo-test#256)
   __maxLimiter = __testLimiter = undefined;
