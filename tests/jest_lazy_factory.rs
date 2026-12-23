@@ -61,10 +61,10 @@ fn jest_mock_factory_runs_exactly_once_across_multiple_requires() {
 }
 
 #[test]
-fn vi_mock_factory_still_runs_eagerly_at_hoist_time() {
-    // vitest mode: `vi.mock` keeps its eager semantics — the factory runs before top-level
-    // statements, not on first import (turbo-test#275 split).
-    let p = Project::new("vi-eager-275");
+fn vi_mock_factory_that_reads_a_variable_runs_at_the_first_import() {
+    // vitest hoists the call, not the run of its factory: that comes with the first import, once,
+    // when the file's variables are there.
+    let p = Project::new("vi-first-import-275");
     p.with_esbuild();
     p.file("package.json", r#"{ "name": "vieager" }"#);
     p.file("m.js", "module.exports = 'real';\n");
@@ -74,8 +74,11 @@ fn vi_mock_factory_still_runs_eagerly_at_hoist_time() {
          const order = [];\n\
          vi.mock('./m', () => { order.push('factory'); return { x: 'x' } });\n\
          order.push('top');\n\
-         import('./m').then(() => {});\n\
-         test('vi.mock factory ran first', () => expect(order).toEqual(['factory','top']));\n",
+         test('the factory runs once, at the import', async () => {\n\
+             expect(order).toEqual(['top']);\n\
+             await import('./m'); await import('./m');\n\
+             expect(order).toEqual(['top', 'factory']);\n\
+         });\n",
     );
     let r = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(counts(&r), (1, 0), "{}", r.all());
