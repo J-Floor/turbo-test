@@ -49,6 +49,18 @@ class __DuplexSide extends __Duplex {
     this._pairOther.on('end', callback);
     this._pairOther.push(null);
   }
+  // The other side ends, or is destroyed too after an error, which it is not told.
+  _destroy(error, callback) {
+    const other = this._pairOther;
+    if (!other.destroyed) {
+      __streamTick(() => {
+        if (other.destroyed) return;
+        if (error) other.destroy();
+        else other.push(null);
+      });
+    }
+    callback(error);
+  }
 }
 function __duplexPair(options) {
   const sides = [new __DuplexSide(options), new __DuplexSide(options)];
