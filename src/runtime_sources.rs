@@ -141,6 +141,10 @@ pub(crate) fn shared_runtime_source() -> String {
             ("/* __TT_NODE_FS_DIR__ */", include_str!("node_fs_dir.js")),
             ("/* __TT_NODE_FS_MORE__ */", include_str!("node_fs_more.js")),
             (
+                "/* __TT_NODE_FS_ABORT__ */",
+                include_str!("node_fs_abort.js"),
+            ),
+            (
                 "/* __TT_NODE_FS_CALLBACKS__ */",
                 include_str!("node_fs_callbacks.js"),
             ),

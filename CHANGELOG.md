@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `readFile`, `writeFile` and `appendFile` of `node:fs` obey `signal`, and the promised writes take an
+  iterable. The signal was ignored, and an iterable was written as `[object AsyncGenerator]`.
 - With `isolate: false` a file that closes descriptor 1 or 2 closes it for itself only.
 - A test that leaves an endless loop of file reads running holds its file for a quarter of a second,
   not for the length of a thousand turns.

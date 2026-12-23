@@ -2408,6 +2408,7 @@ const __fs = {
 /* __TT_NODE_FS_DIR__ */
 /* __TT_NODE_FS_MORE__ */
 /* __TT_NODE_FS_CALLBACKS__ */
+/* __TT_NODE_FS_ABORT__ */
 const __module = {
   // a require(): the `require` export condition (turbo-test#134)
   createRequire: (url) => globalThis.__mkRequire(globalThis.__dirnameOf(String(url).startsWith('file:') ? globalThis.__fileURLToPath(url) : String(url)), false),
