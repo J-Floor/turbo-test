@@ -48,6 +48,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   are no longer skipped. A skipped wait put `Date.now()` ahead of the times of new files and processes.
 - `performance.timeOrigin` is the start of the process, not of the run.
 - `fs.readdir` takes `encoding: 'buffer'` and other encodings.
+- A burst of more than a thousand file changes no longer ends in `Filesystem watch event queue overflowed`:
+  16,384 changes wait, and more are dropped, as on Linux in Node.
 - A loop that awaits `fs.promises` operations no longer keeps timers, sockets and watchers waiting.
 - A test can replace a stream in `child.stdio`: the pipe that was there still gets the data.
 - A process that a child left in the background lives on after the child has ended.

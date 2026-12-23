@@ -2,8 +2,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
@@ -14,7 +13,6 @@ struct WatchSub {
     path: PathBuf,
     directory: bool,
     recursive: bool,
-    overflow: Arc<AtomicBool>,
 }
 
 struct Handle {
@@ -22,7 +20,6 @@ struct Handle {
     path: PathBuf,
     directory: bool,
     recursive: bool,
-    overflow: Arc<AtomicBool>,
 }
 
 struct Table {
@@ -78,10 +75,12 @@ fn sub_matches(sub: &WatchSub, path: &Path) -> bool {
 fn route_event(router: &Mutex<HashMap<u64, WatchSub>>, event: notify::Result<Event>) {
     let Ok(guard) = router.lock() else { return };
     match event {
+        // Node watches no reads: they take no place in the queue
+        Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => {}
         Ok(ev) => {
             for sub in guard.values() {
                 if ev.paths.is_empty() {
-                    publish(&sub.sender, &sub.overflow, Ok(ev.clone()));
+                    publish(&sub.sender, Ok(ev.clone()));
                 } else {
                     let matching: Vec<PathBuf> = ev
                         .paths
@@ -92,7 +91,7 @@ fn route_event(router: &Mutex<HashMap<u64, WatchSub>>, event: notify::Result<Eve
                     if !matching.is_empty() {
                         let mut filtered = ev.clone();
                         filtered.paths = matching;
-                        publish(&sub.sender, &sub.overflow, Ok(filtered));
+                        publish(&sub.sender, Ok(filtered));
                     }
                 }
             }
@@ -100,11 +99,7 @@ fn route_event(router: &Mutex<HashMap<u64, WatchSub>>, event: notify::Result<Eve
         Err(err) => {
             let msg = err.to_string();
             for sub in guard.values() {
-                publish(
-                    &sub.sender,
-                    &sub.overflow,
-                    Err(notify::Error::generic(&msg)),
-                );
+                publish(&sub.sender, Err(notify::Error::generic(&msg)));
             }
         }
     }
@@ -115,8 +110,7 @@ fn open(args: &Value) -> Result<Value, String> {
     let path = crate::canon::canonicalize(&requested).map_err(|error| error.to_string())?;
     let directory = path.is_dir();
     let recursive = args["recursive"].as_bool().unwrap_or(false);
-    let (sender, events) = mpsc::sync_channel(1024);
-    let overflow = Arc::new(AtomicBool::new(false));
+    let (sender, events) = mpsc::sync_channel(QUEUE);
     TABLE.with(|table| {
         let mut table = table.borrow_mut();
         if table.watcher.is_none() {
@@ -159,7 +153,6 @@ fn open(args: &Value) -> Result<Value, String> {
                     path: path.clone(),
                     directory,
                     recursive,
-                    overflow: Arc::clone(&overflow),
                 },
             );
         }
@@ -170,7 +163,6 @@ fn open(args: &Value) -> Result<Value, String> {
                 path,
                 directory,
                 recursive,
-                overflow,
             },
         );
         Ok(json!(id))
@@ -212,14 +204,12 @@ fn close_id(id: u64) {
     });
 }
 
-fn publish(
-    sender: &SyncSender<notify::Result<Event>>,
-    overflow: &AtomicBool,
-    event: notify::Result<Event>,
-) {
-    if matches!(sender.try_send(event), Err(TrySendError::Full(_))) {
-        overflow.store(true, Ordering::Relaxed);
-    }
+/// The events that wait for the guest: as many as inotify queues.
+const QUEUE: usize = 16384;
+
+/// An event beyond the queue is dropped, as the kernel and libuv drop it, without a word.
+fn publish(sender: &SyncSender<notify::Result<Event>>, event: notify::Result<Event>) {
+    let _ = sender.try_send(event);
 }
 
 fn filename(handle: &Handle, path: &Path) -> Option<String> {
@@ -250,9 +240,6 @@ fn poll(args: &Value) -> Result<Value, String> {
     TABLE.with(|table| {
         let table = table.borrow();
         let handle = table.handles.get(&id).ok_or("Watcher is closed")?;
-        if handle.overflow.swap(false, Ordering::Relaxed) {
-            return Err("Filesystem watch event queue overflowed".into());
-        }
         let values = queued_events(&handle.events);
         let mut out = Vec::new();
         for event in values {
@@ -269,9 +256,6 @@ fn queued_events(
 }
 
 fn append_event(handle: &Handle, event: Event, out: &mut Vec<Value>) {
-    if matches!(event.kind, EventKind::Access(_)) {
-        return;
-    }
     if event.paths.is_empty() {
         out.push(json!({"event": event_kind(&event.kind), "filename": null}));
     }
@@ -317,14 +301,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_queue_reports_overflow() {
+    fn a_full_queue_drops_the_newest_event() {
         let (sender, receiver) = mpsc::sync_channel(1);
-        let overflow = AtomicBool::new(false);
-        publish(&sender, &overflow, Ok(Event::new(EventKind::Any)));
-        assert!(!overflow.load(Ordering::Relaxed));
-        publish(&sender, &overflow, Ok(Event::new(EventKind::Any)));
-        assert!(overflow.load(Ordering::Relaxed));
-        assert!(receiver.try_recv().is_ok());
+        publish(&sender, Ok(Event::new(EventKind::Any)));
+        publish(&sender, Err(notify::Error::generic("dropped")));
+        assert!(receiver.try_recv().unwrap().is_ok());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
@@ -364,15 +346,13 @@ mod tests {
     }
 
     #[test]
-    fn poll_reports_overflow_once_then_preserves_queued_events() {
+    fn poll_takes_what_is_queued() {
         let (sender, events) = mpsc::sync_channel(2);
-        let overflow = Arc::new(AtomicBool::new(true));
         let handle = Handle {
             events,
             path: PathBuf::from("/watched"),
             directory: true,
             recursive: false,
-            overflow,
         };
         sender.send(Ok(Event::new(EventKind::Any))).unwrap();
         TABLE.with(|table| {
@@ -380,10 +360,6 @@ mod tests {
         });
         assert!(has_pending_io());
         let args = json!({"id":u64::MAX - 1});
-        assert_eq!(
-            poll(&args).unwrap_err(),
-            "Filesystem watch event queue overflowed"
-        );
         assert_eq!(
             poll(&args).unwrap(),
             json!([{"event":"change","filename":null}])
