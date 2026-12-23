@@ -432,6 +432,7 @@ const __viteRunner = (() => {
     const skip = [/\/vitest\/dist\//, /vitest-virtual-\w+\/dist/, /@vitest\/dist/];
     for (const [id] of modules) if (!skip.some((re) => re.test(id))) modules.delete(id);
     mockExports.clear();
+    externalCache.clear(); // Node keeps what it has loaded, and a hook can answer anew
   }
 
   function install(vi) {

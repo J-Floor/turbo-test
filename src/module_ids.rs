@@ -39,13 +39,18 @@ fn queried<T>(id: &Path, read: impl FnOnce(&Queried) -> T) -> Option<T> {
 }
 
 /// The file of the module `id`.
-pub(super) fn file_of(id: &Path) -> Cow<'_, Path> {
+pub(crate) fn file_of(id: &Path) -> Cow<'_, Path> {
     queried(id, |module| module.file.clone()).map_or(Cow::Borrowed(id), Cow::Owned)
 }
 
 /// The URL of a module that Node loads with a query; `None` for any other.
-pub(super) fn node_url(id: &Path) -> Option<String> {
+pub(crate) fn node_url(id: &Path) -> Option<String> {
     queried(id, |module| module.url.clone()).flatten()
+}
+
+/// The URL of a module that hooks made without a file.
+pub(super) fn virtual_url(id: &Path) -> Option<String> {
+    node_url(id).filter(|url| !url.starts_with("file:"))
 }
 
 /// What the hooks gave as the source of `id`.
@@ -65,6 +70,9 @@ pub(super) fn url(id: &Path) -> Option<String> {
     node_url(id).or_else(|| url::Url::from_file_path(file_of(id)).ok().map(Into::into))
 }
 
+/// The mark of the instance that Node has of an app's ES module, beside the one of Vitest's runner.
+const BY_NODE: &str = "#(node)";
+
 /// The id of the module at `url`, which Node loads. A CommonJS file has one, whatever the query.
 pub(super) fn id_of_url(url: &str, format: Option<&str>) -> PathBuf {
     let file = url::Url::parse(url)
@@ -78,10 +86,11 @@ pub(super) fn id_of_url(url: &str, format: Option<&str>) -> PathBuf {
         Some(format) => !format.starts_with("module") && format != "json",
         None => detect_kind(&file) == Kind::Cjs,
     };
-    match url.find(['?', '#']) {
-        Some(at) if !common => register(&file, &url[at..], true),
-        _ => file,
+    let suffix = url.find(['?', '#']).map_or("", |at| &url[at..]);
+    if common || (suffix.is_empty() && external(&file)) {
+        return file;
     }
+    register(&file, suffix, true)
 }
 
 pub(super) fn set_source(id: &Path, url: &str, source: NodeSource) {
@@ -100,9 +109,54 @@ pub(super) fn clear() {
     QUERIED.with(|known| known.borrow_mut().clear());
 }
 
-/// Whether Node loads `id` as a module of its own, so that it is not part of a package's bundle.
+/// Whether Node loads `id` from a source of its own, not as a part of a package: a hook gave the
+/// source, or it is an app's file.
 pub(super) fn is_node_module(id: &Path) -> bool {
-    queried(id, |module| module.url.is_some()).unwrap_or(false)
+    queried(id, |module| {
+        module.source.is_some() || (module.url.is_some() && !in_node_modules(&module.file))
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `id` is Node's own instance of a file, which Vitest never runs again.
+pub(super) fn is_node_instance(id: &Path) -> bool {
+    is_node_module(id) && *file_of(id) != *id
+}
+
+/// Forgets what a hook gave for the file `id`: it is to run again as Vitest's own module.
+pub(super) fn forget_source(id: &Path) {
+    if ANY.get() {
+        QUERIED.with(|known| {
+            known
+                .borrow_mut()
+                .retain(|key, module| key != id || module.file != id)
+        });
+    }
+}
+
+/// `id` with the real path of its file.
+pub(crate) fn canonical(id: &Path) -> Option<PathBuf> {
+    let file = file_of(id);
+    let real = crate::canon::canonicalize(&*file).ok()?;
+    if real == *file {
+        return Some(id.to_path_buf());
+    }
+    let id = id.to_string_lossy();
+    let suffix = id.strip_prefix(&*file.to_string_lossy())?;
+    if suffix.is_empty() {
+        return Some(real);
+    }
+    Some(register(&real, suffix, external(&real)))
+}
+
+/// Names the module `id` of a package's bundle.
+pub(super) fn keep_bundled(id: &Path, file: PathBuf, url: Option<String>) {
+    let module = Queried {
+        file,
+        url,
+        source: None,
+    };
+    keep(id, module);
 }
 
 /// The registry id of the module that `spec`, imported from the folder `dir`, names.
@@ -113,8 +167,10 @@ pub(super) fn resolve_id(spec: &str, dir: &Path) -> Option<PathBuf> {
 
 /// The id of the script `file` that `spec` names from the folder `dir`. `None` when `spec` has no
 /// query, or names something else, as an asset (`./a.svg?url`).
-pub(super) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
-    let suffix = suffix_of(spec, file)?;
+pub(crate) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
+    let Some(suffix) = suffix_of(spec, file) else {
+        return node_instance(file, dir);
+    };
     let by_node = external(dir) || external(file);
     // Node has one instance of a CommonJS file, whatever the query
     if by_node && detect_kind(file) == Kind::Cjs {
@@ -131,14 +187,32 @@ pub(super) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> 
     Some(register(file, &suffix, by_node))
 }
 
+/// The instance that Node has of the app's `file`, for a package's request of it.
+fn node_instance(file: &Path, dir: &Path) -> Option<PathBuf> {
+    if !ANY.get() || !external(dir) || external(file) {
+        return None;
+    }
+    let mut id = file.as_os_str().to_owned();
+    id.push(BY_NODE);
+    let id = PathBuf::from(id);
+    queried(&id, |_| ()).map(|()| id)
+}
+
+/// The id that `vi.mock(spec)` gives the script `file`: Vitest keeps the query as it stands.
+pub(super) fn mock_id(spec: &str, file: &Path) -> Option<PathBuf> {
+    Some(register(file, suffix_of(spec, file)?, external(file)))
+}
+
+/// The id that Vitest looks for first among the mocks when an app module imports `spec`: as
+/// `mock_id`, where the module that is loaded may be the one of another id.
+pub(super) fn requested_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
+    let suffix = suffix_of(spec, file)?;
+    (!external(dir)).then(|| id_path(file, suffix))
+}
+
 /// A package that Vitest leaves to Node.
 pub(super) fn external(path: &Path) -> bool {
     in_node_modules(path) && !inlined_dep(path)
-}
-
-/// Whether `spec` names the script `file` with a query, which makes it a module of its own.
-pub(crate) fn is_queried_script(spec: &str, file: &Path) -> bool {
-    suffix_of(spec, file).is_some()
 }
 
 /// The query and fragment of `spec`, when it names the script `file` with one.
@@ -181,19 +255,20 @@ fn is_timestamp(part: &str) -> bool {
 
 fn register(file: &Path, suffix: &str, by_node: bool) -> PathBuf {
     let url = by_node.then(|| url_of(file, suffix)).flatten();
-    let id = id_path(file, suffix);
+    let mut id = id_path(file, suffix).into_os_string();
+    if by_node && !external(file) {
+        id.push(BY_NODE);
+    }
+    let id = PathBuf::from(id);
+    keep_bundled(&id, file.to_path_buf(), url);
+    id
+}
+
+fn keep(id: &Path, module: Queried) {
     ANY.set(true);
     QUERIED.with(|known| {
-        known
-            .borrow_mut()
-            .entry(id.clone())
-            .or_insert_with(|| Queried {
-                file: file.to_path_buf(),
-                url,
-                source: None,
-            });
+        known.borrow_mut().entry(id.to_path_buf()).or_insert(module);
     });
-    id
 }
 
 /// A slash in the query would make folders of it.

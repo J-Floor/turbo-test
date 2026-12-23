@@ -79,7 +79,8 @@ fn a_package_follows_node() {
     let url = node_url(&own).unwrap();
     assert!(url.starts_with("file:///"), "{url}");
     assert!(url.ends_with("/kit/esm.mjs?t=1234567890123"), "{url}");
-    assert!(is_node_module(&own));
+    // (it stays a part of the package)
+    assert!(!is_node_module(&own));
     // an app module imports it through Vite, which removes the timestamp
     let spec = "kit/esm.mjs?t=1234567890123";
     assert_eq!(id(spec, &file, &dir).as_deref(), Some("esm.mjs"));
@@ -90,4 +91,21 @@ fn a_package_follows_node() {
         id("./old.cjs?a", &common, &package).as_deref(),
         Some("old.cjs")
     );
+}
+
+#[test]
+fn node_has_an_instance_of_its_own_of_an_app_file() {
+    let dir = project();
+    std::fs::write(dir.join("m.mjs"), "export const a = 1;").unwrap();
+    let file = dir.join("m.mjs");
+    let package = dir.join("node_modules/kit");
+    let url = url_of(&file, "").unwrap();
+    assert_eq!(script_id("../../m.mjs", &file, &package), None);
+    let own = id_of_url(&url, None);
+    assert_ne!(own, file);
+    assert_eq!(&*file_of(&own), file);
+    assert_eq!(node_url(&own), Some(url));
+    assert!(is_node_instance(&own));
+    assert_eq!(script_id("../../m.mjs", &file, &package), Some(own));
+    assert_eq!(script_id("./m.mjs", &file, &dir), None);
 }

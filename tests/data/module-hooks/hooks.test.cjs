@@ -176,3 +176,24 @@ test('wrong hooks', async () => {
   await using({ resolve: () => ({ url: 1, shortCircuit: true }) }, () => assert.throws(() => kit.req('./other.js'), { message: 'Expected a URL string to be returned for the "url" from the "resolve" hook but got type number (1).' }));
   assert.strictEqual((await load('./n1.js?right')).n, 1);
 });
+test('require.resolve of a built-in module', async () => {
+  const pass = { resolve: (s, c, next) => next(s, c) };
+  await using(pass, () => assert.deepStrictEqual(['fs', 'node:fs', 'path'].map(kit.resolve), ['fs', 'node:fs', 'path']));
+});
+test('the names of a CommonJS module without a file', async () => {
+  const hook = {
+    resolve: (s, c, next) => (s.startsWith('virtual:') ? { url: s, shortCircuit: true } : next(s, c)),
+    load: (u, c, next) => (u.startsWith('virtual:') ? { format: 'commonjs', source: 'module.exports = [__filename, __dirname];', shortCircuit: true } : next(u, c)),
+  };
+  await using(hook, () => {
+    assert.deepStrictEqual(kit.req('virtual:a/b'), ['virtual:a/b', 'virtual:a']);
+    assert.deepStrictEqual(kit.req('virtual:c'), ['virtual:c', '.']);
+  });
+});
+test('no conditions', async () => {
+  const none = { resolve: (s, c, next) => next(s, s === '#kind' ? { ...c, conditions: [] } : c) };
+  await using(none, async () => {
+    assert.strictEqual(require('named').kind().name, 'default');
+    assert.strictEqual((await require('named').load()).name, 'default');
+  });
+});

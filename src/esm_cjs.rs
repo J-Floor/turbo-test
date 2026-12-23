@@ -139,6 +139,8 @@ pub(crate) struct LowerCtx<'r> {
     /// the module's path for `import.meta` (bundler: each bundled module's own); `None` = the CJS
     /// wrapper's `__filename` (app mode)
     pub module_path: Option<String>,
+    /// its URL, for a module that Node loads with a query
+    pub module_url: Option<String>,
 }
 
 impl LowerCtx<'_> {
@@ -153,8 +155,8 @@ impl LowerCtx<'_> {
 /// The transformed pieces of one module, before final assembly. App mode wraps these into a
 /// self-contained CJS module; bundler mode wraps each into an `__esm`/`__commonJS` init closure.
 pub(crate) struct ModuleParts {
+    /// the module's sources, in their order: `require` lines, and `export *` copies
     pub requires: Vec<String>,
-    pub re_exports: Vec<String>,
     pub exports: Vec<ExportEntry>,
     pub body_code: String,
     /// true if the module used any static ESM import/export (else it's CJS / a plain script).
@@ -205,6 +207,7 @@ struct EmitState<'a, 'r> {
     uses_to_esm: bool,
     /// `LowerCtx::module_path`
     module_path: Option<String>,
+    module_url: Option<String>,
     /// Root-level bindings that shadow the CJS wrapper's parameters (`exports`, `module`,
     /// `require`, `__filename`, `__dirname`) must be renamed to avoid strict-mode redeclaration
     /// errors. Maps the SymbolId to the replacement name.
@@ -304,7 +307,13 @@ impl<'a> EmitState<'a, '_> {
                 false,
             ),
         );
-        let args = self.ast.vec1(Argument::from(path));
+        let mut args = self.ast.vec1(Argument::from(path));
+        if let Some(url) = &self.module_url {
+            let url = self
+                .ast
+                .expression_string_literal(span, self.ast.str(url), None);
+            args.push(Argument::from(url));
+        }
         self.ast.expression_call(span, callee, NONE, args, false)
     }
 
@@ -684,6 +693,7 @@ fn emit_inner(path: &Path, src: &str, legacy_decorators: bool, with_map: bool) -
         ts_commonjs_no_interop: crate::runner::ts_commonjs_no_interop(path),
         resolve: None,
         module_path: None,
+        module_url: None,
     };
     let map_src = if with_map { Some((path, src)) } else { None };
     let (parts, mappings) = lower(ast, scoping, &ctx, &mut program, map_src)?;
@@ -748,16 +758,11 @@ fn assemble_output(path: &Path, parts: ModuleParts, mappings: Option<&String>) -
         }
         return out;
     }
-    let mut out = assemble(
-        &parts.requires,
-        &parts.re_exports,
-        &parts.exports,
-        &parts.body_code,
-    );
+    let mut out = assemble(&parts.requires, &parts.exports, &parts.body_code);
     if let Some(m) = mappings {
         // lines before body_code in the output = preamble + the assembled-module prefix.
         let prefix = PREAMBLE.matches('\n').count()
-            + assemble_module(&parts.requires, &parts.re_exports, &parts.exports, "")
+            + assemble_module(&parts.requires, &parts.exports, "")
                 .matches('\n')
                 .count();
         append_inline_map(&mut out, path, prefix, m);
@@ -871,12 +876,10 @@ fn lower<'a>(
 ) -> Option<(ModuleParts, Option<String>)> {
     let lexical_helpers = lexical_helpers(&scoping);
     let p = plan(&ast, &scoping, ctx, program)?;
-    let (requires, re_exports, exports) = (p.requires, p.re_exports, p.exports);
+    let (requires, exports) = (p.requires, p.exports);
 
-    let has_module_syntax = !(requires.is_empty()
-        && re_exports.is_empty()
-        && exports.is_empty()
-        && !p.default_needs_rewrite);
+    let has_module_syntax =
+        !(requires.is_empty() && exports.is_empty() && !p.default_needs_rewrite);
     let wrapper_renames = wrapper_renames(&scoping, has_module_syntax);
     let exports = renamed_exports(exports, &wrapper_renames, &scoping);
     let name_fixes = source_names(&wrapper_renames, &scoping);
@@ -887,6 +890,7 @@ fn lower<'a>(
         resolve: ctx.resolve,
         uses_to_esm: false,
         module_path: ctx.module_path.clone(),
+        module_url: ctx.module_url.clone(),
         wrapper_renames,
     };
     let mut body = p.body_stmts;
@@ -906,7 +910,6 @@ fn lower<'a>(
     Some((
         ModuleParts {
             requires,
-            re_exports,
             exports,
             body_code,
             has_module_syntax,
@@ -986,7 +989,6 @@ fn json_string(s: &str) -> String {
 struct Plan<'a> {
     imports: HashMap<SymbolId, Access>,
     requires: Vec<String>,
-    re_exports: Vec<String>,
     exports: Vec<ExportEntry>,
     body_stmts: Vec<Statement<'a>>,
     default_needs_rewrite: bool,
@@ -1000,7 +1002,6 @@ fn plan<'a>(
 ) -> Option<Plan<'a>> {
     let mut imports: HashMap<SymbolId, Access> = HashMap::new();
     let mut requires: Vec<String> = Vec::new();
-    let mut re_exports: Vec<String> = Vec::new();
     let mut exports: Vec<ExportEntry> = Vec::new();
     let mut body_stmts: Vec<Statement<'a>> = Vec::new();
     let mut default_needs_rewrite = false;
@@ -1038,7 +1039,7 @@ fn plan<'a>(
             }
             Statement::ExportAllDeclaration(decl) => {
                 seq += 1;
-                collect_export_all(ctx, seq, decl, &mut requires, &mut re_exports, &mut exports);
+                collect_export_all(ctx, seq, decl, &mut requires, &mut exports);
             }
             other => body_stmts.push(other),
         }
@@ -1061,7 +1062,6 @@ fn plan<'a>(
     Some(Plan {
         imports,
         requires,
-        re_exports,
         exports,
         body_stmts,
         default_needs_rewrite,
@@ -1084,14 +1084,13 @@ fn mark_tdz_exports(scoping: &Scoping, ctx: &LowerCtx, exports: &mut [ExportEntr
     }
 }
 
-/// Handle one `export * [as ns] from "src"` declaration: appends the right lines to `requires` /
-/// `re_exports` / `exports`.
+/// Handle one `export * [as ns] from "src"` declaration: appends the right lines to `requires`
+/// (in source order: the sources run in that order) and `exports`.
 fn collect_export_all(
     ctx: &LowerCtx,
     seq: usize,
     decl: ABox<'_, oxc_ast::ast::ExportAllDeclaration>,
     requires: &mut Vec<String>,
-    re_exports: &mut Vec<String>,
     exports: &mut Vec<ExportEntry>,
 ) {
     let src = decl.source.value.as_str();
@@ -1115,9 +1114,9 @@ fn collect_export_all(
         // a bundled module's `__commonJS` closure, `module.exports` is the closure param.
         None => {
             let (prelude, expr) = module_namespace_expr(ctx, src, seq, false);
-            re_exports.extend(prelude);
+            requires.extend(prelude);
             let obj = &ctx.exports_obj;
-            re_exports.push(format!("__reExport({obj}, {expr}, module.exports);"));
+            requires.push(format!("__reExport({obj}, {expr}, module.exports);"));
         }
     }
 }
@@ -1529,12 +1528,7 @@ fn getter_body(e: &ExportEntry) -> String {
 /// `module.exports = __toCommonJS(__tt_exports)` is written EARLY (before requires + body) so that
 /// under circular requires a re-entrant `require_<id>()` sees the live exports object. Order mirrors
 /// esbuild so the loader + `hoist_mock_setup` see the expected shape.
-pub(crate) fn assemble_module(
-    requires: &[String],
-    re_exports: &[String],
-    exports: &[ExportEntry],
-    body: &str,
-) -> String {
+pub(crate) fn assemble_module(requires: &[String], exports: &[ExportEntry], body: &str) -> String {
     let mut out = String::with_capacity(body.len() + 512);
     out.push_str("var __tt_exports = {};\n");
     if !exports.is_empty() {
@@ -1553,24 +1547,15 @@ pub(crate) fn assemble_module(
         out.push_str(r);
         out.push('\n');
     }
-    for r in re_exports {
-        out.push_str(r);
-        out.push('\n');
-    }
     out.push_str(body);
     out
 }
 
 /// App-mode full module: preamble + the assembled CJS module.
-fn assemble(
-    requires: &[String],
-    re_exports: &[String],
-    exports: &[ExportEntry],
-    body: &str,
-) -> String {
+fn assemble(requires: &[String], exports: &[ExportEntry], body: &str) -> String {
     let mut out = String::with_capacity(PREAMBLE.len() + body.len() + 512);
     out.push_str(PREAMBLE);
-    out.push_str(&assemble_module(requires, re_exports, exports, body));
+    out.push_str(&assemble_module(requires, exports, body));
     out
 }
 

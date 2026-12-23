@@ -2012,7 +2012,7 @@ globalThis.__ttFillImportMeta = (m, filename, nodeUrl) => {
   m.resolve = { resolve(specifier, parent) { return __ttMetaResolve(specifier, parent ?? url); } }.resolve;
   m.glob = __ttMetaGlob;
   m.main = false;
-  if (!nodeUrl) __ttMetas.set(filename, m);
+  __ttMetas.set(nodeUrl || filename, m);
   return __ttMetaVitest(m, filename);
 };
 // the test file's `vitest` (its import.meta can be made before the file is the current one: the
@@ -2024,7 +2024,7 @@ const __ttMetaVitest = (m, filename) => {
   return m;
 };
 const __ttMetas = new Map();
-globalThis.__ttImportMeta = (filename) => __ttMetaVitest(__ttMetas.get(filename) || globalThis.__ttFillImportMeta({}, filename), filename);
+globalThis.__ttImportMeta = (filename, nodeUrl) => __ttMetaVitest(__ttMetas.get(nodeUrl || filename) || globalThis.__ttFillImportMeta({}, filename, nodeUrl), filename);
 // the runner names the test file once it is loaded: its import.meta, made while loading, gets
 // `vitest` then
 globalThis.__ttMetaOfTestFile = () => { const m = __ttMetas.get(globalThis.__ttFile); if (m) __ttMetaVitest(m, globalThis.__ttFile); };
@@ -12060,7 +12060,6 @@ globalThis.__ttResetForNextFile = () => {
   globalThis.__TT_JEST_RETRY = undefined;
   // jest automock state is per-file (turbo-test#184): clear it so the next file starts fresh.
   __ttAutomockResetForNextFile();
-  __resetModuleHooks();
   // each file starts on real timers (vitest's fresh environment per file): fake timers or mocked
   // Date a file left on would otherwise hold timers or pin Date for the next one (turbo-test#168)
   __loop.duringTick = false; // an async advance that the file left running

@@ -32,6 +32,7 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use crate::esm_cjs::{self, LowerCtx, SourceRef};
+use crate::runner::module_ids;
 
 /// Hard cap on bundled modules — a runaway graph bails to esbuild rather than ballooning.
 const MAX_MODULES: usize = 4000;
@@ -80,12 +81,13 @@ fn make_resolver() -> oxc_resolver::Resolver {
     })
 }
 
-/// Resolve a relative specifier from `importer`'s directory to an absolute file path. `None` for
-/// `./m.js?a` too: that is a module of its own, which the runtime loads.
+/// Resolve a relative specifier from `importer`'s directory to the id of its module: an absolute
+/// file path, with the query of `./m.js?a`, which is a module of its own.
 fn resolve_rel(resolver: &oxc_resolver::Resolver, importer: &Path, spec: &str) -> Option<PathBuf> {
     let dir = importer.parent()?;
     let found = resolver.resolve(dir, spec).ok()?;
-    (!crate::runner::is_queried_script(spec, found.path())).then(|| found.full_path())
+    let queried = module_ids::script_id(spec, found.path(), dir);
+    Some(queried.unwrap_or_else(|| found.full_path()))
 }
 
 /// `require` or `module.require`, by syntax.
@@ -153,7 +155,8 @@ enum Module {
 }
 
 /// A module's JavaScript (transformed when it needs it).
-fn module_js(p: &Path) -> Option<String> {
+fn module_js(id: &Path) -> Option<String> {
+    let p = &*module_ids::file_of(id);
     let raw = std::fs::read_to_string(p).ok()?;
     if p.extension().is_some_and(|ext| ext == "json") {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -171,7 +174,7 @@ fn module_js(p: &Path) -> Option<String> {
 }
 
 /// A walked module's text for its `__commonJS` wrapper and the lexical helpers it takes; `path`
-/// is its file, `id_of` every walked module's id.
+/// is its registry id, `id_of` every walked module's number.
 fn module_text(
     module: &Module,
     path: &Path,
@@ -197,17 +200,13 @@ fn module_text(
         exports_obj: "__tt_exports".to_string(),
         resolve: Some(&resolve),
         // the bundle runs in the entry's wrapper: each module names its own path
-        module_path: Some(path.to_string_lossy().into_owned()),
+        module_path: Some(module_ids::file_of(path).to_string_lossy().into_owned()),
+        module_url: module_ids::node_url(path),
     };
     let parts = esm_cjs::transform_to_parts(js, &ctx)?;
     let lexical = parts.lexical_helpers.clone();
     let text = if parts.has_module_syntax {
-        esm_cjs::assemble_module(
-            &parts.requires,
-            &parts.re_exports,
-            &parts.exports,
-            &parts.body_code,
-        )
+        esm_cjs::assemble_module(&parts.requires, &parts.exports, &parts.body_code)
     } else {
         parts.body_code
     };
@@ -221,7 +220,7 @@ pub fn bundle(entry: &Path) -> Option<String> {
 
 /// `bundle` with the module cap injected (`MAX_MODULES` in production).
 fn bundle_capped(entry: &Path, max_modules: usize) -> Option<String> {
-    let entry = crate::canon::canonicalize(entry).ok()?;
+    let entry = module_ids::canonical(entry)?;
     let resolver = make_resolver();
 
     let mut order: Vec<PathBuf> = Vec::new();
@@ -263,8 +262,9 @@ fn assemble_bundle(
         let (module_text, lexical) = module_text(module, &order[idx], id_of)?;
         let params = helper_params(&lexical);
         // Node gives each file its own path, folder and `require`
-        let path = order[idx].to_string_lossy();
-        let folder = order[idx].parent().unwrap_or(&order[idx]).to_string_lossy();
+        let file = module_ids::file_of(&order[idx]);
+        let path = file.to_string_lossy();
+        let folder = file.parent().unwrap_or(&file).to_string_lossy();
         let init = format!(
             "__commonJS((exports, module, {params}, require, {own}, __filename, __dirname) => {{\n{module_text}\n}}, {}, {})",
             js_string(&path),
@@ -288,10 +288,15 @@ fn registered(idx: usize, path: &Path, init: String) -> String {
     if idx == 0 {
         return init;
     }
-    format!(
-        "__ttRegBundled({}, {init})",
-        js_string(&path.to_string_lossy())
-    )
+    let id = js_string(&path.to_string_lossy());
+    let file = module_ids::file_of(path);
+    if *file == *path {
+        return format!("__ttRegBundled({id}, {init})");
+    }
+    // (a cached bundle runs where nothing has resolved the module's query yet)
+    let file = js_string(&file.to_string_lossy());
+    let url = module_ids::node_url(path).map_or("undefined".to_string(), |url| js_string(&url));
+    format!("__ttRegBundled({id}, {init}, {file}, {url})")
 }
 
 /// `text` as a JavaScript string literal.

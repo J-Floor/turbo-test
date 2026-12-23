@@ -361,8 +361,7 @@ fn module_specifiers_are_emitted_as_escaped_string_literals() {
 #[test]
 fn assemble_module_without_exports_has_no_export_block() {
     let out = assemble_module(
-        &["var a = 1;".into()],
-        &["__reExport(x);".into()],
+        &["var a = 1;".into(), "__reExport(x);".into()],
         &[],
         "body();",
     );
@@ -371,7 +370,7 @@ fn assemble_module_without_exports_has_no_export_block() {
         "var __tt_exports = {};\nmodule.exports = __toCommonJS(__tt_exports);\n\
          var a = 1;\n__reExport(x);\nbody();"
     );
-    let full = assemble(&[], &[], &[], "b");
+    let full = assemble(&[], &[], "b");
     assert!(full.starts_with(PREAMBLE), "{full}");
     assert!(
         full.ends_with("module.exports = __toCommonJS(__tt_exports);\nb"),
@@ -825,6 +824,7 @@ fn parts(js: &str) -> ModuleParts {
         exports_obj: "m9_exports".into(),
         resolve: Some(&resolve),
         module_path: None,
+        module_url: None,
     };
     transform_to_parts(js, &ctx).expect("transform_to_parts should succeed")
 }
@@ -899,16 +899,11 @@ fn bundled_export_star_forms() {
          export * as eAll from \"./esm\"; export * as cAll from \"./cjs\"; export { r1 } from \"./cjs\";",
     );
     assert_eq!(
-        p.re_exports,
+        p.requires,
         vec![
             "__reExport(m9_exports, (init_e(), e_exports), module.exports);",
             "__reExport(m9_exports, require_c(), module.exports);",
             "__reExport(m9_exports, require(\"ext\"), module.exports);",
-        ]
-    );
-    assert_eq!(
-        p.requires,
-        vec![
             "var import_esm_4 = (init_e(), e_exports);",
             "var import_cjs_5 = __toESM(require_c());",
             "var import_cjs_1000006 = require_c();",
@@ -1051,6 +1046,7 @@ fn transform_to_parts_in_app_mode_keeps_everything_external() {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_url: None,
     };
     let p = transform_to_parts(
         "import x from \"./esm\"; const y = require(\"./cjs\"); x(y);",
@@ -1075,6 +1071,7 @@ fn transform_to_parts_bails_on_parse_and_semantic_errors() {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_url: None,
     };
     assert!(transform_to_parts("x(", &ctx).is_none(), "parse error");
     assert!(
@@ -1103,6 +1100,7 @@ fn lower_raw(src: &str, stype: SourceType) -> Option<Vec<String>> {
         exports_obj: "__tt_exports".into(),
         resolve: None,
         module_path: None,
+        module_url: None,
     };
     let (parts, _) = lower(AstBuilder::new(&alloc), scoping, &ctx, &mut program, None)?;
     Some(

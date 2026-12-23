@@ -145,6 +145,18 @@ fn without_esbuild(p: &Project, tests: u64) {
     assert_eq!(run.code, Some(0), "{}", run.all());
 }
 
+/// In every mode, and in a project without esbuild.
+fn passes_everywhere(name: &str, files: &[(&str, &str)], tests: u64) {
+    for mode in modes::MODES {
+        modes::passes_in(&modes::project(name, files), mode, tests);
+    }
+    let p = Project::new(&format!("{name}-plain"));
+    for (path, text) in files {
+        p.file(path, text);
+    }
+    without_esbuild(&p, tests);
+}
+
 fn files<'a>(
     name: &'a str,
     source: &'a str,
@@ -228,6 +240,134 @@ fn a_package_that_node_loads() {
         p.file(name, text);
     }
     without_esbuild(&p, 4);
+}
+
+/// Vitest runs the sources of a module in the order of its statements, also those of `export *`.
+#[test]
+fn export_star_keeps_its_place() {
+    let step = |name: &'static str| format!("(globalThis.steps ??= []).push('{name}');\n");
+    let (one, two) = (
+        step("one") + "export const one = 1;",
+        step("two") + "export const two = 2;",
+    );
+    let (three, main) = (step("three") + "export const three = 3;", step("main"));
+    let app =
+        format!("import './one.js';\nexport * from './two.js';\nimport './three.js';\n{main}");
+    let kit = app
+        .replace("two.js", "two.js?q")
+        .replace("three.js", "three.js?q");
+    let test = "import { expect, it } from 'vitest';
+it('order', async () => {
+  for (const path of ['./index.js', 'kit']) {
+    globalThis.steps = [];
+    expect((await import(path)).two).toBe(2);
+    expect(globalThis.steps).toEqual(['one', 'two', 'three', 'main']);
+  }
+});";
+    let files = [
+        ("order.test.js", test),
+        ("package.json", r#"{"name":"order","type":"module"}"#),
+        ("index.js", &app),
+        ("one.js", &one),
+        ("two.js", &two),
+        ("three.js", &three),
+        (
+            "node_modules/kit/package.json",
+            r#"{"name":"kit","type":"module"}"#,
+        ),
+        ("node_modules/kit/index.js", &kit),
+        ("node_modules/kit/one.js", &one),
+        ("node_modules/kit/two.js", &two),
+        ("node_modules/kit/three.js", &three),
+    ];
+    passes_everywhere("module-query-order", &files, 1);
+}
+
+/// `kit` reads a constant that its queried part imports back, `ring` a cycle of two files.
+#[test]
+fn a_query_in_a_cycle_of_a_package() {
+    let test = "import { expect, it } from 'vitest';
+import * as kit from 'kit';
+import * as ring from 'ring';
+it('static imports', () => { expect([kit.get(), ring.get()]).toEqual(['v', 'x']); });
+it('import()', async () => {
+  expect([(await import('late')).get(), (await import('late/part.js?q')).get()]).toEqual(['v', 'v']);
+  expect((await import('late/part.js?q')).url).toMatch(/\\/late\\/part\\.js\\?q$/);
+  expect((await import('late/part.js?other')).get()).toBe('v');
+  expect(globalThis.lateRuns).toBe(1);
+});";
+    let index = "export const v = 'v'; export { get } from './part.js?q';";
+    let part = "import { v } from './index.js'; export const get = () => v; export const url = import.meta.url;";
+    let late = format!("globalThis.lateRuns = (globalThis.lateRuns ?? 0) + 1; {index}");
+    let files = [
+        ("cycle.test.js", test),
+        ("package.json", r#"{"name":"cycle","type":"module"}"#),
+        (
+            "node_modules/kit/package.json",
+            r#"{"name":"kit","type":"module"}"#,
+        ),
+        ("node_modules/kit/index.js", index),
+        ("node_modules/kit/part.js", part),
+        (
+            "node_modules/late/package.json",
+            r#"{"name":"late","type":"module"}"#,
+        ),
+        ("node_modules/late/index.js", &late),
+        ("node_modules/late/part.js", part),
+        (
+            "node_modules/ring/package.json",
+            r#"{"name":"ring","type":"module"}"#,
+        ),
+        ("node_modules/ring/index.js", "export * from './x.js';"),
+        (
+            "node_modules/ring/x.js",
+            "import { y } from './y.js?q'; export const x = 'x'; export const get = () => y();",
+        ),
+        (
+            "node_modules/ring/y.js",
+            "import { x } from './x.js'; export const y = () => x;",
+        ),
+    ];
+    passes_everywhere("module-query-cycle", &files, 2);
+}
+
+/// Vitest keeps a mock for each id as it is written, also where Node has one module for them.
+#[test]
+fn the_mock_of_a_query() {
+    let test = "import { createRequire } from 'node:module';
+import { expect, it, vi } from 'vitest';
+it('a CommonJS file of a package', async () => {
+  vi.doMock('kit/part.js?x', () => ({ v: 'mock' }));
+  expect([(await import('kit/part.js?x')).v, (await import('kit/part.js')).v]).toEqual(['mock', 'real']);
+  expect((await vi.importActual('kit/part.js?x')).v).toBe('real');
+});
+it('a timestamp', async () => {
+  vi.doMock('./m.js', () => ({ v: 'mock' }));
+  vi.doMock('./m.js?t=1234567890123', () => ({ v: 'other' }));
+  expect((await import('./m.js')).v).toBe('mock');
+  // (the Vite runner gets the id from Vite, without the timestamp)
+  if (!process.env.TURBO_VITE_MODULES) expect((await import('./m.js?t=1234567890123')).v).toBe('other');
+  vi.doUnmock('./m.js?t=1234567890123');
+  expect((await import('./m.js')).v).toBe('mock');
+});
+it('createRequire', () => {
+  const require = createRequire(import.meta.url);
+  const once = require('./old.cjs');
+  try { require('./old.cjs?x'); } catch { /* Node finds no such file */ }
+  expect([once.run, globalThis.runs]).toEqual([1, 1]);
+});";
+    let files = [
+        ("mock.test.js", test),
+        ("package.json", r#"{"name":"mock","type":"module"}"#),
+        ("m.js", "export const v = 'real';"),
+        (
+            "old.cjs",
+            "globalThis.runs = (globalThis.runs ?? 0) + 1; exports.run = globalThis.runs;",
+        ),
+        ("node_modules/kit/package.json", r#"{"name":"kit"}"#),
+        ("node_modules/kit/part.js", "exports.v = 'real';"),
+    ];
+    passes_everywhere("module-query-mock", &files, 3);
 }
 
 /// Coverage counts what each of the modules ran under the name of the file.

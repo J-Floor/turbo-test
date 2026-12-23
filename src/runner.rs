@@ -48,8 +48,7 @@ mod mock_graph;
 #[path = "module_hooks.rs"]
 mod module_hooks;
 #[path = "module_ids.rs"]
-mod module_ids;
-pub(crate) use module_ids::is_queried_script;
+pub(crate) mod module_ids;
 use module_ids::{
     file_of, is_node_module, node_kind, node_source, node_url, resolve_id, script_id,
 };
@@ -5106,8 +5105,11 @@ fn native_dep_race_probe(file: &Path) -> Option<std::sync::Arc<std::sync::atomic
     Some(count)
 }
 
+/// The bundle of the package module `file` (a registry id: it can have a query).
 fn native_dep_cjs(file: &Path) -> Option<String> {
     use std::hash::{Hash, Hasher};
+    let id = file;
+    let file = &*file_of(id);
     let raw = std::fs::read_to_string(file).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     raw.hash(&mut h);
@@ -5124,11 +5126,13 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v10: sub-modules registered through __ttRegBundled at definition (turbo-test#316)
     // v11: modules take `require` as a parameter; a declared `require` is told apart by value
     // v12: each module has its own `require`, `__filename` and `__dirname`
-    "native-dep-v12-bundle".hash(&mut h);
+    // v13: `./m.js?a` is a part of the bundle, `export *` keeps its place among the imports
+    "native-dep-v13-bundle".hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)
-    file.hash(&mut h);
+    id.hash(&mut h);
+    module_ids::external(file).hash(&mut h); // Vite and Node name a query's module differently
     if let Some(manifest) = file
         .ancestors()
         .skip(1)
@@ -5162,7 +5166,7 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     if let Some(count) = race_count {
         count.fetch_add(1, Ordering::Relaxed);
     }
-    let code = dep_interop(crate::bundler::bundle(file)?, node);
+    let code = dep_interop(crate::bundler::bundle(id)?, node);
     write_atomic(&cache, &code);
     Some(code)
 }
@@ -6669,7 +6673,7 @@ fn read_transformed_mr(abs: &Path, prefer_metadata: bool) -> Option<Option<Strin
                 return Some(None);
             }
         }
-        esbuild_bundle_dep_cjs(abs).map(Some)
+        esbuild_bundle_dep_cjs(&file_of(abs)).map(Some)
     } else {
         read_transformed_mr_app(abs, prefer_metadata)
     }
@@ -7709,11 +7713,12 @@ fn module_source_entries(abs: &Path) -> usize {
 
 fn module_source(abs: &Path, prefer_metadata: bool) -> Option<Arc<ModuleSource>> {
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stamp = source_stamp(abs)?;
+    let file = &*file_of(abs);
+    let stamp = source_stamp(file)?;
     let key: SourceKey = (
         abs.to_path_buf(),
         prefer_metadata,
-        ts_commonjs_no_interop(abs),
+        ts_commonjs_no_interop(file),
     );
     let map = shared_sources();
     let hit = |m: &mut HashMap<SourceKey, SharedSource>| {
@@ -8085,6 +8090,14 @@ fn build_cjs_call_ctx<'s>(scope: &mut v8::PinScope<'s, '_>, id: &Path) -> Option
     let filename = v8::String::new(scope, &abs.to_string_lossy())?;
     let importer = v8::String::new(scope, &id.to_string_lossy())?;
     let require = cjs_require_for(scope, global, abs, dir_str, importer)?;
+    // (a hook's module that is no file: Node takes its URL for a path)
+    let (filename, dir_str) = match module_ids::virtual_url(id) {
+        Some(url) => {
+            let dir = url.rsplit_once('/').map_or(".", |(dir, _)| dir);
+            (v8::String::new(scope, &url)?, v8::String::new(scope, dir)?)
+        }
+        None => (filename, dir_str),
+    };
     Some(CjsCallCtx {
         global,
         dir_str,
@@ -8119,8 +8132,11 @@ fn compile_cjs_wrapper<'s>(
     if let Some(source) = node_source(abs) {
         return compile_node_wrapper(scope, &file_of(abs), &source);
     }
-    let abs = &*file_of(abs);
-    let Some(module) = module_source_for(abs, prefer_metadata) else {
+    let id = abs;
+    let abs = &*file_of(id);
+    // a package's bundle depends on the query it starts from, an app module's code does not
+    let source = if in_node_modules(abs) { id } else { abs };
+    let Some(module) = module_source_for(source, prefer_metadata) else {
         throw_transform_failure(scope, abs);
         return None;
     };
@@ -9082,7 +9098,10 @@ fn native_require_scoped(
     if hooked.is_none() && require_pre_resolve(scope, &mut rv, &dir, &spec) {
         return;
     }
-    let Some(abs) = hooked.or_else(|| resolve_required(&spec, Path::new(&dir), esm)) else {
+    let created = !esm && args.get(3).is_undefined();
+    let found = || resolve_required(&spec, Path::new(&dir), esm);
+    let found = hooked.or_else(|| found().map(|id| if created { created_id(id) } else { id }));
+    let Some(abs) = found else {
         require_unresolved(scope, &mut rv, &args, &dir, &spec);
         return;
     };
@@ -9113,6 +9132,16 @@ fn native_require_scoped(
 fn resolve_required(spec: &str, dir: &Path, esm: bool) -> Option<PathBuf> {
     let abs = resolve_spec_as(spec, dir, esm)?;
     Some(query_mock_variant(spec, abs, dir))
+}
+
+/// A `module.createRequire` function is Node's own: it has one instance of a CommonJS file, whatever
+/// the query.
+fn created_id(id: PathBuf) -> PathBuf {
+    let file = file_of(&id);
+    if *file == *id || is_mocked(&id) || detect_kind(&id) != Kind::Cjs {
+        return id;
+    }
+    file.into_owned()
 }
 
 /// The module that `module.registerHooks` gives a `require`, or the static import that one stands
@@ -9849,7 +9878,7 @@ fn link_required(scope: &mut v8::PinScope, module: v8::Local<v8::Module>, spec: 
 /// strips the query to find the file.
 fn mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
     let abs = resolve_spec(spec, dir)?;
-    if let Some(id) = script_id(spec, &abs, dir) {
+    if let Some(id) = module_ids::mock_id(spec, &abs) {
         return Some(id);
     }
     Some(match spec.split_once('?') {
@@ -9877,10 +9906,18 @@ fn runtime_mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
     mock_key(spec, dir)
 }
 
-/// The registry key an import of `spec` (resolved to `abs`) from `dir` uses: a script's own id
-/// (`script_id`), the query-suffixed key when a mock is registered under it (see mock_key), else the
-/// module's own path.
+fn is_mocked(key: &Path) -> bool {
+    REGISTRY.with(|registry| registry.borrow().mocks.contains_key(key))
+}
+
+/// The registry key an import of `spec` (resolved to `abs`) from `dir` uses: the id of a mocked
+/// script, else a script's own id (`script_id`), the query-suffixed key when a mock is registered
+/// under it (see mock_key), else the module's own path.
 fn query_mock_variant(spec: &str, abs: PathBuf, dir: &Path) -> PathBuf {
+    let requested = module_ids::requested_id(spec, &abs, dir);
+    if let Some(id) = requested.filter(|id| is_mocked(id)) {
+        return id;
+    }
     if let Some(id) = script_id(spec, &abs, dir) {
         return id;
     }
@@ -9889,9 +9926,7 @@ fn query_mock_variant(spec: &str, abs: PathBuf, dir: &Path) -> PathBuf {
     };
     let key = PathBuf::from(format!("{}?{query}", abs.display()));
     // vite's `?raw` / `?url` / asset-with-query ids are modules of their own (turbo-test#148)
-    if REGISTRY.with(|r| r.borrow().mocks.contains_key(&key))
-        || crate::vite_asset::is_asset_id(&key)
-    {
+    if is_mocked(&key) || crate::vite_asset::is_asset_id(&key) {
         key
     } else {
         abs
@@ -10063,11 +10098,18 @@ fn native_import_actual_scoped(
         }
         return;
     }
-    let Some(abs) = resolve_spec(&spec, Path::new(&dir)) else {
+    let dir = Path::new(&dir);
+    if let Some(exports) = module_hooks::import_actual(scope, dir, &spec) {
+        if let Some(exports) = exports {
+            rv.set(exports);
+        }
+        return;
+    }
+    let Some(abs) = resolve_spec(&spec, dir) else {
         throw_module_not_found(scope, &spec, args.get(0));
         return;
     };
-    let id = query_mock_variant(&spec, abs, Path::new(&dir));
+    let id = script_id(&spec, &abs, dir).unwrap_or_else(|| query_mock_variant(&spec, abs, dir));
     if import_actual_asset(scope, &mut rv, &spec, &id, args.get(0)) {
         return;
     }
@@ -10127,6 +10169,7 @@ fn remove_cached_mock(registry: &mut Registry, path: &Path) {
     registry.cjs_synth_by_path.remove(path);
     registry.cjs_export_names.remove(path);
     registry.esm_by_path.remove(path);
+    module_hooks::forget_links(path);
     async_modules::forget(registry, path);
 }
 
@@ -10161,7 +10204,7 @@ fn isolated_registry_path(path: &Path, registry: &Registry, virtual_scope: bool)
     if is_virtual_mock_path(path) {
         return virtual_scope;
     }
-    if is_node_module(path) {
+    if module_ids::is_node_instance(path) {
         return false; // Node keeps what it has loaded
     }
     (is_app_path(path) || (virtual_scope && !path.to_string_lossy().starts_with('<')))
@@ -10210,6 +10253,7 @@ fn native_reset_modules(
             .collect();
         for path in paths {
             remove_cached_mock(&mut registry, &path);
+            module_ids::forget_source(&path);
         }
         forget_mocked_actuals(&mut registry);
     });
@@ -13217,7 +13261,8 @@ fn node_tmpdir(var: impl Fn(&str) -> Option<String>) -> String {
 /// turbo-test#316: `__ttRegBundled(absolute_path, init)`, called by a package bundle for each
 /// sub-module as it is defined: when a `require('pkg/subpath')` already loaded that file, the
 /// bundle uses that instance (`init` becomes `() => its exports`); otherwise `init` is registered
-/// to run on the module's first require — from the bundle or outside — so both share it.
+/// to run on the module's first require — from the bundle or outside — so both share it. A module
+/// with a query has its file and its URL as two more arguments.
 fn native_reg_bundled(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -13225,6 +13270,12 @@ fn native_reg_bundled(
 ) {
     let abs = PathBuf::from(&*args.get(0).to_rust_string_lossy(scope));
     let init = args.get(1);
+    if args.get(2).is_string() {
+        let file = args.get(2).to_rust_string_lossy(scope).into();
+        let url = args.get(3);
+        let url = url.is_string().then(|| url.to_rust_string_lossy(scope));
+        module_ids::keep_bundled(&abs, file, url);
+    }
     let loaded = REGISTRY.with(|r| real_loaded_exports(&r.borrow(), &abs));
     let returned = match loaded {
         Some(exports) => {

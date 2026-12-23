@@ -72,7 +72,7 @@ fn node_request(importer: &Path, spec: &str, kind: Request) -> Option<(String, S
     if is_test_api_module(spec) {
         return None;
     }
-    let by_node = is_node_module(importer) || module_ids::external(&file_of(importer));
+    let by_node = node_url(importer).is_some() || module_ids::external(&file_of(importer));
     if kind == Request::Require || by_node {
         return Some((spec.to_string(), module_ids::url(importer)?));
     }
@@ -83,11 +83,14 @@ fn node_request(importer: &Path, spec: &str, kind: Request) -> Option<(String, S
 fn from_vitest(importer: &Path, spec: &str) -> Option<(String, String)> {
     let file = file_of(importer);
     let dir = file.parent()?;
-    let mocked = runtime_mock_key(spec, dir)
-        .is_some_and(|key| REGISTRY.with(|registry| registry.borrow().mocks.contains_key(&key)));
-    if mocked {
+    if requested_key(spec, dir).is_some_and(|key| is_mocked(&key)) {
         return None;
     }
+    from_evaluator(dir, spec)
+}
+
+/// The import of `spec` that Vitest's evaluator leaves to Node.
+fn from_evaluator(dir: &Path, spec: &str) -> Option<(String, String)> {
     let root = std::env::current_dir().ok()?;
     let evaluator = module_ids::url(&root.join("node_modules/vitest/dist/module-evaluator.js"))?;
     if is_node_builtin(spec) {
@@ -100,6 +103,14 @@ fn from_vitest(importer: &Path, spec: &str) -> Option<(String, String)> {
         .then(|| module_ids::url(&id))
         .flatten()
         .map(|url| (url, evaluator))
+}
+
+/// Where a mock of what an app module in `dir` imports would be.
+fn requested_key(spec: &str, dir: &Path) -> Option<PathBuf> {
+    if is_node_builtin(spec) {
+        return Some(builtin_mock_key(spec));
+    }
+    Some(query_mock_variant(spec, resolve_spec(spec, dir)?, dir))
 }
 
 fn ask(
@@ -128,6 +139,36 @@ fn ask(
     ];
     let id = run.call(scope, undefined, &args)?;
     Some(id.to_rust_string_lossy(scope).into())
+}
+
+/// The real module that `vi.importActual(spec)` in the folder `dir` gets through the hooks: `None`
+/// when they do not see it, `Some(None)` when it has failed.
+pub(super) fn import_actual<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    dir: &Path,
+    spec: &str,
+) -> Option<Option<v8::Local<'s, v8::Value>>> {
+    if !on() || module_ids::external(dir) {
+        return None;
+    }
+    let (spec, parent) = from_evaluator(dir, spec)?;
+    let id = ask(scope, &spec, &parent, Request::Import, None);
+    Some(id.and_then(|id| actual(scope, &id)))
+}
+
+fn actual<'s>(scope: &mut v8::PinScope<'s, '_>, id: &Path) -> Option<v8::Local<'s, v8::Value>> {
+    if detect_kind(id) == Kind::Cjs {
+        let exports = actual_exports(scope, id)?;
+        return Some(v8::Local::new(scope, &exports));
+    }
+    let mocked = is_mocked(id).then(|| take_mock_entries(id));
+    let module = load_graph(scope, id);
+    let linked = module.filter(|module| link_required(scope, *module, &id.to_string_lossy()));
+    let exports = linked.and_then(|module| required_node_module(scope, module, id));
+    if let Some(mocked) = mocked {
+        restore_mock_entries(id, mocked, exports.is_some());
+    }
+    exports
 }
 
 /// A static import of `importer`: loads its module and keeps it for the link.
@@ -184,6 +225,16 @@ pub(super) fn link(scope: &mut v8::PinScope, importer: &Path, spec: &str) -> Opt
     })
 }
 
+/// The module `importer` is to be loaded again: its imports ask anew.
+pub(super) fn forget_links(importer: &Path) {
+    LINKS.with(|links| {
+        let mut links = links.borrow_mut();
+        if !links.is_empty() {
+            links.retain(|(from, _), _| from != importer);
+        }
+    });
+}
+
 pub(super) fn keep_attributes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     attributes: v8::Local<'s, v8::FixedArray>,
@@ -237,6 +288,9 @@ fn import_attributes<'s>(
 fn is_loaded(id: &Path) -> bool {
     REGISTRY.with(|registry| {
         let registry = registry.borrow();
+        if registry.mocks.contains_key(id) {
+            return registry.real_exports.contains_key(id) || registry.real_esm.contains_key(id);
+        }
         registry.cjs_exports.contains_key(id)
             || registry.cjs_synth_by_path.contains_key(id)
             || registry.cjs_lazy.contains_key(id)

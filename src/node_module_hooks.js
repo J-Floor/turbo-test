@@ -38,12 +38,6 @@ __module.registerHooks = function registerHooks(hooks) {
   __hookCheckFunction(load, 'load');
   return new ModuleHooks(resolve, load);
 };
-function __resetModuleHooks() {
-  if (__moduleHooks.resolve.length + __moduleHooks.load.length === 0) return;
-  __moduleHooks.resolve.length = __moduleHooks.load.length = 0;
-  __moduleHooks.required.clear();
-  __hooksChanged();
-}
 
 function __hookWrong(expected, hook, property, value) {
   return __codecError(TypeError, 'ERR_INVALID_RETURN_PROPERTY_VALUE', `Expected ${expected} to be returned for the "${property}" from the "${hook}" hook but got ${__bufferReceived(value)}.`);
@@ -234,7 +228,9 @@ function __ttHooksResolve(specifier, parent, kind) {
   if (!__moduleHooks.resolve.length) return undefined;
   const parentURL = parent.startsWith('/') ? globalThis.__pathToFileURL(parent).href : parent;
   const { url } = __hookResolve(specifier, parentURL, kind, kind === 'import' ? {} : undefined);
-  return kind === 'import' ? url : __hookName(url);
+  if (kind === 'import') return url;
+  // (a built-in module keeps the form it was asked for in)
+  return __hookName(specifier.startsWith('node:') ? url : url.replace(/^node:/, ''));
 }
 // `Module`, which Node exports as the module itself, has all of its functions
 for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(__module))) {

@@ -58,7 +58,18 @@ export const url = import.meta.url;
         "export const kind = 'import';",
     ),
     ("node_modules/dual/require.js", "exports.kind = 'require';"),
+    (
+        "node_modules/named/package.json",
+        r##"{"name":"named","imports":{"#kind":{"node":"./node.js","default":"./default.js"}}}"##,
+    ),
+    (
+        "node_modules/named/index.js",
+        "exports.kind = () => require('#kind'); exports.load = () => import('#kind');",
+    ),
+    ("node_modules/named/node.js", "exports.name = 'node';"),
+    ("node_modules/named/default.js", "exports.name = 'default';"),
     ("app.js", "export const app = 1;"),
+    ("uses.js", "export { n } from 'kit-esm/n6.js';"),
     ("seen.js", "export { url } from 'kit/late.mjs?static';"),
     ("other.js", "export { deep } from './deep.js';"),
     ("deep.js", "export const deep = 1;"),
@@ -116,9 +127,9 @@ fn hooks_follow_node() {
     let manifest = r#"{"name":"hooked"}"#;
     common::node_passes(&project("module-hooks", manifest, test), test.0);
     for mode in modes::MODES {
-        modes::passes_in(&project("module-hooks", manifest, test), mode, 15);
+        modes::passes_in(&project("module-hooks", manifest, test), mode, 18);
     }
-    passes_without_esbuild("module-hooks-plain", manifest, test, 15);
+    passes_without_esbuild("module-hooks-plain", manifest, test, 18);
 }
 
 /// Expected values are Vitest's.
@@ -133,6 +144,47 @@ fn hooks_see_what_vitest_leaves_to_node() {
         modes::passes_in(&project("module-hooks-seen", manifest, test), mode, 7);
     }
     passes_without_esbuild("module-hooks-seen-plain", manifest, test, 7);
+}
+
+/// What a hook changed ends with it, once the modules are reset. Expected values are Vitest's.
+#[test]
+fn a_reset_forgets_the_hooks() {
+    let test = (
+        "reset.test.js",
+        include_str!("data/module-hooks/reset.test.js"),
+    );
+    let manifest = r#"{"name":"hooked","type":"module"}"#;
+    for mode in modes::MODES {
+        modes::passes_in(&project("module-hooks-reset", manifest, test), mode, 5);
+    }
+    passes_without_esbuild("module-hooks-reset-plain", manifest, test, 5);
+}
+
+/// With `isolate: false` the hooks of a setup file, which runs once, serve every test file.
+#[test]
+fn a_setup_file_registers_hooks_for_all_test_files() {
+    let file = "import { expect, it } from 'vitest';
+import { load } from 'kit-esm';
+it('hooked', async () => { expect((await load('./n5.js?' + import.meta.url)).n).toBe('hooked'); });";
+    let setup = "import { registerHooks } from 'node:module';
+registerHooks({ load(url, context, next) {
+  const loaded = next(url, context);
+  return url.includes('/n5.js') ? { ...loaded, source: String(loaded.source).replace('n = 5', \"n = 'hooked'\") } : loaded;
+} });";
+    let config = "export default { test: { setupFiles: ['./setup.js'], isolate: false } };";
+    let more = [
+        ("setup.js", setup),
+        ("vitest.config.mjs", config),
+        ("two.test.js", file),
+    ];
+    for mode in modes::MODES {
+        let manifest = r#"{"name":"hooked","type":"module"}"#;
+        let p = project("module-hooks-setup", manifest, ("one.test.js", file));
+        for (name, text) in more {
+            p.file(name, text);
+        }
+        modes::passes_in(&p, mode, 2);
+    }
 }
 
 /// Vite's `native` config loader tracks what the config imports with a resolve hook, and runs the
