@@ -36,7 +36,9 @@ fn link_node_modules(p: &Project) {
 
 fn passes(p: &Project, passed: u64, env: &[(&str, &str)]) {
     let env = [env, &[("WORKER_TEST_UNSUPPORTED", "1")]].concat();
-    let run = turbo_test(&p.dir, &["--reporter", "json"], &env);
+    // (an RSA key takes a debug build seconds to make)
+    let args = ["--reporter", "json", "--testTimeout", "30000"];
+    let run = turbo_test(&p.dir, &args, &env);
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], passed, "{env:?}\n{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{env:?}\n{}", run.all());
