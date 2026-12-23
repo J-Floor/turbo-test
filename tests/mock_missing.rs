@@ -56,17 +56,21 @@ import { app } from 'gone';
 import { got } from './uses.js';
 import { got as subs } from './subs.js';
 import { got as file } from './file.js';
+import { b as broken } from './broken.js';
 const values = vi.hoisted(() => ({ app: 'hoisted' }));
 vi.mock('gone', () => ({ app: values.app }));
 vi.mock('gone/sub', async () => ({ a: await 'async' }));
 vi.mock('@gone/scoped', () => ({ b: 'late' }));
 vi.mock('./missing.js', () => ({ r: 'file' }));
+vi.mock('./broken.js', () => ({ b: 'whole' }));
+it('a file that does not parse', () => { expect(broken).toBe('whole'); });
 it('vi.mock', () => { expect([app, got, subs, file]).toEqual(['hoisted', 'hoisted', ['async', 'late'], 'file']); });
 ";
 const NEXT: &str = "import { expect, it } from 'vitest';
 it('a mock ends with its file', async () => { await expect(import('gone')).rejects.toThrow('gone'); });
 ";
-const FILES: [(&str, &str); 12] = [
+const FILES: [(&str, &str); 13] = [
+    ("broken.js", "export const b = ;"),
     ("a.test.js", DO_MOCK),
     ("b.test.js", HOISTED),
     ("c.test.js", NEXT),
@@ -102,7 +106,7 @@ const FILES: [(&str, &str); 12] = [
 #[test]
 fn a_mock_stands_for_a_module_that_is_not_there() {
     for mode in modes::MODES {
-        modes::passes_in(&modes::project("mock-missing", &FILES), mode, 7);
+        modes::passes_in(&modes::project("mock-missing", &FILES), mode, 8);
     }
 }
 
@@ -118,6 +122,6 @@ fn without_a_transformer() {
     }
     let args = ["--jobs", "1", "--reporter", "json"];
     let run = turbo_test(&p.dir, &args, &[]);
-    assert_eq!(json_report(&run)["numPassedTests"], 7, "{}", run.all());
+    assert_eq!(json_report(&run)["numPassedTests"], 8, "{}", run.all());
     assert_eq!(run.code, Some(0), "{}", run.all());
 }

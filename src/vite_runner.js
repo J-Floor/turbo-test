@@ -413,11 +413,14 @@ const __viteRunner = (() => {
     return pending;
   }
 
-  // A module that is not there has the error of its import in the place of a reply. A mock knows it
-  // by its specifier, as it is written.
-  function missingMock(url, dynamic, error) {
-    const key = mockName(url), mock = mocks.get(key);
-    if (!mock || (dynamic && url.startsWith('.'))) throw error;
+  // A module that is not there, or that Vite cannot transform, has the error of its import in the
+  // place of a reply. A mock knows one that is not there by its specifier, as it is written.
+  function missingMock(url, importer, dynamic, error) {
+    const missing = error.code === 'ERR_MODULE_NOT_FOUND';
+    if (!mocks.size || (missing && dynamic && url.startsWith('.'))) throw error;
+    const key = missing ? mockName(url) : resolveMockKey(url, importer);
+    const mock = mocks.get(key);
+    if (!mock || !(missing || mock.factory)) throw error;
     return [key, mock, { missing: error }];
   }
   async function importActualReply(reply, callstack) {
@@ -431,7 +434,7 @@ const __viteRunner = (() => {
       const reply = fetchModule(url, importer, dynamic);
       const key = mocks.size > 0 ? mockKey(reply) : undefined;
       return [key, mocks.get(key), reply];
-    } catch (error) { return missingMock(url, dynamic, error); }
+    } catch (error) { return missingMock(url, importer, dynamic, error); }
   }
   function runImport(url, importer, callstack, dynamic) {
     try {
