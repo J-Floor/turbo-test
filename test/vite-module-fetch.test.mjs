@@ -16,6 +16,8 @@ const FILES = {
   'src/typed.ts': 'const size: number = 2\nexport { size }\n',
   'src/plain.js': 'export const plain = 1\n',
   'src/tool.js': '#!/usr/bin/env node\nexport const tool = 1\n',
+  'src/stamped.js': 'export * from "./once.js?t=1234567890123"\n',
+  'src/once.js': 'export const once = 1\n',
   'src/broken.ts': 'export const = 1\n',
   'node_modules/oldpkg/package.json': '{ "main": "index.js" }',
   'node_modules/oldpkg/index.js': 'exports.old = 1\n',
@@ -162,11 +164,26 @@ test('an import that is no file stays as it is', async () => {
   assert.deepEqual(await outside('node:fs'), { externalize: 'node:fs', type: 'module' });
 });
 
+test('a module of Node that Vite replaces for a browser is loaded by Node', async () => {
+  const { project } = await projectWith({ environment: 'jsdom' });
+  const fetch = moduleFetcher(project, '/none');
+  for (const name of ['node:os', 'os']) {
+    const url = `/@id/__vite-browser-external:${name}`;
+    assert.deepEqual(await fetch(project.vite.environments.client, url), { externalize: 'node:os', type: 'builtin' });
+  }
+});
+
 test('an import that Vite has not resolved is resolved from its importer', async () => {
   const { reply } = await fetched('./typed', '<root>/src/plain.js');
   assert.deepEqual([reply.id, reply.file, reply.url], [`${root}/src/typed.ts`, `${root}/src/typed.ts`, '/src/typed.ts']);
   const { reply: external } = await fetched('oldpkg', '<root>/src/plain.js');
   assert.deepEqual(external, { externalize: `${root}/node_modules/oldpkg/index.js`, type: 'module' });
+});
+
+test('a module that is first imported with a timestamp is found without it', async () => {
+  await fetched('/src/stamped.js');
+  const { reply } = await fetched('/src/once.js');
+  assert.deepEqual([reply.id, reply.url], [`${root}/src/once.js`, '/src/once.js']);
 });
 
 test('a module has the code and the map of the transform, and no other map', async () => {
@@ -286,6 +303,18 @@ test('the folder is tagged as a cache, loses old entries and goes with --clearCa
   assert.deepEqual([fs.existsSync(old), fs.existsSync(young)], [false, true]);
   clearModuleCache([{ config: { root } }]);
   assert.equal(fs.existsSync(cacheRoot()), false);
+});
+
+test('the clean-up leaves the folder of the run, also when it is old and empty', async () => {
+  await run();
+  const [entry] = entries();
+  const folder = path.dirname(entry);
+  for (const one of entries()) fs.rmSync(one);
+  const longAgo = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+  for (const one of [folder, path.join(cacheRoot(), 'CACHEDIR.TAG')]) fs.utimesSync(one, longAgo, longAgo);
+  await run();
+  assert.equal(entries().length > 0, true);
+  clearModuleCache([{ config: { root } }]);
 });
 
 test('the option is read where Vitest 4 has it', async () => {

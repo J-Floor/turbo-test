@@ -1882,6 +1882,7 @@ Options:
 /// Flags that take no value (their `--no-` forms included): the runner's own, the vitest ones with
 /// no effect on a native single run, and the launcher's.
 const BOOLEAN_FLAGS: &[&str] = &[
+    "--clearCache",
     "-h",
     "--help",
     "-v",
@@ -2276,7 +2277,9 @@ fn check_option(args: &[&str], i: &mut usize) -> Result<(), String> {
     let next_is_value = args.get(*i + 1).is_some_and(|n| !n.starts_with('-'));
     match flag_arity(key) {
         // (only this mode keeps modules)
-        None if key == "--clearCache" && crate::vite_modules::enabled() => Ok(()),
+        Some(_) if key == "--clearCache" && !crate::vite_modules::enabled() => {
+            Err(unknown_option_message(key))
+        }
         None => Err(unknown_option_message(key)),
         Some(Arity::None) if inline.is_some() => {
             Err(refused_value_message(key, inline.unwrap_or_default()))
@@ -2392,13 +2395,15 @@ pub(crate) fn project_folder(raw: &[String]) -> PathBuf {
     named.map_or_else(|| cwd.clone(), |folder| cwd.join(folder))
 }
 
-/// The config file a canonical argv names (the last one wins, as in the plan).
-fn named_config(args: &[String]) -> Option<String> {
+/// The value a canonical argv gives an option under one of its `names` (the last one wins, as in the
+/// plan).
+fn named_value(args: &[String], names: &[&str]) -> Option<String> {
     args.iter().enumerate().rev().find_map(|(i, a)| {
-        if a == "--config" || a == "-c" {
+        if names.contains(&a.as_str()) {
             return args.get(i + 1).filter(|v| !v.starts_with('-')).cloned();
         }
-        a.strip_prefix("--config=").map(String::from)
+        let (name, value) = a.split_once('=')?;
+        names.contains(&name).then(|| value.to_string())
     })
 }
 
@@ -2415,23 +2420,32 @@ pub(crate) fn names_jobs(raw: &[String]) -> bool {
 fn run_vite_host(raw: &[String], cwd: &Path) {
     let host =
         std::env::var("TURBO_VITE_HOST").as_deref() == Ok("1") || crate::vite_modules::enabled();
+    let args = canonical_argv(raw);
+    let mode = named_value(&args, &["--mode"]);
     if !host || std::env::var_os("TURBO_RESOLVED_CONFIG").is_some() {
+        if let Some(mode) = mode {
+            std::env::set_var("TURBO_MODE", mode);
+        }
         return;
     }
-    let config = named_config(&canonical_argv(raw)).map(|c| absolute_in(cwd, Path::new(&c)));
+    let config = named_value(&args, &["--config", "-c"]).map(|c| absolute_in(cwd, Path::new(&c)));
+    let given = crate::vite_host::Given {
+        config: config.as_deref(),
+        mode: mode.as_deref(),
+    };
     let base = std::env::var_os("TURBO_CACHE_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let out = base.join(format!("vite-host-{}", std::process::id()));
-    if canonical_argv(raw).iter().any(|arg| arg == "--clearCache") {
-        let cleared = crate::vite_host::clear_cache(cwd, config.as_deref(), &out);
+    if args.iter().any(|arg| arg == "--clearCache") {
+        let cleared = crate::vite_host::clear_cache(cwd, given, &out);
         if let Err(error) = &cleared {
             eprintln!("turbo-test: {error}");
         }
         std::process::exit(i32::from(cleared.is_err()));
     }
     let resolved = if crate::vite_modules::enabled() {
-        crate::vite_host::serve(cwd, config.as_deref(), &out, 1)
+        crate::vite_host::serve(cwd, given, &out, 1)
     } else {
-        crate::vite_host::resolve(cwd, config.as_deref(), &out)
+        crate::vite_host::resolve(cwd, given, &out)
     };
     match resolved {
         Ok(path) => {
@@ -2966,6 +2980,7 @@ fn launcher_flag(key: &str, opts: &mut Opts, take_val: &mut dyn FnMut() -> Optio
         // Boolean / no-effect vitest flags — dropped (NO value consumed, so a following test
         // file isn't eaten).
         "--run"
+        | "--clearCache" // (`run_vite_host` has seen it)
         | "--watch"
         | "-w"
         | "--no-watch"

@@ -48,14 +48,21 @@ fn write_host(out_dir: &Path) -> Result<PathBuf, String> {
     Ok(out_dir.join("vite-config-host.mjs"))
 }
 
-/// Resolve the config for `root` (and an explicit `--config`), write it under `out_dir` and
+/// What the command line says about the configuration.
+#[derive(Clone, Copy)]
+pub struct Given<'a> {
+    pub config: Option<&'a Path>,
+    pub mode: Option<&'a str>,
+}
+
+/// Resolve the config for `root` (and an explicit `--config` or `--mode`), write it under `out_dir` and
 /// return its path. Any host failure is an error: there is no static fallback.
-pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<PathBuf, String> {
+pub fn resolve(root: &Path, given: Given, out_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     *HOST_OUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_dir.to_path_buf());
     let script = write_host(out_dir)?;
-    let (held, config) = hold_host(root, config, &script)?;
+    let (held, config) = hold_host(root, given, &script)?;
     *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
     let resolved = out_dir.join("resolved-config.json");
     crate::resolved_config::parse(&config)?;
@@ -65,17 +72,35 @@ pub fn resolve(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<Pat
 }
 
 /// `--clearCache`: remove the project's caches of transformed modules.
-pub fn clear_cache(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result<(), String> {
+pub fn clear_cache(root: &Path, given: Given, out_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let script = write_host(out_dir)?;
-    let status = host_command(root, config, &script, "--clear").status();
+    let mut command = host_command(root, given, &script, "--clear");
+    let output = command.stderr(Stdio::inherit()).output();
     let _ = std::fs::remove_dir_all(out_dir);
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("the Vite config host failed ({status})")),
-        Err(e) => Err(format!("cannot start the Vite host ({}): {e}", node())),
+    let output = output.map_err(|e| format!("cannot start the Vite host ({}): {e}", node()))?;
+    let reason = clear_failure(&String::from_utf8_lossy(&output.stdout));
+    match reason {
+        _ if output.status.success() => Ok(()),
+        Some(reason) => Err(format!("the cache could not be cleared: {reason}")),
+        None => Err(format!("the Vite config host failed ({})", output.status)),
     }
+}
+
+/// Why the host did not clear the caches. What Vitest printed is passed on.
+fn clear_failure(stdout: &str) -> Option<String> {
+    let mut reason = None;
+    for line in stdout.lines() {
+        match line.strip_prefix(PROTOCOL) {
+            Some(reply) => {
+                let reply: Value = serde_json::from_str(reply).ok()?;
+                reason = reply["failed"].as_str().map(String::from);
+            }
+            None => println!("{line}"),
+        }
+    }
+    reason
 }
 
 /// The host that resolved the configuration. It lives until [`shutdown`], as Vitest's own process
@@ -83,12 +108,8 @@ pub fn clear_cache(root: &Path, config: Option<&Path>, out_dir: &Path) -> Result
 static HELD: Mutex<Option<Service>> = Mutex::new(None);
 
 /// Start the host with `--hold`; its stderr is reported when it fails.
-fn hold_host(
-    root: &Path,
-    config: Option<&Path>,
-    script: &Path,
-) -> Result<(Service, String), String> {
-    let mut command = host_command(root, config, script, "--hold");
+fn hold_host(root: &Path, given: Given, script: &Path) -> Result<(Service, String), String> {
+    let mut command = host_command(root, given, script, "--hold");
     let mut service = start_host(command.stderr(Stdio::piped()))?;
     let mut stderr = service._child.stderr.take().ok_or("no host stderr")?;
     let errors = std::thread::spawn(move || {
@@ -109,11 +130,14 @@ fn hold_host(
     ))
 }
 
-fn host_command(root: &Path, config: Option<&Path>, script: &Path, mode: &str) -> Command {
+fn host_command(root: &Path, given: Given, script: &Path, task: &str) -> Command {
     let mut command = Command::new(node());
-    command.arg(script).arg(root).arg(mode).current_dir(root);
-    if let Some(config) = config {
+    command.arg(script).arg(root).arg(task).current_dir(root);
+    if let Some(config) = given.config {
         command.arg("--config").arg(config);
+    }
+    if let Some(mode) = given.mode {
+        command.arg("--mode").arg(mode);
     }
     command
 }
@@ -177,7 +201,16 @@ struct Service {
 struct ServeSpec {
     root: PathBuf,
     config: Option<PathBuf>,
+    mode: Option<String>,
     script: PathBuf,
+}
+impl ServeSpec {
+    fn given(&self) -> Given<'_> {
+        Given {
+            config: self.config.as_deref(),
+            mode: self.mode.as_deref(),
+        }
+    }
 }
 
 fn pool() -> &'static [Mutex<Option<Service>>; MAX_POOL_WORKERS] {
@@ -281,11 +314,11 @@ fn canonical_project_name(project: &str) -> String {
 
 fn spawn_host_child(
     root: &Path,
-    config: Option<&Path>,
+    given: Given,
     script: &Path,
     worker_only: bool,
 ) -> Result<(Service, String), String> {
-    let mut command = host_command(root, config, script, "--serve");
+    let mut command = host_command(root, given, script, "--serve");
     if worker_only {
         command.arg("--worker");
     }
@@ -311,7 +344,7 @@ fn unsupported(first: &str) -> Option<String> {
 /// config's path.
 pub fn serve(
     root: &Path,
-    config: Option<&Path>,
+    given: Given,
     out_dir: &Path,
     prewarm_workers: usize,
 ) -> Result<PathBuf, String> {
@@ -330,13 +363,14 @@ pub fn serve(
     let script = write_host(out_dir)?;
     let spec = ServeSpec {
         root: root.to_path_buf(),
-        config: config.map(Path::to_path_buf),
+        config: given.config.map(Path::to_path_buf),
+        mode: given.mode.map(String::from),
         script: script.clone(),
     };
     *SERVE_SPEC.lock().unwrap() = Some(spec);
     slot_spawned()[0].store(true, Ordering::Release);
     spawn_pool_range(1, prewarm_workers.min(MAX_POOL_WORKERS));
-    let (service, first) = match spawn_host_child(root, config, &script, false) {
+    let (service, first) = match spawn_host_child(root, given, &script, false) {
         Ok(res) => res,
         Err(err) => {
             shutdown();
@@ -368,7 +402,7 @@ fn spawn_pool_range(start: usize, target: usize) {
                 return;
             }
             if let Ok((svc, _ready)) =
-                spawn_host_child(&spec.root, spec.config.as_deref(), &spec.script, true)
+                spawn_host_child(&spec.root, spec.given(), &spec.script, true)
             {
                 if SHUTTING_DOWN.load(Ordering::Acquire) {
                     end_hosts(vec![svc]);
@@ -404,7 +438,7 @@ pub fn warm_pool(jobs: usize, file_count: usize) {
 const PROTOCOL: &str = "\u{1}jos ";
 
 /// The next protocol line from the host; other stdout lines go to stderr.
-fn read_protocol_line(stdout: &mut BufReader<ChildStdout>) -> Result<String, String> {
+fn read_protocol_line(stdout: &mut impl BufRead) -> Result<String, String> {
     loop {
         let mut line = String::new();
         let read = stdout

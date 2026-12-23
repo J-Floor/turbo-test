@@ -117,6 +117,11 @@ function urlOf(environment, id) {
   return /^[./]/.test(url) ? url : wrapId(id);
 }
 
+// In a DOM environment Vite puts a stub in the place of each of Node's modules. The tests run in Node.
+const BROWSER_STUB = "__vite-browser-external:";
+/** The id of the module of Node that a stub stands for, or the id itself. */
+export const withoutStub = (id) => (id?.startsWith(BROWSER_STUB) ? `node:${id.slice(BROWSER_STUB.length).replace(/^node:/, "")}` : id);
+
 function externalUrl(url) {
   if (url.startsWith("data:")) return { externalize: url, type: "builtin" };
   if (/^\/?@vite\/client$/.test(url)) return { externalize: "/@vite/client", type: "module" };
@@ -171,6 +176,17 @@ async function kept(environment, cache, node, url) {
   return entry && { id: node.id, file: node.file, url: node.url, code: entry.code, mapText: entry.mapText };
 }
 
+// Vite leaves the timestamp of an import out of the URL of a module, but not out of its id, when that
+// import is the first one it sees. Then it does not find the module by the id, and calls it outdated.
+const TIMESTAMP = /(\?|&)t=\d{13}(?:&|$)/;
+async function entryOf({ moduleGraph }, url) {
+  const node = await moduleGraph.ensureEntryFromUrl(url);
+  if (moduleGraph.getModuleById(node.id)) return node;
+  node.id = node.id.replace(TIMESTAMP, "$1").replace(/[?&]$/, "");
+  moduleGraph.idToModuleMap.set(node.id, node);
+  return node;
+}
+
 // Vitest is what runs the tests, whatever the rules say.
 const isVitest = (file, folder) => file.startsWith(`${folder}/`) || file.includes("/node_modules/vitest/dist/");
 
@@ -185,7 +201,9 @@ export function moduleFetcher(project, vitestFolder) {
     const outside = externalUrl(requested);
     if (outside) return outside;
     const url = await resolved(environment, requested, importer);
-    const node = await environment.moduleGraph.ensureEntryFromUrl(unwrapId(url));
+    const id = unwrapId(url);
+    if (withoutStub(id) !== id) return { externalize: withoutStub(id), type: "builtin" };
+    const node = await entryOf(environment, id);
     const file = withoutFs(node.id);
     if (isVitest(file, vitestFolder) || isExternal(file)) return { externalize: file, type: "module" };
     return (await kept(environment, cache, node, url)) ?? transformed(environment, cache, node, url, importer);

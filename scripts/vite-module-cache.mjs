@@ -62,16 +62,19 @@ function cacheFolder(project, installed) {
 }
 
 const age = (path) => Date.now() - statSync(path).mtimeMs;
+const isOld = (path) => age(path) > 14 * DAY;
 
-// Once a day, what is two weeks old goes. It may be in use: then it is written again.
-function sweep(parent) {
+// Once a day, what is two weeks old goes. It may be in use: then it is written again. The folder
+// of this run stays, also when it is empty.
+function sweep(parent, current) {
   const tag = join(parent, "CACHEDIR.TAG");
   if (existsSync(tag) && age(tag) < DAY) return;
   writeFileSync(tag, TAG);
   for (const state of readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
     const folder = join(parent, state.name);
-    for (const name of readdirSync(folder)) if (age(join(folder, name)) > 14 * DAY) rmSync(join(folder, name), { force: true });
-    if (age(folder) > 14 * DAY) attempt(() => rmdirSync(folder)); // when it is empty
+    const old = readdirSync(folder).map((name) => join(folder, name)).filter(isOld);
+    old.forEach((file) => rmSync(file, { force: true }));
+    if (folder !== current && isOld(folder)) attempt(() => rmdirSync(folder)); // when it is empty
   }
 }
 
@@ -80,7 +83,7 @@ function folderFor(project, installed) {
   const parent = cacheFolder(project, installed);
   const folder = join(parent, installState(installed));
   mkdirSync(folder, { recursive: true });
-  attempt(() => sweep(parent));
+  attempt(() => sweep(parent, folder));
   return folder;
 }
 

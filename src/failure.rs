@@ -89,17 +89,21 @@ pub fn parse_stack(stack: &str) -> Vec<Frame> {
 }
 
 /// `stack` with the positions of the source files (`resolve`: script, line, column), as Node gives
-/// them for a module with a source map, and without the frames of the runtime's own scripts.
+/// them for a module with a source map, and without the frames of the runtime's own scripts. The
+/// message, which a stack begins with, can have lines that look like frames: they stay.
 pub fn source_stack(
     stack: &str,
+    message: &str,
     resolve: impl Fn(&str, usize, usize) -> Option<(u32, u32)>,
 ) -> String {
-    let lines: Vec<String> = stack
+    let head = stack.find(message).map_or(0, |start| start + message.len());
+    let (head, frames) = stack.split_at(head);
+    let lines: Vec<String> = frames
         .split('\n')
         .filter(|line| !is_runtime_frame(line))
         .map(|line| source_line(line, &resolve).unwrap_or_else(|| line.to_string()))
         .collect();
-    lines.join("\n")
+    format!("{head}{}", lines.join("\n"))
 }
 
 /// `at fn (<anonymous>:3:9)`: a position in a script without a name. (`at new Promise

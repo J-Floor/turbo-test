@@ -138,13 +138,12 @@ const __viteRunner = (() => {
   });
   const META_RESOLVE = () => { throw new Error('[module runner] "import.meta.resolve" is not supported.'); };
 
-  // The config's `define`, as Vitest's worker sets it before each file: JSON values as globals, and a
-  // script for those that are code. The script leaves the names under `import.meta.` in metaDefines.
-  function applyDefines({ values, script }) {
+  // The config's `define`, as Vitest's worker sets it before each file: a script that makes the names
+  // global, and leaves those under `import.meta.` in metaDefines.
+  function applyDefines(script) {
     try { (0, eval)(`(() => {${script}\n})()`); } catch (error) {
       throw new Error(`Failed to load custom "defines": ${error.message}`);
     }
-    Object.assign(globalThis, values);
   }
   function addMetaDefines(meta) {
     for (const [key, value] of Object.entries(globalThis.__vitest_worker__?.metaDefines ?? {})) {

@@ -239,3 +239,94 @@ fn clear_cache_removes_the_kept_modules_and_runs_nothing() {
     assert!(!kept.exists(), "{}", run.all());
     assert!(!run.all().contains("passed"), "{}", run.all());
 }
+
+#[test]
+fn defines_that_json_cannot_hold_are_what_they_were() {
+    let config = "export default { define: { __UNSET__: JSON.stringify(process.env.NOT_SET_ANYWHERE), __MOST__: Infinity,
+  __LEAST__: -0, __NONE__: { inner: undefined, list: [NaN] } } }
+";
+    let test = "import { expect, it } from 'vitest'
+it('has them', () => {
+  expect(__UNSET__).toBe(undefined)
+  expect([__MOST__, __LEAST__]).toEqual([Infinity, -0])
+  expect(__NONE__).toStrictEqual({ inner: undefined, list: [NaN] })
+})
+";
+    passes_twice(
+        "defines-no-json",
+        &[("vitest.config.mjs", config), ("a.test.js", test)],
+        1,
+    );
+}
+
+#[test]
+fn the_mode_of_the_command_line_reaches_the_config_the_env_files_and_the_tests() {
+    let config = "export default ({ mode }) => ({ define: { __MODE__: JSON.stringify(mode) } })\n";
+    let test = "import { expect, it } from 'vitest'
+it('has the mode', () => expect(import.meta.env.MODE).toBe('staging'))
+it('has what depends on it', () => {
+  if (process.env.WITHOUT_VITE) return
+  expect(import.meta.env.VITE_PLACE).toBe('stage')
+  if (process.env.TURBO_VITE_MODULES) expect(__MODE__).toBe('staging')
+})
+";
+    let p = project(
+        "cli-mode",
+        &[
+            ("vitest.config.mjs", config),
+            ("a.test.js", test),
+            (".env", "VITE_PLACE=anywhere\n"),
+            (".env.staging", "VITE_PLACE=stage\n"),
+        ],
+    );
+    let modes = [
+        ("WITHOUT_VITE", "1"),
+        ("TURBO_VITE_HOST", "1"),
+        ("TURBO_VITE_MODULES", "1"),
+    ];
+    for env in modes {
+        for flags in [&["--mode", "staging"][..], &["--mode=staging"]] {
+            let args = [flags, &["--reporter", "json"]].concat();
+            let run = turbo_test(&p.dir, &args, &[env]);
+            assert_eq!(
+                json_report(&run)["numPassedTests"],
+                2,
+                "{env:?} {flags:?} {}",
+                run.all()
+            );
+        }
+    }
+}
+
+#[test]
+fn clear_cache_can_be_off_and_says_in_one_line_why_it_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = project(
+        "clear-cache-off",
+        &[
+            ("node_modules/.package-lock.json", "{}"),
+            ("a.test.js", ONE_TEST),
+        ],
+    );
+    let run = turbo_test(&p.dir, &["--clearCache=false"], MODULES);
+    assert_eq!(run.code, Some(0), "{}", run.all());
+    assert!(run.all().contains("1 passed"), "{}", run.all());
+    let kept = p.path("node_modules/.turbo-test-modules");
+    let lock = |mode| {
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    lock(0o555);
+    if std::fs::write(kept.join("probe"), "").is_ok() {
+        return; // the superuser writes everywhere
+    }
+    let run = turbo_test(&p.dir, &["--clearCache"], MODULES);
+    lock(0o755);
+    assert_eq!(run.code, Some(1), "{}", run.all());
+    let told: Vec<_> = run.stderr.lines().collect();
+    assert_eq!(told.len(), 1, "{}", run.all());
+    assert!(
+        told[0].starts_with("turbo-test: the cache could not be cleared: EACCES"),
+        "{}",
+        told[0]
+    );
+}

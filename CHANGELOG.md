@@ -99,6 +99,12 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - With `TURBO_VITE_MODULES=1`, the constants of `define` and the `VITE_` variables of `.env` files reach
   the modules, projects whose plugins have other options no longer share their output, and
   `server.deps.inline: true` and the dependency optimizer work.
+- With `TURBO_VITE_MODULES=1` and a DOM environment, Node's modules load with Vitest 4 and 5.0, where Vite
+  has a stub in their place. A constant of `define` that is `undefined` exists.
+- With `TURBO_VITE_MODULES=1`, a module whose first import has a timestamp (`./m.js?t=1700000000000`) no longer
+  fails now and then as an outdated pre-bundle.
+- `--mode` sets `MODE`, and with a Vite host also the `mode` of the config function and the `.env` files
+  that are read. It was ignored.
 - `import('data:text/javascript,...')` loads the module in the URL.
 - `crypto.randomInt` calls its callback, takes ranges up to 2^48 and raises Node's errors.
 - A DOM environment keeps Node's `TextEncoder`, as Vitest does. The one it had was about 100 times slower.

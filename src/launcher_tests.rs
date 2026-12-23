@@ -2324,7 +2324,7 @@ fn every_spelling_of_the_tag_options_reaches_the_tag_code() {
 
 #[test]
 fn the_vite_host_reads_the_config_in_every_spelling() {
-    let named = |args: &[&str]| named_config(&canonical_argv(&owned(args)));
+    let named = |args: &[&str]| named_value(&canonical_argv(&owned(args)), &["--config", "-c"]);
     for args in [
         &["-c", "a.ts"][..],
         &["-c=a.ts"],

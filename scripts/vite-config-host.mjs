@@ -3,12 +3,12 @@
 // config file (plugins' config hooks included), resolves every project, globs its test files
 // and serialises the fields the runner executes. Unknown inputs fail; nothing is guessed.
 //
-// Usage: node vite-config-host.mjs <root> [--config <file>] [vitest CLI filters...]
+// Usage: node vite-config-host.mjs <root> [--config <file>] [--mode <name>] [vitest CLI filters...]
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { cacheKeyListener, clearModuleCache, hasOwnPlugins } from "./vite-module-cache.mjs";
-import { missingApi, moduleFetcher, transformMap } from "./vite-module-fetch.mjs";
+import { missingApi, moduleFetcher, transformMap, withoutStub } from "./vite-module-fetch.mjs";
 
 const [root, ...rest] = process.argv.slice(2);
 if (!root) throw new Error("vite-config-host: missing <root>");
@@ -28,9 +28,13 @@ const PROTOCOL = "\u0001jos ";
 // Remove the caches of transformed modules, Vitest's and turbo-test's, and run nothing.
 const clear = rest.includes("--clear");
 const args = rest.filter((arg) => !["--serve", "--worker", "--hold", "--clear"].includes(arg));
-const configIndex = args.indexOf("--config");
-const configFile = configIndex >= 0 ? args[configIndex + 1] : undefined;
-const filters = args.filter((_, i) => configIndex < 0 || (i !== configIndex && i !== configIndex + 1));
+const takeOption = (name) => {
+  const at = args.indexOf(name);
+  return at < 0 ? undefined : args.splice(at, 2)[1];
+};
+const configFile = takeOption("--config");
+const mode = takeOption("--mode");
+const filters = args;
 
 const toPattern = (value) =>
   value instanceof RegExp ? { regex: value.source, flags: value.flags } : String(value);
@@ -54,6 +58,18 @@ const FLAGS = ["DEV", "PROD", "SSR"];
 const serialiseEnv = (env) =>
   Object.fromEntries(Object.entries(env ?? {}).map(([key, value]) => [key, FLAGS.includes(key) ? (value ? "1" : "") : value]));
 
+// The constants of `define` as one script: JSON has no `undefined`, and no number that is not finite.
+function literal(value) {
+  if (Array.isArray(value)) return `[${value.map(literal).join()}]`;
+  if (value instanceof RegExp) return String(value);
+  if (value && typeof value === "object") return `{${Object.entries(value).map(([key, one]) => `[${JSON.stringify(key)}]:${literal(one)}`)}}`;
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "number") return Object.is(value, -0) ? "-0" : String(value);
+  return JSON.stringify(value) ?? "undefined";
+}
+const serialiseDefines = ({ defines, serializedDefines }) =>
+  [serializedDefines, ...Object.entries(defines ?? {}).map(([key, value]) => `globalThis[${JSON.stringify(key)}] = ${literal(value)};`)].filter(Boolean).join("\n");
+
 function serialiseProject(project, files) {
   const test = project.config;
   const worker = project.serializedConfig ?? test;
@@ -76,7 +92,7 @@ function serialiseProject(project, files) {
     hookTimeout: test.hookTimeout,
     teardownTimeout: test.teardownTimeout,
     env: serialiseEnv(worker.env),
-    defines: { values: worker.defines ?? {}, script: worker.serializedDefines ?? "" },
+    defines: serialiseDefines(worker),
     unstubEnvs: test.unstubEnvs,
     unstubGlobals: test.unstubGlobals,
     restoreMocks: test.restoreMocks,
@@ -129,6 +145,7 @@ process.env.NODE_ENV ??= "test";
 const vitest = await vitestNode.createVitest("test", {
   root: cwd,
   config: configFile,
+  mode,
   watch: false,
   run: true,
   reporters: [],
@@ -144,8 +161,7 @@ try {
   if (unsupported) {
     process.stdout.write(PROTOCOL + JSON.stringify({ unsupported }) + "\n");
   } else if (clear) {
-    await (vitest.clearCache ?? vitest.experimental_clearCache)?.call(vitest);
-    clearModuleCache(vitest.projects);
+    await clearCaches();
   } else if (workerOnly) {
     process.stdout.write(PROTOCOL + JSON.stringify({ ready: true }) + "\n");
     await serveTransforms(vitest);
@@ -173,6 +189,17 @@ try {
   const limit = vitest.config?.teardownTimeout ?? 10000;
   await Promise.race([vitest.close(), new Promise((done) => setTimeout(done, limit).unref())]);
 }
+// A folder that cannot be written is no fault of this program: its caller says so in one line.
+async function clearCaches() {
+  try {
+    await (vitest.clearCache ?? vitest.experimental_clearCache)?.call(vitest);
+    clearModuleCache(vitest.projects);
+  } catch (error) {
+    process.stdout.write(PROTOCOL + JSON.stringify({ failed: error.message }) + "\n");
+    process.exitCode = 1;
+  }
+}
+
 // A handle the config left open does not keep the process, and exit handlers run.
 if (serve || hold || clear) process.exit();
 
@@ -272,7 +299,7 @@ async function serveTransforms(vitest) {
       const { environment } = environmentOf(message);
       const resolved = await environment.pluginContainer.resolveId(message.id, message.importer);
       prof.resolve++; prof.resolveMs += nowMs() - tr0;
-      return { id: resolved?.id ?? null, external: resolved?.external ?? null };
+      return { id: withoutStub(resolved?.id) ?? null, external: resolved?.external ?? null };
     },
   };
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });

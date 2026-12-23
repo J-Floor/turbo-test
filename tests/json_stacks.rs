@@ -52,3 +52,22 @@ fn stacks_name_source_lines_and_no_runtime_scripts() {
         }
     }
 }
+
+#[test]
+fn a_message_that_looks_like_a_stack_stays_as_it_is() {
+    let p = Project::new("json-stack-message");
+    p.with_esbuild();
+    p.file("package.json", r#"{"type":"module"}"#);
+    let test = "interface Unused { a: 1 }\n\nit('tells', () => {\n  throw new Error(`first\n    at made (${__filename}:3:4)\n    at <anonymous>:1:2\nlast`)\n})\n";
+    let file = p.file("a.test.ts", test);
+    let run = turbo_test(&p.dir, &["--globals", "--reporter", "json"], &[]);
+    let report = json_report(&run);
+    let told = &report["testResults"][0]["assertionResults"][0]["failureMessages"][0];
+    let told = told.as_str().unwrap();
+    let message = format!(
+        "Error: first\n    at made ({}:3:4)\n    at <anonymous>:1:2\nlast\n",
+        file.canonicalize().unwrap().display()
+    );
+    assert!(told.starts_with(&message), "{told}");
+    assert!(told.contains("a.test.ts:4:9"), "{told}");
+}

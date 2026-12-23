@@ -14236,6 +14236,13 @@ fn install_host_env(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     }
     let key = v8::String::new(scope, "__ttHostEnv").unwrap();
     global.set(scope, key.into(), host.into());
+    // `--mode`, without a Vite host
+    if let Ok(mode) = std::env::var("TURBO_MODE") {
+        run_js(
+            scope,
+            &format!("globalThis.process.env.MODE = {};", json_string(&mode)),
+        );
+    }
     use std::io::IsTerminal;
     if std::io::stdout().is_terminal() {
         run_js(scope, "globalThis.process.env.FORCE_TTY = 'true';");
@@ -17470,6 +17477,25 @@ fn test_cases_of(scope: &mut v8::PinScope, summary: v8::Local<v8::Object>) -> Ve
     tests
 }
 
+/// A test's failures as the JSON report has them, with the places in the source files. `errors` has
+/// their messages, in the same order.
+fn failure_messages<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    test: v8::Local<'s, v8::Object>,
+    errors: &[crate::failure::ErrorInfo],
+) -> Vec<Option<String>> {
+    let resolve = crate::location::resolve_frame;
+    let stacks = js_array(scope, test, "failure_messages").into_iter();
+    stacks
+        .enumerate()
+        .map(|(index, stack)| {
+            let message = errors.get(index).map_or("", |error| &error.message);
+            let stack = (!stack.is_null()).then(|| stack.to_rust_string_lossy(scope))?;
+            Some(crate::failure::source_stack(&stack, message, resolve))
+        })
+        .collect()
+}
+
 /// One runtime.js test record as a `TestCase`.
 fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Object>) -> TestCase {
     let text = |scope: &mut v8::PinScope, key: &str| -> String {
@@ -17490,6 +17516,7 @@ fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Objec
         let k = v8::String::new(scope, key).unwrap();
         o.get(scope, k.into()).is_some_and(|v| v.is_true())
     };
+    let errors = errors_of(scope, o);
     TestCase {
         name: text(scope, "name"),
         title: text(scope, "title"),
@@ -17498,20 +17525,14 @@ fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Objec
         duration_ms: num(scope, "duration_ms"),
         start_ms: num(scope, "start_ms"),
         message: text(scope, "message"),
-        failure_messages: js_array(scope, o, "failure_messages")
-            .into_iter()
-            .map(|v| (!v.is_null()).then(|| v.to_rust_string_lossy(scope)))
-            .map(|stack| {
-                stack.map(|s| crate::failure::source_stack(&s, crate::location::resolve_frame))
-            })
-            .collect(),
+        failure_messages: failure_messages(scope, o, &errors),
         location: location_of(scope, o),
         not_run: flag(scope, "not_run"),
         expected_fail: flag(scope, "expected_fail"),
         retry_count: num(scope, "retry_count") as u32,
         repeat_count: num(scope, "repeat_count") as u32,
         logs: pairs_of(scope, o, "logs"),
-        errors: errors_of(scope, o),
+        errors,
         note: text(scope, "note"),
         tags: string_array(scope, o, "tags"),
         annotations: string_tuples(scope, o, "annotations")

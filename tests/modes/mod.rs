@@ -24,6 +24,11 @@ pub fn project(name: &str, files: &[(&str, &str)]) -> Project {
     std::fs::create_dir_all(p.path("node_modules")).unwrap();
     for entry in std::fs::read_dir(repo_root().join("node_modules")).unwrap() {
         let entry = entry.unwrap();
+        // (what other runs keep there is not the project's)
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') && name != ".bin" {
+            continue;
+        }
         let link = p.path("node_modules").join(entry.file_name());
         std::os::unix::fs::symlink(entry.path(), link).unwrap();
     }
