@@ -9140,8 +9140,10 @@ fn native_require_scoped(
 }
 
 fn resolve_required(spec: &str, dir: &Path, esm: bool) -> Option<PathBuf> {
-    let abs = resolve_spec_as(spec, dir, esm)?;
-    Some(query_mock_variant(spec, abs, dir))
+    match resolve_spec_as(spec, dir, esm) {
+        Some(abs) => Some(query_mock_variant(spec, abs, dir)),
+        None => missing_mock(spec, dir),
+    }
 }
 
 /// A `module.createRequire` function is Node's own: it has one instance of a CommonJS file, whatever
@@ -9887,7 +9889,9 @@ fn link_required(scope: &mut v8::PinScope, module: v8::Local<v8::Module>, spec: 
 /// of its own and must not replace `./x.js`'s mock (turbo-test#39 item 2) — resolution itself
 /// strips the query to find the file.
 fn mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
-    let abs = resolve_spec(spec, dir)?;
+    let Some(abs) = resolve_spec(spec, dir) else {
+        return missing_key(spec, dir);
+    };
     if let Some(id) = module_ids::mock_id(spec, &abs) {
         return Some(id);
     }
@@ -9895,6 +9899,23 @@ fn mock_key(spec: &str, dir: &Path) -> Option<PathBuf> {
         Some((_, query)) => PathBuf::from(format!("{}?{query}", abs.display())),
         None => abs,
     })
+}
+
+/// The mock-registry key of a module that is not there, as a package that is not installed. Vitest
+/// knows such a module by its specifier as it is written, whatever file imports it. `None` for
+/// Jest, where only a virtual mock can stand for one, and for what Node loads.
+fn missing_key(spec: &str, dir: &Path) -> Option<PathBuf> {
+    let vitest = !JEST_PROJECT.with(|project| project.get()) && !jest_esm_mocks::native_mode();
+    let key = || PathBuf::from(format!("{MISSING}{spec}>"));
+    (vitest && !module_ids::external(dir)).then(key)
+}
+
+const MISSING: &str = "<missing:";
+
+/// `missing_key`, when there is a mock for it, or one is being made.
+fn missing_mock(spec: &str, dir: &Path) -> Option<PathBuf> {
+    let making = |key: &PathBuf| MOCKS_IN_MAKING.with(|making| making.borrow().contains(key));
+    missing_key(spec, dir).filter(|key| is_mocked(key) || making(key))
 }
 
 /// The mock-registry key of a node builtin: one for both spellings (`fs` / `node:fs`), so a mock
@@ -10124,7 +10145,14 @@ fn native_import_actual_scoped(
         return;
     }
     let Some(abs) = resolve_spec(&spec, dir) else {
-        throw_module_not_found(scope, &spec, args.get(0));
+        if args.get(2).is_string() {
+            let importer = args.get(2).to_rust_string_lossy(scope);
+            let root = std::env::current_dir().unwrap_or_default();
+            let (message, code) = import_not_found(&spec, &importer, &root, true);
+            throw_with_code(scope, &message, code);
+        } else {
+            throw_module_not_found(scope, &spec, args.get(0));
+        }
         return;
     };
     let id = script_id(&spec, &abs, dir).unwrap_or_else(|| query_mock_variant(&spec, abs, dir));
@@ -10138,7 +10166,7 @@ fn native_import_actual_scoped(
 }
 
 /// __ttResolveSpec(dir, spec): the mock-registry key of `spec` from `dir` (its absolute path,
-/// `?query` kept; undefined when it does not resolve). runtime.js keys the entry prepass's
+/// `?query` kept, or `missing_key`; undefined when there is none). runtime.js keys the entry prepass's
 /// once-only factories by it.
 fn native_resolve_spec(
     scope: &mut v8::PinScope,
@@ -10215,7 +10243,8 @@ fn native_unmock_scoped(
 }
 
 fn is_virtual_mock_path(path: &Path) -> bool {
-    path.to_string_lossy().starts_with("<virtual:")
+    let path = path.to_string_lossy();
+    path.starts_with("<virtual:") || path.starts_with(MISSING)
 }
 
 fn isolated_registry_path(path: &Path, registry: &Registry, virtual_scope: bool) -> bool {
@@ -11137,6 +11166,9 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
         return Some(());
     }
     let Some(dep) = resolve_spec(spec, dir) else {
+        if missing_mock(spec, dir).is_some() {
+            return Some(());
+        }
         let root = std::env::current_dir().unwrap_or_default();
         let (message, code) = import_not_found(spec, &file_of(abs).to_string_lossy(), &root, true);
         throw_with_code(scope, &message, code);
@@ -11780,10 +11812,14 @@ fn resolve_spec_lookup<'s>(
                 .get(from)
                 .cloned()
                 .or_else(|| from.parent().map(|p| p.to_path_buf()))?;
-            Some((resolve_spec(spec, &base)?, from.clone(), base))
+            Some((resolve_spec(spec, &base), from.clone(), base))
         })
-        .map(|(abs, from, base)| {
-            imported_id(spec, abs, &|| module_ids::loaded_by_node(&from, &base))
+        .and_then(|(abs, from, base)| match abs {
+            Some(abs) => {
+                let by_node = || module_ids::loaded_by_node(&from, &base);
+                Some(imported_id(spec, abs, &by_node))
+            }
+            None => missing_mock(spec, &base),
         })
 }
 
@@ -12815,9 +12851,11 @@ fn dynamic_import_target<'s>(
     {
         return (Some(key), false);
     }
-    let abs = from_dir.and_then(|dir| {
-        let file = resolve_spec(spec, dir)?;
-        Some(imported_id(spec, file, &|| by_node(dir)))
+    let abs = from_dir.and_then(|dir| match resolve_spec(spec, dir) {
+        Some(file) => Some(imported_id(spec, file, &|| by_node(dir))),
+        // (Vite makes a path of a relative one, which is not what the mock is for)
+        None if spec.starts_with('.') => None,
+        None => missing_mock(spec, dir),
     });
     (abs, false)
 }

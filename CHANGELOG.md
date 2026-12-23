@@ -35,6 +35,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `vi.mock` and `vi.doMock` with a factory stand for a package that is not installed, or a file that is not
+  there, as in Vitest. The import failed with `Cannot find package`.
 - An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
   timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands
   of files, took 4 GB more than in Vitest and more than twice the time. A listener can close another

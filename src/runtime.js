@@ -1042,12 +1042,11 @@ __installVirtualDate();
 // __ttMockFactoryError(exports) on each import of a mocked path; any other access to the
 // stand-in throws the same error.
 const __ttMockErrors = new WeakMap();
+globalThis.__ttFactoryError = (e) => new Error('[vitest] There was an error when mocking a module. If you are using "vi.mock" factory, '
+  + 'make sure there are no top level variables inside, since this call is hoisted to top of the file. '
+  + 'Read more: https://vitest.dev/api/vi.html#vi-mock Caused by: ' + String(e), { cause: e });
 function __ttFactoryErrorMock(e, vitest) {
-  const err = vitest
-    ? new Error('[vitest] There was an error when mocking a module. If you are using "vi.mock" factory, '
-      + 'make sure there are no top level variables inside, since this call is hoisted to top of the file. '
-      + 'Read more: https://vitest.dev/api/vi.html#vi-mock Caused by: ' + String(e), { cause: e })
-    : e;
+  const err = vitest ? globalThis.__ttFactoryError(e) : e;
   const stand = new Proxy({}, { get: (t, k) => { if (typeof k === 'symbol' || k === 'then') return undefined; throw err; } });
   __ttMockErrors.set(stand, err);
   return stand;
@@ -2066,7 +2065,7 @@ const __ttMetaFormatResolved = (r, spec) => {
   if (spec !== 'vitest' && spec !== '@jest/globals') return 'node:' + r.replace(/^node:/, '');
   return null;
 };
-const __ttMetaResolve = (specifier, parent) => {
+const __ttMetaResolve = globalThis.__ttMetaResolve = (specifier, parent) => {
   const spec = String(specifier);
   const hooked = parent.includes('/node_modules/') && __ttHooksResolve(spec, parent, 'import');
   if (hooked) return hooked;
@@ -7110,8 +7109,11 @@ function __ttAutomockOf(dir, spec, spy) {
     actual = globalThis.__ttImportActual(dir, String(spec));
   }
   catch (e) {
-    // left unmocked: nothing is to wait for it
-    if (dir) globalThis.__ttRegisterMock(dir, String(spec), undefined);
+    // left unmocked: nothing is to wait for it, and no earlier mock stays
+    if (dir) {
+      globalThis.__ttUnmock(dir, String(spec));
+      globalThis.__ttRegisterMock(dir, String(spec), undefined);
+    }
     return [false];
   }
   // jest passes every mock it generates through its onGenerateMock callbacks, in order (#341);
@@ -7308,7 +7310,7 @@ function __ttReleaseDeadlines() {
 }
 function __ttLoadOriginal(dir, spec) {
   __ttLoads.push(__ttFactoryKeys());
-  try { return globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec))); }
+  try { return globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec), globalThis.__ttCallerFile() || globalThis.__ttFile)); }
   finally { __ttLoads.pop(); __ttReleaseDeadlines(); }
 }
 // The original for a factory (or a test). The mocks being made that it imports come first, but for

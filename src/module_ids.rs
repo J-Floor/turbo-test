@@ -161,7 +161,9 @@ pub(super) fn keep_bundled(id: &Path, file: PathBuf, url: Option<String>) {
 
 /// The registry id of the module that `spec`, imported from the folder `dir`, names.
 pub(super) fn resolve_id(spec: &str, dir: &Path) -> Option<PathBuf> {
-    let file = resolve_spec(spec, dir)?;
+    let Some(file) = resolve_spec(spec, dir) else {
+        return super::missing_mock(spec, dir);
+    };
     Some(script_id(spec, &file, dir).unwrap_or(file))
 }
 

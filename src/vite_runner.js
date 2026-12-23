@@ -34,7 +34,21 @@ const __viteRunner = (() => {
     if (reply.error) throw viteError(reply.error);
     return reply;
   }
-  const fetchModule = (url, importer) => {
+  // Vitest's error for a module that Vite did not find. An import() of a relative path names it from
+  // the root of the project, as Vite's runner has resolved it by then.
+  const isUnresolved = ({ code, message }) => code === 'ERR_LOAD_URL' || /Failed to load url|^Cannot find module '/.test(message);
+  function notFound(cause, url, importer, dynamic) {
+    if (!isUnresolved(cause)) return cause;
+    const fromRoot = dynamic && url.startsWith('.') && importer;
+    const id = fromRoot ? '/' + __path.relative('', __path.resolve(globalThis.__dirnameOf(importer), url)) : url;
+    const kind = /^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/.test(id) ? 'package' : 'module';
+    const error = new Error(`Cannot find ${kind} '${id}'${importer ? ` imported from ${importer}` : ''}`);
+    return Object.assign(error, { code: 'ERR_MODULE_NOT_FOUND' });
+  }
+  function fetchModule(url, importer, dynamic) {
+    try { return fetchReply(url, importer); } catch (error) { throw notFound(error, url, importer, dynamic); }
+  }
+  const fetchReply = (url, importer) => {
     if (state.viteDebug) globalThis.log?.(`[vite] fetch ${url} from ${importer}`);
     const imp = importer || '';
     const globalUrl = url.charCodeAt(0) === 47 || url.startsWith('file://') || url.startsWith('data:') || url.startsWith('node:');
@@ -136,7 +150,6 @@ const __viteRunner = (() => {
       return desc ? { ...desc, configurable: true } : undefined;
     },
   });
-  const META_RESOLVE = () => { throw new Error('[module runner] "import.meta.resolve" is not supported.'); };
 
   // The config's `define`, as Vitest's worker sets it before each file: a script that makes the names
   // global, and leaves those under `import.meta.` in metaDefines.
@@ -157,7 +170,7 @@ const __viteRunner = (() => {
 
   function importMeta(file) {
     const url = globalThis.__pathToFileURL(file).href;
-    const meta = { url, filename: file, dirname: globalThis.__dirnameOf(file), env: SHARED_ENV_PROXY, resolve: META_RESOLVE };
+    const meta = { url, filename: file, dirname: globalThis.__dirnameOf(file), env: SHARED_ENV_PROXY, resolve: (id, parent) => globalThis.__ttMetaResolve(id, parent ?? url) };
     addMetaDefines(meta);
     return meta;
   }
@@ -210,7 +223,7 @@ const __viteRunner = (() => {
     let nextStack;
     const getStack = () => nextStack || (nextStack = callstack.length === 0 ? [reply.id] : callstack.concat(reply.id));
     const ssrImport = (url) => runImport(url, reply.id, getStack());
-    const ssrDynamicImport = (url) => runImport(url, reply.id, getStack());
+    const ssrDynamicImport = (url) => runImport(url, reply.id, getStack(), true);
     const ssrExportAll = (source) => exportAll(exports, source);
     const ssrExportName = (name, getter) => defineExport(exports, name, getter);
     const cjs = cjsGlobals(exports, file);
@@ -359,6 +372,9 @@ const __viteRunner = (() => {
     return resolveMockOnce(mockId, [...callstack, mockId], async () =>
       globalThis.__ttGenerateMock(await importActualReply(reply, [...callstack, mockId]), mock.spy, reply.type === 'builtin'));
   }
+  async function factoryExports(mock, original) {
+    try { return await mock.factory(original); } catch (error) { throw globalThis.__ttFactoryError(error); }
+  }
   async function resolveMock(key, mock, reply, callstack) {
     const mockId = mockIdOf(key);
     if (mockExports.has(key) && !pendingFactories.has(mockId)) return mockExports.get(key);
@@ -368,7 +384,7 @@ const __viteRunner = (() => {
       return generated;
     }
     const pending = resolveMockOnce(mockId, [...callstack, mockId], async () => {
-      const exports = await mock.factory(() => importActualReply(reply, [...callstack, mockId]));
+      const exports = await factoryExports(mock, () => importActualReply(reply, [...callstack, mockId]));
       if (isPrimitive(exports)) {
         throw new Error(`[vitest] vi.mock("${mock.raw}", factory?) is not returning an object. Did you mean to return an object with a "default" key?`);
       }
@@ -390,19 +406,31 @@ const __viteRunner = (() => {
     return pending;
   }
 
+  // A module that is not there has the error of its import in the place of a reply. A mock knows it
+  // by its specifier, as it is written.
+  function missingMock(url, dynamic, error) {
+    const key = mockName(url), mock = mocks.get(key);
+    if (!mock || (dynamic && url.startsWith('.'))) throw error;
+    return [key, mock, { missing: error }];
+  }
   async function importActualReply(reply, callstack) {
+    if (reply.missing) throw reply.missing;
     if (reply.externalize) return importExternal(reply);
     return inlined(reply, callstack);
   }
 
-  function runImport(url, importer, callstack) {
+  function fetchMocked(url, importer, dynamic) {
     try {
-      const reply = fetchModule(url, importer);
-      if (mocks.size > 0) {
-        const key = mockKey(reply);
-        const mock = mocks.get(key);
-        if (mock && !callstack.includes(key) && !callstack.includes(mockIdOf(key)) && !isResolvingMock(mockIdOf(key))) return resolveMock(key, mock, reply, callstack);
-      }
+      const reply = fetchModule(url, importer, dynamic);
+      const key = mocks.size > 0 ? mockKey(reply) : undefined;
+      return [key, mocks.get(key), reply];
+    } catch (error) { return missingMock(url, dynamic, error); }
+  }
+  function runImport(url, importer, callstack, dynamic) {
+    try {
+      const [key, mock, reply] = fetchMocked(url, importer, dynamic);
+      if (mock && !callstack.includes(key) && !callstack.includes(mockIdOf(key)) && !isResolvingMock(mockIdOf(key))) return resolveMock(key, mock, reply, callstack);
+      if (reply.missing) throw reply.missing;
       if (reply.externalize) return importExternal(reply);
       return inlined(reply, callstack);
     } catch (error) {
@@ -441,9 +469,7 @@ const __viteRunner = (() => {
   }
   async function importMock(raw) {
     const importer = callerFile();
-    const reply = fetchModule(String(raw), importer);
-    const key = mockKey(reply);
-    const found = mocks.get(key);
+    const [key, found, reply] = fetchMocked(String(raw), importer);
     if (!found) throw new Error(`[turbo-test] vi.importMock("${raw}") of an unmocked module (automock) is not supported by the native runner`);
     return resolveMock(key, found, reply, [importer]);
   }

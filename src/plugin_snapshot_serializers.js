@@ -26,7 +26,7 @@ async function __ttProjectSerializer(name) {
   const spec = __ttSerializerPackages[name];
   const dir = globalThis.__ttEntryDir;
   const path = globalThis.__ttResolveSpec(dir, spec);
-  if (!path) throw new Error('TURBO_SERIALIZER_COMPAT=' + name + ' requires installed package ' + spec);
+  if (!path || path[0] === '<') throw new Error('TURBO_SERIALIZER_COMPAT=' + name + ' requires installed package ' + spec);
   const namespace = await import(path);
   const plugin = namespace.default || namespace;
   if (typeof plugin.test !== 'function' || (typeof plugin.print !== 'function' && typeof plugin.serialize !== 'function')) {
