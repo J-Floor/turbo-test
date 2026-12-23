@@ -85,6 +85,9 @@ pub fn native_mark_uncloneable(
 /// The SharedArrayBuffers met while serializing, by id, for the deserializer to share.
 type Shared = Rc<RefCell<Vec<v8::Global<v8::SharedArrayBuffer>>>>;
 
+/// Before a host object's data: `process.env`, as an ordinary object. Any other number is a port's.
+const ENVIRONMENT: u32 = u32::MAX;
+
 struct Serializer(Shared, crate::message_port::SharedPorts);
 
 impl v8::ValueSerializerImpl for Serializer {
@@ -119,6 +122,11 @@ impl v8::ValueSerializerImpl for Serializer {
             throw_uncloneable(scope, object);
             return None;
         }
+        if let Some(environment) = crate::process_env::ordinary(scope, object) {
+            serializer.write_uint32(ENVIRONMENT);
+            let context = scope.get_current_context();
+            return serializer.write_value(context, environment.into());
+        }
         self.1.write(scope, object, serializer)
     }
 
@@ -141,7 +149,15 @@ impl v8::ValueDeserializerImpl for Deserializer {
         scope: &mut v8::PinScope<'s, '_>,
         deserializer: &dyn ValueDeserializerHelper,
     ) -> Option<v8::Local<'s, v8::Object>> {
-        self.1.read(scope, deserializer)
+        let mut kind = 0;
+        if !deserializer.read_uint32(&mut kind) {
+            return None;
+        }
+        if kind == ENVIRONMENT {
+            let context = scope.get_current_context();
+            return deserializer.read_value(context)?.try_into().ok();
+        }
+        self.1.read(scope, kind)
     }
 
     fn get_shared_array_buffer_from_id<'s>(

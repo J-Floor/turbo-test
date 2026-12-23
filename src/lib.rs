@@ -98,6 +98,7 @@ mod child_stdio;
 mod platform_constants;
 pub mod plugin_reporters;
 pub mod process_compat;
+mod process_env;
 #[cfg(unix)]
 mod process_facts;
 #[cfg(unix)]

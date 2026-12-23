@@ -43,7 +43,6 @@ impl v8::ValueSerializerImpl for Delegate {
         scope.throw_exception(error);
     }
 }
-impl v8::ValueDeserializerImpl for Delegate {}
 #[test]
 fn transfer_rejects_invalid_host_objects_detached_sources_and_truncated_indices() {
     with_scope(|scope| {
@@ -72,8 +71,8 @@ fn transfer_rejects_invalid_host_objects_detached_sources_and_truncated_indices(
         assert_eq!(transfers.validate_sources(scope), None);
         assert!(scope.has_caught());
         scope.reset();
-        let reader = v8::ValueDeserializer::new(scope, Box::new(Delegate), &[]);
-        assert!(transfers.read(scope, &reader).is_none());
+        // an index that no port has
+        assert!(transfers.read(scope, 1).is_none());
     });
 }
 #[test]

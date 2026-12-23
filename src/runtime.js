@@ -7974,8 +7974,8 @@ globalThis.vi = {
     const env = globalThis.process.env;
     const m = globalThis.__stubbedEnvs || (globalThis.__stubbedEnvs = new Map());
     if (!m.has(k)) m.set(k, env[k]);
-    if (__ttMetaBool.includes(k)) env[k] = v ? '1' : '';
-    else if (v === undefined) delete env[k];
+    if (v === undefined) delete env[k];
+    else if (__ttMetaBool.includes(k)) env[k] = v ? '1' : '';
     else env[k] = String(v);
     return globalThis.vi;
   },

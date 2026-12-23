@@ -2,7 +2,7 @@
 //! Endpoint queues live in the owning JS context; no persistent Rust handles outlive a clone.
 use std::cell::RefCell;
 use std::rc::Rc;
-use v8::{ValueDeserializerHelper, ValueSerializerHelper};
+use v8::ValueSerializerHelper;
 
 static PORT_TAG: u8 = 0;
 
@@ -193,12 +193,8 @@ impl PortTransfers {
     pub fn read<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
-        deserializer: &dyn ValueDeserializerHelper,
+        index: u32,
     ) -> Option<v8::Local<'s, v8::Object>> {
-        let mut index = 0;
-        if !deserializer.read_uint32(&mut index) {
-            return None;
-        }
         self.destination(scope, index as usize)
     }
 

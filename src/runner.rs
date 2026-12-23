@@ -13878,6 +13878,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
             }
         }
     }
+    bind_fn(
+        scope,
+        global,
+        "__ttProcessEnv",
+        crate::process_env::native_process_env,
+    );
     install_host_env(scope, global);
     run_js(scope, &process_ids_js(std::process::id(), host_parent_id()));
     run_js(scope, &crate::process_compat::identity_js());
@@ -14221,8 +14227,8 @@ fn append_boolean_flags(prelude: &mut String) {
 /// its order (a non-UTF-8 name / value lossily decoded), then vitest's own variables. The host's
 /// NODE_ENV wins (vitest only defaults it to 'test'); runtime.js's TEST / VITEST / BASE_URL / MODE
 /// / VITEST_MODE / SSR / ... replace the host's; PROD is '1' (DEV '') under NODE_ENV=production;
-/// FORCE_TTY is 'true' when stdout is a terminal. The object is filled in place: `node:process`'s
-/// `env` and `import.meta.env` read this same object.
+/// FORCE_TTY is 'true' when stdout is a terminal. `node:process`'s `env` and
+/// `import.meta.env` read this same object ([`crate::process_env`]).
 fn install_host_env(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     let host = v8::Object::new(scope);
     for (k, v) in std::env::vars_os() {
@@ -14249,8 +14255,8 @@ fn install_host_env(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     }
     run_js(
         scope,
-        "(() => { const e = globalThis.process.env, h = globalThis.__ttHostEnv; __consoleHostTerm = h.TERM; delete globalThis.__ttHostEnv; \
-         const own = { ...e }; for (const k of Object.keys(e)) delete e[k]; Object.assign(e, h); \
+        "(() => { const own = { ...globalThis.process.env }, h = globalThis.__ttHostEnv; __consoleHostTerm = h.TERM; delete globalThis.__ttHostEnv; \
+         const e = globalThis.process.env = globalThis.__ttProcessEnv(); delete globalThis.__ttProcessEnv; Object.assign(e, h); \
          if (h.NODE_ENV !== undefined) delete own.NODE_ENV; Object.assign(e, own); \
          e.PROD = e.NODE_ENV === 'production' ? '1' : ''; e.DEV = e.PROD ? '' : '1'; })();",
     );

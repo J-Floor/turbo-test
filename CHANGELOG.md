@@ -76,6 +76,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - Child processes take `argv0`, the inherited properties of `env`, and `-1` in `stdio`. `spawn` throws an
   error of the system that is not about a missing or refused file, such as `E2BIG`, as Node does.
 - `refresh()` does not start a timer again that was cleared, and `clearTimeout` takes an id as a string.
+- `process.env` keeps strings, as in Node: `process.env.X = 5` gives `'5'`, and `undefined` the string
+  `'undefined'`. `Object.defineProperty` refuses what Node refuses. In a Jest project it stays an ordinary
+  object. `vi.stubEnv('DEV', undefined)` deletes the variable.
 - `spawnSync` returns the error `EBADF` when `stdio` names a descriptor that is not open. It threw.
 - `http.get` and `http.request` use what a URL object carries besides its parts, such as `method`.
 - `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.
