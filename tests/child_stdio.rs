@@ -28,7 +28,16 @@ fn child_stdio_signals_and_open_flags_match_node() {
         "{}",
         String::from_utf8_lossy(&node.stdout)
     );
-    let run = turbo_test(&p.dir, &["--jobs", "1", "--reporter", "json"], &[]);
+    // (the system's crash reporter takes a second or more for each SIGABRT, one after the other)
+    let args = [
+        "--jobs",
+        "1",
+        "--reporter",
+        "json",
+        "--testTimeout",
+        "30000",
+    ];
+    let run = turbo_test(&p.dir, &args, &[]);
     let report = json_report(&run);
     assert_eq!(report["numPassedTests"], 21, "{}", run.all());
     assert_eq!(report["numFailedTests"], 0, "{}", run.all());
