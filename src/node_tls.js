@@ -95,7 +95,7 @@ function __tlsConnect(...args) {
   socket.servername = options.servername ?? null;
   if (callback) socket.once('secureConnect', callback);
   if (options.timeout) socket.setTimeout(options.timeout);
-  return socket.connect(__tlsTarget(options));
+  return options.socket ? __tlsOver(socket, options.socket) : socket.connect(__tlsTarget(options));
 }
 function __tlsAccepted(socket, terms) {
   const { server } = socket._tls;

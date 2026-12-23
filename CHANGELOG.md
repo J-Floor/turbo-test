@@ -28,6 +28,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   `clientError`. Before, each connection closed after one request.
 - HTTPS and TLS accept `pfx`, `passphrase` and `ciphers`; HTTPS requests accept
   `checkServerIdentity`, `lookup`, `socketPath` and `secureContext`.
+- `tls.connect` takes a connected `net.Socket` as `socket`, so HTTPS goes through a proxy's tunnel.
 
 ### Fixed
 

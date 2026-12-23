@@ -4,7 +4,7 @@
 // are only ECDHE suites, each a strong one), `sessionTimeout` and `sessionIdContext` (no session
 // is resumed), and `enableTrace`.
 const __TLS_CONTEXT_REFUSED = ['sigalgs', 'ticketKeys', 'secureOptions', 'clientCertEngine', 'privateKeyEngine', 'privateKeyIdentifier'];
-const __TLS_CLIENT_REFUSED = ['socket', 'session', 'pskCallback', 'requestOCSP'];
+const __TLS_CLIENT_REFUSED = ['session', 'pskCallback', 'requestOCSP'];
 const __TLS_SERVER_REFUSED = ['SNICallback', 'ALPNCallback', 'pskCallback', 'pskIdentityHint'];
 function __tlsRefuse(options, names) {
   // null, false and 0 ask for nothing

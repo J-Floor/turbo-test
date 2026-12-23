@@ -273,6 +273,11 @@ impl Connection {
     fn opening(&self) -> bool {
         self.connecting || self.handshaking || self.held
     }
+    fn is_plain_and_idle(&self) -> bool {
+        matches!(self.socket, tls::Socket::Plain(_))
+            && !(self.connecting || self.finishing || self.ack)
+            && !(self.read_closed || self.write_closed)
+    }
     fn owes(&self) -> bool {
         self.sent < self.output.len() || self.socket.unsent()
     }
@@ -493,6 +498,23 @@ impl Transport {
         };
         let quiet = matches!(connection.socket.peek(&mut [0]), Err(error) if retryable(&error));
         Ok(Value::Bool(connection.read_closed || !quiet))
+    }
+    /// `tls.connect({ socket })`: a plain connection goes on as the client's end of a TLS one.
+    fn wrap(&mut self, args: &Value) -> Result<Value> {
+        let id = number(args, "id")?;
+        if !self.connection(args)?.is_plain_and_idle() {
+            return Err(fail(
+                "ERR_TLS_UNSUPPORTED_OPTION",
+                "TLS option socket is not supported for a socket that still writes, or has ended",
+            ));
+        }
+        let plain = self.connections.remove(&id);
+        if let Some(tls::Socket::Plain(tcp)) = plain.map(|connection| connection.socket) {
+            let mut connection = secure_connection(&args["tls"], tcp)?;
+            connection.connecting = false;
+            self.connections.insert(id, connection);
+        }
+        Ok(Value::Null)
     }
     /// The guest lets a held connection go on.
     fn proceed(&mut self, args: &Value) -> Result<Value> {
@@ -749,6 +771,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("send", Transport::send),
     ("proceed", Transport::proceed),
     ("spent", Transport::spent),
+    ("wrap", Transport::wrap),
     ("secure", Transport::secure),
     ("context", |_, args| {
         tls::check_context(args)

@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const tls = require('node:tls');
@@ -145,4 +146,47 @@ test('an upgrade over TLS hands over a socket that counts', () => serve({}, who,
   assert.ok(socket.bytesRead >= before[0] + 5 && socket.bytesWritten >= before[1] + 5);
   socket.end();
   await once(socket, 'close');
+}));
+// A proxy that opens tunnels to `port`, and what it was asked for.
+async function proxied(port, run) {
+  const asked = [], ends = [], clients = [];
+  const proxy = http.createServer((request, response) => response.writeHead(403).end());
+  proxy.on('connect', (request, client) => {
+    asked.push(request.url);
+    clients.push(client);
+    const upstream = net.connect(port, '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      client.pipe(upstream).pipe(client);
+    });
+    for (const socket of [client, upstream]) socket.on('error', () => {});
+    client.on('close', () => { ends.push('client'); upstream.destroy(); });
+    upstream.on('close', () => client.destroy());
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  const tunnel = () => new Promise((resolve, reject) => {
+    http.request({ port: proxy.address().port, host: '127.0.0.1', method: 'CONNECT', path: 'server.test:443', agent: false }).on('connect', (response, socket) => resolve(socket)).on('error', reject).end();
+  });
+  try { await run({ asked, ends, tunnel }); } finally { for (const client of clients) client.destroy(); proxy.closeAllConnections(); proxy.close(); await once(proxy, 'close'); }
+}
+test('a request goes through the tunnel of a proxy', () => serve({}, (request, response) => response.end(`${request.headers.host} ${request.socket.servername}`), ({ port }) => proxied(port, async ({ asked, ends, tunnel }) => {
+  const raw = await tunnel(), wire = tls.connect({ socket: raw, servername: 'server.test', ca });
+  await once(wire, 'secureConnect');
+  assert.deepEqual([wire.authorized, wire.connecting, wire.remoteAddress, wire.remotePort], [true, false, '127.0.0.1', raw.remotePort]);
+  const answer = await ask(443, { host: 'server.test', createConnection: () => wire });
+  // (without an agent nothing says that 443 is the usual port)
+  assert.equal(answer.text, 'server.test:443 server.test');
+  await until(() => raw.destroyed && wire.destroyed && ends.length, 'the end of the tunnel');
+  assert.deepEqual(asked, ['server.test:443']);
+})));
+test('TLS over a socket waits for it, judges the server, and ends with it', () => serve({}, (request, response) => response.end('x'), async ({ port }) => {
+  const early = tls.connect({ socket: net.connect(port, '127.0.0.1'), servername: 'server.test', ca });
+  await once(early, 'secureConnect');
+  early._parent.destroy();
+  await once(early, 'close');
+  const raw = net.connect(port, '127.0.0.1');
+  await once(raw, 'connect');
+  const [refused] = await once(tls.connect({ socket: raw, servername: 'other.test', ca }), 'error');
+  assert.equal(refused.code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+  await until(() => raw.destroyed, 'the end of the socket');
 }));

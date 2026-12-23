@@ -311,7 +311,8 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_TLS_OPTIONS__ */",
                 concat!(
                     include_str!("node_tls_options.js"),
-                    include_str!("node_tls_secrets.js")
+                    include_str!("node_tls_secrets.js"),
+                    include_str!("node_tls_over.js")
                 ),
             ),
             ("/* __TT_NODE_TLS__ */", include_str!("node_tls.js")),

@@ -18,7 +18,7 @@ fn an_agent_gives_its_sockets_to_further_requests() {
 #[test]
 fn https_keeps_connections_and_takes_the_options_of_tls() {
     let source = include_str!("data/http-persistent/https.test.cjs");
-    modes::matches_node("http-persistent-https", &[("https.test.cjs", source)], 9);
+    modes::matches_node("http-persistent-https", &[("https.test.cjs", source)], 11);
 }
 /// Two files that leave a server, an idle and a busy connection open: neither the end of a file
 /// nor the next one in the same worker is held up or sees them.
