@@ -66,11 +66,21 @@ fn known(file: &str) -> bool {
         .is_some_and(|e| KNOWN.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+const STYLES: &[&str] = &[
+    "css", "scss", "sass", "less", "styl", "stylus", "pcss", "postcss",
+];
+
+/// A stylesheet asked for as text (`./a.css?inline`).
+fn inline_style(file: &str, query: Option<&str>) -> bool {
+    let extension = Path::new(file).extension().and_then(|e| e.to_str());
+    has_flag(query, "inline") && extension.is_some_and(|e| STYLES.contains(&e))
+}
+
 /// Whether the module id `id` (a path, maybe with `?query`) is one of vite's asset imports.
 pub fn is_asset_id(id: &Path) -> bool {
     let id = id.to_string_lossy();
     let (file, query) = split(&id);
-    has_flag(query, "raw") || has_flag(query, "url") || known(file)
+    has_flag(query, "raw") || has_flag(query, "url") || known(file) || inline_style(file, query)
 }
 
 /// The `default` string of the asset import `id`, `root` the vitest root; `None` when `id` is
@@ -80,6 +90,10 @@ pub fn value(id: &Path, root: &Path) -> Option<String> {
     let (file, query) = split(&id);
     if has_flag(query, "raw") {
         return raw_text(file);
+    }
+    if inline_style(file, query) && !has_flag(query, "url") {
+        // vitest does not process stylesheets unless `test.css` asks for it: the text is empty
+        return Some(String::new());
     }
     if !has_flag(query, "url") && !known(file) {
         return None;
