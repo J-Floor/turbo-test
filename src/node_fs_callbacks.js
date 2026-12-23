@@ -10,7 +10,8 @@ function __fsCallbackArg(args) {
 }
 function __fsLater(callback, args) {
   const run = __captureAsyncContext(() => callback(...args));
-  __scheduleInternal(() => { try { run(); } finally { __loop.drainNextTicks(); } }, 0);
+  __poolCalls++;
+  __scheduleInternal(() => { __poolCalls--; try { run(); } finally { __loop.drainNextTicks(); } }, 0);
 }
 // Node validates arguments before the operation starts: those errors throw synchronously; an
 // ERR_FS_* (rm's EISDIR) is an operation result

@@ -70,3 +70,11 @@ test('the callback forms call back from the event loop', async () => {
 test('a call that cannot be done rejects', async () => {
   await assert.rejects(subtle.digest('NOPE', bytes), { name: 'NotSupportedError' });
 });
+
+test('very many results at once all come', async () => {
+  const count = 130_000;
+  const began = performance.now();
+  const all = await Promise.all(Array.from({ length: count }, () => subtle.digest('SHA-1', bytes)));
+  assert.strictEqual(all.length, count);
+  assert.ok(performance.now() - began < 60_000);
+});

@@ -141,6 +141,7 @@ const __loop = {
   realJobFunctions: null,
   seq: 1,
   handing: [],     // results that come in one turn, see __settleComputed
+  handed: 0,       // how many of them have been
   phase: null,     // the timers phase that runs: {end, seq}, see __ttTimerPhase
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
@@ -468,8 +469,8 @@ function __fireInPhase(m) {
 // Node runs all the timers that are due before it looks at its handles again. True while one is left of
 // those that were set and due when the first of them ran; one set since waits for the next round.
 globalThis.__ttTimerPhase = () => {
-  const { phase, handing } = __loop;
-  if (handing.length) return true;
+  const { phase } = __loop;
+  if (__loop.handing.length) return true;
   if (!phase) return false;
   __dropStaleTimers();
   const [next] = __loop.macro.sort(__byOrd);
@@ -2328,20 +2329,35 @@ function __settleLater(job) {
 let __computed = [];
 function __settleComputed(job) {
   if (__computed.push(job) > 1) return;
-  __scheduleInternal(() => { __loop.handing.push(...__computed.splice(0)); __handOver(); }, 0);
+  __scheduleInternal(() => {
+    for (const result of __computed) __loop.handing.push(result);
+    __computed = [];
+    __handOver();
+  }, 0);
 }
 function __handOver() {
-  const next = __loop.handing.shift();
-  next?.();
-  return Boolean(next);
+  const { handing } = __loop, next = handing[__loop.handed];
+  if (!next) return false;
+  handing[__loop.handed++] = undefined;
+  if (__loop.handed === handing.length) __dropHanding();
+  next();
+  return true;
 }
-// The file operations that a test left running settle before the file's result is told, so that an
+function __dropHanding() { __loop.handing = []; __loop.handed = 0; }
+// Callbacks that Node's pool calls and that are still to come.
+let __poolCalls = 0;
+const __poolBusy = () => __fsSettling.length + __computed.length + __loop.handing.length + __poolCalls > 0;
+function __poolReset() {
+  __fsSettling = []; __computed = []; __poolCalls = 0; __loop.phase = null;
+  __dropHanding();
+}
+// The file operations and hashes that a test left running settle before the file's result is told, so that an
 // error of theirs counts. The bounds are for a program that never stops starting new ones: a loop
 // that reads a large file has long turns.
 const __leftFilesMs = 250;
 async function __settleLeftFiles() {
   const end = __loop.realNow() + __leftFilesMs;
-  for (let turn = 0; __fsSettling.length && turn < 1000 && __loop.realNow() < end; turn++) await __realTick();
+  for (let turn = 0; __poolBusy() && turn < 1000 && __loop.realNow() < end; turn++) await __realTick();
 }
 const __promisedCall = (operation) => new Promise((resolve, reject) => {
   try { const value = operation(); __settleLater(() => resolve(value)); }
@@ -11965,7 +11981,7 @@ function __ttApplyConfigBaseline() {
 // ~100 files into a shared isolate — vitest proves none of that is needed.
 globalThis.__ttResetForNextFile = () => {
   __ttResetUnhandled();
-  __fsSettling = []; // their turns went with the timers of the file before
+  __poolReset(); // their turns went with the timers of the file before
   __fsWatchReset();
   __perfReset();
   // a file stopped mid-run holds no limiter slot into the next one (turbo-test#256)
