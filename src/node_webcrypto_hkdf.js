@@ -10,8 +10,9 @@ function __subtleHkdfKey(bytes, extractable, usages) {
   return __subtleSecret({ name: 'HKDF' }, false, __subtleHkdfUsages(usages), { bytes, hkdf: true });
 }
 // A required dictionary member of an algorithm, as Node's WebIDL conversion names a missing one.
+// (a name alone has no members, though a string has a length)
 function __subtleMember(algorithm, name, dictionary) {
-  if (algorithm[name] !== undefined) return algorithm[name];
+  if (typeof algorithm === 'object' && algorithm[name] !== undefined) return algorithm[name];
   throw Object.assign(new TypeError(`Failed to normalize algorithm: passed algorithm cannot be converted to '${dictionary}' because '${name}' is required in '${dictionary}'.`), { code: 'ERR_MISSING_OPTION' });
 }
 function __subtleMemberBytes(algorithm, name, dictionary) {
