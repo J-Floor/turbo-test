@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A test that closes file descriptor 1 or 2, or opens a `net.Socket` on it, no longer closes the
+  runner's own: the report went missing, or into the next file the test opened.
 - With `TURBO_VITE_MODULES=1`, `vi.mock` factories that import each other's modules end as in Vitest.
   They waited for each other until the test timed out.
 - The module that `importOriginal()` or `vi.importActual()` loads in a `vi.mock` factory imports the

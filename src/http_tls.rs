@@ -34,6 +34,9 @@ use verifier::{AnyServer, Clients};
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 pub(crate) enum Socket {
     Plain(TcpStream),
+    /// One of the runner's own three descriptors.
+    #[cfg(unix)]
+    Stdio(crate::stdio_fds::Stdio),
     Secure(Box<TlsStream>),
     Accepted(
         Box<StreamOwned<ServerConnection, TcpStream>>,
@@ -57,6 +60,8 @@ impl Socket {
     pub fn handshake(&mut self) -> Result<Option<Value>> {
         match self {
             Self::Plain(_) => Ok(Some(Value::Null)),
+            #[cfg(unix)]
+            Self::Stdio(_) => Ok(Some(Value::Null)),
             Self::Secure(tls) => {
                 unanswered(&mut tls.conn, &mut tls.sock).or_else(handshake_error)?;
                 Ok((!tls.conn.is_handshaking()).then(|| terms(&tls.conn)))
@@ -74,10 +79,19 @@ impl Socket {
             }
         }
     }
+    /// The runner's own descriptors: their flags and their other users stay as they are.
+    pub fn is_shared(&self) -> bool {
+        #[cfg(unix)]
+        return matches!(self, Self::Stdio(_));
+        #[cfg(not(unix))]
+        return false;
+    }
     /// TLS records still waiting for the peer to read: written here, not yet sent.
     pub fn unsent(&self) -> bool {
         match self {
             Self::Plain(_) => false,
+            #[cfg(unix)]
+            Self::Stdio(_) => false,
             Self::Secure(tls) => tls.conn.wants_write(),
             Self::Accepted(tls, _) => tls.conn.wants_write(),
         }
@@ -87,6 +101,8 @@ impl Socket {
     pub fn close_notify(&mut self) -> bool {
         match self {
             Self::Plain(_) => {}
+            #[cfg(unix)]
+            Self::Stdio(_) => {}
             Self::Secure(tls) => tls.conn.send_close_notify(),
             Self::Accepted(tls, _) => tls.conn.send_close_notify(),
         }
@@ -209,6 +225,8 @@ impl Deref for Socket {
     fn deref(&self) -> &TcpStream {
         match self {
             Self::Plain(tcp) => tcp,
+            #[cfg(unix)]
+            Self::Stdio(stdio) => stdio,
             Self::Secure(tls) => &tls.sock,
             Self::Accepted(tls, _) => &tls.sock,
         }
@@ -264,6 +282,8 @@ impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(tcp) => or_pipe(tcp.read(bytes), || pipe::read(tcp, bytes)),
+            #[cfg(unix)]
+            Self::Stdio(stdio) => stdio.read(bytes),
             Self::Secure(tls) => receive(&mut tls.conn, &mut tls.sock, bytes),
             // a client that closes without close_notify has still closed
             Self::Accepted(tls, _) => match receive(&mut tls.conn, &mut tls.sock, bytes) {
@@ -277,6 +297,8 @@ impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(tcp) => or_pipe(tcp.write(bytes), || pipe::write(tcp, bytes)),
+            #[cfg(unix)]
+            Self::Stdio(stdio) => stdio.write(bytes),
             Self::Secure(tls) => send(&mut tls.conn, &mut tls.sock, bytes),
             Self::Accepted(tls, _) => send(&mut tls.conn, &mut tls.sock, bytes),
         }
@@ -284,6 +306,8 @@ impl Write for Socket {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Plain(tcp) => tcp.flush(),
+            #[cfg(unix)]
+            Self::Stdio(stdio) => stdio.flush(),
             Self::Secure(tls) => push(&mut tls.conn, &mut tls.sock),
             Self::Accepted(tls, _) => push(&mut tls.conn, &mut tls.sock),
         }

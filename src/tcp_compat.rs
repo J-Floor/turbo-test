@@ -185,7 +185,9 @@ struct Connection {
 impl Connection {
     fn new(socket: impl Into<tls::Socket>, connecting: bool) -> Result<Self> {
         let socket = socket.into();
-        socket.set_nonblocking(true).map_err(io_error)?;
+        if !socket.is_shared() {
+            socket.set_nonblocking(true).map_err(io_error)?;
+        }
         Ok(Self {
             socket,
             handshaking: false,
@@ -344,7 +346,10 @@ impl Connection {
     }
 }
 /// End the writable side; a peer that is gone has ended it already (libuv overlooks this too).
-fn shut_down(socket: &TcpStream) -> std::io::Result<()> {
+fn shut_down(socket: &tls::Socket) -> std::io::Result<()> {
+    if socket.is_shared() {
+        return Ok(());
+    }
     match socket.shutdown(Shutdown::Write) {
         Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
         // a pipe has one direction, which ends when it is closed
@@ -691,13 +696,13 @@ fn wrong_descriptor(kind: &str) -> Failure {
     )
 }
 #[cfg(unix)]
-fn descriptor(args: &Value) -> Result<TcpStream> {
+fn descriptor(args: &Value) -> Result<tls::Socket> {
     use std::os::fd::FromRawFd;
     let fd = i32::try_from(number(args, "fd")?).map_err(|_| invalid())?;
     // SAFETY: stat is plain numbers, filled by the call, which refuses a bad descriptor.
     let mode = unsafe {
         let mut stat: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd, &mut stat) != 0 {
+        if crate::stdio_fds::is_closed(fd.into()) || libc::fstat(fd, &mut stat) != 0 {
             return Err(wrong_descriptor("UNKNOWN"));
         }
         stat.st_mode & libc::S_IFMT
@@ -707,11 +712,15 @@ fn descriptor(args: &Value) -> Result<TcpStream> {
     if mode != libc::S_IFIFO && mode != libc::S_IFSOCK && !terminal() {
         return Err(wrong_descriptor("FILE"));
     }
+    if crate::stdio_fds::is_stdio(fd.into()) {
+        let stdio = crate::stdio_fds::Stdio::open(fd).map_err(io_error)?;
+        return Ok(tls::Socket::Stdio(stdio));
+    }
     // SAFETY: the descriptor is open, and as in Node its owner gives it up to the socket.
-    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+    Ok(unsafe { TcpStream::from_raw_fd(fd) }.into())
 }
 #[cfg(not(unix))]
-fn descriptor(_: &Value) -> Result<TcpStream> {
+fn descriptor(_: &Value) -> Result<tls::Socket> {
     Err(wrong_descriptor("UNKNOWN"))
 }
 /// Only an answer that is complete is worth waiting for, and only while the peer may still send.

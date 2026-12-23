@@ -110,6 +110,8 @@ mod socket_reset;
 #[cfg(unix)]
 mod stdin_compat;
 #[cfg(unix)]
+mod stdio_fds;
+#[cfg(unix)]
 mod tty_compat;
 pub mod tcp_compat;
 pub(crate) mod udp_compat;

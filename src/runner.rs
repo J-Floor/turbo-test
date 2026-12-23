@@ -15370,6 +15370,8 @@ impl Drop for FreshBackendCleanup {
         if crate::runtime_profile::is_node() {
             reset_backend_transports();
         }
+        #[cfg(unix)]
+        crate::stdio_fds::reset();
     }
 }
 

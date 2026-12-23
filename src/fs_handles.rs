@@ -341,9 +341,19 @@ fn borrowed(fd: i64) -> ManuallyDrop<File> {
     // OwnedFd rejects -1; a negative or out-of-range descriptor fails its syscall with EBADF
     let fd = libc::c_int::try_from(fd)
         .ok()
-        .filter(|fd| *fd >= 0)
+        .filter(|open| *open >= 0 && !crate::stdio_fds::is_closed(fd))
         .unwrap_or(libc::c_int::MIN);
     ManuallyDrop::new(unsafe { File::from_raw_fd(fd) })
+}
+
+/// The runner's own three descriptors are closed for the test file only.
+fn close(fd: i64) -> std::io::Result<()> {
+    if crate::stdio_fds::is_stdio(fd) {
+        return crate::stdio_fds::close(fd)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    os_result(unsafe { libc::close(fd as libc::c_int) }).map(drop)
 }
 
 /// The bytes `[offset, offset + length)` of a byte view, clamped to the view (the JS side
@@ -432,7 +442,7 @@ pub fn native_fd_op(
     let none = |()| Vec::new();
     let result = match op.as_str() {
         "fstat" => file.metadata().map(|m| stat_fields(&m).to_vec()),
-        "close" => os_result(unsafe { libc::close(fd as libc::c_int) }).map(|_| Vec::new()),
+        "close" => close(fd).map(none),
         "ftruncate" => file.set_len(value as u64).map(none),
         "fsync" => file.sync_all().map(none),
         "fdatasync" => file.sync_data().map(none),
