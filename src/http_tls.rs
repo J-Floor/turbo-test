@@ -3,6 +3,8 @@
 mod certificate;
 #[path = "http_tls_chain.rs"]
 mod chain;
+#[path = "http_tls_der.rs"]
+mod der;
 #[path = "http_tls_errors.rs"]
 mod errors;
 #[path = "http_tls_names.rs"]
@@ -43,10 +45,19 @@ pub(crate) enum Socket {
         Arc<Listening>,
     ),
 }
-/// A server's TLS settings. `clients` judges a client certificate the handshake let through.
+/// A server's TLS settings. `clients` judges a client certificate the handshake let through, and
+/// `named` does for the hosts of `server.addContext`.
 pub(crate) struct Listening {
     config: Arc<ServerConfig>,
     clients: Option<Arc<Clients>>,
+    named: Vec<(String, Option<Arc<Clients>>)>,
+}
+impl Listening {
+    /// The judge that belongs to the certificate which `ByName` chose.
+    fn judge(&self, host: Option<&str>) -> Option<&Clients> {
+        let named = chosen(&self.named, host.unwrap_or(""));
+        named.unwrap_or(&self.clients).as_deref()
+    }
 }
 impl Socket {
     /// A server's TLS over an accepted connection; the handshake is driven by `handshake`.
@@ -73,7 +84,7 @@ impl Socket {
                 if tls.conn.is_handshaking() {
                     return Ok(None);
                 }
-                let agreed = agreed(&tls.conn, listening.clients.as_deref())?;
+                let agreed = agreed(&tls.conn, listening.judge(tls.conn.server_name()))?;
                 sent_or_blocked(push(&mut tls.conn, &mut tls.sock)).map_err(io_error)?;
                 Ok(Some(agreed))
             }
@@ -399,6 +410,7 @@ fn pem_certificates(text: &str) -> Certificates {
     let text = text.replace("X509 CERTIFICATE-----", "CERTIFICATE-----");
     rustls_pemfile::certs(&mut text.as_bytes())
         .map_while(std::result::Result::ok)
+        .take_while(|one| certificate::Certificate::read(one).is_some())
         .collect()
 }
 fn private_key(value: &Value) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
@@ -497,30 +509,36 @@ fn matches_name(pattern: &str, name: &str) -> bool {
         && patterns.len() == labels.len()
         && pairs.all(|(pattern, label)| matches_label(pattern, label))
 }
+/// Of the contexts for the host, the one added last, as in Node.
+fn chosen<'n, T>(names: &'n [(String, T)], host: &str) -> Option<&'n T> {
+    let mut named = names.iter().rev();
+    named
+        .find(|(pattern, _)| matches_name(pattern, host))
+        .map(|(_, context)| context)
+}
 impl rustls::server::ResolvesServerCert for ByName {
     fn resolve(
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let name = hello.server_name().unwrap_or("");
-        // the context added last wins, as in Node
-        let named = self.names.iter().rev().find(|(p, _)| matches_name(p, name));
-        named.map(|(_, key)| key).or(self.default.as_ref()).cloned()
+        let named = chosen(&self.names, hello.server_name().unwrap_or(""));
+        named.or(self.default.as_ref()).cloned()
     }
 }
-fn by_name(args: &Value) -> Result<Arc<ByName>> {
-    let names = args["contexts"]
-        .as_array()
-        .into_iter()
-        .flatten()
+/// What `read` makes of each context of `server.addContext`, with its name.
+fn named<T>(args: &Value, read: impl Fn(&Value) -> Result<T>) -> Result<Vec<(String, T)>> {
+    let contexts = args["contexts"].as_array().into_iter().flatten();
+    contexts
         .map(|context| {
             let name = context["name"].as_str().unwrap_or("").to_owned();
-            Ok((name, certified(context)?))
+            Ok((name, read(context)?))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+fn by_name(args: &Value) -> Result<Arc<ByName>> {
     Ok(Arc::new(ByName {
         default: has_identity(args).then(|| certified(args)).transpose()?,
-        names,
+        names: named(args, certified)?,
     }))
 }
 /// The crypto of one context: `ciphers`, when given, names the suites that count, in order.
@@ -545,6 +563,9 @@ fn suite_name(suite: &rustls::SupportedCipherSuite) -> String {
 pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
     let provider = provider(args);
     let clients = peers::clients(args, &provider)?;
+    let named = named(args, |context| {
+        peers::named_clients(args, context, &provider)
+    })?;
     let verifier = match &clients {
         None => rustls::server::WebPkiClientVerifier::no_client_auth(),
         Some(clients) => Arc::clone(clients) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
@@ -558,6 +579,7 @@ pub(crate) fn server_config(args: &Value) -> Result<Arc<Listening>> {
     Ok(Arc::new(Listening {
         config: Arc::new(config),
         clients,
+        named,
     }))
 }
 /// The client's own certificate, when it has one.

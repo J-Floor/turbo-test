@@ -42,7 +42,9 @@ class __TlsSocketState extends __TcpSocket {
     this.emit('secure');
   }
   _tlsConnected(terms) {
-    const error = this._tlsJudged(terms.authorizationError);
+    let error;
+    // a certificate that cannot be shown ends the connection, and says why
+    try { error = this._tlsJudged(terms.authorizationError); } catch (thrown) { this.destroy(thrown); return; }
     this.authorized = !error; this.authorizationError = error ? error.code || error.message : null;
     if (error && this._tls.required) { this.destroy(error); return; }
     this._tls.secured = true; this.secureConnecting = false;
@@ -131,9 +133,6 @@ class __TlsServerState extends __TcpServer {
   }
   addContext(name, context) {
     if (!name) throw Object.assign(new Error('"servername" is required parameter for Server.addContext'), { code: 'ERR_TLS_REQUIRED_SERVER_NAME' });
-    const given = context instanceof __SecureContext ? __tlsRecords.get(context) : context;
-    // clients are judged before a name is known here
-    if (this._tlsContext.requestCert) __tlsRefuse(given, ['ca', 'crl']);
     this._tlsContext.contexts.push({ name: String(name), ...__tlsRecord(context) });
     this._tlsRenew();
   }

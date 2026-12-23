@@ -131,4 +131,5 @@ for lists in clean revokes 'clean revokes' 'revokes clean' expired 'expired clea
 row 'crlPlaced' x24 r 'placed'; row 'crlPlacedAndClean' x24 r 'placed clean'
 for lists in clean 'clean between' 'revokesBetween between' between; do row "crlBetween[$lists]" 'l8 i' r "$lists"; done
 row crlAuthority ca r clean; row crlSelfCa selfCa selfCa clean; row crlNoCrlSign l33 rks noCrlSign; row crlUnknown ok other clean
+node "$here/make-odd.cjs"
 node "$here/make-cases.cjs" "$here"

@@ -1,27 +1,46 @@
 //! Signatures over certificates, revocation lists and handshakes, by the key alone: whether the
 //! certificate around it counts is another question.
 use super::certificate::{signing, Certificate};
+use super::der;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer};
 use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+use x509_parser::asn1_rs::BitString;
 use x509_parser::prelude::AlgorithmIdentifier;
 
-/// ring's algorithms first, then the ones that only the crates behind `node:crypto` have.
-pub(super) fn is_signed(
+/// A certificate or a revocation list, and the parts of it that the signature is about.
+pub(super) struct Document<'d> {
+    pub der: &'d [u8],
+    pub algorithm: &'d AlgorithmIdentifier<'d>,
+    pub message: &'d [u8],
+    pub signature: &'d BitString<'d>,
+}
+/// By the algorithm that the document names, both times that it does, and by no other: ring's
+/// first, then the ones that only the crates behind `node:crypto` have.
+pub(super) fn is_signed(key: &SubjectPublicKeyInfoDer<'_>, document: &Document<'_>) -> bool {
+    let Some(named) = der::algorithm(document.der) else {
+        return false;
+    };
+    let (message, signature) = (document.message, &document.signature.data[..]);
+    document.signature.unused_bits == 0
+        && (is_signed_by_ring(key, named, message, signature)
+            || is_signed_otherwise(key, document.algorithm, message, signature))
+}
+fn is_signed_by_ring(
     key: &SubjectPublicKeyInfoDer<'_>,
-    algorithm: &AlgorithmIdentifier<'_>,
+    named: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> bool {
     let all = rustls::crypto::ring::default_provider()
         .signature_verification_algorithms
         .all;
-    let by_ring = webpki::RawPublicKeyEntity::try_from(key).is_ok_and(|key| {
+    webpki::RawPublicKeyEntity::try_from(key).is_ok_and(|key| {
         all.iter()
+            .filter(|one| one.signature_alg_id().as_ref() == named)
             .any(|one| key.verify_signature(*one, message, signature).is_ok())
-    });
-    by_ring || is_signed_otherwise(key, algorithm, message, signature)
+    })
 }
 fn is_signed_otherwise(
     key: &SubjectPublicKeyInfoDer<'_>,

@@ -39,7 +39,13 @@ fn chains_have_nodes_verdict() {
             "requestCert": true,
         });
         let sent = certificates(&texts(&all, &case["chain"], "pem"));
-        let server = peers::server_certificates(&args, provider()).unwrap();
+        let server = match peers::server_certificates(&args, provider()) {
+            Ok(server) => server,
+            Err(error) => {
+                assert_eq!(json!(error.code), case["server"], "{}", case["name"]);
+                continue;
+            }
+        };
         let found = server.refusal(&sent[0], &sent[1..], UnixTime::now());
         if json!(found) != case["server"] {
             wrong.push(format!("{} server: {found:?}", case["name"]));
@@ -52,7 +58,7 @@ fn chains_have_nodes_verdict() {
             wrong.push(format!("{} client: {found:?}", case["name"]));
         }
     }
-    assert!(cases.as_array().unwrap().len() > 150);
+    assert!(cases.as_array().unwrap().len() > 230);
     assert_eq!(wrong, Vec::<String>::new());
 }
 

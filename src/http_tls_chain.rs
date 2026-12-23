@@ -6,8 +6,9 @@
 //! Node lets OpenSSL go on after a failure and reports the last one, so the checks run in
 //! OpenSSL's order and each failure takes the place of the one before.
 use super::certificate::{Authority, Certificate, Uses};
+use super::names;
 use super::revocation::{self, List};
-use super::{names, signature};
+use super::signature::{is_signed, Document};
 use rustls::pki_types::UnixTime;
 
 /// Node has no name of its own for this failure.
@@ -225,13 +226,13 @@ fn signature_failure(
         return None;
     }
     let parsed = &certificate.parsed;
-    let signed = signature::is_signed(
-        &issuer.key(),
-        &parsed.signature_algorithm,
-        parsed.tbs_certificate.as_ref(),
-        &parsed.signature_value.data,
-    );
-    if !signed {
+    let document = Document {
+        der: certificate.der,
+        algorithm: &parsed.signature_algorithm,
+        message: parsed.tbs_certificate.as_ref(),
+        signature: &parsed.signature_value,
+    };
+    if !is_signed(&issuer.key(), &document) {
         return Some("CERT_SIGNATURE_FAILURE");
     }
     issuer

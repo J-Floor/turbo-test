@@ -1,25 +1,36 @@
 //! `crl`: revocation lists, chosen and checked as OpenSSL does with `X509_V_FLAG_CRL_CHECK_ALL`.
 //! Every certificate of the path needs a list of its issuer. Of several, the best one counts: in
 //! date before out of date, then the newest.
-use super::certificate::{untimely, Certificate, Name};
-use super::{names, signature};
+use super::certificate::{comparable, untimely, Certificate, Name};
+use super::der::{self, Place, Point, Scope};
+use super::names;
+use super::signature::{is_signed, Document};
 use rustls::pki_types::UnixTime;
-use x509_parser::extensions::{DistributionPointName, IssuingDistributionPoint};
 use x509_parser::prelude::{
-    AuthorityKeyIdentifier, CertificateRevocationList, FromDer, ParsedExtension, X509Extension,
+    AuthorityKeyIdentifier, CertificateRevocationList, FromDer, GeneralName, ParsedExtension,
+    RevokedCertificate, X509Extension,
 };
 
 const UNSPECIFIED: &str = "UNSPECIFIED";
 
 pub(super) struct List<'a> {
+    der: &'a [u8],
     parsed: CertificateRevocationList<'a>,
     issuer: Name,
 }
 impl<'a> List<'a> {
     pub fn read(der: &'a [u8]) -> Option<Self> {
         let (_, parsed) = CertificateRevocationList::from_der(der).ok()?;
-        let issuer = names::issuer(parsed.issuer());
-        Some(Self { parsed, issuer })
+        let mut entries = parsed.iter_revoked_certificates();
+        if !entries.all(|entry| der::is_integer(entry.raw_serial())) {
+            return None;
+        }
+        let issuer = comparable(parsed.issuer());
+        Some(Self {
+            der,
+            parsed,
+            issuer,
+        })
     }
     fn authority(&self) -> Option<&AuthorityKeyIdentifier<'_>> {
         let mut extensions = self.parsed.extensions().iter();
@@ -28,12 +39,17 @@ impl<'a> List<'a> {
             _ => None,
         })
     }
-    fn scope(&self) -> Option<&IssuingDistributionPoint<'_>> {
-        let mut extensions = self.parsed.extensions().iter();
-        extensions.find_map(|one| match one.parsed_extension() {
-            ParsedExtension::IssuingDistributionPoint(scope) => Some(scope),
+    /// None for a list whose scope cannot be told.
+    fn scope(&self) -> Option<Scope<'_>> {
+        let extensions = self.parsed.extensions().iter();
+        let scopes: Vec<_> = extensions
+            .filter(|one| one.oid.to_id_string() == SCOPE)
+            .collect();
+        match scopes[..] {
+            [] => Some(Scope::default()),
+            [one] => der::scope(one.value),
             _ => None,
-        })
+        }
     }
     /// A list that only adds to another one, or that cannot be read, is no list by itself.
     fn is_whole(&self) -> bool {
@@ -57,63 +73,86 @@ impl<'a> List<'a> {
             && self
                 .authority()
                 .is_none_or(|identifier| issuer.is_authority(identifier))
-            && self.scope().is_none_or(|scope| covers(scope, certificate))
+            && self
+                .scope()
+                .is_some_and(|scope| self.covers(&scope, certificate))
     }
     /// Critical extensions that change what the list means, or what one entry of it does.
     fn has_unknown_demand(&self) -> bool {
         let unknown = |one: &X509Extension<'_>| {
             one.critical && !KNOWN.contains(&one.oid.to_id_string().as_str())
         };
+        let demands = |entry: &RevokedCertificate<'_>| {
+            let mut extensions = entry.extensions().iter();
+            extensions.any(|one| one.critical)
+        };
         let mut entries = self.parsed.iter_revoked_certificates();
-        self.parsed.extensions().iter().any(unknown)
-            || entries.any(|entry| entry.extensions().iter().any(unknown))
+        self.parsed.extensions().iter().any(unknown) || entries.any(demands)
     }
     fn revokes(&self, certificate: &Certificate<'_>) -> bool {
         let serial = certificate.parsed.raw_serial();
         let mut entries = self.parsed.iter_revoked_certificates();
-        // "removed from the list"
-        const RESTORED: u8 = 8;
-        entries.any(|entry| {
-            let reason = entry.reason_code().map(|(_, reason)| reason.0);
-            entry.raw_serial() == serial && reason != Some(RESTORED)
-        })
+        entries.any(|entry| entry.raw_serial() == serial && !is_restored(entry))
     }
     fn is_signed_by(&self, issuer: &Certificate<'_>) -> bool {
-        signature::is_signed(
-            &issuer.key(),
-            &self.parsed.signature_algorithm,
-            self.parsed.tbs_cert_list.as_ref(),
-            &self.parsed.signature_value.data,
-        )
+        let document = Document {
+            der: self.der,
+            algorithm: &self.parsed.signature_algorithm,
+            message: self.parsed.tbs_cert_list.as_ref(),
+            signature: &self.parsed.signature_value,
+        };
+        is_signed(&issuer.key(), &document)
+    }
+    /// Whether a list with this scope speaks of the certificate. One for some reasons only, or of
+    /// other issuers too, counts for none.
+    fn covers(&self, scope: &Scope<'_>, certificate: &Certificate<'_>) -> bool {
+        let is_ca = certificate.limits().is_some_and(|limits| limits.ca);
+        let other_kind = match is_ca {
+            true => scope.only_peers,
+            false => scope.only_authorities,
+        };
+        !other_kind && !scope.partial && self.is_found(scope, certificate)
+    }
+    /// The first place of the certificate that is this list's decides, and must be about every
+    /// reason. A list that names no place itself needs none.
+    fn is_found(&self, scope: &Scope<'_>, certificate: &Certificate<'_>) -> bool {
+        let points = certificate.list_points();
+        let mut own = points.iter().filter(|point| self.is_at(scope, point));
+        match own.next() {
+            Some(point) => !point.some_reasons,
+            None => scope.place.is_none(),
+        }
+    }
+    fn is_at(&self, scope: &Scope<'_>, point: &Point<'_>) -> bool {
+        let by_issuer = point.issuer.as_ref().is_none_or(|issuers| {
+            issuers.iter().any(|one| match one {
+                GeneralName::DirectoryName(name) => comparable(name) == self.issuer,
+                _ => false,
+            })
+        });
+        by_issuer
+            && match (&scope.place, &point.place) {
+                (None, _) => true,
+                (Some(Place::Named(own)), Some(Place::Named(names))) => names::meet(names, own),
+                _ => false,
+            }
     }
 }
-/// The issuing distribution point, the authority key identifier and the reason of an entry.
-const KNOWN: [&str; 3] = ["2.5.29.28", "2.5.29.35", "2.5.29.21"];
-
-/// Whether a list with this scope speaks of the certificate. One for some reasons only, or of
-/// other issuers too, counts for none.
-fn covers(scope: &IssuingDistributionPoint<'_>, certificate: &Certificate<'_>) -> bool {
-    let is_ca = certificate.limits().is_some_and(|limits| limits.ca);
-    let other_kind = match is_ca {
-        true => scope.only_contains_user_certs,
-        false => scope.only_contains_ca_certs,
-    };
-    let partial = scope.only_some_reasons.is_some()
-        || scope.indirect_crl
-        || scope.only_contains_attribute_certs;
-    !other_kind && !partial && is_found(scope, certificate)
+/// Of an entry that takes back an earlier one: "removed from the list". A reason that is there
+/// twice is none.
+fn is_restored(entry: &RevokedCertificate<'_>) -> bool {
+    let extensions = entry.extensions().iter();
+    let reasons: Vec<_> = extensions
+        .filter_map(|one| match one.parsed_extension() {
+            ParsedExtension::ReasonCode(reason) => Some(reason.0),
+            _ => (one.oid.to_id_string() == "2.5.29.21").then_some(0),
+        })
+        .collect();
+    reasons == [8]
 }
-fn is_found(scope: &IssuingDistributionPoint<'_>, certificate: &Certificate<'_>) -> bool {
-    let Some(place) = &scope.distribution_point else {
-        return true;
-    };
-    let DistributionPointName::FullName(place) = place else {
-        return false;
-    };
-    certificate.list_points().iter().any(|point| {
-        matches!(&point.distribution_point, Some(DistributionPointName::FullName(names)) if names::meet(names, place))
-    })
-}
+/// The issuing distribution point and the authority key identifier. An entry may demand nothing.
+const KNOWN: [&str; 2] = [SCOPE, "2.5.29.35"];
+const SCOPE: &str = "2.5.29.28";
 
 fn best<'l>(
     lists: &'l [List<'l>],

@@ -315,7 +315,8 @@ PKCS#1 keys are not added.
 `tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
 with the same certificate and version options, plus `checkServerIdentity`, `servername`,
 `secureContext`, `allowPartialTrustChain`, `handshakeTimeout` (none unless it is given),
-`addContext` and `setSecureContext`; the options of the TCP connection go to it. The `socket` of
+`addContext` (each context judges the clients that name it, by its own `ca` and `crl`) and
+`setSecureContext`; the options of the TCP connection go to it. The `socket` of
 `tls.connect` can be a `net.Socket`, for a tunnel through a proxy; other streams, and
 `session`, `pskCallback`, `pskIdentityHint`, `requestOCSP`, `SNICallback`, `ALPNCallback`,
 `sigalgs`, `ecdhCurve`, `dhparam`, `ticketKeys`, `secureOptions` and the

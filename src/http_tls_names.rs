@@ -1,13 +1,20 @@
 //! Names: what an authority's name constraints allow below it, and whether a certificate names the
 //! host, by Node's rules.
-use super::certificate::{comparable, Certificate, Name};
+use super::certificate::{comparable, text, Certificate};
+use super::der::{NameLimits, Tree};
 use rustls::pki_types::ServerName;
 use x509_parser::prelude::GeneralName;
 
+/// A mailbox outside of ASCII, which constraints on email are about too.
+const MAILBOX: &str = "1.3.6.1.5.5.7.8.9";
 /// The kinds of name that constraints can be about; the others only count when a constraint
 /// names them too, and are then refused.
 fn kind(name: &GeneralName<'_>) -> u8 {
     match name {
+        GeneralName::OtherName(oid, _) if oid.to_id_string() == MAILBOX => 1,
+        GeneralName::X400Address(_) => 3,
+        GeneralName::EDIPartyName(_) => 5,
+        GeneralName::RegisteredID(_) => 8,
         GeneralName::RFC822Name(_) => 1,
         GeneralName::DNSName(_) => 2,
         GeneralName::DirectoryName(_) => 4,
@@ -30,29 +37,30 @@ fn dns_is_under(name: &str, base: &str) -> bool {
         || (name.len() > base.len() && name.as_bytes()[name.len() - base.len() - 1] == b'.');
     ends_with(name, base) && whole_label
 }
-fn mail_is_under(name: &str, base: &str) -> bool {
-    let Some((mailbox, host)) = name.rsplit_once('@') else {
-        return false;
-    };
-    match base.rsplit_once('@') {
+/// Without a host it is no address, and under nothing.
+fn mail_is_under(name: &str, base: &str) -> Option<bool> {
+    let (mailbox, host) = name.rsplit_once('@')?;
+    Some(match base.rsplit_once('@') {
         Some((wanted, at)) if !wanted.is_empty() => {
             mailbox == wanted && host.eq_ignore_ascii_case(at)
         }
         Some((_, at)) => host.eq_ignore_ascii_case(at),
         None if base.starts_with('.') => ends_with(host, base),
-        None => base.is_empty() || host.eq_ignore_ascii_case(base),
-    }
+        None => host.eq_ignore_ascii_case(base),
+    })
 }
 /// The base is an address and a mask of the same length.
-fn address_is_under(address: &[u8], base: &[u8]) -> bool {
+fn address_is_under(address: &[u8], base: &[u8]) -> Option<bool> {
+    if !matches!(address.len(), 4 | 16) || !matches!(base.len(), 8 | 32) {
+        return None;
+    }
     if base.len() != 2 * address.len() {
-        return false;
+        return Some(false);
     }
     let (network, mask) = base.split_at(address.len());
     let pairs = address.iter().zip(network).zip(mask);
-    pairs
-        .into_iter()
-        .all(|((one, other), mask)| one & mask == other & mask)
+    let same = |((one, other), mask): ((&u8, &u8), &u8)| one & mask == other & mask;
+    Some(pairs.into_iter().all(same))
 }
 /// The host of `scheme://user@host:port/path`; an address or no host at all is under nothing.
 fn uri_host(uri: &str) -> Option<&str> {
@@ -71,41 +79,35 @@ fn uri_is_under(uri: &str, base: &str) -> Option<bool> {
 fn is_under(name: &GeneralName<'_>, base: &GeneralName<'_>) -> Option<bool> {
     match (name, base) {
         (GeneralName::DNSName(name), GeneralName::DNSName(base)) => Some(dns_is_under(name, base)),
-        (GeneralName::RFC822Name(name), GeneralName::RFC822Name(base)) => {
-            Some(mail_is_under(name, base))
-        }
+        (GeneralName::RFC822Name(name), GeneralName::RFC822Name(base)) => mail_is_under(name, base),
         (GeneralName::DirectoryName(name), GeneralName::DirectoryName(base)) => {
             Some(comparable(name).starts_with(&comparable(base)))
         }
         (GeneralName::IPAddress(name), GeneralName::IPAddress(base)) => {
-            Some(address_is_under(name, base))
+            address_is_under(name, base)
         }
         (GeneralName::URI(name), GeneralName::URI(base)) => uri_is_under(name, base),
         // constraints on other kinds are not read
         _ => None,
     }
 }
-fn same_kind<'n, 'a>(
-    trees: &'n Option<Vec<x509_parser::extensions::GeneralSubtree<'a>>>,
-    name: &GeneralName<'_>,
-) -> Vec<&'n GeneralName<'a>> {
-    let trees = trees.iter().flatten().map(|tree| &tree.base);
-    let wanted = kind(name);
-    trees.filter(|base| kind(base) == wanted).collect()
+/// Whether `name` is under one of the trees of its kind; None when there is no such tree. The
+/// error is for a name or a tree that cannot be compared: nothing is allowed then.
+fn is_within(name: &GeneralName<'_>, trees: &[Tree<'_>]) -> Result<Option<bool>, Incomparable> {
+    let mut found = None;
+    for tree in trees.iter().filter(|tree| kind(&tree.base) == kind(name)) {
+        let under = is_under(name, &tree.base).filter(|_| tree.whole);
+        found = Some(under.ok_or(Incomparable)? || found == Some(true));
+    }
+    Ok(found)
 }
+struct Incomparable;
 /// A name must be under one of the permitted trees of its kind, if there are any, and under no
 /// excluded one.
-fn allows(authority: &Certificate<'_>, name: &GeneralName<'_>) -> bool {
-    let Some(limits) = authority.name_limits() else {
-        return true;
-    };
-    let permitted = same_kind(&limits.permitted_subtrees, name);
-    let excluded = same_kind(&limits.excluded_subtrees, name);
-    let within = |base: &&GeneralName<'_>| is_under(name, base) == Some(true);
-    (permitted.is_empty() || permitted.iter().any(within))
-        && excluded
-            .iter()
-            .all(|base| is_under(name, base) == Some(false))
+fn allows(limits: &NameLimits<'_>, name: &GeneralName<'_>) -> bool {
+    let permitted = is_within(name, &limits.permitted);
+    let excluded = is_within(name, &limits.excluded);
+    matches!(permitted, Ok(None | Some(true))) && matches!(excluded, Ok(None | Some(false)))
 }
 /// A common name that reads as a host: labels with a dot between two of them.
 fn is_host(text: &str) -> bool {
@@ -119,41 +121,81 @@ fn is_host(text: &str) -> bool {
     };
     labels.len() > 1 && labels.iter().all(good)
 }
+/// One that cannot be read is one too.
 fn has_dns_name(certificate: &Certificate<'_>) -> bool {
-    let mut names = certificate.alternatives().iter();
-    names.any(|name| matches!(name, GeneralName::DNSName(_)))
+    let dns = kind(&GeneralName::DNSName(""));
+    certificate
+        .alternatives()
+        .iter()
+        .any(|one| kind(one) == dns)
 }
-fn common_names<'c>(certificate: &'c Certificate<'_>) -> impl Iterator<Item = &'c str> {
-    let names = certificate.parsed.subject().iter_common_name();
-    names.filter_map(|name| name.as_str().ok())
+/// The common names, None for one that is no text.
+fn common_names<'c>(certificate: &'c Certificate<'_>) -> impl Iterator<Item = Option<String>> + 'c {
+    certificate.parsed.subject().iter_common_name().map(text)
 }
-/// Every name of the certificate that constraints look at. The common name of the connection's
-/// own certificate stands in for a missing DNS name.
-fn constrained<'c, 'a>(certificate: &'c Certificate<'a>, leaf: bool) -> Vec<GeneralName<'c>> {
+/// The common names that read as hosts. None when one has no text, or a NUL that is not at its end.
+fn common_hosts(certificate: &Certificate<'_>) -> Option<Vec<String>> {
+    let mut hosts = Vec::new();
+    for name in common_names(certificate) {
+        let name = name?;
+        let name = name.trim_end_matches('\0');
+        if name.contains('\0') {
+            return None;
+        }
+        if is_host(name) {
+            hosts.push(name.to_owned());
+        }
+    }
+    Some(hosts)
+}
+/// The mailboxes of the subject, which must be of the one type that they have.
+fn subject_mails<'c>(certificate: &'c Certificate<'_>) -> Option<Vec<GeneralName<'c>>> {
+    const IA5: u32 = 22;
+    let mails = certificate.parsed.subject().iter_email();
+    mails
+        .map(|mail| {
+            let own_type = mail.attr_value().tag().0 == IA5;
+            let text = mail.as_str().ok().filter(|_| own_type);
+            text.map(GeneralName::RFC822Name)
+        })
+        .collect()
+}
+/// Whether `limits` allow every name of the certificate. The common name of the connection's own
+/// certificate stands in for a missing DNS name. A name that cannot be read is not allowed.
+fn allow_all(limits: &[NameLimits<'_>], certificate: &Certificate<'_>, leaf: bool) -> bool {
     let subject = certificate.parsed.subject();
-    let mut names: Vec<GeneralName<'c>> = certificate.alternatives().to_vec();
+    let by_host = leaf && !has_dns_name(certificate);
+    let hosts = match by_host {
+        true => common_hosts(certificate),
+        false => Some(Vec::new()),
+    };
+    let (Some(hosts), Some(mut names)) = (hosts, subject_mails(certificate)) else {
+        return false;
+    };
+    names.extend(certificate.alternatives().iter().cloned());
     if subject.iter().next().is_some() {
         names.push(GeneralName::DirectoryName(subject.clone()));
     }
-    let mails = subject.iter_email().filter_map(|mail| mail.as_str().ok());
-    names.extend(mails.map(GeneralName::RFC822Name));
-    if leaf && !has_dns_name(certificate) {
-        let hosts = common_names(certificate).filter(|name| is_host(name));
-        names.extend(hosts.map(GeneralName::DNSName));
-    }
-    names
+    names.extend(hosts.iter().map(|host| GeneralName::DNSName(host)));
+    !is_too_much(limits, names.len())
+        && names
+            .iter()
+            .all(|name| limits.iter().all(|one| allows(one, name)))
+}
+/// OpenSSL's limit on the comparisons, against certificates that are made to take long.
+fn is_too_much(limits: &[NameLimits<'_>], names: usize) -> bool {
+    let trees = |one: &NameLimits<'_>| one.permitted.len() + one.excluded.len();
+    let most = limits.iter().map(trees).max().unwrap_or(0);
+    most.saturating_mul(names) > 1 << 20
 }
 /// Whether each certificate of `chain`, the connection's own first, has only names that every
 /// authority above it allows.
 pub(super) fn are_allowed(chain: &[&Certificate<'_>]) -> bool {
     chain.iter().enumerate().all(|(at, certificate)| {
-        let above = &chain[at + 1..];
+        let above = chain[at + 1..].iter();
+        let limits: Vec<_> = above.filter_map(|one| one.name_limits()).collect();
         let skipped = at > 0 && certificate.self_issued();
-        skipped
-            || above.iter().all(|one| one.name_limits().is_none())
-            || constrained(certificate, at == 0)
-                .iter()
-                .all(|name| above.iter().all(|authority| allows(authority, name)))
+        skipped || limits.is_empty() || allow_all(&limits, certificate, at == 0)
     })
 }
 
@@ -197,7 +239,9 @@ fn names_dns(certificate: &Certificate<'_>, host: &str) -> bool {
             _ => false,
         });
     }
-    common_names(certificate).any(|name| matches_host(&host, name))
+    common_names(certificate)
+        .flatten()
+        .any(|name| matches_host(&host, &name))
 }
 fn address_bytes(address: std::net::IpAddr) -> Vec<u8> {
     match address {
@@ -220,8 +264,4 @@ pub(super) fn names(certificate: &Certificate<'_>, host: &ServerName<'_>) -> boo
 /// Whether two sets of names have one in common: where a revocation list is, and where it should be.
 pub(super) fn meet(some: &[GeneralName<'_>], others: &[GeneralName<'_>]) -> bool {
     some.iter().any(|one| others.contains(one))
-}
-/// The issuer of a list, in the form that compares equal.
-pub(super) fn issuer(name: &x509_parser::prelude::X509Name<'_>) -> Name {
-    comparable(name)
 }

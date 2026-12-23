@@ -3,6 +3,10 @@
 mod common;
 use common::{json_report, node_passes, turbo_test, Project};
 
+const CERTIFICATES: (&str, &str) = (
+    "certificates.json",
+    include_str!("data/tls-chains/certificates.json"),
+);
 fn project(name: &str, source: &str) -> Project {
     let p = Project::new(name);
     p.with_esbuild();
@@ -47,7 +51,9 @@ fn bytes_ends_errors_and_options_are_nodes() {
 #[test]
 fn options_without_a_meaning_here_are_refused_by_name() {
     let source = include_str!("data/tls-sockets/refused.test.cjs");
-    passes(&project("tls-refused", source), 2);
+    let p = project("tls-refused", source);
+    p.file(CERTIFICATES.0, CERTIFICATES.1);
+    passes(&p, 3);
 }
 
 /// Many chains, each with the verdict that Node gave when `make-certificates.sh` ran.
@@ -58,10 +64,7 @@ fn chains_get_nodes_verdict_from_clients_and_servers() {
         include_str!("data/tls-chains/chains.test.cjs"),
     );
     p.file("cases.json", include_str!("data/tls-chains/cases.json"));
-    p.file(
-        "certificates.json",
-        include_str!("data/tls-chains/certificates.json"),
-    );
+    p.file(CERTIFICATES.0, CERTIFICATES.1);
     node_passes(&p, "tls.test.cjs");
-    passes(&p, 4);
+    passes(&p, 8);
 }

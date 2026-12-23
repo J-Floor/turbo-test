@@ -105,7 +105,7 @@ function __x509AuthorityFits(parts, issuer) {
   const own = issuer.parts.extensions.get('2.5.29.14');
   return authority.every(({ tag, body }) => {
     if (tag === 0x80) return !own || __derRead(own, 0).body.equals(body);
-    if (tag === 0x82) return BigInt('0x' + body.toString('hex')) === BigInt('0x' + issuer.facts.serialNumber);
+    if (tag === 0x82) return body.length > 0 && BigInt('0x' + body.toString('hex')) === BigInt('0x' + issuer.facts.serialNumber);
     return __x509AuthorityName(body, issuer);
   });
 }

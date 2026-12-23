@@ -4,7 +4,7 @@
 //! connection close.
 use super::revocation::List;
 use super::verifier::{with_issuers, Clients, ServerCertificates, Trust};
-use super::{fail, io_error, pem_certificates, strings, Certificates, Result, Socket};
+use super::{fail, pem_certificates, strings, Certificates, Result, Socket};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::UnixTime;
 use rustls::CommonState;
@@ -41,8 +41,9 @@ pub(super) fn store(args: &Value) -> Result<Certificates> {
     }
     let mut roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec();
     if let Some(file) = args["extraCa"].as_str() {
-        let pem = std::fs::read_to_string(file).map_err(io_error)?;
-        roots.extend(pem_certificates(&pem));
+        // as in Node, connections go on without a file that cannot be read
+        let pem = std::fs::read(file).unwrap_or_default();
+        roots.extend(pem_certificates(&String::from_utf8_lossy(&pem)));
     }
     Ok(roots)
 }
@@ -86,6 +87,20 @@ pub(super) fn clients(
     let required = args["rejectUnauthorized"] != false;
     let clients = Clients::new(trust(args)?, Arc::clone(provider), required);
     Ok(Some(Arc::new(clients)))
+}
+/// What it asks of the ones that name the host of `context`, one of `server.addContext`: that
+/// context has a store and lists of its own. The rest is the server's.
+pub(super) fn named_clients(
+    args: &Value,
+    context: &Value,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Option<Arc<Clients>>> {
+    let mut own = context.clone();
+    own["allowPartialTrustChain"] = false.into();
+    for name in ["requestCert", "rejectUnauthorized", "extraCa"] {
+        own[name] = args[name].clone();
+    }
+    clients(&own, provider)
 }
 
 /// What either end learns from a finished handshake.
@@ -138,6 +153,25 @@ BBytPWXrDhQfJbJSWyW3jmN2UAsMaronEj39jmBV\n\
         }
         assert!(revocation_lists(&json!({})).unwrap().is_empty());
     }
+    const BROKEN: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    #[test]
+    fn a_file_of_more_roots_that_is_missing_or_broken_adds_none() {
+        let own = include_str!("../tests/data/https-089/ca.pem");
+        let folder = std::env::temp_dir().join(format!("tt-extra-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let count = |file: &str, text: Option<String>| {
+            let path = folder.join(file);
+            if let Some(text) = text {
+                std::fs::write(&path, text).unwrap();
+            }
+            store(&json!({ "extraCa": path })).unwrap().len()
+        };
+        let public = count("missing", None);
+        assert_eq!(public, store(&json!({})).unwrap().len());
+        assert_eq!(count("broken", Some([BROKEN, own].concat())), public);
+        assert_eq!(count("good", Some([own, BROKEN].concat())), public + 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn ca_replaces_the_public_roots_and_what_it_cannot_read_is_skipped() {
         let own = include_str!("../tests/data/https-089/ca.pem");
@@ -146,6 +180,9 @@ BBytPWXrDhQfJbJSWyW3jmN2UAsMaronEj39jmBV\n\
             (json!([]), 0),
             (json!([own]), 1),
             (json!(["not-a-cert", own]), 1),
+            // nothing counts from the first certificate on that cannot be read
+            (json!([[BROKEN, own].concat()]), 0),
+            (json!([[own, BROKEN, own].concat()]), 1),
             (json!([own.replace("CERTIFICATE", "X509 CERTIFICATE")]), 1),
             (
                 json!(["-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"]),

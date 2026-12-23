@@ -1,28 +1,64 @@
 //! One certificate, as OpenSSL reads it: its names in comparable form, the extensions that count,
 //! its key's strength and who can have signed it.
+use super::der::{self, NameLimits, Point};
 use rustls::pki_types::{SubjectPublicKeyInfoDer, UnixTime};
 use x509_parser::prelude::{
-    ASN1Time, AlgorithmIdentifier, AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage,
-    FromDer, GeneralName, KeyUsage, NSCertType, NameConstraints, ParsedExtension, X509Certificate,
+    ASN1Time, AlgorithmIdentifier, AttributeTypeAndValue, AuthorityKeyIdentifier, BasicConstraints,
+    ExtendedKeyUsage, FromDer, GeneralName, KeyUsage, NSCertType, ParsedExtension, X509Certificate,
     X509Extension, X509Name,
 };
 use x509_parser::public_key::PublicKey;
 
 /// The attributes of each part of a name: OID and value, in the form that compares equal.
 pub(super) type Name = Vec<Vec<(Vec<u8>, Vec<u8>)>>;
-/// Case and the amount of white space do not tell names apart, nor does the type of the string.
-pub(super) fn comparable(name: &X509Name<'_>) -> Name {
-    let value = |text: &str| {
-        let words: Vec<_> = text.split_ascii_whitespace().collect();
-        words.join(" ").to_ascii_lowercase().into_bytes()
+/// The text of a string of any type, as OpenSSL makes UTF-8 of it; None when it is none.
+pub(super) fn text(value: &AttributeTypeAndValue<'_>) -> Option<String> {
+    let (tag, bytes) = (value.attr_value().tag().0, value.as_slice());
+    let wide = |size: usize| -> Option<String> {
+        let letters = bytes.chunks(size).map(|one| {
+            let number = one.iter().fold(0, |sum, byte| sum << 8 | u32::from(*byte));
+            (one.len() == size)
+                .then(|| char::from_u32(number))
+                .flatten()
+        });
+        letters.collect()
     };
+    match tag {
+        12 => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        18..=20 | 22..=24 | 26 => Some(bytes.iter().copied().map(char::from).collect()),
+        28 => wide(4),
+        30 => wide(2),
+        _ => None,
+    }
+}
+/// The types that compare by their text; the others compare as they are.
+const TEXTS: [u32; 7] = [12, 19, 20, 22, 26, 28, 30];
+fn is_blank(letter: char) -> bool {
+    letter.is_ascii_whitespace() || letter == '\u{b}'
+}
+/// Case and the amount of white space do not tell names apart, nor does the type of the string.
+fn comparable_value(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
+    let tag = value.attr_value().tag().0;
+    let as_text = TEXTS.contains(&tag).then(|| text(value)).flatten();
+    let Some(text) = as_text else {
+        return [&tag.to_be_bytes(), value.as_slice()].concat();
+    };
+    let words: Vec<_> = text
+        .split(is_blank)
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").to_ascii_lowercase().into_bytes()
+}
+/// Whether each string of the name is what its type says.
+fn has_texts(name: &X509Name<'_>) -> bool {
+    let mut values = name.iter().flat_map(|part| part.iter());
+    values.all(|one| !TEXTS.contains(&one.attr_value().tag().0) || text(one).is_some())
+}
+pub(super) fn comparable(name: &X509Name<'_>) -> Name {
     name.iter()
         .map(|part| {
             part.iter()
-                .map(|one| {
-                    let bytes = one.as_str().map_or_else(|_| one.as_slice().to_vec(), value);
-                    (one.attr_type().as_bytes().to_vec(), bytes)
-                })
+                .map(|one| (one.attr_type().as_bytes().to_vec(), comparable_value(one)))
                 .collect()
         })
         .collect()
@@ -41,6 +77,8 @@ const READ: [&str; 9] = [
     "2.5.29.37",
     "2.16.840.1.113730.1.1",
 ];
+/// Of these, OpenSSL does not support the key identifiers as critical extensions.
+const NEVER_CRITICAL: [&str; 2] = ["2.5.29.14", "2.5.29.35"];
 /// The others that may be critical: policies are not asked for, so nothing depends on them.
 const POLICIES: [&str; 4] = ["2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.54"];
 /// A proxy certificate, which TLS does not take.
@@ -48,8 +86,20 @@ const PROXY: &str = "1.3.6.1.5.5.7.1.14";
 
 fn is_refused(extension: &X509Extension<'_>) -> bool {
     let oid = extension.oid.to_id_string();
-    let handled = READ.contains(&oid.as_str()) || POLICIES.contains(&oid.as_str());
+    let read = READ.contains(&oid.as_str()) && !NEVER_CRITICAL.contains(&oid.as_str());
+    let handled = read || POLICIES.contains(&oid.as_str());
     oid == PROXY || (extension.critical && !handled)
+}
+/// Whether the structures that decide who is trusted hold what they must, and nothing else.
+fn is_well_formed(extension: &X509Extension<'_>) -> bool {
+    let value = extension.value;
+    match extension.oid.to_id_string().as_str() {
+        "2.5.29.17" => der::names(value).is_some(),
+        "2.5.29.30" => der::name_limits(value).is_some(),
+        "2.5.29.31" => der::points(value).is_some(),
+        "2.5.29.35" => der::is_authority_identifier(value),
+        _ => true,
+    }
 }
 fn is_readable(extensions: &[X509Extension<'_>]) -> bool {
     let known: Vec<_> = extensions
@@ -58,6 +108,7 @@ fn is_readable(extensions: &[X509Extension<'_>]) -> bool {
         .collect();
     known.iter().enumerate().all(|(at, one)| {
         !matches!(one.parsed_extension(), ParsedExtension::ParseError { .. })
+            && is_well_formed(one)
             && known[..at].iter().all(|other| other.oid != one.oid)
     })
 }
@@ -129,7 +180,9 @@ impl<'a> Certificate<'a> {
             der,
             subject: comparable(parsed.subject()),
             issuer: comparable(parsed.issuer()),
-            readable: is_readable(parsed.extensions()),
+            readable: is_readable(parsed.extensions())
+                && has_texts(parsed.subject())
+                && has_texts(parsed.issuer()),
             self_signed: false,
             parsed,
         };
@@ -145,16 +198,21 @@ impl<'a> Certificate<'a> {
     pub fn key_usage(&self) -> Option<&KeyUsage> {
         extension!(self, KeyUsage)
     }
-    pub fn name_limits(&self) -> Option<&NameConstraints<'a>> {
-        extension!(self, NameConstraints)
+    fn value(&self, oid: &str) -> Option<&'a [u8]> {
+        let mut all = self.parsed.extensions().iter();
+        all.find(|one| one.oid.to_id_string() == oid)
+            .map(|one| one.value)
+    }
+    pub fn name_limits(&self) -> Option<NameLimits<'a>> {
+        self.value("2.5.29.30").and_then(der::name_limits)
     }
     pub fn alternatives(&self) -> &[GeneralName<'a>] {
         extension!(self, SubjectAlternativeName).map_or(&[], |names| &names.general_names)
     }
     /// Where the certificate says its revocation lists are.
-    pub fn list_points(&self) -> Vec<&x509_parser::extensions::CRLDistributionPoint<'a>> {
-        extension!(self, CRLDistributionPoints)
-            .map_or_else(Vec::new, |points| points.points.iter().collect())
+    pub fn list_points(&self) -> Vec<Point<'a>> {
+        let points = self.value("2.5.29.31").and_then(der::points);
+        points.unwrap_or_default()
     }
     fn netscape(&self) -> Option<&NSCertType> {
         extension!(self, NSCertType)
@@ -193,7 +251,7 @@ impl<'a> Certificate<'a> {
     }
     /// Whether the signature is of the kind that the issuer's key makes.
     fn fits(&self, issuer: &Certificate<'_>) -> bool {
-        signing(&self.parsed.signature_algorithm)
+        signing(&self.parsed.tbs_certificate.signature)
             .is_some_and(|(key, _)| Some(key) == issuer.key_kind())
     }
     /// OpenSSL's `X509_check_issued`, before any signature is looked at.
@@ -301,4 +359,38 @@ pub(super) const CLIENT: Uses = Uses {
 fn is_step_up(oid: &x509_parser::der_parser::Oid<'_>) -> bool {
     let oid = oid.to_id_string();
     oid == "2.16.840.1.113730.4.1" || oid == "1.3.6.1.4.1.311.10.3.3"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x509_parser::asn1_rs::{Any, Tag};
+    #[test]
+    fn strings_of_every_type_have_a_text_or_are_none() {
+        let read = |tag: u32, bytes: &[u8]| {
+            let oid = x509_parser::oid_registry::OID_X509_COMMON_NAME;
+            text(&AttributeTypeAndValue::new(
+                oid,
+                Any::from_tag_and_data(Tag(tag), bytes),
+            ))
+        };
+        for (tag, bytes) in [
+            (12, &b"a"[..]),
+            (20, b"a"),
+            (28, &[0, 0, 0, b'a']),
+            (30, &[0, b'a']),
+        ] {
+            assert_eq!(read(tag, bytes).as_deref(), Some("a"), "{tag}");
+        }
+        assert_eq!(read(20, &[0xe9]).as_deref(), Some("\u{e9}"));
+        for (tag, bytes) in [
+            (12, &[0xe9][..]),
+            (28, &[0, 0, b'a']),
+            (30, &[0, b'a', 0]),
+            (30, &[0xd8, 0]),
+            (4, b"a"),
+        ] {
+            assert_eq!(read(tag, bytes), None, "{tag}");
+        }
+    }
 }
