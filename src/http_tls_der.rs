@@ -1,5 +1,6 @@
 //! The structures of certificates and revocation lists that decide who is trusted, read as
 //! OpenSSL's templates do: a field that is unknown, out of order or malformed spoils the whole.
+use super::certificate::has_texts;
 use x509_parser::prelude::{FromDer, GeneralName, X509Name};
 
 #[derive(Clone, Copy)]
@@ -104,6 +105,30 @@ pub(super) fn algorithm(der: &[u8]) -> Option<&[u8]> {
     (inner.raw == outer.raw).then_some(outer.body)
 }
 
+/// Seconds and `Z`, and nothing else: the one form that dates of certificates have.
+fn is_plain_date(one: &Element<'_>) -> bool {
+    let digits = match one.tag {
+        0x17 => 12,
+        0x18 => 14,
+        _ => return false,
+    };
+    let Some((b'Z', date)) = one.body.split_last() else {
+        return false;
+    };
+    date.len() == digits && date.iter().all(u8::is_ascii_digit)
+}
+/// Whether the first and the last date of a certificate have that form.
+pub(super) fn plain_dates(der: &[u8]) -> Option<[bool; 2]> {
+    let signed = *sequence(der)?.first()?;
+    let parts = signed.parts(SEQUENCE)?;
+    // after the algorithm and the issuer
+    let dates = parts.iter().filter(|one| one.tag == SEQUENCE).nth(2)?;
+    match dates.parts(SEQUENCE)?[..] {
+        [from, to] => Some([is_plain_date(&from), is_plain_date(&to)]),
+        _ => None,
+    }
+}
+
 fn other_name(one: Element<'_>) -> bool {
     let parts = one.parts(0xa0);
     let Some([kind, value]) = parts.as_deref() else {
@@ -112,7 +137,7 @@ fn other_name(one: Element<'_>) -> bool {
     kind.tag == 6 && is_identifier(kind.body) && value.only(0xa0).is_some()
 }
 fn directory_name(one: Element<'_>) -> bool {
-    X509Name::from_der(one.body).is_ok_and(|(rest, _)| rest.is_empty())
+    X509Name::from_der(one.body).is_ok_and(|(rest, name)| rest.is_empty() && has_texts(&name))
 }
 fn name(one: Element<'_>) -> Option<GeneralName<'_>> {
     let good = match one.tag {

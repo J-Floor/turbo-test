@@ -62,12 +62,27 @@ fn address_is_under(address: &[u8], base: &[u8]) -> Option<bool> {
     let same = |((one, other), mask): ((&u8, &u8), &u8)| one & mask == other & mask;
     Some(pairs.into_iter().all(same))
 }
-/// The host of `scheme://user@host:port/path`; an address or no host at all is under nothing.
+/// `scheme` as in RFC 3986: a letter, then letters, digits, `+`, `-` and `.`.
+fn is_scheme(text: &str) -> bool {
+    let inner = |one: u8| one.is_ascii_alphanumeric() || matches!(one, b'+' | b'-' | b'.');
+    text.starts_with(|first: char| first.is_ascii_alphabetic()) && text.bytes().all(inner)
+}
+fn is_port(text: &str) -> bool {
+    text.bytes().all(|one| one.is_ascii_digit()) && text.parse::<u16>().is_ok()
+}
+/// The host of `scheme://user@host:port/path`, in its brackets if it has them; None for another
+/// form. As in OpenSSL, the user ends at the first `@`.
 fn uri_host(uri: &str) -> Option<&str> {
-    let (_, rest) = uri.split_once("://")?;
+    let (scheme, rest) = uri.split_once("://")?;
     let place = rest.split(['/', '?', '#']).next()?;
-    let host = place.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty() && !host.starts_with('[')).then_some(host)
+    let place = place.split_once('@').map_or(place, |(_, place)| place);
+    let end = match place.starts_with('[') {
+        true => place.find(']')? + 1,
+        false => place.find(':').unwrap_or(place.len()),
+    };
+    let (host, port) = place.split_at(end);
+    let good_port = port.is_empty() || port.strip_prefix(':').is_some_and(is_port);
+    (is_scheme(scheme) && good_port).then_some(host)
 }
 fn uri_is_under(uri: &str, base: &str) -> Option<bool> {
     let host = uri_host(uri)?;
@@ -264,4 +279,39 @@ pub(super) fn names(certificate: &Certificate<'_>, host: &ServerName<'_>) -> boo
 /// Whether two sets of names have one in common: where a revocation list is, and where it should be.
 pub(super) fn meet(some: &[GeneralName<'_>], others: &[GeneralName<'_>]) -> bool {
     some.iter().any(|one| others.contains(one))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uri_host;
+    /// The forms that Node 24 takes, with the host it compares, and the ones it refuses.
+    #[test]
+    fn the_host_of_a_uri_is_openssls() {
+        for (uri, host) in [
+            ("https://good.test/a:b", "good.test"),
+            ("https://a:b@good.test:80?x", "good.test"),
+            ("a+b-c.d1://good.test#a@b", "good.test"),
+            ("https://evil.test/@good.test", "evil.test"),
+            ("https://a@b@good.test/", "b@good.test"),
+            ("https://[::1]:8/", "[::1]"),
+            ("https:///good.test", ""),
+        ] {
+            assert_eq!(uri_host(uri), Some(host), "{uri}");
+        }
+        for uri in [
+            "a:b://good.test/",
+            "ht tp://good.test",
+            "://good.test",
+            "1a://good.test",
+            "https:good.test",
+            "https://good.test:/",
+            "https://good.test:-1/",
+            "https://good.test:99999/",
+            "https://a@b:c@good.test/",
+            "https://[good.test",
+            "https://[good.test]x",
+        ] {
+            assert_eq!(uri_host(uri), None, "{uri}");
+        }
+    }
 }

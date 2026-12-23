@@ -97,7 +97,7 @@ function __x509Address(text) { return text.includes(':') ? __x509Ipv6(text) : __
 // names compare without case and without extra spaces, whatever their string types
 function __x509Canonical(rdns) {
   const attribute = ({ oid, value }) => oid + '=' + __x509Lower(value).trim().replace(/\s+/g, ' ');
-  return JSON.stringify(rdns.map((rdn) => rdn.map(attribute)));
+  return JSON.stringify(rdns.map((rdn) => rdn.map(attribute).sort()));
 }
 // the authority key identifier, where both certificates have what it names
 function __x509AuthorityFits(parts, issuer) {

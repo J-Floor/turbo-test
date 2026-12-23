@@ -50,16 +50,21 @@ fn comparable_value(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
     words.join(" ").to_ascii_lowercase().into_bytes()
 }
 /// Whether each string of the name is what its type says.
-fn has_texts(name: &X509Name<'_>) -> bool {
+pub(super) fn has_texts(name: &X509Name<'_>) -> bool {
     let mut values = name.iter().flat_map(|part| part.iter());
     values.all(|one| !TEXTS.contains(&one.attr_value().tag().0) || text(one).is_some())
+}
+fn attribute_type(value: &AttributeTypeAndValue<'_>) -> Vec<u8> {
+    value.attr_type().as_bytes().to_vec()
 }
 pub(super) fn comparable(name: &X509Name<'_>) -> Name {
     name.iter()
         .map(|part| {
-            part.iter()
-                .map(|one| (one.attr_type().as_bytes().to_vec(), comparable_value(one)))
-                .collect()
+            let attribute = |one: &_| (attribute_type(one), comparable_value(one));
+            // the attributes of one part are a set: their order tells no names apart
+            let mut set: Vec<_> = part.iter().map(attribute).collect();
+            set.sort_unstable();
+            set
         })
         .collect()
 }
@@ -292,6 +297,11 @@ impl<'a> Certificate<'a> {
 
     /// Why the certificate does not count at `now`.
     pub fn untimely(&self, now: UnixTime) -> Option<&'static str> {
+        match der::plain_dates(self.der) {
+            Some([true, true]) => {}
+            Some([false, true]) => return Some("ERROR_IN_CERT_NOT_BEFORE_FIELD"),
+            _ => return Some("ERROR_IN_CERT_NOT_AFTER_FIELD"),
+        }
         let validity = self.parsed.validity();
         untimely(validity.not_before, Some(validity.not_after), now).map(|early| match early {
             true => "CERT_NOT_YET_VALID",

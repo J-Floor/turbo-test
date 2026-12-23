@@ -30,7 +30,7 @@ const signed = (contents, { by = 'authority', inner = SHA256, outer = inner, ...
 const write = (file, label, bytes) => fs.writeFileSync(file, `-----BEGIN ${label}-----\n${bytes.toString('base64').replace(/.{1,64}/g, '$&\n')}-----END ${label}-----\n`);
 let serial = 0;
 function certificate(name, subject, issuer, holder, extensions, how = {}) {
-  const contents = sequence(der(0xa0, der(2, [2])), der(2, how.serial ?? [1, ++serial >> 8, serial & 255]), how.inner ?? SHA256, sequence(...issuer), sequence(der(0x17, '240101000000Z'), der(0x18, '21240101000000Z')), sequence(...subject),
+  const contents = sequence(der(0xa0, der(2, [2])), der(2, how.serial ?? [1, ++serial >> 8, serial & 255]), how.inner ?? SHA256, sequence(...issuer), sequence(...(how.dates ?? [der(0x17, '240101000000Z'), der(0x18, '21240101000000Z')])), sequence(...subject),
     createPublicKey(key(holder)).export({ type: 'spki', format: 'der' }), der(0xa3, sequence(...extensions)));
   write(name + '.pem', 'CERTIFICATE', signed(contents, how));
   fs.copyFileSync(holder + '.key', name + '.key');
@@ -61,6 +61,20 @@ constrained('directoryExcludedBmp', limits(null, [tree(NAME(...bmp))]), [HOST], 
 constrained('directoryPermittedBmp', limits([tree(NAME(...bmp))]), [HOST], [...only, ...LOCAL]);
 constrained('directoryPermittedNumeric', limits([tree(NAME(organization('1', 18)))]), [HOST], [organization('1', 19), ...LOCAL]);
 constrained('directoryPermittedTab', limits([tree(NAME(organization('a\vb')))]), [HOST], [organization('a  b'), ...LOCAL]);
+// one part of a name with two attributes, in either order
+const both = (...parts) => [der(0x31, ...parts.map(([type, value]) => sequence(oid(type), der(12, value))))], A = ['2.5.4.10', 'A'], B = ['2.5.4.11', 'B'];
+for (const [name, base, subject] of [['Same', both(A, B), both(A, B)], ['Turned', both(A, B), both(B, A)], ['TurnedBack', both(B, A), both(A, B)], ['Part', both(A), both(A, B)]]) {
+  constrained('setExcluded' + name, limits(null, [tree(NAME(...base))]), [HOST], subject);
+  constrained('setPermitted' + name, limits([tree(NAME(...base))]), [HOST], subject);
+}
+certificate('setRoot', both(A, B), both(A, B), 'authority', [CA, SIGNS]);
+peer('setIssuerTurned', [HOST], { issuer: both(B, A), ca: 'setRoot' });
+constrained('directoryUnreadable', limits(null, [tree(NAME(organization([79, 255])))]), [HOST], [...only, ...LOCAL]);
+const uris = ['https://good.test/a:b', 'https://u:p@good.test:80?x', 'a:b://good.test/', 'ht tp://good.test', '://good.test', 'https://a@b@good.test/', 'https://good.test:x/', 'https://evil.test/@good.test', 'https://[::1]/', 'https:///good.test'];
+uris.forEach((uri, index) => {
+  constrained('uriPermitted' + index, limits([tree(PLACE('good.test'))]), [names(DNS('localhost'), PLACE(uri))]);
+  constrained('uriExcluded' + index, limits(null, [tree(PLACE('good.test'))]), [names(DNS('localhost'), PLACE(uri))]);
+});
 const depth = (tag, value) => der(tag, [value]);
 constrained('depthNone', limits([tree(DNS('localhost'), depth(0x80, 0))]), [HOST]);
 constrained('depthLeast', limits([tree(DNS('localhost'), depth(0x80, 1))]), [HOST]);
@@ -89,6 +103,15 @@ peer('criticalAuthorityKey', [HOST, extension('2.5.29.35', sequence(), true)]);
 peer('authoritySerialEmpty', [HOST, extension('2.5.29.35', sequence(der(0x82)))]);
 peer('authorityUnreadable', [HOST, extension('2.5.29.35', sequence(TRUE))]);
 peer('namesUnreadable', [names(DNS('localhost'), der(0x80, 'x'))]);
+
+// dates in another form than seconds and Z
+const FROM = der(0x17, '240101000000Z'), TO = der(0x18, '21240101000000Z');
+for (const [name, dates] of [['Offset', [FROM, der(0x18, '21240101000000+0100')]], ['Fraction', [FROM, der(0x18, '21240101000000.5Z')]], ['OffsetFirst', [der(0x17, '240101000000+0100'), TO]]]) {
+  peer('date' + name, [HOST], { dates });
+  const own = [common('R date' + name)];
+  certificate('rdate' + name, own, own, 'authority', [CA, SIGNS], { dates });
+  certificate('ldate' + name, LOCAL, own, 'peer', [HOST]); row('rootDate' + name, 'ldate' + name, 'rdate' + name);
+}
 
 // the algorithm that a certificate names, and the one that signed it
 peer('algorithmOutside', [HOST], { outer: SHA384 });
