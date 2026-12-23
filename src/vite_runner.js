@@ -392,7 +392,7 @@ const __viteRunner = (() => {
   }
 
   function callerFile() {
-    return state.stack[state.stack.length - 1] || globalThis.__ttCallerFile() || state.entry;
+    return globalThis.__ttCallerFile() || state.stack[state.stack.length - 1] || state.entry;
   }
 
   function resolveMockKey(raw, importer) {
@@ -407,9 +407,10 @@ const __viteRunner = (() => {
     mocks.set(key, { raw: String(raw), factory, spy: !factory && Boolean(factoryOrOptions?.spy), importer });
     mockExports.delete(key);
     pendingFactories.delete(mockIdOf(key));
+    return key;
   }
-  function unmock(raw) {
-    const key = resolveMockKey(raw, callerFile());
+  function unmock(raw) { forget(resolveMockKey(raw, callerFile())); }
+  function forget(key) {
     mocks.delete(key);
     mockExports.delete(key);
     pendingFactories.delete(mockIdOf(key));
@@ -435,7 +436,10 @@ const __viteRunner = (() => {
 
   function install(vi) {
     vi.mock = (raw, factory) => { mock(raw, factory); };
-    vi.doMock = (raw, factory) => { mock(raw, factory); };
+    vi.doMock = (raw, factory) => {
+      const key = mock(raw, factory);
+      return Symbol.dispose ? { [Symbol.dispose]: () => forget(key) } : {};
+    };
     vi.unmock = (raw) => { unmock(raw); };
     vi.doUnmock = (raw) => { unmock(raw); };
     vi.hoisted = (factory) => factory();

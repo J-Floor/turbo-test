@@ -7792,8 +7792,8 @@ globalThis.vi = {
   doMock: (spec, factory) => {
     __viPath('doMock', spec);
     __ttMock(spec, __viMockFactory(factory), true, true);
-    const r = {};
-    if (Symbol.dispose) r[Symbol.dispose] = () => globalThis.vi.doUnmock(spec);
+    const r = {}, dir = __ttMockDir();
+    if (Symbol.dispose) r[Symbol.dispose] = () => __ttInDir(dir, () => globalThis.vi.unmock(spec));
     return r;
   },
   doUnmock: (spec) => { __viPath('doUnmock', spec); globalThis.vi.unmock(spec); },
@@ -7942,12 +7942,16 @@ globalThis.__ttCallerFile = () => {
   const file = Array.isArray(files) && files.find((name) => name && __nodeBuiltins.path.isAbsolute(name));
   return file && !__ttBundleFile.test(file) ? file : undefined;
 };
+// `call` with relative paths that belong to the folder `dir`
+function __ttInDir(dir, call) {
+  const before = globalThis.__ttDir;
+  globalThis.__ttDir = dir;
+  try { return call(); } finally { globalThis.__ttDir = before; }
+}
 const __ttFromCaller = (call) => (...args) => {
   const file = globalThis.__ttCallerFile(), dir = file && __nodeBuiltins.path.dirname(file);
   if (!dir || dir === __ttMockDir()) return call(...args);
-  const before = globalThis.__ttDir;
-  globalThis.__ttDir = dir;
-  try { return call(...args); } finally { globalThis.__ttDir = before; }
+  return __ttInDir(dir, () => call(...args));
 };
 for (const name of ['importActual', 'importMock', 'doMock', 'doUnmock']) globalThis.vi[name] = __ttFromCaller(globalThis.vi[name]);
 

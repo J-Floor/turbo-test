@@ -56,6 +56,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   `tlsClientError`.
 - A relative path of `vi.importActual`, `vi.importMock`, `vi.doMock` and `vi.doUnmock` in a helper module
   belongs to the helper, as in Vitest. It was looked for beside the test file.
+- What `vi.doMock` returns ends the mock with `using`, also when a helper module made it.
+- With `isolate: false`, a file's mock no longer stays in the modules that the next file uses.
 - `node:http` publishes its events in `node:diagnostics_channel`.
 - A server can answer a request after a `for await` loop, a `pipeline` or `stream.destroy()` has stopped
   reading its body, such as with a 413. The connection was cut.
