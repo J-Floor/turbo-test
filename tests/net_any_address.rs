@@ -16,6 +16,13 @@ fn servers_listen_on_any_address() {
     modes::matches_node("net-any-listen", &[("listen.test.cjs", file)], 10);
 }
 
+/// undici looks into the state of its stream for what has come.
+#[test]
+fn undici_reads_a_body_late() {
+    let file = include_str!("data/net-any-address/undici.test.cjs");
+    modes::matches_node("undici-late-body", &[("undici.test.cjs", file)], 1);
+}
+
 /// In a DOM environment fetch stays on the machine; node:http, which is Node's, does not.
 #[test]
 fn fetch_in_a_dom_environment_stays_on_loopback() {

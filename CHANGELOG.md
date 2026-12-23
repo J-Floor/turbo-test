@@ -48,6 +48,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   and looks names up as Node does: `localAddress`, `autoSelectFamily`, `ipv6Only`, zones, and a server
   without a host on `::`. It supported loopback addresses only. A server with a host is open when it
   emits `listening`, no longer when `listen` returns.
+- undici reads a body that came before it was asked for. Its `text()` never ended.
 - `dns.lookup` asks the system. It answered `127.0.0.1` for every name.
 - An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
   timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands

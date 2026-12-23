@@ -718,8 +718,8 @@ function __readableIterator(stream, options) {
   return iterator;
 }
 function __readableStateOf(stream) {
-  const { endEmitted, ended, length, flowing, objectMode } = stream._rs;
-  return { endEmitted, ended, length, flowing, objectMode };
+  const { endEmitted, ended, length, flowing, objectMode, buffer, encoding, decoder } = stream._rs;
+  return { endEmitted, ended, length, flowing, objectMode, buffer, bufferIndex: 0, encoding, decoder, destroyed: stream.destroyed, closeEmitted: Boolean(stream.closed) };
 }
 function __writableStateOf(stream) {
   const { length, needDrain, corked, objectMode } = stream._ws;
@@ -756,7 +756,7 @@ class __ReadableMethods extends __Stream {
   get readableFlowing() { return this._rs.flowing; }
   get readableObjectMode() { return this._rs.objectMode; }
   get readableEncoding() { return this._rs.encoding; }
-  // Node's state object, as far as code outside the stream reads it (the `ws` package does).
+  // Node's state object, as far as code outside the stream reads it (the packages `ws` and `undici` do).
   get _readableState() { return __readableStateOf(this); }
 }
 // Keep class method home objects for super, with Node's callable public constructor.
