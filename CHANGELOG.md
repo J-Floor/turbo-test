@@ -31,6 +31,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- The module that `importOriginal()` or `vi.importActual()` loads in a `vi.mock` factory imports the
+  file's other mocks. It got their originals when their factories were still running.
 - A `let` or an array inside a `vi.mock` factory is a variable of its own in each call. It was
   one variable for the whole file when its name was six letters or longer.
 - `EventTarget`, `Event`, `AbortSignal`, `MessagePort` and `performance` follow Node's listener

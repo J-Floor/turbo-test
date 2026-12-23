@@ -6932,6 +6932,13 @@ function __ttLoadOriginal(dir, spec) {
   try { return globalThis.__ttToESM(globalThis.__ttImportActual(dir, String(spec))); }
   finally { __ttLoads.pop(); __ttReleaseDeadlines(); }
 }
+// The original for a factory (or a test). The mocks being made that it imports come first, but for
+// those of the factories that wait for this one.
+function __ttOriginal(dir, spec) {
+  const below = globalThis.__ttMocksBelow(dir, String(spec)).filter((key) => globalThis.__ttFactoryUse(key) !== 'own');
+  if (!below.length) return Promise.resolve(__ttLoadOriginal(dir, spec));
+  return Promise.all(below.map((key) => globalThis.__ttMockWait(key))).then(() => __ttLoadOriginal(dir, spec));
+}
 globalThis.__ttMockWait = (key) => new Promise((done) => {
   const keys = __ttFactoryKeys();
   const over = __ttFactoriesWait(key);
@@ -6966,7 +6973,7 @@ function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, imp
 function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   // vitest passes `importOriginal` (a fn returning the real module, as a Promise) as the
   // factory's first arg — `vi.mock('x', async (importOriginal) => ({...await importOriginal(), y}))`.
-  const importOriginal = () => Promise.resolve(__ttLoadOriginal(dir, spec));
+  const importOriginal = () => __ttOriginal(dir, spec);
   const making = __ttMakingOf(dir, spec, vitest);
   // ours, outside the try: an error here is the runtime's, not the factory's
   const leave = __ttEnterFactory(making);
@@ -7578,7 +7585,7 @@ globalThis.vi = {
     return v;
   },
   // a vite id with a query (?raw, ?url) rejects when it fails, as vitest does
-  importActual: (p) => { try { return Promise.resolve(__ttLoadOriginal(__ttMockDir(), p)); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
+  importActual: (p) => { try { return __ttOriginal(__ttMockDir(), p); } catch (e) { return String(p).includes('?') ? Promise.reject(e) : Promise.resolve(undefined); } },
   importMock: __viImportMock,
   unstubAllEnvs: () => {
     const m = globalThis.__stubbedEnvs;

@@ -1,0 +1,64 @@
+//! Which mocks still in the making an original module reaches by its static imports.
+//!
+//! Vitest evaluates a module after what it imports, and an import of a mocked module waits for the
+//! mock's factory. Here a module and its static imports load in one go, so a factory that asks for
+//! an original waits for those mocks first (runtime.js `__ttOriginal`).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use super::{
+    in_node_modules, jest_esm_mocks, resolve_spec, runtime_mock_key, MOCKS_IN_MAKING, REGISTRY,
+};
+
+/// `__ttMocksBelow(dir, spec)`: the keys of those mocks, in the order of the imports.
+pub(super) fn native_mocks_below(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let dir = args.get(0).to_rust_string_lossy(scope);
+    let spec = args.get(1).to_rust_string_lossy(scope);
+    let keys: Vec<v8::Local<v8::Value>> = mocks_below(&spec, Path::new(&dir))
+        .iter()
+        .filter_map(|key| v8::String::new(scope, &key.to_string_lossy()).map(Into::into))
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &keys).into());
+}
+
+fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
+    let making = MOCKS_IN_MAKING.with(|making| making.borrow().clone());
+    let mut found = Vec::new();
+    if making.is_empty() {
+        return found;
+    }
+    let mut seen = HashSet::new();
+    let mut open: Vec<PathBuf> = resolve_spec(spec, dir).into_iter().collect();
+    while let Some(file) = open.pop() {
+        if !seen.insert(file.clone()) || !is_followed(&file) {
+            continue;
+        }
+        let dir = file.parent().unwrap_or(Path::new("."));
+        for spec in jest_esm_mocks::direct_dependencies(&file) {
+            match runtime_mock_key(&spec, dir) {
+                Some(key) if making.contains(&key) => {
+                    if !found.contains(&key) {
+                        found.push(key);
+                    }
+                }
+                Some(key) if is_mocked(&key) => {}
+                _ => open.extend(resolve_spec(&spec, dir)),
+            }
+        }
+    }
+    found
+}
+
+/// A package's own imports are Node's: no mock applies to them.
+fn is_followed(file: &Path) -> bool {
+    file.is_file() && !in_node_modules(file)
+}
+
+fn is_mocked(key: &Path) -> bool {
+    REGISTRY.with(|registry| registry.borrow().mocks.contains_key(key))
+}

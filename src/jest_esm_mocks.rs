@@ -263,7 +263,7 @@ pub(super) fn resolve<'s>(
     registered(scope, path.parent()?, spec)
 }
 
-fn direct_dependencies(path: &Path) -> Vec<String> {
+pub(super) fn direct_dependencies(path: &Path) -> Vec<String> {
     use oxc_ast::ast::{ImportOrExportKind, Statement};
     if !matches!(detect_kind(path), Kind::Esm) {
         return Vec::new();

@@ -41,6 +41,8 @@ enum Variant {
 
 #[path = "jest_esm_mocks.rs"]
 mod jest_esm_mocks;
+#[path = "mock_graph.rs"]
+mod mock_graph;
 
 #[derive(Default)]
 struct Registry {
@@ -12914,6 +12916,12 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         native_register_virtual_mock,
     );
     bind_fn(scope, global, "__ttImportActual", native_import_actual);
+    bind_fn(
+        scope,
+        global,
+        "__ttMocksBelow",
+        mock_graph::native_mocks_below,
+    );
     bind_fn(scope, global, "__ttResetModules", native_reset_modules);
     bind_fn(scope, global, "__ttSaveModules", native_save_modules);
     bind_fn(scope, global, "__ttRestoreModules", native_restore_modules);
