@@ -63,6 +63,7 @@ class __StdinStream extends __Readable {
   unref() { return this; }
 }
 let __stdioStreams = {};
+__loop.pollers.push(() => __stdioStreams.stdin?._poll);
 for (const [name, make] of Object.entries({ stdin: () => new __StdinStream(), stdout: () => new __StdioWriteStream(1), stderr: () => new __StdioWriteStream(2) })) {
   Object.defineProperty(process, name, { get: () => (__stdioStreams[name] ??= make()), enumerable: true, configurable: true });
 }

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus};
@@ -312,6 +312,9 @@ impl ExtraInput {
 struct Process {
     id: u64,
     child: Child,
+    /// Readable once the child has ended. None where the system has no such descriptor: the loop
+    /// then sees the end at its next look.
+    ended: Option<OwnedFd>,
     input: Option<ChildStdin>,
     outputs: Vec<Output>,
     extras: Vec<ExtraInput>,
@@ -339,6 +342,7 @@ impl Process {
     fn new(id: u64, child: Child, channel: Option<UnixStream>, args: &Value) -> Result<Self> {
         let mut process = Self {
             id,
+            ended: exit_descriptor(child.id()),
             child,
             input: None,
             outputs: Vec::new(),
@@ -781,6 +785,8 @@ impl Process {
             let ready = !self.messages.is_empty() || self.has_message();
             result.push(descriptor(channel.as_raw_fd(), ready));
         }
+        let running = self.ended.iter().filter(|_| self.status.is_none());
+        result.extend(running.map(|ended| descriptor(ended.as_raw_fd(), false)));
         result
     }
 }
@@ -800,6 +806,20 @@ impl Drop for Process {
             }
         });
     }
+}
+
+/// A pidfd: the event loop waits for the end of a child as for its pipes.
+#[cfg(target_os = "linux")]
+fn exit_descriptor(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: the call takes two numbers, and a descriptor it returns is new and owned here.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd as i32))
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn exit_descriptor(_pid: u32) -> Option<OwnedFd> {
+    None
 }
 
 fn descriptor(fd: i32, writing: bool) -> libc::pollfd {
@@ -897,6 +917,8 @@ pub fn operation(name: &str, args: &Value) -> Value {
         let mut table = table.borrow_mut();
         let result = table.operation(name, args);
         ACTIVE.set(!table.children.is_empty() || !table.pending.is_empty());
+        let idle = matches!(&result, Ok(Value::Array(events)) if events.is_empty());
+        crate::io_wait::after(name, idle);
         result
     });
     match result {
@@ -928,24 +950,6 @@ pub fn descriptors() -> Vec<libc::pollfd> {
             .collect()
     })
 }
-pub fn wait_for_io(timeout: Duration) {
-    if !has_pending_io() {
-        return;
-    }
-    let mut descriptors = descriptors();
-    if descriptors.is_empty() {
-        std::thread::sleep(timeout);
-        return;
-    }
-    unsafe {
-        libc::poll(
-            descriptors.as_mut_ptr(),
-            descriptors.len() as libc::nfds_t,
-            timeout.as_millis().min(i32::MAX as u128) as i32,
-        );
-    }
-}
-
 #[cfg(test)]
 #[path = "async_process_unix_tests.rs"]
 mod tests;

@@ -43,7 +43,11 @@ fn descriptor_wrapper_exposes_the_active_native_pipe_set() {
     let result = operation("spawn", &args);
     assert!(result["value"]["pid"].is_number());
     let descriptors = descriptors();
-    assert_eq!(descriptors.len(), 1);
+    // the output, and the end of the child where the system has a descriptor for it
+    assert_eq!(
+        descriptors.len(),
+        1 + usize::from(cfg!(target_os = "linux"))
+    );
     assert!(descriptors[0].events & libc::POLLIN != 0);
     reset();
 }

@@ -115,8 +115,12 @@ fn open(args: &Value) -> Result<Value, String> {
         let mut table = table.borrow_mut();
         if table.watcher.is_none() {
             let router = Arc::clone(&table.router);
-            let watcher = notify::recommended_watcher(move |event| route_event(&router, event))
-                .map_err(|error| error.to_string())?;
+            let waker = crate::io_wait::waker();
+            let watcher = notify::recommended_watcher(move |event| {
+                route_event(&router, event);
+                waker.wake();
+            })
+            .map_err(|error| error.to_string())?;
             table.watcher = Some(watcher);
         }
         let counts = table.watched.get(&path).copied().unwrap_or((0, 0));

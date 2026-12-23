@@ -1,6 +1,5 @@
 //! Context-owned asynchronous child processes. Unix uses nonblocking pipes and Node JSON IPC.
 use serde_json::{json, Value};
-use std::time::Duration;
 
 #[cfg(unix)]
 #[path = "async_process_unix.rs"]
@@ -18,12 +17,6 @@ pub fn has_pending_io() -> bool {
 pub fn descriptors() -> Vec<libc::pollfd> {
     platform::descriptors()
 }
-#[cfg(unix)]
-pub fn wait_for_io(timeout: Duration) {
-    platform::wait_for_io(timeout);
-}
-#[cfg(not(unix))]
-pub fn wait_for_io(_timeout: Duration) {}
 #[cfg(unix)]
 pub fn reset() {
     platform::reset();

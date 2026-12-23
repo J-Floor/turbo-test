@@ -16,7 +16,8 @@ class __FSWatcher extends __EventEmitter {
     // as for a timer: a test run does not wait for a watcher, so only the flag is kept
     this._refed = options.persistent !== false;
     __fsWatchers.add(this);
-    this._timer = __realTimers.setInterval(__captureAsyncContext(() => this._poll()), 10);
+    this._look = __captureAsyncContext(() => this._poll());
+    this._timer = __realTimers.setInterval(this._look, 10);
     const signal = options.signal;
     if (signal) {
       if (signal.aborted) this.close();
@@ -47,6 +48,11 @@ class __FSWatcher extends __EventEmitter {
   ref() { this._refed = true; return this; }
   unref() { this._refed = false; return this; }
 }
+// An event has come in while the drive loop waited.
+globalThis.__ttFsWatchPump = () => {
+  for (const watcher of [...__fsWatchers]) __hostCallback(watcher._look);
+  return true;
+};
 function __watchSignal(signal) {
   if (signal === undefined) return;
   if (signal === null || typeof signal !== 'object' || !('aborted' in signal)) {

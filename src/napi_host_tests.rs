@@ -301,14 +301,13 @@ fn module_file_names_are_file_urls() {
 unsafe extern "C" fn execute_nothing(_env: napi_env, _data: *mut c_void) {}
 
 /// The drive loop's view of an isolate's native work: before any addon nothing is queued or
-/// in flight; queued async work keeps the loop alive until its complete has run, and waiting
-/// with no timeout returns once the pool posted it.
+/// in flight; queued async work keeps the loop alive until its complete has run, and the wait
+/// ends once the pool posted it.
 #[test]
 fn native_tasks_keep_the_loop_alive_until_they_run() {
     with_scope(|s| {
         assert!(!run_native_task(s));
         assert!(!keeps_loop_alive(s));
-        assert!(!wait_native_task(s, Some(std::time::Duration::ZERO)));
         let mut env = env_for(s);
         let e: napi_env = &mut *env;
         unsafe {
@@ -326,7 +325,10 @@ fn native_tasks_keep_the_loop_alive_until_they_run() {
             assert_eq!(st, napi_ok);
             assert_eq!(async_host::napi_queue_async_work(e, work), napi_ok);
             assert!(keeps_loop_alive(s));
-            assert!(wait_native_task(s, None));
+            assert!(crate::io_wait::wait(
+                Vec::new(),
+                std::time::Duration::from_secs(20)
+            ));
             assert!(!has_pending_finalizers(s));
             let global = s.get_current_context().global(s);
             assert!(crate::runner::finish_native_finalizers(s, global, 0).is_ok());

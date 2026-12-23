@@ -96,10 +96,12 @@ impl Lookups {
     }
     fn spawn(&self) -> Result<()> {
         let (jobs, sender, resolve) = (self.jobs.clone(), self.sender.clone(), self.resolve);
+        let waker = crate::io_wait::waker();
         std::thread::Builder::new().spawn(move || {
             while let Some(job) = next(&jobs) {
                 // Nobody listens once the table is reset.
                 let _ = sender.send((job.id, resolve(&job.host, job.family)));
+                waker.wake();
             }
         })?;
         Ok(())

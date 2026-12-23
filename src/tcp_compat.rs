@@ -797,6 +797,8 @@ fn operation(name: &str, args: &Value) -> Result<Value> {
         let mut table = table.borrow_mut();
         let result = handler(&mut table, args);
         note_activity(&table);
+        let idle = matches!(&result, Ok(step) if step["events"] == json!([]));
+        crate::io_wait::after(name, idle);
         result
     })
 }
@@ -841,6 +843,7 @@ pub fn native_datagram(
         let mut table = table.borrow_mut();
         let value = table.datagram(&parsed, &bytes);
         note_activity(&table);
+        crate::io_wait::stir();
         value
     });
     rv.set(v8::String::new(scope, &value.to_string()).unwrap().into());
@@ -857,6 +860,7 @@ pub fn native_datagram_payload(
 }
 /// `__ttTcp('send', args, bytes)`: a write whose bytes come as they are.
 fn sent(encoded: &str, bytes: Vec<u8>) -> Value {
+    crate::io_wait::stir();
     let result = parsed(encoded)
         .and_then(|args| TRANSPORT.with(|table| table.borrow_mut().send_bytes(&args, bytes)));
     answer(result)
@@ -897,7 +901,9 @@ pub fn descriptors() -> Vec<libc::pollfd> {
                 revents: 0,
             });
         }
-        for connection in table.connections.values() {
+        // one that is paused would end every wait at once after its peer has gone
+        let wanted = |connection: &&Connection| interests(connection) != 0;
+        for connection in table.connections.values().filter(wanted) {
             descriptors.push(libc::pollfd {
                 fd: connection.socket.as_raw_fd(),
                 events: interests(connection),
@@ -919,34 +925,6 @@ fn interests(connection: &Connection) -> i16 {
     }
     flags
 }
-/// Rounded up: a part of a millisecond is waited for, not spun through.
-#[cfg(unix)]
-fn wait_millis(timeout: Duration) -> i32 {
-    timeout.as_micros().div_ceil(1000).min(10) as i32
-}
-#[cfg(unix)]
-pub fn wait_for_io(timeout: Duration) {
-    if !has_pending_io() {
-        return;
-    }
-    // None while only a host name is looked up: the call then waits for the time alone.
-    let mut descriptors = descriptors();
-    // The table owns every fd throughout this call; no guest code executes while polling.
-    unsafe {
-        libc::poll(
-            descriptors.as_mut_ptr(),
-            descriptors.len() as libc::nfds_t,
-            wait_millis(timeout),
-        );
-    }
-}
-#[cfg(not(unix))]
-pub fn wait_for_io(timeout: Duration) {
-    if has_pending_io() {
-        std::thread::sleep(timeout.min(Duration::from_millis(10)));
-    }
-}
-
 #[cfg(unix)]
 fn socket_option(
     socket: &TcpStream,
@@ -1307,7 +1285,6 @@ mod tests {
         assert!(!has_pending_io());
         assert!(!has_referenced_io());
         assert!(descriptors().is_empty());
-        wait_for_io(Duration::from_secs(30));
         let server = operation("listen", &json!({"host":"localhost","port":0})).unwrap();
         let id = server["id"].as_u64().unwrap();
         assert!(has_pending_io());
@@ -1317,7 +1294,6 @@ mod tests {
         assert!(!has_referenced_io());
         operation("ref", &json!({"id":id,"enabled":true})).unwrap();
         assert!(has_referenced_io());
-        wait_for_io(Duration::ZERO);
         reset();
         assert!(!has_pending_io());
         assert!(!has_referenced_io());
@@ -1655,12 +1631,6 @@ mod tests {
         );
         let remote = json!({"host":"192.0.2.1","port":443,"remote":true});
         assert_eq!(socket_address(&remote).unwrap().port(), 443);
-    }
-    #[test]
-    fn a_wait_shorter_than_a_millisecond_still_waits() {
-        for (micros, millis) in [(0, 0), (1, 1), (1000, 1), (1001, 2), (60_000, 10)] {
-            assert_eq!(wait_millis(Duration::from_micros(micros)), millis);
-        }
     }
     #[test]
     fn socket_interests_cover_connect_write_pause_and_eof() {

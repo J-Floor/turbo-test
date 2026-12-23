@@ -49,6 +49,7 @@ function __tcpPreparePoll() {
   return true;
 }
 globalThis.__ttTcpPreparePoll = __tcpPreparePoll;
+__loop.pollers.push(() => __tcpPollTimer);
 // Readiness is a poll phase, so recursively queued immediates cannot starve socket events.
 globalThis.__ttTcpPump = () => { __tcpStopPoll(); return __tcpPoll(); };
 function __tcpPoll() {

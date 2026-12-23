@@ -5,13 +5,12 @@
 //! Node runs these on libuv; here each isolate has a `NativeLoop`, a queue of native callbacks
 //! for its JS thread that any thread can post to. The runner's event loop (runner.rs
 //! `drive_tests_bounded`) runs one queued callback per turn (`run_native_task`), and while
-//! async work is in flight or a referenced threadsafe function is open it waits for one
-//! (`wait_native_task`) before firing the next timer, for at most that timer's delay.
+//! async work is in flight or a referenced threadsafe function is open a post ends its wait
+//! (io_wait.rs).
 
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 /// A raw pointer that crosses threads: the host's own records, whose use is serialized by the
 /// queues below (the pool runs an async work's execute, the JS thread everything else).
@@ -37,7 +36,8 @@ enum NativeTask {
 #[derive(Default)]
 pub struct NativeLoop {
     state: Mutex<LoopState>,
-    wake: Condvar,
+    /// Of the isolate's thread, where the first addon it loads makes this.
+    waker: crate::io_wait::Waker,
 }
 
 #[derive(Default)]
@@ -51,7 +51,7 @@ impl NativeLoop {
     fn post(&self, task: NativeTask) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.ready.push_back(task);
-        self.wake.notify_all();
+        self.waker.wake();
     }
 }
 
@@ -157,27 +157,6 @@ pub fn keeps_loop_alive(scope: &mut v8::PinScope) -> bool {
             .borrow()
             .iter()
             .any(|&t| unsafe { (*t).refed && !(*t).handles_closing })
-}
-
-/// Wait up to `timeout` (forever: None) for a native callback to be posted for this isolate:
-/// whether one is queued.
-pub fn wait_native_task(scope: &mut v8::PinScope, timeout: Option<Duration>) -> bool {
-    let Some(shared) = shared_of(scope) else {
-        return false;
-    };
-    let native = &shared.native;
-    let st = native.state.lock().unwrap();
-    let st = match timeout {
-        Some(t) => {
-            native
-                .wake
-                .wait_timeout_while(st, t, |s| s.ready.is_empty())
-                .unwrap()
-                .0
-        }
-        None => native.wake.wait_while(st, |s| s.ready.is_empty()).unwrap(),
-    };
-    !st.ready.is_empty()
 }
 
 /// Run `f` for `env` in `scope` (the JS thread's, between macrotasks): the env's calls use it.

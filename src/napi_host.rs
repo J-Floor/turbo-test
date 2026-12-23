@@ -4408,7 +4408,7 @@ pub fn load_addon_with_exports(
 
 #[path = "napi_host_async.rs"]
 mod async_host;
-pub use async_host::{has_pending_finalizers, keeps_loop_alive, run_native_task, wait_native_task};
+pub use async_host::{has_pending_finalizers, keeps_loop_alive, run_native_task};
 
 #[cfg(all(test, unix))]
 #[path = "napi_host_tests.rs"]

@@ -16622,9 +16622,8 @@ fn pump_v8_platform(scope: &mut v8::PinScope) -> bool {
     ran
 }
 
-/// Run one macrotask: a pending native-addon callback for this thread first (while addon work is
-/// in flight it keeps the loop alive, as libuv's handles do, waiting up to the next timer's
-/// delay), then the runtime's `__stepMacro`. Returns `true` when something ran and the outer
+/// Run one macrotask: a pending native-addon callback for this thread first, else what the sources
+/// of `pace_backend_io` have, and the runtime's `__stepMacro`. Returns `true` when something ran and the outer
 /// loop should spin again, `false` when nothing was pending.
 fn step_macrotask(
     scope: &mut v8::PinScope,
@@ -16637,54 +16636,79 @@ fn step_macrotask(
     if crate::napi_host::run_native_task(scope) {
         return true;
     }
-    if crate::napi_host::keeps_loop_alive(scope) {
-        let timeout = native_task_timeout(scope, global);
-        call_global_bool(scope, global, "__ttPaced");
-        if crate::loop_idle::during(|| crate::napi_host::wait_native_task(scope, timeout)) {
-            return true;
-        }
-    }
-    let (child_progress, tcp_progress) = pace_backend_io(scope, global);
-    let progressed = child_progress || tcp_progress;
+    let progressed = pace_backend_io(scope, global);
     finish_io_turn(scope, global, promise, progressed)
 }
 
-/// How long the loop may wait for an addon alone: until the next timer (None: without end), or a
-/// moment when sockets, children or watchers have to be looked at too.
-fn native_task_timeout(
-    scope: &mut v8::PinScope,
-    global: v8::Local<v8::Object>,
-) -> Option<std::time::Duration> {
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    let timer = (delay >= 0.0).then(|| std::time::Duration::from_secs_f64(delay / 1000.0));
-    let moment = std::time::Duration::from_millis(1);
-    if has_other_io() {
-        return Some(timer.map_or(moment, |timer| timer.min(moment)));
+/// What the loop has to wait for besides its timers.
+struct Sources {
+    /// Work of a native addon: it keeps the loop alive, as libuv's handles do.
+    addon: bool,
+    watchers: bool,
+    stdin: bool,
+    children: bool,
+    sockets: bool,
+}
+impl Sources {
+    fn open(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> Self {
+        Sources {
+            addon: crate::napi_host::keeps_loop_alive(scope),
+            watchers: crate::fs_watch::has_pending_io(),
+            #[cfg(unix)]
+            stdin: crate::stdin_compat::has_pending_io(),
+            #[cfg(not(unix))]
+            stdin: false,
+            // these say no when only unreferenced ones are left and nothing else is to be done, so
+            // the loop can end (Node's `subprocess.unref()`, turbo-test#446)
+            children: crate::async_process::has_pending_io()
+                && call_global_bool(scope, global, "__ttAsyncProcessPreparePoll"),
+            sockets: crate::tcp_compat::has_pending_io()
+                && call_global_bool(scope, global, "__ttTcpPreparePoll"),
+        }
     }
-    timer
-}
-
-fn has_other_io() -> bool {
+    fn none(&self) -> bool {
+        !(self.addon || self.watchers || self.stdin || self.children || self.sockets)
+    }
     #[cfg(unix)]
-    let stdin = crate::stdin_compat::has_pending_io();
+    fn descriptors(&self) -> Vec<libc::pollfd> {
+        let mut all: Vec<_> = crate::stdin_compat::descriptor().into_iter().collect();
+        if self.children {
+            all.extend(crate::async_process::descriptors());
+        }
+        if self.sockets {
+            all.extend(crate::tcp_compat::descriptors());
+        }
+        all
+    }
     #[cfg(not(unix))]
-    let stdin = false;
-    stdin
-        || crate::fs_watch::has_pending_io()
-        || crate::async_process::has_pending_io()
-        || crate::tcp_compat::has_pending_io()
+    fn descriptors(&self) {}
 }
 
-fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> (bool, bool) {
-    pace_fs_watch_io(scope, global);
-    pace_stdin(scope, global);
-    // every environment: a DOM test can hold handles too, and each pace returns at once without one
-    let progress = (
-        pace_async_process_io(scope, global),
-        pace_tcp_io(scope, global),
-    );
-    pace_real_wait(scope, global);
-    progress
+/// Wait once for all that is open, in real time: a test's timer must not pass before another
+/// process has had the time to answer. Then give every source its turn. True when one had
+/// something, or an addon's work is still to come.
+fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool {
+    // every environment: a DOM test can hold handles too
+    let sources = Sources::open(scope, global);
+    if sources.none() {
+        pace_real_wait(scope, global);
+        return false;
+    }
+    let delay = call_global_number(scope, global, "__ttNextWait");
+    call_global_bool(scope, global, "__ttPaced");
+    let timeout = crate::io_wait::timeout(delay);
+    let woken = crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
+    let mut progressed = sources.addon;
+    if woken && sources.watchers {
+        progressed |= call_global_bool(scope, global, "__ttFsWatchPump");
+    }
+    if sources.children {
+        progressed |= call_global_bool(scope, global, "__ttAsyncProcessPump");
+    }
+    if sources.sockets {
+        progressed |= call_global_bool(scope, global, "__ttTcpPump");
+    }
+    progressed
 }
 
 /// A file that has started a process or read a file's times waits in real time also when nothing
@@ -16714,77 +16738,6 @@ fn finish_io_turn(
         }
     }
     call_global_bool(scope, global, "__stepMacro") || progressed
-}
-
-/// A test reads the run's stdin: wait for it in real time, as for any other handle.
-#[cfg(unix)]
-fn pace_stdin(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
-    if !crate::stdin_compat::has_pending_io() {
-        return;
-    }
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    call_global_bool(scope, global, "__ttPaced");
-    crate::loop_idle::during(|| crate::stdin_compat::wait_for_io(delay));
-}
-#[cfg(not(unix))]
-fn pace_stdin(_: &mut v8::PinScope, _: v8::Local<v8::Object>) {}
-
-// OS watch events arrive asynchronously, including in DOM tests. Only live watchers
-// pace timers; ordinary tests retain accelerated timer turns without a host sleep.
-fn pace_fs_watch_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
-    if !crate::fs_watch::has_pending_io() {
-        return;
-    }
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    let millis = if delay.is_finite() && delay > 0.0 {
-        delay.min(10.0)
-    } else {
-        0.0
-    };
-    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
-    crate::loop_idle::during(|| std::thread::sleep(timeout));
-}
-
-/// Child pipes keep virtual time paced only while this context owns active children; an
-/// unref'd child without other work scheduled stops the poll so the loop can exit (Node's
-/// `subprocess.unref()` semantics, turbo-test#446).
-fn pace_async_process_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool {
-    if !crate::async_process::has_pending_io() {
-        return false;
-    }
-    if !call_global_bool(scope, global, "__ttAsyncProcessPreparePoll") {
-        return false;
-    }
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    let millis = if delay.is_finite() && delay > 0.0 {
-        delay.min(10.0)
-    } else {
-        0.0
-    };
-    call_global_bool(scope, global, "__ttPaced");
-    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
-    crate::loop_idle::during(|| crate::async_process::wait_for_io(timeout));
-    call_global_bool(scope, global, "__ttAsyncProcessPump")
-}
-
-/// Poll only live TCP handles; idle browser tests never enter the transport or timer hooks.
-fn pace_tcp_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool {
-    if !crate::tcp_compat::has_pending_io() {
-        return false;
-    }
-    if !call_global_bool(scope, global, "__ttTcpPreparePoll") {
-        return false;
-    }
-    let delay = call_global_number(scope, global, "__ttNextMacroDelay");
-    let millis = if delay.is_finite() && delay > 0.0 {
-        delay.min(10.0)
-    } else {
-        1.0
-    };
-    call_global_bool(scope, global, "__ttPaced");
-    let timeout = std::time::Duration::from_secs_f64(millis / 1000.0);
-    crate::loop_idle::during(|| crate::tcp_compat::wait_for_io(timeout));
-    call_global_bool(scope, global, "__ttTcpPump")
 }
 
 /// Convert the final promise state into the `run_event_loop` result: `Ok(())` on fulfilled, a

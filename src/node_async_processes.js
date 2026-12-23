@@ -30,6 +30,7 @@ function __asyncChildEnsurePoll() {
   return true;
 }
 globalThis.__ttAsyncProcessPreparePoll = __asyncChildEnsurePoll;
+__loop.pollers.push(() => __asyncChildTimer);
 function __asyncChildDrainEvents() {
   const events = __asyncChildNative('poll');
   for (const event of events) {
@@ -45,6 +46,7 @@ function __asyncChildPoll() {
 }
 globalThis.__ttAsyncProcessPump = () => {
   if (!__asyncChildren.size) return false;
+  __asyncChildStopPoll();
   const progressed = __asyncChildDrainEvents();
   __asyncChildEnsurePoll();
   return progressed;

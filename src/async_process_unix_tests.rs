@@ -28,7 +28,6 @@ fn reset_kills_and_reaps_only_the_owned_process_and_clears_activity() {
     reset();
     assert!(!has_pending_io());
     assert!(descriptors().is_empty());
-    wait_for_io(Duration::ZERO);
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
@@ -693,8 +692,10 @@ fn active_child_without_pipes_waits_without_polling_invalid_descriptors() {
     args["args"] = json!(["60"]);
     args["stdio"] = json!(["ignore", "ignore", "ignore"]);
     assert!(operation("spawn", &args).get("value").is_some());
-    assert!(super::descriptors().is_empty());
-    wait_for_io(Duration::ZERO);
+    assert_eq!(
+        super::descriptors().len(),
+        usize::from(cfg!(target_os = "linux"))
+    );
     assert!(has_pending_io());
     reset();
 }

@@ -1017,13 +1017,21 @@ globalThis.__hasNextTicks = () => __loop.nextTicks.length > 0;
 globalThis.__stepMacro = () => __loop.stepMacro();
 // ms until the earliest macrotask (user or internal) is due, -1 when none is queued: how long
 // the Rust drive loop waits for native addon work before firing it
-globalThis.__ttNextMacroDelay = () => {
+globalThis.__ttNextMacroDelay = () => __nextMacroDelay(() => false);
+// The same without the timers that only look at handles: the drive loop waits for those itself.
+// Each entry gives the id of such a timer.
+__loop.pollers = [];
+globalThis.__ttNextWait = () => {
+  const ids = __loop.pollers.map((poller) => poller());
+  return __nextMacroDelay((timer) => ids.includes(timer.id));
+};
+function __nextMacroDelay(skipped) {
   __dropStaleTimers();
   let due = Infinity;
-  for (const t of __loop.macro) due = Math.min(due, t.due);
+  for (const t of __loop.macro) if (t.due < due && !skipped(t)) due = t.due;
   for (const t of __loop.internal) due = Math.min(due, t.due);
   return due === Infinity ? -1 : Math.max(0, due - __loop.now);
-};
+}
 
 // ---- TextEncoder/TextDecoder (host globals; bare V8 has none) ----
 // WHATWG Encoding, checked row by row against Node 26 (turbo-test#118): lone surrogates encode

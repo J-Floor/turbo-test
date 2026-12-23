@@ -91,9 +91,13 @@ pub fn has_pending_io() -> bool {
     WAITING.get()
 }
 
-/// Wait for input until the next timer is due (`delay` ms), at most 10 ms.
-pub fn wait_for_io(delay: f64) {
-    ready(0, delay.clamp(0.0, 10.0) as libc::c_int);
+/// What the event loop waits for while a stream waits for input.
+pub fn descriptor() -> Option<libc::pollfd> {
+    has_pending_io().then_some(libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    })
 }
 
 #[cfg(test)]

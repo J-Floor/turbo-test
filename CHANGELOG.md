@@ -75,6 +75,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A child that lowers its own file size limit is ended by `SIGXFSZ` past it, as in Node.
 - The IPC channel of a child has the number of its place in `stdio`, so a wrapper that keeps only that
   descriptor no longer cuts it.
+- The event loop waits once for all open sockets, child processes, watchers and addon work, and does not
+  wait while a timer or an immediate is due. Each turn beside an open socket took 1 ms or more before.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 
