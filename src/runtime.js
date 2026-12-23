@@ -11767,6 +11767,28 @@ function __reportObserverErrors(w) {
   Object.defineProperty(w, 'MutationObserver', { value: Reporting, writable: true, configurable: true, enumerable: false });
 }
 
+// The page's address in the places turbo-dom leaves out: `window.origin` and `document.location`.
+function __installPageAddress(w) {
+  const { URL: PageURL } = globalThis; // a test may put its own there
+  if (!('origin' in w)) {
+    Object.defineProperty(w, 'origin', {
+      get() { return new PageURL(w.document.URL).origin; },
+      // [Replaceable]: assigning it makes a plain property
+      set(value) { Object.defineProperty(w, 'origin', { value, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  const proto = w.Document?.prototype;
+  if (!proto || 'location' in proto) return;
+  Object.defineProperty(proto, 'location', {
+    get() { return this === w.document ? w.location : null; },
+    set(href) { if (this === w.document) w.location.href = href; },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 // The embedder's window members (turbo-test#208): turbo-dom leaves dialogs, window management,
 // printing and `open` to its embedder: Chrome's results without a user (jsdom has them too, as
 // no-ops returning undefined); postMessage queues a `message` event. Own, non-enumerable
@@ -11777,6 +11799,7 @@ globalThis.__ttInstallWindowMembers = () => {
   if (!w || typeof w !== 'object' && typeof w !== 'function') return;
   __catchWindowErrors(w);
   __reportObserverErrors(w);
+  __installPageAddress(w);
   const def = (name, fn) => {
     if (typeof w[name] === 'function') return;
     Object.defineProperty(fn, 'name', { value: name });

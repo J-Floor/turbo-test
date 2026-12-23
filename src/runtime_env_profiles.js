@@ -14,7 +14,7 @@ globalThis.__ttApplyEnvProfile = (env) => {
   }
   __ttInstallDOMRect(g);
   __ttInstallCssEscape(g);
-  __ttVitestDomUrl(g);
+  __ttFollowPageUrl(g);
   __ttDomNavigator(g, env);
   // jsdom has no layout and no observers of it: a library that looks for them takes its other way.
   if (env === 'jsdom') for (const name of ['ResizeObserver', 'ResizeObserverEntry', 'ResizeObserverSize', 'IntersectionObserver', 'IntersectionObserverEntry']) delete g[name];
@@ -392,20 +392,15 @@ function __ttDomNavigator(g, env) {
   Object.defineProperty(g, 'Navigator', { value: Navigator, writable: true, configurable: true });
 }
 
-// Vitest opens both DOM environments at http://localhost:3000/ (its jsdom `url` default and
-// happy-dom's `url` default): the document URL, window.location and document.location.
-function __ttVitestDomUrl(g) {
-  const href = 'http://localhost:3000/';
-  if (typeof g.__historyCommit === 'function') g.__historyCommit(href);
+// The runner moved the page to this file's address (src/page_url.rs). An object an earlier file put
+// at `location` has to follow: the page's own `location` already did.
+function __ttFollowPageUrl(g) {
   const loc = g.location;
-  if (loc && (loc === g.__ttDefaultLocation || String(loc.href) !== href)) {
-    const url = new URL(href);
-    for (const key of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-      try { loc[key] = url[key]; } catch {}
-    }
-  }
-  if (g.Document?.prototype && !Object.getOwnPropertyDescriptor(g.Document.prototype, 'location')?.get) {
-    Object.defineProperty(g.Document.prototype, 'location', { get() { return this === g.document ? g.location : null; }, configurable: true, enumerable: true });
+  const href = g.document?.URL;
+  if (!loc || !href || String(loc.href) === href) return;
+  const url = new URL(href);
+  for (const key of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+    try { loc[key] = url[key]; } catch {}
   }
 }
 

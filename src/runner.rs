@@ -1958,8 +1958,10 @@ fn publish_bundle(tmp: &Path, out: &Path) -> bool {
 /// whole file (cheap) rather than only the leading docblock — a stray mention is unlikely and
 /// matching vitest's exact docblock placement isn't worth the parse.
 fn file_env_pragma(s: &str) -> Option<String> {
-    let i = s.find("@vitest-environment")?;
-    let rest = &s[i + "@vitest-environment".len()..];
+    let rest = s
+        .split("@vitest-environment")
+        .skip(1)
+        .find(|rest| !rest.starts_with("-options"))?;
     let name: String = rest
         .trim_start_matches([' ', ':', '\t'])
         .chars()
@@ -4328,7 +4330,8 @@ fn detach_node_globals(scope: &mut v8::PinScope) {
 /// Set up the DOM environment in the current context: bind the all-Rust DOM (rtdom) natively so
 /// document/window exist before the test evaluates. (The legacy JS turbo-dom bootstrap —
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
-fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
+fn setup_dom(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String> {
+    let url = page_url(entry)?;
     let t_dom = crate::perf_profile::start();
     // the DOM environment brings its own navigator and events, not the node environment's; a
     // window snapshot's DOM has them already (the snapshot detached the node ones before the DOM
@@ -4350,15 +4353,10 @@ fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
          }",
     );
     // The test host supplies its URL; a browser document starts at about:blank.
-    let global = scope.get_current_context().global(scope);
-    let key = v8::String::new(scope, "document").unwrap();
-    let document = global.get(scope, key.into()).unwrap();
-    let document = v8::Local::<v8::Object>::try_from(document).unwrap();
+    let document = primary_document(scope).expect("the DOM was just installed");
     assert!(
         turbo_dom_browser_env::host_internals::seed_primary_document_location(
-            scope,
-            document,
-            "http://localhost/",
+            scope, document, &url,
         )
     );
     // jsdom's media by default (vitest parity); Chrome's with --chrome-media,
@@ -4390,6 +4388,52 @@ fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     let quirks = std::env::var("TURBO_JSDOM_QUIRKS").is_ok_and(|v| v == "1" || v == "true");
     run_js(scope, &format!("globalThis.__ttJsdomQuirks = {quirks};"));
     crate::perf_profile::stop(t_dom, &crate::perf_profile::DOM_SETUP, 0);
+    Ok(())
+}
+
+fn primary_document<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Object>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "document")?;
+    v8::Local::<v8::Object>::try_from(global.get(scope, key.into())?).ok()
+}
+
+/// The address of the file's page: the `url` option of its environment, else the default.
+fn page_url(entry: &Path) -> Result<String, String> {
+    use crate::page_url::{choose, STATIC_DEFAULT, VITEST_DEFAULT};
+    let source = std::fs::read_to_string(entry).unwrap_or_default();
+    if let Some(resolved) = crate::resolved_config::active() {
+        let environment = resolved.file_env_of(entry).unwrap_or_default();
+        let config = resolved.environment_url(entry, &environment);
+        return choose(&source, config, VITEST_DEFAULT);
+    }
+    let environment = effective_file_environment(entry, &source).unwrap_or_default();
+    choose(
+        &source,
+        static_config_url(entry, &environment),
+        STATIC_DEFAULT,
+    )
+}
+
+/// `test.environmentOptions.jsdom.url` (or `happyDOM`) written as a string in the config file.
+fn static_config_url(entry: &Path, environment: &str) -> Option<String> {
+    use crate::launcher::{find_key_blocks, strip_comments};
+    let config = selected_run_config_for(entry).filter(|config| !config.jest)?;
+    let key = crate::page_url::options_key(environment);
+    find_key_blocks(&strip_comments(&config.text), "environmentOptions")
+        .iter()
+        .flat_map(|options| find_key_blocks(options, key))
+        .find_map(|options| config_string_value(&options, "url"))
+}
+
+/// A kept DOM starts every file at the file's own address, with a new session history.
+fn reset_page_url(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String> {
+    let url = page_url(entry)?;
+    if let Some(document) = primary_document(scope) {
+        turbo_dom_browser_env::host_internals::reset_primary_document_location(
+            scope, document, &url,
+        );
+    }
+    Ok(())
 }
 
 /// The DOM's jsdom-compatibility modes for the file's environment (independent of the media and
@@ -15666,7 +15710,7 @@ fn run_fresh_file(
     // 0. DOM environment (turbo-dom) — only for files that need it, so pure-logic
     //    tests keep their clean globals (mirrors vitest per-file environment).
     if dom {
-        setup_dom(scope, entry_abs);
+        setup_dom(scope, entry_abs)?;
         apply_env_profile(scope, entry_abs);
     }
     if crate::vite_modules::enabled() {
@@ -15793,9 +15837,13 @@ fn run_setup_files_once(scope: &mut v8::PinScope, plan: &EntryPlan) {
 fn prepare_reused_environment(scope: &mut v8::PinScope, entry_abs: &Path) -> Result<(), String> {
     // DOM: install once per worker and keep it across its files, as vitest `isolate: false`
     // keeps one environment (turbo-test#150); a fresh-isolate run or a recycle reinstalls.
-    if needs_dom(entry_abs) && !DOM_INSTALLED.with(|d| d.get()) {
-        setup_dom(scope, entry_abs);
-        DOM_INSTALLED.with(|d| d.set(true));
+    if needs_dom(entry_abs) {
+        if DOM_INSTALLED.with(|d| d.get()) {
+            reset_page_url(scope, entry_abs)?;
+        } else {
+            setup_dom(scope, entry_abs)?;
+            DOM_INSTALLED.with(|d| d.set(true));
+        }
     }
     // the kept DOM's per-file settings follow this file's environment
     if DOM_INSTALLED.with(|d| d.get()) {
@@ -17459,6 +17507,16 @@ mod env_pragma_tests {
         assert_eq!(
             file_env_pragma("// @vitest-environment Node").as_deref(),
             Some("node")
+        );
+    }
+
+    #[test]
+    fn the_options_pragma_names_no_environment() {
+        let options = "// @vitest-environment-options {}\n";
+        assert_eq!(file_env_pragma(options), None);
+        assert_eq!(
+            file_env_pragma(&format!("{options}// @vitest-environment jsdom")).as_deref(),
+            Some("jsdom")
         );
     }
 

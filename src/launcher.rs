@@ -942,7 +942,7 @@ fn is_regex_context(prev: char) -> bool {
 /// a decoy `resolve: { conditions }` (no alias) before the real `resolve: { alias }` can't suppress
 /// it — and skips `alias`-looking text inside string literals. Advances past each block's close, so
 /// it can't loop (including on an empty `{}` / `[]`). Blocks come back in source order.
-fn find_key_blocks(text: &str, key: &str) -> Vec<String> {
+pub(crate) fn find_key_blocks(text: &str, key: &str) -> Vec<String> {
     let b = text.as_bytes();
     let kb = key.as_bytes();
     let mut out = Vec::new();

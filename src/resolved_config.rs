@@ -170,6 +170,13 @@ impl Resolved {
         Some(env)
     }
 
+    /// The `url` in the project's `test.environmentOptions` for `environment`.
+    pub fn environment_url(&self, file: &Path, environment: &str) -> Option<String> {
+        let options = &self.project_of(file)?.raw["environmentOptions"];
+        let url = options[crate::page_url::options_key(environment)]["url"].as_str()?;
+        Some(url.to_string())
+    }
+
     /// Schedule grouping key: `(isolate, project_index, effective_environment)`.
     pub fn schedule_group_of(&self, file: &Path) -> Option<(bool, usize, String)> {
         let idx = self.project_index_of(file)?;
