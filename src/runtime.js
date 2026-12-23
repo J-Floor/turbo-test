@@ -7929,6 +7929,8 @@ globalThis.vi = {
 
 // A path given to these belongs to the module that makes the call, which can be a helper of the test
 // file: vitest finds it in the stack too. The frames of the runtime itself have no file.
+// (a bundle in the cache, TURBO_NO_MR, holds the code of many modules)
+const __ttBundleFile = /[\\/]esb-[0-9a-f]{16}\.mjs$/;
 globalThis.__ttCallerFile = () => {
   const { prepareStackTrace, stackTraceLimit } = Error;
   let files;
@@ -7937,7 +7939,8 @@ globalThis.__ttCallerFile = () => {
     Error.prepareStackTrace = (error, sites) => sites.map((site) => site.getFileName());
     files = new Error().stack;
   } finally { Object.assign(Error, { prepareStackTrace, stackTraceLimit }); }
-  return Array.isArray(files) ? files.find((name) => name && __nodeBuiltins.path.isAbsolute(name)) : undefined;
+  const file = Array.isArray(files) && files.find((name) => name && __nodeBuiltins.path.isAbsolute(name));
+  return file && !__ttBundleFile.test(file) ? file : undefined;
 };
 const __ttFromCaller = (call) => (...args) => {
   const file = globalThis.__ttCallerFile(), dir = file && __nodeBuiltins.path.dirname(file);
