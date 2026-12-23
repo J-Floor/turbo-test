@@ -9476,12 +9476,23 @@ fn require_load_for_kind(
     abs: &Path,
     spec: &str,
 ) -> bool {
-    let by_runner = mr_enabled() && !is_node_module(abs);
+    let by_runner = mr_enabled() && !is_nodes_own(abs);
     if by_runner || detect_kind(abs) == Kind::Cjs {
         return require_load_cjs(scope, args, abs, spec);
     }
-    require_load_esm(scope, rv, abs, spec);
+    require_load_esm(scope, rv, args, abs, spec);
     false
+}
+
+/// Whether a `require()` gives the module that an `import` of it gives, as in Node: one that Node
+/// loads, and in Vite mode every ES module of a package.
+fn is_nodes_own(abs: &Path) -> bool {
+    let in_package = || {
+        abs.components()
+            .any(|part| part.as_os_str() == "node_modules")
+    };
+    let in_vite_mode = || crate::vite_modules::enabled() && in_package() && !is_mocked(abs);
+    is_node_module(abs) || (in_vite_mode() && detect_kind(abs) == Kind::Esm)
 }
 
 /// Set `rv` to the registered CJS exports of `key`; whether there were any.
@@ -9808,9 +9819,15 @@ fn as_import_compile_error<'s>(
 
 /// require() of ESM (Node 22+ behavior): load + instantiate + evaluate, return the module
 /// namespace as the require() result. Handles CJS->ESM requires (e.g. tslib).
-fn require_load_esm(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, abs: &Path, spec: &str) {
+fn require_load_esm(
+    scope: &mut v8::PinScope,
+    rv: &mut v8::ReturnValue,
+    args: &v8::FunctionCallbackArguments,
+    abs: &Path,
+    spec: &str,
+) {
     let Some(module) = load_graph(scope, abs) else {
-        if is_node_module(abs) {
+        if is_nodes_own(abs) {
             return; // with the module's own error
         }
         if abs.to_string_lossy().contains("/node_modules/")
@@ -9826,8 +9843,14 @@ fn require_load_esm(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue, abs: &Pa
     if !link_required(scope, module, spec) {
         return;
     }
-    if is_node_module(abs) {
-        if let Some(exports) = required_node_module(scope, module, abs) {
+    if is_nodes_own(abs) {
+        // (an import that became a require waits for the module)
+        let required = !native_require_esm_flag(scope, args);
+        if required && !is_node_module(abs) && module.is_graph_async() {
+            throw_require_async(scope, abs, args.get(3));
+            return;
+        }
+        if let Some(exports) = required_node_module(scope, module, abs, required) {
             rv.set(exports);
         }
         return;
@@ -9846,6 +9869,7 @@ fn required_node_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     module: v8::Local<'s, v8::Module>,
     abs: &Path,
+    required: bool,
 ) -> Option<v8::Local<'s, v8::Value>> {
     if !module_is_running(module) {
         let evaluation = evaluate_guarded(scope, module)?;
@@ -9857,7 +9881,8 @@ fn required_node_module<'s>(
     let name = v8::String::new(scope, "__ttRequiredNamespace")?;
     let view = v8::Local::<v8::Function>::try_from(global.get(scope, name.into())?).ok()?;
     let namespace = module.get_module_namespace();
-    view.call(scope, global.into(), &[namespace])
+    let required = v8::Boolean::new(scope, required).into();
+    view.call(scope, global.into(), &[namespace, required])
 }
 
 /// `settle_required_module` of an ES module: most have ended at once, and then no other job runs.
@@ -10536,6 +10561,19 @@ fn native_package_refusal(
     };
     let parts = [message.as_str(), code].map(|text| v8::String::new(scope, text).unwrap().into());
     rv.set(v8::Array::new_with_elements(scope, &parts).into());
+}
+
+/// Node's ERR_REQUIRE_ASYNC_MODULE for the ES module `abs`, which has a top-level await in its graph.
+fn throw_require_async(scope: &mut v8::PinScope, abs: &Path, importer: v8::Local<v8::Value>) {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "__ttRequireAsync").unwrap();
+    let make = global.get(scope, key.into()).unwrap();
+    let make = v8::Local::<v8::Function>::try_from(make).unwrap();
+    let path = v8::String::new(scope, &abs.to_string_lossy()).unwrap();
+    let recv = v8::undefined(scope).into();
+    if let Some(error) = make.call(scope, recv, &[path.into(), importer]) {
+        scope.throw_exception(error);
+    }
 }
 
 /// __ttRequireStack() -> the paths of the CJS modules executing, innermost first.
@@ -11300,9 +11338,11 @@ fn variant_of(spec: &str) -> Option<Variant> {
 }
 
 /// runtime.js's view of the CommonJS exports `exports` for `kind`: vitest's interop namespace
-/// (`__ttToESM`), or Node's (`__ttNodeImported`).
+/// (`__ttToESM`), or Node's (`__ttNodeImported`). Both are told whether `abs` is a CommonJS module,
+/// whose exports can be the namespace of an ES module that it requires.
 fn variant_view<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
     exports: v8::Local<'s, v8::Value>,
     kind: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
@@ -11314,7 +11354,8 @@ fn variant_view<'s>(
     let key = v8::String::new(scope, name)?;
     let f = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
     let undefined = v8::undefined(scope).into();
-    f.call(scope, undefined, &[exports])
+    let cjs = v8::Boolean::new(scope, detect_kind(abs) == Kind::Cjs && !is_mocked(abs));
+    f.call(scope, undefined, &[exports, cjs.into()])
 }
 
 /// A synthetic module of the CommonJS module `abs` (loaded: its exports registered) for a
@@ -11325,7 +11366,7 @@ fn variant_module<'s>(
     kind: Variant,
 ) -> Option<v8::Local<'s, v8::Module>> {
     let exports = variant_exports_local(scope, abs, kind)?;
-    let names = variant_names(scope, exports, kind)?;
+    let names = variant_names(scope, abs, exports, kind)?;
     let mut export_names = Vec::with_capacity(names.len());
     for n in &names {
         export_names.push(v8::String::new(scope, n)?);
@@ -11366,13 +11407,14 @@ fn variant_exports_local<'s>(
 /// Declared names of a variant module, by kind.
 fn variant_names<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
     exports: v8::Local<'s, v8::Value>,
     kind: Variant,
 ) -> Option<Vec<String>> {
     if kind == Variant::Ns {
         return Some(vec!["default".to_string()]);
     }
-    let view = variant_view(scope, exports, kind)?;
+    let view = variant_view(scope, abs, exports, kind)?;
     let global = scope.get_current_context().global(scope);
     let mut names = object_keys(scope, global, view);
     // Node's CommonJS view always keeps its default export (#193).
@@ -11397,7 +11439,7 @@ fn variant_eval<'s>(
             }
         }
         let exports = reg.cjs_exports.get(&path)?.clone();
-        Some((Ok(exports), kind, names))
+        Some((Ok((exports, path)), kind, names))
     });
     // a module whose exports were dropped (a reused isolate's reset) fails its importer, as in
     // synth_eval
@@ -11417,13 +11459,13 @@ fn variant_eval<'s>(
 /// order (`ordered_namespace`).
 fn variant_eval_view<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    exports: Result<v8::Global<v8::Value>, (v8::Global<v8::Module>, PathBuf)>,
+    exports: Result<(v8::Global<v8::Value>, PathBuf), (v8::Global<v8::Module>, PathBuf)>,
     kind: Variant,
 ) -> Option<v8::Local<'s, v8::Value>> {
     match exports {
-        Ok(exports) => {
+        Ok((exports, path)) => {
             let exports = v8::Local::new(scope, &exports);
-            variant_view(scope, exports, kind)
+            variant_view(scope, &path, exports, kind)
         }
         Err((module, path)) => {
             let module = v8::Local::new(scope, &module);
@@ -12310,7 +12352,7 @@ fn import_namespace<'s>(
         _ if mocked.is_some() => mocked?,
         Some(g) => {
             let exports = v8::Local::new(scope, &g);
-            variant_view(scope, exports, view)?
+            variant_view(scope, abs, exports, view)?
         }
         // an app ES module: its names in source order (turbo-test#141)
         None if app_esm => ordered_namespace(scope, abs, ns)?,
@@ -12593,7 +12635,7 @@ fn original_namespace<'s>(
     let exports = actual_exports(scope, abs)?;
     let exports = v8::Local::new(scope, &exports);
     if detect_kind(abs) == Kind::Cjs {
-        return variant_view(scope, exports, Variant::Node);
+        return variant_view(scope, abs, exports, Variant::Node);
     }
     Some(exports)
 }

@@ -4533,16 +4533,22 @@ const __refusalError = (refusal) => refusal && Object.assign(new Error(refusal[0
 const __requireRefusal = (spec, from) => __refusalError(globalThis.__ttPackageRefusal(spec, from || globalThis.__ttFile || '', false));
 // (`dir`: the folder of the require, where it has no importer: createRequire)
 globalThis.__ttModuleNotFound = (spec, importer, dir) => __requireRefusal(spec, dir || importer) || __notFoundFrom(spec, importer);
-const __notFoundFrom = (spec, importer) => {
+const __requireStack = (importer) => {
   const stack = [];
   const add = (p) => { if (p && !stack.includes(p)) stack.push(p); };
   add(importer);
   for (const p of globalThis.__ttRequireStack()) add(p);
   add(globalThis.__ttFile);
-  const e = new Error(`Cannot find module '${spec}'` + (stack.length ? `\nRequire stack:\n- ${stack.join('\n- ')}` : ''));
-  e.code = 'MODULE_NOT_FOUND';
-  e.requireStack = stack;
-  return e;
+  return stack;
+};
+const __requireStackText = (stack) => (stack.length ? `\nRequire stack:\n- ${stack.join('\n- ')}` : '');
+const __notFoundFrom = (spec, importer) => {
+  const requireStack = __requireStack(importer);
+  return Object.assign(new Error(`Cannot find module '${spec}'${__requireStackText(requireStack)}`), { code: 'MODULE_NOT_FOUND', requireStack });
+};
+globalThis.__ttRequireAsync = (path, importer) => {
+  const text = 'require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.';
+  return Object.assign(new Error(`${text}\nRequired module: ${path}${__requireStackText(__requireStack(importer))}`), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
 };
 // require.cache, shared by every require (Node's Module._cache): a module loaded from a file,
 // by its path; deleting one makes the next require() load it again
@@ -6971,10 +6977,14 @@ function __ttEsmNs(m) {
 }
 // The exports a `require` gets of an ES module that V8 has linked, as those of a lowered one.
 const __ttRequiredViews = new WeakMap();
-globalThis.__ttRequiredNamespace = (namespace) => {
+globalThis.__ttRequiredNamespace = (namespace, required) => {
+  // (what the module says a require() is to give)
+  if (required && 'module.exports' in namespace) return namespace['module.exports'];
   let view = __ttRequiredViews.get(namespace);
   if (view) return view;
-  view = Object.defineProperties({}, { __esModule: { value: true, configurable: true }, [__ttEsmMark]: { value: 'pkg' } });
+  view = Object.defineProperty({}, __ttEsmMark, { value: 'pkg' });
+  // as in Node, for the interop of a bundler
+  if ('default' in namespace) Object.defineProperty(view, '__esModule', { value: true, configurable: true });
   for (const name of Reflect.ownKeys(namespace)) {
     if (typeof name === 'string') Object.defineProperty(view, name, { enumerable: true, get: () => namespace[name] });
   }
@@ -7045,7 +7055,19 @@ globalThis.__ttExportSetter = (to, key) => globalThis.__ttJestProject ? {
   set(v) { Object.defineProperty(to, key, { value: v, writable: true, enumerable: true, configurable: true }); },
   configurable: true,
 } : undefined;
-globalThis.__ttToESM = (m) => {
+// What Node gives an import of a CommonJS module whose `module.exports` is an ES module that it
+// requires: the names of that one are no exports of this one.
+const __ttReexports = new WeakMap();
+const __ttIsEsmExports = (m) => m !== null && typeof m === 'object' && Boolean(m[__ttEsmMark]);
+function __ttReexported(m) {
+  let view = __ttReexports.get(m);
+  if (!view) __ttReexports.set(m, view = Object.assign(Object.create(null), { default: m, 'module.exports': m }));
+  return view;
+}
+// (Vitest reads one with a default export through)
+const __ttReexportsPlain = (m) => !globalThis.__ttJestProject && __ttIsEsmExports(m) && !('default' in m);
+globalThis.__ttToESM = (m, cjs) => (cjs && __ttReexportsPlain(m) ? __ttReexported(m) : __ttInterop(m));
+const __ttInterop = (m) => {
   m = __ttJestMockInterop(m);
   if (__ttToESMAsIs(m)) return m;
   if (m[__ttEsmMark]) return __ttEsmNs(m);
@@ -7069,7 +7091,7 @@ const __ttDepAsIs = (m) => !m || __ttNotObject(m) || __ttStrictMocks.has(m) || _
 const __ttDepJestEsModule = (m) => globalThis.__ttJestProject && m && (m.__esModule || '__esModule' in m);
 // Node's namespace of what a module that Node loaded import()s: the same object as for the static
 // imports in its bundle
-globalThis.__ttNodeImported = (m) => globalThis.__ttToESMDep(m, true);
+globalThis.__ttNodeImported = (m, cjs) => (cjs && __ttIsEsmExports(m) ? __ttReexported(m) : globalThis.__ttToESMDep(m, true));
 globalThis.__ttToESMDep = (m, node) => {
   m = __ttJestMockInterop(m);
   // Node's namespace of a primitive module.exports: the value as default and 'module.exports'

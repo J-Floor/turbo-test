@@ -449,7 +449,8 @@ const __viteRunner = ((Promise) => { // (a test can replace the global one)
 
   // The load of an import() starts in a later job, as Vitest asks its server first. (Followed is what
   // it waits for: a handler on its own promise would hide a failure that the test does not handle.)
-  async function importLater(url, importer, callstack) {
+  async function importLater(specifier, importer, callstack) {
+    const url = `${specifier}`;
     await undefined;
     const loading = runImport(url, importer, callstack, true);
     globalThis.__ttTrackImport(loading);

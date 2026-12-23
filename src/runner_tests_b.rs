@@ -1328,10 +1328,12 @@ fn primitive_null_mock_exports_do_not_overwrite_existing_cached_value() {
 fn module_variant_names_include_real_exports_and_node_default_only_when_required() {
     with_context(|scope, _| {
         let exports = eval_value(scope, "({answer:42,default:9})");
-        let mut star = variant_names(scope, exports, Variant::Star).unwrap();
+        let mut star =
+            variant_names(scope, Path::new("/none.cjs"), exports, Variant::Star).unwrap();
         star.sort();
         assert_eq!(star, vec!["answer"]);
-        let mut node = variant_names(scope, exports, Variant::Node).unwrap();
+        let mut node =
+            variant_names(scope, Path::new("/none.cjs"), exports, Variant::Node).unwrap();
         node.sort();
         assert!(node.contains(&"answer".to_owned()));
         assert!(node.contains(&"default".to_owned()));

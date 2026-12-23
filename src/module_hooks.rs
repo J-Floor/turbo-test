@@ -185,7 +185,7 @@ fn exports_of<'s>(
     if !link_required(scope, module, &id.to_string_lossy()) {
         return None;
     }
-    let exports = required_node_module(scope, module, id)?;
+    let exports = required_node_module(scope, module, id, false)?;
     Some(v8::Global::new(scope, exports))
 }
 

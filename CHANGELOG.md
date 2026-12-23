@@ -49,6 +49,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   gets sockets for `stdio: 'pipe'`, as in Node.
 - The code after `await expect(promise).rejects` or `.resolves` runs as many promise jobs later as in
   Vitest. It ran three too early, before what the same rejection had started in the code under test.
+- In Vite mode, an ES module of a package that is imported and required has one instance, and a CommonJS
+  module whose `module.exports` is an ES module can be imported: its default is that module.
 - In Vite mode, a mock stays the same module after `vi.resetModules()`, a factory that failed runs again,
   and a mock with a factory replaces a file that does not parse.
 - As in Node: a timer cleared with the function of the other kind stays, timers and jobs refuse what is
