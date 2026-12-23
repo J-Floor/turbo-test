@@ -346,7 +346,9 @@ it('a timestamp', async () => {
   vi.doMock('./m.js?t=1234567890123', () => ({ v: 'other' }));
   expect((await import('./m.js')).v).toBe('mock');
   // (the Vite runner gets the id from Vite, without the timestamp)
-  if (!process.env.TURBO_VITE_MODULES) expect((await import('./m.js?t=1234567890123')).v).toBe('other');
+  // (not a literal: Vite fails to load such an id before the file itself, and an import is fetched early)
+  const stamped = './m.js?t=1234567890123';
+  if (!process.env.TURBO_VITE_MODULES) expect((await import(stamped)).v).toBe('other');
   vi.doUnmock('./m.js?t=1234567890123');
   expect((await import('./m.js')).v).toBe('mock');
 });

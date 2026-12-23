@@ -197,3 +197,10 @@ test('no conditions', async () => {
     assert.strictEqual((await require('named').load()).name, 'default');
   });
 });
+test('a condition that the request does not have', async () => {
+  const named = require('named');
+  const only = (conditions) => ({ resolve: (s, c, next) => next(s, s === '#only' ? { ...c, conditions } : c) });
+  await using(only(['require']), async () => assert.strictEqual((await named.only()).name, 'node'));
+  await using(only(['import']), () => assert.strictEqual(named.requireOnly().name, 'default'));
+  await using(only([]), () => assert.throws(() => named.requireOnly()));
+});

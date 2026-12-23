@@ -107,7 +107,7 @@ fn namespace_link_failure_retains_the_original_resolver_error() {
     )
     .unwrap();
     let name = v8::String::new(scope, entry.to_str().unwrap()).unwrap();
-    let origin = module_origin(scope, name);
+    let origin = module_origin(scope, name, None);
     let mut source = v8::script_compiler::Source::new(code, Some(&origin));
     let module = compile_graph_module(scope, &entry, &mut source).unwrap();
     REGISTRY.with(|registry| {

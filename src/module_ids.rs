@@ -168,15 +168,31 @@ pub(super) fn resolve_id(spec: &str, dir: &Path) -> Option<PathBuf> {
 /// The id of the script `file` that `spec` names from the folder `dir`. `None` when `spec` has no
 /// query, or names something else, as an asset (`./a.svg?url`).
 pub(crate) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
+    script_id_by(spec, file, &|| external(dir))
+}
+
+/// Whether Node loaded the module `importer` of the folder `dir`, so that it resolves the module's
+/// imports too.
+pub(super) fn loaded_by_node(importer: &Path, dir: &Path) -> bool {
+    node_url(importer).is_some() || external(dir)
+}
+
+/// `script_id` for an importer that Node loaded (asked only when it matters), or Vitest.
+pub(super) fn script_id_by(
+    spec: &str,
+    file: &Path,
+    importer_by_node: &dyn Fn() -> bool,
+) -> Option<PathBuf> {
     let Some(suffix) = suffix_of(spec, file) else {
-        return node_instance(file, dir);
+        return node_instance(file, importer_by_node);
     };
-    let by_node = external(dir) || external(file);
+    let importer_by_node = importer_by_node();
+    let by_node = importer_by_node || external(file);
     // Node has one instance of a CommonJS file, whatever the query
     if by_node && detect_kind(file) == Kind::Cjs {
         return Some(file.to_path_buf());
     }
-    let suffix = if external(dir) {
+    let suffix = if importer_by_node {
         suffix.to_string()
     } else {
         without_vite_parts(suffix)
@@ -187,9 +203,9 @@ pub(crate) fn script_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> 
     Some(register(file, &suffix, by_node))
 }
 
-/// The instance that Node has of the app's `file`, for a package's request of it.
-fn node_instance(file: &Path, dir: &Path) -> Option<PathBuf> {
-    if !ANY.get() || !external(dir) || external(file) {
+/// The instance that Node has of the app's `file`, for a request that Node resolves.
+fn node_instance(file: &Path, importer_by_node: &dyn Fn() -> bool) -> Option<PathBuf> {
+    if !ANY.get() || !importer_by_node() || external(file) {
         return None;
     }
     let mut id = file.as_os_str().to_owned();
@@ -205,9 +221,8 @@ pub(super) fn mock_id(spec: &str, file: &Path) -> Option<PathBuf> {
 
 /// The id that Vitest looks for first among the mocks when an app module imports `spec`: as
 /// `mock_id`, where the module that is loaded may be the one of another id.
-pub(super) fn requested_id(spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
-    let suffix = suffix_of(spec, file)?;
-    (!external(dir)).then(|| id_path(file, suffix))
+pub(super) fn requested_id(spec: &str, file: &Path) -> Option<PathBuf> {
+    Some(id_path(file, suffix_of(spec, file)?))
 }
 
 /// A package that Vitest leaves to Node.

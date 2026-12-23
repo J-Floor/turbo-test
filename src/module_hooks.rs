@@ -72,8 +72,8 @@ fn node_request(importer: &Path, spec: &str, kind: Request) -> Option<(String, S
     if is_test_api_module(spec) {
         return None;
     }
-    let by_node = node_url(importer).is_some() || module_ids::external(&file_of(importer));
-    if kind == Request::Require || by_node {
+    let file = file_of(importer);
+    if kind == Request::Require || module_ids::loaded_by_node(importer, &file) {
         return Some((spec.to_string(), module_ids::url(importer)?));
     }
     from_vitest(importer, spec)
@@ -153,22 +153,40 @@ pub(super) fn import_actual<'s>(
     }
     let (spec, parent) = from_evaluator(dir, spec)?;
     let id = ask(scope, &spec, &parent, Request::Import, None);
-    Some(id.and_then(|id| actual(scope, &id)))
+    let exports = id.and_then(|id| actual_exports(scope, &id));
+    Some(exports.map(|exports| v8::Local::new(scope, &exports)))
 }
 
-fn actual<'s>(scope: &mut v8::PinScope<'s, '_>, id: &Path) -> Option<v8::Local<'s, v8::Value>> {
-    if detect_kind(id) == Kind::Cjs {
-        let exports = actual_exports(scope, id)?;
-        return Some(v8::Local::new(scope, &exports));
+/// The exports of the real ES module `id` that Node loads, for `actual_exports`: a mock of it stays.
+pub(super) fn actual_esm(scope: &mut v8::PinScope, id: &Path) -> Option<v8::Global<v8::Value>> {
+    let loaded = REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        let module = registry.real_esm.get(id);
+        module.or_else(|| registry.esm_by_path.get(id)).cloned()
+    });
+    if let Some(module) = loaded {
+        let module = v8::Local::new(scope, &module);
+        return exports_of(scope, module, id);
     }
     let mocked = is_mocked(id).then(|| take_mock_entries(id));
     let module = load_graph(scope, id);
-    let linked = module.filter(|module| link_required(scope, *module, &id.to_string_lossy()));
-    let exports = linked.and_then(|module| required_node_module(scope, module, id));
+    let exports = module.and_then(|module| exports_of(scope, module, id));
     if let Some(mocked) = mocked {
         restore_mock_entries(id, mocked, exports.is_some());
     }
     exports
+}
+
+fn exports_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    id: &Path,
+) -> Option<v8::Global<v8::Value>> {
+    if !link_required(scope, module, &id.to_string_lossy()) {
+        return None;
+    }
+    let exports = required_node_module(scope, module, id)?;
+    Some(v8::Global::new(scope, exports))
 }
 
 /// A static import of `importer`: loads its module and keeps it for the link.
@@ -244,6 +262,41 @@ pub(super) fn keep_attributes<'s>(
         let object = object.map(|object| v8::Global::new(scope, object));
         ATTRIBUTES.with(|kept| *kept.borrow_mut() = object);
     }
+}
+
+const MODULE_ID: &str = "turbo-test:module-id";
+
+/// The options that give an `import()` in the script of `id` that id back, where the script's name
+/// (its file) does not say it.
+pub(super) fn host_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    id: &Path,
+) -> Option<v8::Local<'s, v8::Data>> {
+    if *file_of(id) == *id {
+        return None;
+    }
+    let options = v8::PrimitiveArray::new(scope, 2);
+    let marker = v8::String::new(scope, MODULE_ID)?;
+    options.set(scope, 0, marker.into());
+    let id = v8::String::new(scope, &id.to_string_lossy())?;
+    options.set(scope, 1, id.into());
+    Some(options.into())
+}
+
+/// The id that `host_options` kept.
+pub(super) fn importer_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Data>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
+    if options.length() != 2 {
+        return None;
+    }
+    let marker: v8::Local<v8::Value> = options.get(scope, 0)?.try_into().ok()?;
+    if marker.to_rust_string_lossy(scope) != MODULE_ID {
+        return None;
+    }
+    options.get(scope, 1)?.try_into().ok()
 }
 
 /// The module of an `import()` in the module `referrer`, as `dynamic_import_target` gives it.

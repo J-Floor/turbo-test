@@ -1395,6 +1395,7 @@ fn is_asset(path: &Path) -> bool {
 fn script_origin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: v8::Local<'s, v8::String>,
+    options: Option<v8::Local<'s, v8::Data>>,
 ) -> v8::ScriptOrigin<'s> {
     v8::ScriptOrigin::new(
         scope,
@@ -1407,7 +1408,7 @@ fn script_origin<'s>(
         false,
         false,
         false,
-        None,
+        options,
     )
 }
 
@@ -1422,6 +1423,7 @@ fn coverage_origin_id() -> i32 {
 fn module_origin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: v8::Local<'s, v8::String>,
+    options: Option<v8::Local<'s, v8::Data>>,
 ) -> v8::ScriptOrigin<'s> {
     v8::ScriptOrigin::new(
         scope,
@@ -1434,7 +1436,7 @@ fn module_origin<'s>(
         false,
         false,
         true,
-        None,
+        options,
     )
 }
 
@@ -5133,7 +5135,8 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v11: modules take `require` as a parameter; a declared `require` is told apart by value
     // v12: each module has its own `require`, `__filename` and `__dirname`
     // v13: `./m.js?a` is a part of the bundle, `export *` keeps its place among the imports
-    "native-dep-v13-bundle".hash(&mut h);
+    // v14: such a module names itself in its requests
+    "native-dep-v14-bundle".hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
     // install (its path) and its package.json (turbo-test#213)
@@ -8343,7 +8346,7 @@ fn named_script_origin<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     abs: &Path,
 ) -> Option<v8::ScriptOrigin<'s>> {
-    v8::String::new(tc, &abs.to_string_lossy()).map(|name| script_origin(tc, name))
+    v8::String::new(tc, &abs.to_string_lossy()).map(|name| script_origin(tc, name, None))
 }
 
 /// The actual CommonJS module body runs below the wrapper's first line.
@@ -9920,11 +9923,16 @@ fn is_mocked(key: &Path) -> bool {
 /// script, else a script's own id (`script_id`), the query-suffixed key when a mock is registered
 /// under it (see mock_key), else the module's own path.
 fn query_mock_variant(spec: &str, abs: PathBuf, dir: &Path) -> PathBuf {
-    let requested = module_ids::requested_id(spec, &abs, dir);
-    if let Some(id) = requested.filter(|id| is_mocked(id)) {
+    imported_id(spec, abs, &|| module_ids::external(dir))
+}
+
+/// `query_mock_variant` for an importer that Node loaded (`by_node`), or Vitest.
+fn imported_id(spec: &str, abs: PathBuf, by_node: &dyn Fn() -> bool) -> PathBuf {
+    let requested = module_ids::requested_id(spec, &abs);
+    if let Some(id) = requested.filter(|id| is_mocked(id) && !by_node()) {
         return id;
     }
-    if let Some(id) = script_id(spec, &abs, dir) {
+    if let Some(id) = module_ids::script_id_by(spec, &abs, by_node) {
         return id;
     }
     let Some((_, query)) = spec.split_once('?') else {
@@ -10034,6 +10042,9 @@ fn actual_exports(scope: &mut v8::PinScope, abs: &Path) -> Option<v8::Global<v8:
     // mock records temporarily removed, then restore them.
     if let Some(g) = REGISTRY.with(|r| r.borrow().real_exports.get(abs).cloned()) {
         return Some(g);
+    }
+    if node_kind(abs) == Some(Kind::Esm) {
+        return module_hooks::actual_esm(scope, abs);
     }
     let saved = REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
@@ -10925,7 +10936,8 @@ fn load_graph<'s>(
     let module = if use_shared_esm {
         let shared = shared_esm_source_for(scope, abs, &dir)?;
         let name = v8::String::new(scope, &abs.to_string_lossy())?;
-        let origin = module_origin(scope, name);
+        let options = module_hooks::host_options(scope, id);
+        let origin = module_origin(scope, name, options);
         compile_shared_esm_module(scope, abs, &shared, &origin)?
     } else {
         let raw = match &hooked {
@@ -10935,7 +10947,8 @@ fn load_graph<'s>(
         let (raw, coverage) = graph_source_with_coverage(scope, id, &dir, raw);
         let code = v8::String::new(scope, &raw)?;
         let name = v8::String::new(scope, &abs.to_string_lossy())?;
-        let origin = module_origin(scope, name);
+        let options = module_hooks::host_options(scope, id);
+        let origin = module_origin(scope, name, options);
         let mut source = v8::script_compiler::Source::new(code, Some(&origin));
         let module = compile_graph_module(scope, abs, &mut source)?;
         if crate::jos_run::enabled() && is_app_source_path(abs) {
@@ -11129,7 +11142,7 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
         return None;
     };
     // (`./a.md?raw` is a module of its own: the file is not one)
-    let dep = query_mock_variant(spec, dep, dir);
+    let dep = imported_id(spec, dep, &|| module_ids::loaded_by_node(abs, dir));
     add_import_edge(&dep, abs);
     load_requested_dependency(scope, abs, &dep, spec)
 }
@@ -11770,9 +11783,11 @@ fn resolve_spec_lookup<'s>(
                 .get(from)
                 .cloned()
                 .or_else(|| from.parent().map(|p| p.to_path_buf()))?;
-            Some((resolve_spec(spec, &base)?, base))
+            Some((resolve_spec(spec, &base)?, from.clone(), base))
         })
-        .map(|(abs, base)| query_mock_variant(spec, abs, &base))
+        .map(|(abs, from, base)| {
+            imported_id(spec, abs, &|| module_ids::loaded_by_node(&from, &base))
+        })
 }
 
 /// The module an ES `import` of a builtin in `from` links to: its registered mock, else the
@@ -11945,6 +11960,8 @@ fn dynamic_import_callback<'s>(
     }
     let _flags = resolver_runtime_flags(scope)?;
     module_hooks::keep_attributes(scope, import_attributes);
+    let resource_name =
+        module_hooks::importer_id(scope, host_defined_options).unwrap_or(resource_name);
     // vitest awaits a vi.doMock's async factory before an import() of its module resolves
     // (turbo-test#42 item 6): while one is pending (runtime.js __ttImportWait), the import runs
     // once it is registered
@@ -12325,10 +12342,15 @@ fn dynamic_import<'s>(
     };
     let (abs, is_builtin) = match hooked {
         Some((abs, is_builtin)) => (Some(abs), is_builtin),
-        None => dynamic_import_target(scope, &spec, from_dir.as_deref()),
+        None => {
+            let from_dir = from_dir.as_deref();
+            let by_node = |dir: &Path| module_ids::loaded_by_node(Path::new(&referrer), dir);
+            dynamic_import_target(scope, &spec, from_dir, &by_node)
+        }
     };
     let Some(abs) = abs else {
-        reject_not_found(scope, &resolver, &spec, &referrer)?;
+        let importer = file_of(Path::new(&referrer));
+        reject_not_found(scope, &resolver, &spec, &importer.to_string_lossy())?;
         return Some(promise);
     };
 
@@ -12694,6 +12716,7 @@ fn dynamic_import_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
     from_dir: Option<&Path>,
+    by_node: &dyn Fn(&Path) -> bool,
 ) -> (Option<PathBuf>, bool) {
     if is_test_api_module(spec) {
         ensure_vitest_builtin(scope);
@@ -12708,7 +12731,10 @@ fn dynamic_import_target<'s>(
     {
         return (Some(key), false);
     }
-    let abs = from_dir.and_then(|d| Some(query_mock_variant(spec, resolve_spec(spec, d)?, d)));
+    let abs = from_dir.and_then(|dir| {
+        let file = resolve_spec(spec, dir)?;
+        Some(imported_id(spec, file, &|| by_node(dir)))
+    });
     (abs, false)
 }
 
@@ -13204,7 +13230,7 @@ fn compile_benchmark_engine<'s>(
     let host = benchmark_host(scope, event)?;
     let code = v8::String::new(scope, source)?;
     let name = v8::String::new(scope, "<turbo-test:tinybench>")?;
-    let origin = script_origin(scope, name);
+    let origin = script_origin(scope, name, None);
     let factory = v8::Script::compile(scope, code, Some(&origin))?.run(scope)?;
     let factory =
         v8::Local::<v8::Function>::try_from(factory).expect("benchmark factory expression");

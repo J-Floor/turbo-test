@@ -4635,7 +4635,7 @@ globalThis.__mkRequire = (dir, isEsm, importer, caller = importer) => {
   return req;
 };
 // The `require` of a file inside a package bundle: as the bundle's, from the file's own folder.
-globalThis.__ttRequireFrom = (req, dir, file) => globalThis.__mkRequire(dir, __ttRequireModes.get(req), file);
+globalThis.__ttRequireFrom = (req, dir, file, id = file) => globalThis.__mkRequire(dir, __ttRequireModes.get(req), file, id);
 
 // ---- asymmetric matchers: @vitest/expect's classes (turbo-test#140, #153, #154, #155) ----
 // The members are vitest 4.1.12's: `$$typeof` (Symbol.for('jest.asymmetricMatcher')), `sample`,

@@ -197,15 +197,17 @@ function __hookBuiltin(url, format, importAttributes, kind) {
   const loaded = __hookLoad(url, named, importAttributes, kind);
   return loaded.format === 'builtin' ? url : globalThis.__ttNodeModule(url, loaded.format, loaded.source);
 }
-function __hookModule({ url, format, importAttributes }, kind) {
+function __hookModule({ url, format, importAttributes }, kind, onLoad) {
   if (url.startsWith('node:')) return __hookBuiltin(url, format, importAttributes, kind);
   const named = format ?? (url.startsWith('file:') ? __hookFileFormat(__hookFile(url)) : undefined);
   const known = globalThis.__ttNodeLoaded(url, named);
   if (known) return known;
   const { format: found, source } = __hookLoad(url, named, importAttributes, kind);
+  onLoad();
   return globalThis.__ttNodeModule(url, found, __hookScripts.includes(found) ? source : undefined);
 }
-// Node asks no hook again for what the same folder has required before and is still there.
+// Node asks no hook again for what the same folder has required before and is still there, when that
+// request loaded it.
 function __hookRequired(parentURL, specifier) {
   const before = __moduleHooks.required.get(`${parentURL}\0${specifier}`);
   return before && globalThis.__ttNodeLoaded(...before);
@@ -219,9 +221,8 @@ globalThis.__ttHookRequest = (specifier, parentURL, kind, importAttributes) => {
   const before = kind === 'require' && __hookRequired(parentURL, specifier);
   if (before) return before;
   const resolved = __hookResolve(specifier, parentURL, kind, importAttributes);
-  const id = __hookModule({ ...resolved, importAttributes: resolved.importAttributes ?? importAttributes }, kind);
-  if (kind === 'require') __hookKeepRequired(parentURL, specifier, resolved);
-  return id;
+  const keep = () => { if (kind === 'require') __hookKeepRequired(parentURL, specifier, resolved); };
+  return __hookModule({ ...resolved, importAttributes: resolved.importAttributes ?? importAttributes }, kind, keep);
 };
 // require.resolve and import.meta.resolve ask the resolve hooks too
 function __ttHooksResolve(specifier, parent, kind) {

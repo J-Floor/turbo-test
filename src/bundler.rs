@@ -266,9 +266,10 @@ fn assemble_bundle(
         let path = file.to_string_lossy();
         let folder = file.parent().unwrap_or(&file).to_string_lossy();
         let init = format!(
-            "__commonJS((exports, module, {params}, require, {own}, __filename, __dirname) => {{\n{module_text}\n}}, {}, {})",
+            "__commonJS((exports, module, {params}, require, {own}, __filename, __dirname) => {{\n{module_text}\n}}, {}, {}{})",
             js_string(&path),
-            js_string(&folder)
+            js_string(&folder),
+            own_id(&order[idx])
         );
         out.push_str(&format!(
             "var require_m{idx} = {};\n",
@@ -278,6 +279,14 @@ fn assemble_bundle(
     // the entry is the first module walked, so its id is always 0.
     out.push_str("module.exports = require_m0();\n");
     Some(out)
+}
+
+/// The last argument of a module with a query, whose `require` names it by its id.
+fn own_id(id: &Path) -> String {
+    if *module_ids::file_of(id) == *id {
+        return String::new();
+    }
+    format!(", {}", js_string(&id.to_string_lossy()))
 }
 
 /// turbo-test#316: a sub-module's lazy init goes through `__ttRegBundled(path, init)` (native),

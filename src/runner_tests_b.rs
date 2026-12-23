@@ -1405,7 +1405,7 @@ fn linking_an_externalized_cjs_dependency_loads_its_actual_exports_lazily() {
         )
         .unwrap();
         let name = v8::String::new(scope, entry.to_str().unwrap()).unwrap();
-        let origin = module_origin(scope, name);
+        let origin = module_origin(scope, name, None);
         let mut source = v8::script_compiler::Source::new(code, Some(&origin));
         let module = compile_graph_module(scope, &entry, &mut source).unwrap();
         REGISTRY.with(|r| {
@@ -1551,7 +1551,7 @@ fn virtual_module_snapshots_retain_real_exports_and_esm_identity() {
         let value: v8::Local<v8::Value> = v8::Integer::new(scope, 42).into();
         let code = v8::String::new(scope, "export const answer = 42;").unwrap();
         let name = v8::String::new(scope, path.to_str().unwrap()).unwrap();
-        let origin = module_origin(scope, name);
+        let origin = module_origin(scope, name, None);
         let mut source = v8::script_compiler::Source::new(code, Some(&origin));
         let module = compile_graph_module(scope, &path, &mut source).unwrap();
         let hash = module.get_identity_hash();
@@ -1657,7 +1657,7 @@ fn dynamic_import_resolves_virtual_modules_without_touching_disk() {
         let exports = eval_value(scope, "({answer: 42})");
         register_mock_value(scope, &key, exports).unwrap();
         assert_eq!(
-            dynamic_import_target(scope, "no-installed-package", Some(dir)),
+            dynamic_import_target(scope, "no-installed-package", Some(dir), &|_| false),
             (Some(key), false)
         );
     });

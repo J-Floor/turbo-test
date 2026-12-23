@@ -47,3 +47,41 @@ it('the original of a mock', async () => {
   expect([n, mocked]).toEqual([4, true]);
   hooks.deregister();
 });
+it('import() in an app file that a hook loaded', async () => {
+  const parents = [];
+  const hooks = registerHooks({
+    resolve: (specifier, context, next) => {
+      if (specifier === './state.js') parents.push(context.parentURL.replace(/.*\//, ''));
+      return next(specifier, context);
+    },
+  });
+  for (const path of ['../../lazy.js', '../../lazy.js?a', './lazy.js?a']) {
+    const lazy = await load(path);
+    lazy.state.n = 5;
+    expect((await lazy.later()).state.n).toBe(5);
+    hooks.deregister();
+    expect((await lazy.later()).state.n).toBe(5);
+    expect(parents.splice(0)).toEqual(path === '../../lazy.js' ? ['lazy.js', 'lazy.js'] : []);
+  }
+});
+it('the parent of an import() has its query', async () => {
+  const parents = [];
+  const hooks = registerHooks({
+    resolve: (specifier, context, next) => {
+      if (specifier === './state.js') parents.push(context.parentURL.replace(/.*\//, ''));
+      return next(specifier, context);
+    },
+  });
+  for (const path of ['../../lazy.js?b', './lazy.js?b']) await (await load(path)).later();
+  hooks.deregister();
+  expect(parents).toEqual(['lazy.js?b', 'lazy.js?b', 'lazy.js?b', 'lazy.js?b']);
+});
+it('importActual of what is there already', async () => {
+  const hooks = registerHooks({ resolve: (specifier, context, next) => next(specifier, context) });
+  const n = async (path) => (await vi.importActual(path)).n;
+  expect([await n('kit-esm/n5.js'), await n('kit-esm/n5.js')]).toEqual([5, 5]);
+  await import('kit-esm/n4.js?again');
+  expect(await n('kit-esm/n4.js?again')).toBe(4);
+  hooks.deregister();
+  expect(await n('kit-esm/n5.js')).toBe(5);
+});

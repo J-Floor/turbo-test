@@ -5,6 +5,8 @@ mod modes;
 
 use common::{json_report, turbo_test, Project};
 
+const LAZY: &str =
+    "export { state } from './state.js'; export const later = () => import('./state.js');";
 const PACKAGES: &[(&str, &str)] = &[
     ("typed.js", "export {};"),
     ("notes.odd", "a b"),
@@ -60,17 +62,25 @@ export const url = import.meta.url;
     ("node_modules/dual/require.js", "exports.kind = 'require';"),
     (
         "node_modules/named/package.json",
-        r##"{"name":"named","imports":{"#kind":{"node":"./node.js","default":"./default.js"}}}"##,
+        r##"{"name":"named","imports":{"#kind":{"node":"./node.js","default":"./default.js"},"#only":{"require":"./node.js","import":"./default.js"}}}"##,
     ),
     (
         "node_modules/named/index.js",
-        "exports.kind = () => require('#kind'); exports.load = () => import('#kind');",
+        "exports.kind = () => require('#kind'); exports.load = () => import('#kind');
+exports.only = () => import('#only'); exports.requireOnly = () => require('#only');",
     ),
     ("node_modules/named/node.js", "exports.name = 'node';"),
     ("node_modules/named/default.js", "exports.name = 'default';"),
     ("app.js", "export const app = 1;"),
     ("uses.js", "export { n } from 'kit-esm/n6.js';"),
     ("seen.js", "export { url } from 'kit/late.mjs?static';"),
+    ("state.js", "export const state = { n: 0 };"),
+    ("lazy.js", LAZY),
+    (
+        "node_modules/kit-esm/state.js",
+        "export const state = { n: 0 };",
+    ),
+    ("node_modules/kit-esm/lazy.js", LAZY),
     ("other.js", "export { deep } from './deep.js';"),
     ("deep.js", "export const deep = 1;"),
     ("common.cjs", "module.exports = require('./common2.cjs');"),
@@ -127,9 +137,9 @@ fn hooks_follow_node() {
     let manifest = r#"{"name":"hooked"}"#;
     common::node_passes(&project("module-hooks", manifest, test), test.0);
     for mode in modes::MODES {
-        modes::passes_in(&project("module-hooks", manifest, test), mode, 18);
+        modes::passes_in(&project("module-hooks", manifest, test), mode, 19);
     }
-    passes_without_esbuild("module-hooks-plain", manifest, test, 18);
+    passes_without_esbuild("module-hooks-plain", manifest, test, 19);
 }
 
 /// Expected values are Vitest's.
@@ -155,9 +165,9 @@ fn a_reset_forgets_the_hooks() {
     );
     let manifest = r#"{"name":"hooked","type":"module"}"#;
     for mode in modes::MODES {
-        modes::passes_in(&project("module-hooks-reset", manifest, test), mode, 5);
+        modes::passes_in(&project("module-hooks-reset", manifest, test), mode, 8);
     }
-    passes_without_esbuild("module-hooks-reset-plain", manifest, test, 5);
+    passes_without_esbuild("module-hooks-reset-plain", manifest, test, 8);
 }
 
 /// With `isolate: false` the hooks of a setup file, which runs once, serve every test file.
@@ -204,7 +214,7 @@ it('loadConfigFromFile', async () => {
 });
 it('createServer', async () => {
   const server = await createServer({ root, configLoader: 'native', server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true } });
-  expect(server.config.base).toBe('/deep/');
+  expect([server.config.base, server.config.define.N]).toEqual(['/deep/', '7']);
   expect((await server.transformRequest('/main.js')).code).toContain('hello');
   await server.close();
 });
@@ -214,12 +224,14 @@ it('createServer', async () => {
         (
             "site/vite.config.js",
             "import { defineConfig } from 'vite';
-import { base } from './settings.js';
+import { base, box } from './settings.js';
+box.n = 7;
+const lazy = { name: 'lazy', config: async () => ({ define: { N: String((await import('./settings.js')).box.n) } }) };
 globalThis.configs = (globalThis.configs ?? 0) + 1;
-export default defineConfig({ base, logLevel: 'silent', define: { RUN: String(globalThis.configs) } });
+export default defineConfig({ base, plugins: [lazy], logLevel: 'silent', define: { RUN: String(globalThis.configs) } });
 ",
         ),
-        ("site/settings.js", "export { base } from './deep.js';"),
+        ("site/settings.js", "export { base } from './deep.js'; export const box = { n: 0 };"),
         ("site/deep.js", "export const base = '/deep/';"),
         ("site/main.js", "export const hello = 1;"),
         ("package.json", r#"{"name":"site","type":"module"}"#),
