@@ -75,8 +75,8 @@ fn binder_and_scope_text() {
         "globalThis.__ttScopeBind(\"/p/a.ts\", { a: () => a, K: () => K }, { a: (v) => { a = v; } });"
     );
     assert_eq!(
-        with_scope("f()", &b, std::path::Path::new("/p/a.ts")),
-        "globalThis.__ttScopeNames(\"/p/a.ts\", [\"a\", \"K\"]);\nwith (globalThis.__ttScopeOf(\"/p/a.ts\")) {\nf()\n}"
+        with_scope("f()", &b, &["a".to_string(), "other".to_string()], std::path::Path::new("/p/a.ts")),
+        "globalThis.__ttScopeNames(\"/p/a.ts\", [\"a\", \"K\"], [\"a\"]);\nwith (globalThis.__ttScopeOf(\"/p/a.ts\")) {\nf()\n}"
     );
 }
 
@@ -222,4 +222,14 @@ fn mock_calls_are_read_from_the_ast() {
     );
     // source that parses as neither: None (the caller scans the text)
     assert_eq!(calls("vi.mock('./u', () => (1"), None);
+}
+
+#[test]
+fn vars_are_the_top_level_ones() {
+    let src =
+        "var a = 1, { b, c: [d] } = x; let e; export var f; const g = 1; function h() { var i; }";
+    assert_eq!(
+        vars(std::path::Path::new("/p/a.ts"), src),
+        ["a", "b", "d", "f"]
+    );
 }

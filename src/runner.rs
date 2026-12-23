@@ -4092,10 +4092,15 @@ fn scope_prepass_code(
     let code = if bindings.is_empty() {
         code
     } else {
-        crate::mock_scope::with_scope(&code, bindings, entry)
+        crate::mock_scope::with_scope(&code, bindings, &entry_vars(entry), entry)
     };
     // the transform's own `require("react/jsx-runtime")` (a file without imports)
     format!("((require) => {{\n{code}\n}})({require});")
+}
+
+fn entry_vars(entry: &Path) -> Vec<String> {
+    let src = std::fs::read_to_string(entry).unwrap_or_default();
+    crate::mock_scope::vars(entry, &src)
 }
 
 /// Write the entry's esbuild mock prepass module (hashed, inside node_modules) and return it.
@@ -4146,7 +4151,7 @@ fn run_entry_mocks_mr(scope: &mut v8::PinScope, entry: &Path, src: &str, p: &Pat
         let raw = if bindings.is_empty() {
             raw
         } else {
-            crate::mock_scope::with_scope(&raw, &bindings, entry)
+            crate::mock_scope::with_scope(&raw, &bindings, &entry_vars(entry), entry)
         };
         run_prepass_wrapper(scope, entry, dir, &raw);
     }
@@ -7083,17 +7088,8 @@ fn resolve_pending_mocks(scope: &mut v8::PinScope) {
         return;
     };
     if let Ok(promise) = v8::Local::<v8::Promise>::try_from(ret) {
-        for _ in 0..100000 {
-            if promise.state() != v8::PromiseState::Pending {
-                break;
-            }
-            let _ = call_global_bool(scope, global, "__drainNextTicks");
-            scope.perform_microtask_checkpoint();
-            // also run a due macrotask: async factories that `await import(...)` resolve their
-            // dynamic imports across macrotask turns, not just microtasks.
-            let _ = call_global_bool(scope, global, "__stepMacro");
-            scope.perform_microtask_checkpoint();
-        }
+        // the turns of the test loop: a factory can wait for timers, imports, children or sockets
+        let _ = run_patient_loop(scope, global, promise, (100_000, FILE_PATIENCE));
     }
     RESOLVING_MOCKS.with(|f| f.set(prev));
 }

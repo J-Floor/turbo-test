@@ -93,6 +93,29 @@ fn import_bindings(
     }
 }
 
+/// The names of the file's top-level `var`s: they are there, as undefined, before the file runs.
+pub fn vars(path: &Path, src: &str) -> Vec<String> {
+    let alloc = Allocator::default();
+    let stype = SourceType::from_path(path).unwrap_or_default();
+    let parsed = Parser::new(&alloc, src, stype).parse();
+    let mut out = Vec::new();
+    for stmt in &parsed.program.body {
+        let decl = match stmt {
+            Statement::ExportNamedDeclaration(e) => e.declaration.as_ref(),
+            s => s.as_declaration(),
+        };
+        if let Some(Declaration::VariableDeclaration(v)) = decl {
+            if v.kind == VariableDeclarationKind::Var && !v.declare {
+                for d in &v.declarations {
+                    let names = d.id.get_binding_identifiers();
+                    out.extend(names.iter().map(|id| id.name.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The binding an `export default` function / class declares.
 fn default_binding(d: &ExportDefaultDeclarationKind, add: &mut dyn FnMut(&str, bool)) {
     match d {
@@ -271,15 +294,19 @@ fn loads(stmt: &Statement, src: &str) -> bool {
 /// `code` (sloppy-mode script text) run with the names of `bindings` resolved through the test
 /// file's scope; the runtime learns the names first. Each file (the test file, every setup file)
 /// has a scope of its own, keyed by its path (turbo-test#205).
-pub fn with_scope(code: &str, bindings: &[Binding], file: &Path) -> String {
-    let names: Vec<String> = bindings
+pub fn with_scope(code: &str, bindings: &[Binding], vars: &[String], file: &Path) -> String {
+    let literal = |name: &String| crate::runner::js_string_literal(name);
+    let names: Vec<String> = bindings.iter().map(|(n, _)| literal(n)).collect();
+    let vars: Vec<String> = bindings
         .iter()
-        .map(|(n, _)| crate::runner::js_string_literal(n))
+        .filter(|(name, _)| vars.contains(name))
+        .map(|(name, _)| literal(name))
         .collect();
     let key = crate::runner::js_string_literal(&file.to_string_lossy());
     format!(
-        "globalThis.__ttScopeNames({key}, [{}]);\nwith (globalThis.__ttScopeOf({key})) {{\n{code}\n}}",
-        names.join(", ")
+        "globalThis.__ttScopeNames({key}, [{}], [{}]);\nwith (globalThis.__ttScopeOf({key})) {{\n{code}\n}}",
+        names.join(", "),
+        vars.join(", ")
     )
 }
 

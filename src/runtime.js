@@ -989,10 +989,24 @@ globalThis.__ttMockFactoryError = (m) => {
 async function __ttSettlePendingMock(m) {
   if (!m.exports || typeof m.exports.then !== 'function') return;
   try { m.exports = __ttStrictMock(await m.exports, m.key, m.spec, m.vitest !== false); }
-  catch (e) { m.exports = __ttFactoryErrorMock(e, m.vitest !== false); }
+  catch (e) {
+    if (m.early && __ttIsTooEarly(e)) return __ttLeaveToFile(m);
+    m.exports = __ttFactoryErrorMock(e, m.vitest !== false);
+  }
+}
+const __ttIsTooEarly = (e) => e instanceof ReferenceError && / before initialization$/.test(e.message);
+// A factory of the prepass read a variable the file has not made yet: the file's own vi.mock call
+// runs it again. An import made until then gets the original.
+function __ttLeaveToFile(m) {
+  m.left = true;
+  __ttPrepassMocks.delete(m.early.prepassKey);
+  globalThis.__ttRegisterMock(m.early.dir, m.spec, undefined);
 }
 // (each on its own: one that never finishes holds up no other)
-globalThis.__resolvePendingMocks = () => Promise.all((globalThis.__pendingMocks || []).map(__ttSettlePendingMock));
+globalThis.__resolvePendingMocks = async () => {
+  await Promise.all((globalThis.__pendingMocks || []).map(__ttSettlePendingMock));
+  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => !m.left);
+};
 
 // hooks for the Rust drive loop
 globalThis.__drainNextTicks = () => __loop.drainNextTicks();
@@ -6923,6 +6937,7 @@ async function __ttRegisterFinished(key) {
   if (at < 0) return;
   const [pending] = queue.splice(at, 1);
   await __ttSettlePendingMock(pending);
+  if (pending.left) return;
   globalThis.__ttRegisterMock(__ttMockDir(), key, pending.exports);
 }
 // The original modules being loaded right now, each as the factories whose code loads it.
@@ -6992,7 +7007,15 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   const making = __ttMakingOf(dir, spec, vitest);
   // ours, outside the try: an error here is the runtime's, not the factory's
   const leave = __ttEnterFactory(making);
-  try { return [true, __ttWatchFactory(making, typeof factory === 'function' ? factory(importOriginal) : factory)]; }
+  try {
+    let made = typeof factory === 'function' ? factory(importOriginal) : factory;
+    // In the file's own call an async factory can still come before a `let`: once more after the
+    // file has run, when all its variables are there.
+    if (made instanceof Promise && !isDoMock && !globalThis.__ttMockPrepass) {
+      made = made.catch((e) => { if (!__ttIsTooEarly(e)) throw e; return __ttRunFactory(factory, importOriginal, making); });
+    }
+    return [true, __ttWatchFactory(making, made)];
+  }
   catch (e) { return __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, importOriginal }); }
   finally { leave(); }
 }
@@ -7250,6 +7273,7 @@ globalThis.__ttJestLazyRun = __ttJestLazyRun;
 function __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports) {
   if (isDoMock && !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(dir, spec, exports, key, vitest)) return;
   __ttQueueMock(spec, exports, vitest, key);
+  if (vitest && globalThis.__ttMockPrepass) globalThis.__pendingMocks.at(-1).early = { dir, prepassKey: __ttPrepassKey(spec) };
 }
 // __ttMock's registration of the made mock
 function __ttTryRegisterNow(dir, spec, exports, key) {
@@ -9777,18 +9801,21 @@ function __jestEach(register, table, data) {
 const __tdz = (k) => new ReferenceError(`Cannot access '${k}' before initialization`);
 const __scopes = new Map();
 const __mkScope = () => {
-  const sc = { names: new Set(), get: new Map(), set: new Map() };
+  // `early`: the values of the `var`s among them before the file runs (they are never in a dead zone)
+  const sc = { names: new Set(), get: new Map(), set: new Map(), early: new Map() };
   sc.proxy = new Proxy(Object.create(null), {
     has: (_, k) => sc.names.has(k),
     get: (_, k) => {
       if (typeof k !== 'string') return undefined; // `with` asks for Symbol.unscopables
       const g = sc.get.get(k);
-      if (!g) throw __tdz(k);
-      return g();
+      if (g) return g();
+      if (sc.early.has(k)) return sc.early.get(k);
+      throw __tdz(k);
     },
     set: (_, k, v) => {
       const set = sc.set.get(k);
       if (set) { set(v); return true; }
+      if (sc.early.has(k)) { sc.early.set(k, v); return true; }
       throw sc.get.has(k) ? new TypeError('Assignment to constant variable.') : __tdz(k);
     },
   });
@@ -9799,12 +9826,19 @@ const __scopeFor = (file) => {
   if (!sc) { sc = __mkScope(); __scopes.set(file, sc); }
   return sc;
 };
-globalThis.__ttScopeNames = (file, names) => { const sc = __scopeFor(file); sc.names = new Set(names); sc.get.clear(); sc.set.clear(); };
+globalThis.__ttScopeNames = (file, names, vars) => {
+  const sc = __scopeFor(file);
+  sc.names = new Set(names); sc.get.clear(); sc.set.clear();
+  sc.early = new Map(vars.map((name) => [name, undefined]));
+};
 globalThis.__ttScopeOf = (file) => __scopeFor(file).proxy;
 globalThis.__ttScopeBind = (file, get, set) => {
   const sc = __scopeFor(file);
   for (const k of Object.keys(get)) sc.get.set(k, get[k]);
   for (const k of Object.keys(set)) sc.set.set(k, set[k]);
+  // what a factory assigned to a `var` before the file ran
+  for (const [k, v] of sc.early) if (v !== undefined && sc.set.has(k) && sc.get.get(k)() === undefined) sc.set.get(k)(v);
+  sc.early.clear();
 };
 
 // ---- collector: describe / it / hooks ----
