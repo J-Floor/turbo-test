@@ -994,12 +994,14 @@ async function __ttSettlePendingMock(m) {
     m.exports = __ttFactoryErrorMock(e, m.vitest !== false);
   }
 }
+const __ttLeftMocks = new Set(); // by prepass key
 const __ttIsTooEarly = (e) => e instanceof ReferenceError && / before initialization$/.test(e.message);
 // A factory of the prepass read a variable the file has not made yet: the file's own vi.mock call
 // runs it again. An import made until then gets the original.
 function __ttLeaveToFile(m) {
   m.left = true;
   __ttPrepassMocks.delete(m.early.prepassKey);
+  __ttLeftMocks.add(m.early.prepassKey);
   globalThis.__ttRegisterMock(m.early.dir, m.spec, undefined);
 }
 // (each on its own: one that never finishes holds up no other)
@@ -7314,7 +7316,9 @@ globalThis.__ttJestLazyRun = __ttJestLazyRun;
 // Async (Promise) factory branch of __ttMockRegister: a doMock (not hoisted: it applies to
 // later imports) waits on its own; a hoisted vi.mock is awaited by the loader's resolve + drain.
 function __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports) {
-  if (isDoMock && !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(dir, spec, exports, key, vitest)) return;
+  // (the queue of the file's own calls is dropped after its body: the prepass has registered them)
+  const own = isDoMock || (vitest && __ttLeftMocks.has(__ttPrepassKey(spec)));
+  if (own && !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(dir, spec, exports, key, vitest)) return;
   __ttQueueMock(spec, exports, vitest, key);
   if (vitest && globalThis.__ttMockPrepass) globalThis.__pendingMocks.at(-1).early = { dir, prepassKey: __ttPrepassKey(spec) };
 }
@@ -11681,6 +11685,7 @@ globalThis.__ttResetForNextFile = () => {
   // mock-prepass scratch (turbo-test specific) — must be empty before the next file hoists.
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
+  __ttLeftMocks.clear();
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear();
   __ttFactoryWaits.clear();
