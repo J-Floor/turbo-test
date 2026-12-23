@@ -63,71 +63,11 @@ function __udpNative(args, bytes) {
   return JSON.parse(globalThis.__ttDatagram(JSON.stringify(args), bytes)) ?? {};
 }
 
-// -- names: dns.lookup, as in Node, so that a test's own function there is used. The lookup of the
-// module itself knows one address only; when it is asked from here, also through a spy, the
-// system's resolver answers. --
-const __udpDnsLookup = __dns.lookup;
-let __udpAsking = false;
-__dns.lookup = function lookup(host, options, callback) {
-  if (typeof options === 'function') { callback = options; options = undefined; }
-  if (typeof callback !== 'function') throw __argTypeError('callback', 'of type function', callback);
-  const { family, all } = __udpLookupOptions(options);
-  const answer = (error, found) => (error ? callback(error) : __udpAnswer(found, all, callback));
-  if (__udpAsking) __udpFind(host, family, answer);
-  else __udpDnsLookup(host, options, (error, address, kind) => answer(error, [{ address, family: kind }]));
-};
-const __udpFamilyNames = { 4: 4, IPv4: 4, 6: 6, IPv6: 6 };
-function __udpLookupOptions(options) {
-  const { family, all } = options !== null && typeof options === 'object' ? options : { family: options };
-  return { family: __udpFamilyNames[family] ?? 0, all: Boolean(all) };
-}
-function __udpAnswer(found, all, callback) {
-  if (all) callback(null, found);
-  else callback(null, found[0].address, found[0].family);
-}
-function __udpFind(host, family, answer) {
-  const kind = globalThis.__ttIsIP(host);
-  if (kind) __streamTick(() => answer(null, [{ address: host, family: kind }]));
-  else __udpAsk(host, family, answer);
-}
+// -- names: dns.lookup, as in Node, so that a test's own function there is used --
 function __udpResolve(host, family, callback) {
   const kind = globalThis.__ttIsIP(host);
-  if (kind) { __streamTick(() => callback(null, host, kind)); return; }
-  const before = __udpAsking;
-  __udpAsking = true;
-  try { __dns.lookup(host, family, callback); } finally { __udpAsking = before; }
-}
-const __udpLookupError = (host, { errno, code }) => Object.assign(__dnsError(code, 'getaddrinfo', host), { errno });
-// A lookup is an entry of node_tcp.js's table until the poll brings its answer. All who ask for a
-// name in the meantime wait for that answer, and get it in the order in which they asked: datagrams
-// to one name leave in the order of their send().
-class __UdpLookup {
-  constructor(id, host, family) {
-    Object.assign(this, { _tcpRef: true, _id: id, _host: host, _family: family, _waiting: [] });
-    const { failed } = __udpNative({ op: 'lookup', id, host, family });
-    if (failed) { __streamTick(() => this._settle(__udpLookupError(host, failed))); return; }
-    __tcpSockets.set(id, this);
-    __tcpPreparePoll();
-  }
-  _tcpLate() { return false; }
-  _tcpDispatch({ addresses }) {
-    __tcpSockets.delete(this._id);
-    const error = addresses.length ? null : __udpLookupError(this._host, { errno: -3008, code: 'ENOTFOUND' });
-    this._settle(error, addresses);
-  }
-  _settle(error, addresses) {
-    for (const answer of this._waiting) {
-      __deliverHostEvent(answer, error, addresses?.map((address) => ({ address, family: globalThis.__ttIsIP(address) })));
-    }
-  }
-}
-function __udpAsk(host, family, callback) {
-  const id = family + ' ' + host;
-  const lookup = __tcpSockets.get(id) ?? new __UdpLookup(id, host, family);
-  const resource = new __AsyncResource('GETADDRINFOREQWRAP');
-  lookup._waiting.push((...answer) => {
-    try { resource.runInAsyncScope(callback, undefined, ...answer); } finally { resource.emitDestroy(); }
-  });
+  if (kind) __streamTick(() => callback(null, host, kind));
+  else __dns.lookup(host, family, callback);
 }
 function __udpLookupOption(lookup) {
   if (lookup === undefined) return __udpResolve;

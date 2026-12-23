@@ -1,4 +1,4 @@
-// tls.connect and tls.Server over the loopback TCP transport, with rustls (TLS 1.2 and 1.3).
+// tls.connect and tls.Server over the TCP transport, with rustls (TLS 1.2 and 1.3).
 const __TLS_INSTALL = "; if the root CA is installed locally, try running Node.js with --use-system-ca";
 // OpenSSL's words for a chain that does not count
 const __TLS_VERDICTS = {
@@ -119,12 +119,6 @@ function __tlsConnectArguments(args) {
   if (second !== null && typeof second === 'object') return { options: { ...second, port: first }, callback };
   return { options: { ...third, port: first, ...(second == null ? {} : { host: second }) }, callback };
 }
-// Where to connect. An HTTPS client may leave the machine, and then has a name to look up.
-function __tlsTarget(options) {
-  const target = { host: 'localhost', ...__tlsPick(options, __TLS_NET_OPTIONS) };
-  if (target.remote && target.host !== 'localhost') target.lookup ??= __dns.lookup;
-  return target;
-}
 const __tlsName = ({ servername, host, socket }) => servername || host || socket?._host || 'localhost';
 function __tlsConnect(...args) {
   const { options, callback } = __tlsConnectArguments(args);
@@ -136,7 +130,7 @@ function __tlsConnect(...args) {
   socket.servername = options.servername ?? null;
   if (callback) socket.once('secureConnect', callback);
   if (options.timeout) socket.setTimeout(options.timeout);
-  return options.socket ? __tlsOver(socket, options.socket) : socket.connect(__tlsTarget(options));
+  return options.socket ? __tlsOver(socket, options.socket) : socket.connect(__tlsPick(options, __TLS_NET_OPTIONS));
 }
 function __tlsAccepted(socket, terms) {
   const { server } = socket._tls;

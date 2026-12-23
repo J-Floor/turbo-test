@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {assembled,read} from './support/runtime-source.mjs';
 import {createRequire} from 'node:module';
+import {isIP} from 'node:net';
 import crypto from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 test('shared startup source physically excludes backend payload markers and reset calls',()=>{
@@ -26,6 +27,7 @@ function commonContext() {
   __ttCryptoHashes:(operation,key,data)=>new Uint8Array(crypto.createHmac(operation.slice(5),key).update(data).digest()).buffer,
   // The native drains V8's microtask queue; under node:vm, Node drains it itself after each call.
   __ttRunMicrotasks(){},
+  __ttIsIP:isIP,
  });
  vm.runInContext(assembled('runtime.js'),context,{timeout:3000});
  return context;
@@ -67,7 +69,7 @@ test('TCP internal resources ignore mutable async_hooks exports',()=>{
  const context=commonContext();vm.runInContext(assembled('runtime_backend.js'),context,{timeout:3000});
  const operations=[];
  context.__ttTcp=(operation)=>{operations.push(operation);return JSON.stringify({value:operation==='listen'?{id:1,address:{address:'127.0.0.1',port:12345,family:'IPv4'}}:null});};
- vm.runInContext(`(()=>{const hooks=__nodeBuiltins.async_hooks;const original=hooks.AsyncResource;try{hooks.AsyncResource=class Replacement{constructor(){throw new Error('public resource replacement invoked by TCP');}};const server=__nodeBuiltins.net.createServer();server.listen(0,'127.0.0.1');server.close();}finally{hooks.AsyncResource=original;}})()`,context);
+ vm.runInContext(`(()=>{const hooks=__nodeBuiltins.async_hooks;const original=hooks.AsyncResource;try{hooks.AsyncResource=class Replacement{constructor(){throw new Error('public resource replacement invoked by TCP');}};const server=__nodeBuiltins.net.createServer();server.listen(0);server.close();}finally{hooks.AsyncResource=original;}})()`,context);
  assert.equal(operations.filter(operation=>operation==='listen').length,1);
  assert.equal(operations.filter(operation=>operation==='close').length,1);
 });
@@ -99,7 +101,7 @@ test('TCP retires native handles before final data backpressure without reorderi
   const socket=new __nodeBuiltins.net.Socket({readableHighWaterMark:8});const chunks=[],events=[];
   socket.on('connect',()=>events.push('connect'));socket.on('data',chunk=>{chunks.push(chunk);events.push('data');});socket.on('end',()=>events.push('end'));
   const done=new Promise((resolve,reject)=>{socket.on('error',reject);socket.once('close',hadError=>{events.push('close');resolve(hadError);});});
-  socket.connect({host:'127.0.0.1',port:12346});socket.end();await Promise.resolve();
+  socket.connect({host:'127.0.0.1',port:12346});socket.end();await Promise.resolve();__loop.drainNextTicks();
   __ttTcpPump();__ttTcpPump();const hadError=await done;
   return {bytes:Array.from(Buffer.concat(chunks)),events,hadError,destroyed:socket.destroyed};
  })()`,context);
@@ -114,7 +116,7 @@ test('TCP terminal error batches preserve the native error under buffered backpr
   const socket=new __nodeBuiltins.net.Socket({readableHighWaterMark:8});const events=[];let failure;
   socket.on('connect',()=>events.push('connect'));socket.on('readable',()=>events.push('readable'));socket.on('error',error=>{failure=error;events.push('error');});
   const done=new Promise(resolve=>socket.once('close',hadError=>{events.push('close');resolve(hadError);}));
-  socket.connect({host:'127.0.0.1',port:12346});socket.end();await Promise.resolve();
+  socket.connect({host:'127.0.0.1',port:12346});socket.end();await Promise.resolve();__loop.drainNextTicks();
   __ttTcpPump();__ttTcpPump();const hadError=await done;
   return {events,hadError,code:failure.code,message:failure.message,destroyed:socket.destroyed};
  })()`,context);
@@ -129,7 +131,7 @@ test('TCP terminal batches keep original errors during public socket reentry',as
   socket.on('readable',()=>{events.push('readable');socket.ref().unref();socket.setNoDelay(true);socket.setKeepAlive(true,1000);socket.pause();socket.resume();socket.write('late',error=>{writeError=error;writes++;});socket.end();});
   socket.on('error',error=>{failure=error;events.push('error');});
   const done=new Promise(resolve=>socket.once('close',hadError=>{events.push('close');resolve(hadError);}));
-  socket.connect({host:'127.0.0.1',port:12346});await Promise.resolve();__ttTcpPump();__ttTcpPump();
+  socket.connect({host:'127.0.0.1',port:12346});await Promise.resolve();__loop.drainNextTicks();__ttTcpPump();__ttTcpPump();
   const hadError=await done;return {events,hadError,code:failure.code,message:failure.message,writeCode:writeError.code,writes};
  })()`,context);
  assert.deepEqual(Array.from(transfer.events),['readable','error','close']);
@@ -145,7 +147,7 @@ test('TCP clean close fails a write its retired handle never sent with EPIPE',as
   socket.once('readable',()=>{events.push('readable');socket.write('late',error=>{writeError=error;writes++;events.push('write');});socket.end();});
   socket.on('error',error=>{failure=error;events.push('error');});
   const done=new Promise(resolve=>socket.once('close',hadError=>{events.push('close');resolve(hadError);}));
-  socket.connect({host:'127.0.0.1',port:12346});await Promise.resolve();__ttTcpPump();__ttTcpPump();
+  socket.connect({host:'127.0.0.1',port:12346});await Promise.resolve();__loop.drainNextTicks();__ttTcpPump();__ttTcpPump();
   const hadError=await done;return {events,hadError,code:failure.code,syscall:failure.syscall,writeCode:writeError.code,writes};
  })()`,context);
  assert.deepEqual(Array.from(transfer.events),['readable','write','error','close']);
@@ -170,7 +172,7 @@ test('TCP accepts a socket retired in the same native batch without touching its
    events.push('connection');socket.on('readable',()=>{events.push('readable');socket.ref().unref();socket.setNoDelay(true);socket.setKeepAlive(false);});
    socket.on('error',error=>{failure=error;events.push('error');});socket.once('close',hadError=>{events.push('close');finish(hadError);});
   });
-  server.listen(0,'127.0.0.1');__ttTcpPump();const hadError=await done;
+  server.listen(0);__ttTcpPump();const hadError=await done;
   // the event of close() comes with the next turn of the loop, which the pump is here
   const closed=new Promise(resolve=>server.close(resolve));__ttTcpPump();await closed;
   return {events,hadError,code:failure.code,message:failure.message};

@@ -1,11 +1,11 @@
-//! Owned loopback TCP handles, and the datagram sockets of `udp_compat`. No guest callbacks or V8
-//! handles enter the transport.
+//! Owned TCP handles, and the datagram sockets of `udp_compat`. No guest callbacks or V8 handles
+//! enter the transport.
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -14,6 +14,8 @@ struct Failure {
     message: String,
     /// The system's number, negative as in Node.
     errno: Option<i32>,
+    /// Of a connect that failed at once: which call it was, and the socket's own end.
+    connect: Option<(&'static str, Option<SocketAddr>)>,
 }
 type Result<T> = std::result::Result<T, Failure>;
 fn fail(code: &'static str, message: impl Into<String>) -> Failure {
@@ -21,14 +23,17 @@ fn fail(code: &'static str, message: impl Into<String>) -> Failure {
         code: code.into(),
         message: message.into(),
         errno: None,
+        connect: None,
     }
 }
 use crate::http_compat::tls;
+use crate::udp_compat::address_value;
 fn tls_error(error: crate::http_compat::Failure) -> Failure {
     Failure {
         code: error.code,
         message: error.message,
         errno: None,
+        connect: None,
     }
 }
 fn io_error(error: std::io::Error) -> Failure {
@@ -36,13 +41,22 @@ fn io_error(error: std::io::Error) -> Failure {
         code: tls::caused_code(&error).unwrap_or_else(|| system_code(&error).into()),
         message: error.to_string(),
         errno: error.raw_os_error().map(|number| -number),
+        connect: None,
     }
 }
 fn system_code(error: &std::io::Error) -> &'static str {
     // EIO: a terminal whose last program has gone
     match kind_code(error.kind()) {
-        "ERR_TCP_IO" => crate::runner::errno_name(error).map_or("ERR_TCP_IO", |(code, _)| code),
+        "ERR_TCP_IO" => {
+            crate::runner::errno_name(error).map_or_else(|| network_code(error), |(code, _)| code)
+        }
         known => known,
+    }
+}
+fn network_code(error: &std::io::Error) -> &'static str {
+    match crate::udp_options::errno(error) {
+        (_, "ENOTSUP" | "UNKNOWN") => "ERR_TCP_IO",
+        (_, known) => known,
     }
 }
 fn kind_code(kind: std::io::ErrorKind) -> &'static str {
@@ -62,7 +76,9 @@ fn kind_code(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 fn error_value(error: Failure) -> Value {
-    json!({"code":error.code,"message":error.message,"errno":error.errno})
+    let (syscall, local) = error.connect.unzip();
+    let local = local.flatten().map(address_value);
+    json!({"code":error.code,"message":error.message,"errno":error.errno,"syscall":syscall,"local":local})
 }
 fn invalid() -> Failure {
     fail("ERR_INVALID_ARG_VALUE", "Invalid TCP arguments")
@@ -73,58 +89,42 @@ fn number(args: &Value, key: &str) -> Result<u64> {
 fn flag(args: &Value, key: &str) -> Result<bool> {
     args[key].as_bool().ok_or_else(invalid)
 }
-/// A loopback address; an HTTPS client, whose names were looked up, may leave the machine.
+/// The names are looked up in JavaScript, so `host` is an address, which can have a zone.
 fn socket_address(args: &Value) -> Result<SocketAddr> {
-    let ip = loopback_ip(
-        args["host"].as_str().ok_or_else(invalid)?,
-        args["remote"] == true,
-    )?;
     let port = u16::try_from(number(args, "port")?).map_err(|_| invalid())?;
-    Ok(SocketAddr::new(ip, port))
+    address_of(args["host"].as_str().ok_or_else(invalid)?, port).map_err(io_error)
+}
+fn address_of(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+    let (ip, scope) = crate::udp_compat::zoned(host)?;
+    Ok(match ip {
+        IpAddr::V4(ip) => SocketAddr::from((ip, port)),
+        IpAddr::V6(ip) => SocketAddrV6::new(ip, port, 0, scope).into(),
+    })
 }
 /// `localAddress` and `localPort`: where a client's own end is bound.
-fn local_address(args: &Value, remote: SocketAddr) -> Result<Option<SocketAddr>> {
+fn local_address(args: &Value, remote: SocketAddr) -> std::io::Result<Option<SocketAddr>> {
     let port = args["localPort"].as_u64().unwrap_or(0);
     let host = match args["localAddress"].as_str() {
         Some(host) => host,
         None if port == 0 => return Ok(None),
-        None if remote.is_ipv4() => "127.0.0.1",
-        None => "::1",
+        None if remote.is_ipv4() => "0.0.0.0",
+        None => "::",
     };
-    let port = u16::try_from(port).map_err(|_| invalid())?;
-    Ok(Some(SocketAddr::new(loopback_ip(host, false)?, port)))
-}
-fn loopback_ip(host: &str, remote: bool) -> Result<IpAddr> {
-    let host = if host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let ip: IpAddr = host.parse().map_err(|_| {
-        fail(
-            "ERR_TCP_UNSUPPORTED_HOST",
-            "TCP supports literal loopback addresses and localhost",
-        )
-    })?;
-    if !remote && !ip.is_loopback() {
-        return Err(fail(
-            "ERR_TCP_UNSUPPORTED_HOST",
-            "TCP supports loopback addresses only",
-        ));
+    let port = u16::try_from(port).map_err(|_| crate::udp_options::invalid())?;
+    let local = address_of(host, port)?;
+    if local.is_ipv4() != remote.is_ipv4() {
+        return Err(crate::udp_options::invalid());
     }
-    Ok(ip)
-}
-fn address_value(address: SocketAddr) -> Value {
-    json!({"address":address.ip().to_string(),"port":address.port(),"family":if address.is_ipv4(){"IPv4"}else{"IPv6"}})
+    Ok(Some(local))
 }
 fn connection_address(socket: &TcpStream) -> Result<Value> {
     if crate::unix_socket::is_unix(socket) {
         return Ok(json!({}));
     }
-    let local = socket.local_addr().map_err(io_error)?;
-    let remote = socket.peer_addr().map_err(io_error)?;
+    let local = address_value(socket.local_addr().map_err(io_error)?);
+    let remote = address_value(socket.peer_addr().map_err(io_error)?);
     Ok(
-        json!({"localAddress":local.ip().to_string(),"localPort":local.port(),"localFamily":if local.is_ipv4(){"IPv4"}else{"IPv6"},"remoteAddress":remote.ip().to_string(),"remotePort":remote.port(),"remoteFamily":if remote.is_ipv4(){"IPv4"}else{"IPv6"}}),
+        json!({"localAddress":local["address"],"localPort":local["port"],"localFamily":local["family"],"remoteAddress":remote["address"],"remotePort":remote["port"],"remoteFamily":remote["family"]}),
     )
 }
 fn decoded_write(args: &Value) -> Result<Vec<u8>> {
@@ -143,10 +143,9 @@ fn decoded_write(args: &Value) -> Result<Vec<u8>> {
 }
 fn listening_socket(args: &Value) -> Result<(TcpListener, Value)> {
     let socket = match args["path"].as_str() {
-        Some(path) => crate::unix_socket::bind(path),
-        None => TcpListener::bind(socket_address(args)?),
-    }
-    .map_err(io_error)?;
+        Some(path) => crate::unix_socket::bind(path).map_err(io_error),
+        None => bind_listener(socket_address(args)?, args["ipv6Only"] == true),
+    }?;
     socket.set_nonblocking(true).map_err(io_error)?;
     crate::http_compat::raise_backlog(&socket);
     let address = match args["path"].as_str() {
@@ -179,7 +178,7 @@ struct Connection {
     sent: usize,
     ack: bool,
     finishing: bool,
-    /// Why a write failed at once; the next poll reports it.
+    /// Why a write failed at once, or a connect was refused at once; the next poll reports it.
     failed: Option<Failure>,
     /// Why a read failed right behind some data; the next read reports it.
     broken: Option<Failure>,
@@ -226,6 +225,9 @@ impl Connection {
     fn connected(&mut self, id: u64, events: &mut Vec<Value>) -> Result<bool> {
         if !self.connecting {
             return Ok(true);
+        }
+        if let Some(error) = self.failed.take() {
+            return Err(error);
         }
         if let Some(error) = self.tcp()?.take_error().map_err(io_error)? {
             return Err(io_error(error));
@@ -523,7 +525,9 @@ impl Transport {
         Ok(json!({"id":id,"address":address}))
     }
     fn connect(&mut self, args: &Value) -> Result<Value> {
-        let connection = client_connection(args, client_socket(args)?)?;
+        let (tcp, refused) = client_socket(args)?;
+        let mut connection = client_connection(args, tcp)?;
+        connection.failed = refused;
         let id = self.id()?;
         self.connections.insert(id, connection);
         Ok(json!({"id":id}))
@@ -855,12 +859,21 @@ fn lingering(connection: Connection) -> Option<Lingering> {
         deadline: Instant::now() + LINGER,
     })
 }
-fn client_socket(args: &Value) -> Result<TcpStream> {
+/// A socket whose connect is on its way, or was refused already.
+type Dialed = (TcpStream, Option<Failure>);
+fn client_socket(args: &Value) -> Result<Dialed> {
     if let Some(path) = args["path"].as_str() {
-        return crate::unix_socket::connect(path).map_err(io_error);
+        let socket = crate::unix_socket::connect(path).map_err(io_error)?;
+        return Ok((socket, None));
     }
     let address = socket_address(args)?;
-    connect_socket(address, local_address(args, address)?)
+    connect_socket(address, local_address(args, address).map_err(bind_error)?)
+}
+fn bind_error(error: std::io::Error) -> Failure {
+    Failure {
+        connect: Some(("bind", None)),
+        ..io_error(error)
+    }
 }
 fn client_connection(args: &Value, tcp: TcpStream) -> Result<Connection> {
     match args.get("tls") {
@@ -1136,24 +1149,60 @@ fn set_keepalive(_: &TcpStream, _: bool, _: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<TcpStream> {
+fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<Dialed> {
     use std::os::fd::AsRawFd;
-    let socket = connecting_socket(address)?;
+    let socket = stream_socket(address)?;
     if let Some(local) = local {
-        syscall(raw_bind(socket.as_raw_fd(), local)).map_err(io_error)?;
+        socket_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        syscall(raw_bind(socket.as_raw_fd(), local)).map_err(bind_error)?;
     }
     let result = syscall(raw_connect(socket.as_raw_fd(), address));
     complete_connect(socket, result)
 }
+/// As libuv: a refusal is always reported later, and every other failure at once.
 #[cfg(unix)]
-fn complete_connect(socket: TcpStream, result: std::io::Result<()>) -> Result<TcpStream> {
+fn complete_connect(socket: TcpStream, result: std::io::Result<()>) -> Result<Dialed> {
     match result {
-        Ok(()) => Ok(socket),
+        Ok(()) => Ok((socket, None)),
         Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) || retryable(&error) => {
-            Ok(socket)
+            Ok((socket, None))
         }
-        Err(error) => Err(io_error(error)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Ok((socket, Some(io_error(error))))
+        }
+        Err(error) => Err(Failure {
+            connect: Some(("connect", socket.local_addr().ok())),
+            ..io_error(error)
+        }),
     }
+}
+/// `listen` on any address of the host. An IPv6 one takes IPv4 clients too, whatever the system's
+/// default is, unless the guest asks for IPv6 only.
+#[cfg(unix)]
+fn bind_listener(address: SocketAddr, ipv6_only: bool) -> Result<TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    let socket = stream_socket(address)?;
+    socket_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    if address.is_ipv6() {
+        let only = i32::from(ipv6_only);
+        socket_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, only)?;
+    }
+    syscall(raw_bind(socket.as_raw_fd(), address)).map_err(io_error)?;
+    // SAFETY: the descriptor is open, and its new owner is the only one.
+    let listener = unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) };
+    // SAFETY: the listener owns the descriptor through the call.
+    syscall(unsafe { libc::listen(listener.as_raw_fd(), libc::SOMAXCONN) }).map_err(io_error)?;
+    Ok(listener)
+}
+#[cfg(not(unix))]
+fn bind_listener(address: SocketAddr, ipv6_only: bool) -> Result<TcpListener> {
+    if ipv6_only && address.is_ipv6() {
+        return Err(fail(
+            "ERR_TCP_UNSUPPORTED_OPTION",
+            "TCP ipv6Only is unsupported on this target",
+        ));
+    }
+    TcpListener::bind(address).map_err(io_error)
 }
 #[cfg(unix)]
 fn syscall(result: libc::c_int) -> std::io::Result<()> {
@@ -1176,7 +1225,7 @@ fn owned_socket(family: libc::c_int) -> Result<TcpStream> {
     Ok(unsafe { TcpStream::from_raw_fd(fd) })
 }
 #[cfg(unix)]
-fn connecting_socket(address: SocketAddr) -> Result<TcpStream> {
+fn stream_socket(address: SocketAddr) -> Result<TcpStream> {
     use std::os::fd::AsRawFd;
     let family = if address.is_ipv4() {
         libc::AF_INET
@@ -1255,14 +1304,16 @@ pub(crate) fn with_raw_address<T>(
     }
 }
 #[cfg(not(unix))]
-fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<TcpStream> {
+fn connect_socket(address: SocketAddr, local: Option<SocketAddr>) -> Result<Dialed> {
     if local.is_some() {
         return Err(fail(
             "ERR_TCP_UNSUPPORTED_OPTION",
             "TCP localAddress is unsupported on this target",
         ));
     }
-    TcpStream::connect_timeout(&address, Duration::from_millis(250)).map_err(io_error)
+    TcpStream::connect_timeout(&address, Duration::from_millis(250))
+        .map(|socket| (socket, None))
+        .map_err(io_error)
 }
 
 #[cfg(all(test, unix))]
@@ -1449,7 +1500,7 @@ mod tests {
         assert!(!has_pending_io());
         assert!(!has_referenced_io());
         assert!(descriptors().is_empty());
-        let server = operation("listen", &json!({"host":"localhost","port":0})).unwrap();
+        let server = operation("listen", &json!({"host":"127.0.0.1","port":0})).unwrap();
         let id = server["id"].as_u64().unwrap();
         assert!(has_pending_io());
         assert!(has_referenced_io());
@@ -1504,7 +1555,7 @@ mod tests {
         let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reserved.local_addr().unwrap();
         drop(reserved);
-        let socket = connect_socket(address, None).unwrap();
+        let (socket, _) = connect_socket(address, None).unwrap();
         let mut descriptor = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLOUT,
@@ -1519,7 +1570,7 @@ mod tests {
             connection.connect_failure(peer_error).unwrap_err().code,
             "ECONNREFUSED"
         );
-        let socket = connecting_socket(address).unwrap();
+        let socket = stream_socket(address).unwrap();
         let peer_error = socket.peer_addr().unwrap_err();
         let connection = Connection::new(socket, true).unwrap();
         assert!(!connection.connect_failure(peer_error).unwrap());
@@ -1536,7 +1587,7 @@ mod tests {
         let address = "127.0.0.1:1".parse().unwrap();
         // A real socket before connect has no peer and no SO_ERROR. The poll must
         // preserve pending output until the handshake actually establishes a peer.
-        let socket = connecting_socket(address).unwrap();
+        let socket = stream_socket(address).unwrap();
         let mut connection = Connection::new(socket, true).unwrap();
         connection.output = b"queued before handshake".to_vec();
         connection.ack = true;
@@ -1631,15 +1682,9 @@ mod tests {
                 "ERR_INVALID_ARG_VALUE"
             );
         }
-        for host in ["example.invalid", "192.0.2.1"] {
-            assert_eq!(
-                table
-                    .connect(&json!({"host":host,"port":1}))
-                    .unwrap_err()
-                    .code,
-                "ERR_TCP_UNSUPPORTED_HOST"
-            );
-        }
+        // names are looked up before
+        let name = table.connect(&json!({"host":"example.invalid","port":1}));
+        assert_eq!(name.unwrap_err().code, "EINVAL");
         assert_eq!(
             table.send(&json!({"id":0,"data":"!"})).unwrap_err().code,
             "ERR_INVALID_ARG_VALUE"
@@ -1783,18 +1828,40 @@ mod tests {
             .connect(&connect(json!({"localPort":port})))
             .unwrap_err();
         assert_eq!(taken.code, "EADDRINUSE");
-        let foreign = connect(json!({"localAddress":"192.0.2.1"}));
-        assert_eq!(
-            table.connect(&foreign).unwrap_err().code,
-            "ERR_TCP_UNSUPPORTED_HOST"
-        );
+        let refused = |local: Value| table_error(&connect(local));
+        let foreign = refused(json!({"localAddress":"192.0.2.1"}));
+        assert_eq!(foreign["code"], "EADDRNOTAVAIL");
+        assert_eq!(foreign["syscall"], "bind");
+        let other = refused(json!({"localAddress":"::1"}));
+        assert_eq!(other["code"], "EINVAL");
         let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 1));
         assert_eq!(
             local_address(&json!({"localPort":5}), v6).unwrap(),
-            Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 5)))
+            Some(SocketAddr::from(([0u16; 8], 5)))
         );
-        let remote = json!({"host":"192.0.2.1","port":443,"remote":true});
-        assert_eq!(socket_address(&remote).unwrap().port(), 443);
+    }
+    fn table_error(args: &Value) -> Value {
+        error_value(Transport::default().connect(args).unwrap_err())
+    }
+    #[test]
+    fn a_connect_that_fails_at_once_names_its_own_end() {
+        // a datagram's address is no peer of a stream
+        let error = table_error(&json!({"host":"224.0.0.1","port":9}));
+        assert_eq!(error["syscall"], "connect", "{error}");
+        assert_eq!(error["local"]["address"], "0.0.0.0", "{error}");
+        assert!(error["errno"].as_i64().unwrap() < 0, "{error}");
+    }
+    #[test]
+    fn a_listener_takes_any_address_of_the_host() {
+        let mut table = Transport::default();
+        for host in ["0.0.0.0", "127.0.0.1"] {
+            let listening = table.listen(&json!({"host":host,"port":0})).unwrap();
+            assert_eq!(listening["address"]["address"], host);
+        }
+        let foreign = table.listen(&json!({"host":"192.0.2.1","port":0}));
+        assert_eq!(foreign.unwrap_err().code, "EADDRNOTAVAIL");
+        let name = table.listen(&json!({"host":"localhost","port":0}));
+        assert_eq!(name.unwrap_err().code, "EINVAL");
     }
     #[test]
     fn socket_interests_cover_connect_write_pause_and_eof() {
@@ -1918,14 +1985,14 @@ mod tests {
     }
     #[test]
     fn actual_syscall_errors_and_connect_result_ownership_are_preserved() {
-        assert_eq!(owned_socket(-1).unwrap_err().code, "ERR_TCP_IO");
+        assert_eq!(owned_socket(-1).unwrap_err().code, "EAFNOSUPPORT");
         assert_eq!(cloexec(-1).unwrap_err().code, "EBADF");
         let socket = owned_socket(libc::AF_INET).unwrap();
         assert_eq!(
             socket_option(&socket, libc::SOL_SOCKET, -1, 0)
                 .unwrap_err()
                 .code,
-            "ERR_TCP_IO"
+            "ENOPROTOOPT"
         );
         drop(complete_connect(socket, Ok(())).unwrap());
         for error in [
@@ -1941,7 +2008,9 @@ mod tests {
                 socket,
                 Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
             )
-            .unwrap_err()
+            .unwrap()
+            .1
+            .unwrap()
             .code,
             "ECONNREFUSED"
         );

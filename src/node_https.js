@@ -51,7 +51,7 @@ Object.defineProperty(__HttpsAgent, 'name', { value: 'Agent' });
 Object.assign(__HttpsAgent.prototype, {
   createConnection(...args) {
     const { options } = __tlsConnectArguments(args);
-    const socket = __tlsConnect({ ...options, remote: true });
+    const socket = __tlsConnect(options);
     if (options[__kHttpsOwnCheck]) socket[__kHttpsOwnCheck] = true;
     return socket;
   },

@@ -146,9 +146,17 @@ fn serve_udp(socket: UdpSocket) {
 
 /// A DNS server on a loopback port (UDP and TCP) for the rest of the test process.
 fn dns_server() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // (a connection of another test can have the TCP port)
+    let (socket, listener) = std::iter::repeat_with(|| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind(socket.local_addr().unwrap()).ok()?;
+        Some((socket, listener))
+    })
+    .take(50)
+    .flatten()
+    .next()
+    .unwrap();
     let port = socket.local_addr().unwrap().port();
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     std::thread::spawn(move || serve_tcp(listener));
     std::thread::spawn(move || serve_udp(socket));
     port

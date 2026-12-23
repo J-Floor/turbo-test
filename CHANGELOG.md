@@ -44,6 +44,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   0.1 ms or more for each read. It takes no longer than for a small package now.
 - `vi.mock` and `vi.doMock` with a factory stand for a package that is not installed, or a file that is not
   there, as in Vitest. The import failed with `Cannot find package`.
+- `node:net`, and with it `http`, `https`, `tls` and `WebSocket`, connects to and listens on any address
+  and looks names up as Node does: `localAddress`, `autoSelectFamily`, `ipv6Only`, zones, and a server
+  without a host on `::`. It supported loopback addresses only. A server with a host is open when it
+  emits `listening`, no longer when `listen` returns.
+- `dns.lookup` asks the system. It answered `127.0.0.1` for every name.
 - An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
   timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands
   of files, took 4 GB more than in Vitest and more than twice the time. A listener can close another

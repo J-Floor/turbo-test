@@ -1,5 +1,5 @@
 // The global WebSocket client of Node 22 (undici's WHATWG class) over the node:http and
-// node:https upgrade, so ws: is loopback-only and wss: needs the Node environment, as they are.
+// node:https upgrade, so wss: needs the Node environment, as node:https does.
 const __wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const __wsSchemes = { 'ws:': 'ws:', 'wss:': 'wss:', 'http:': 'ws:', 'https:': 'wss:' };
 const __wsSyntax = (message) => new DOMException(message, 'SyntaxError');

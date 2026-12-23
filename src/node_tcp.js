@@ -1,25 +1,23 @@
-// Raw loopback TCP owns native handles independently of the HTTP framing transport.
+// Raw TCP owns native handles independently of the HTTP framing transport.
 const __tcpSockets = new Map();
 const __tcpServers = new Map();
 const __tcpOwnedSockets = new Set();
 let __tcpPollTimer = null;
 let __tcpUsed = false;
 let __tcpTerminalBatch = new Set();
-function __tcpFailure({ message, code, errno }) { return Object.assign(new Error(message), { code }, errno && { errno }); }
+function __tcpFailure({ message, code, errno, syscall, local }) { return Object.assign(new Error(message), { code }, errno && { errno }, syscall && { syscall, local }); }
 // The system's errors as Node words them; the ones a socket reports also name the call.
-const __tcpReasons = { EADDRINUSE: 'address already in use', EACCES: 'permission denied', EADDRNOTAVAIL: 'address not available', EINVAL: 'invalid argument' };
+const __tcpReasons = { EADDRINUSE: 'address already in use', EACCES: 'permission denied', EADDRNOTAVAIL: 'address not available', EAFNOSUPPORT: 'address family not supported', EINVAL: 'invalid argument' };
 const __tcpPlace = ({ path, host, port }) => path ?? (port ? `${host}:${port}` : host);
-function __tcpSystemError(error, syscall, { path, host, port }, reason) {
-  if (!error.errno) return error;
-  const { code, errno } = error, place = __tcpPlace({ path, host, port });
-  return Object.assign(new Error(`${syscall} ${code}${reason ? `: ${reason}` : ''} ${place}`), { code, errno, syscall, address: path ?? host }, path === undefined && port && { port });
-}
 function __tcpListenError(error, options) {
-  // as libuv, a socket file in a folder that is not there is a matter of access
-  if (options.path !== undefined && error.code === 'ENOENT') Object.assign(error, { code: 'EACCES', errno: -13 });
-  const failure = __tcpSystemError(error, 'listen', options, __tcpReasons[error.code] ?? 'unknown error');
-  return options.path === undefined ? failure : Object.assign(failure, { port: -1 });
+  if (!error.errno) return error;
+  const { path, host } = options, { code, errno } = path === undefined ? error : __tcpPathError(error);
+  const failure = new Error(`listen ${code}: ${__tcpReasons[code] ?? 'unknown error'} ${__tcpPlace(options)}`);
+  const port = path === undefined ? options.port : -1;
+  return Object.assign(failure, { code, errno, syscall: 'listen', address: path ?? host }, port && { port });
 }
+// As libuv, a socket file in a folder that is not there is a matter of access.
+const __tcpPathError = (error) => (error.code === 'ENOENT' ? { code: 'EACCES', errno: -13 } : error);
 function __tcpNative(operation, args = {}, bytes) {
   __tcpUsed = true;
   const result = JSON.parse(globalThis.__ttTcp(operation, JSON.stringify(args), bytes));
@@ -119,9 +117,9 @@ function __tcpBytes(chunk, encoding) {
   if (chunk instanceof Uint8Array) return Buffer.from(chunk);
   throw new TypeError('TCP chunks must be strings, Buffers or Uint8Arrays');
 }
-function __tcpPort(value) {
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw __streamError('ERR_SOCKET_BAD_PORT', 'TCP port must be between 0 and 65535');
+function __tcpPort(value, name = 'Port') {
+  const port = typeof value === 'string' && !value.trim() ? NaN : Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw __codecError(RangeError, 'ERR_SOCKET_BAD_PORT', `${name} should be >= 0 and < 65536.${__usageReceived(value)}.`);
   return port;
 }
 // Node takes null for an option that is not given.
@@ -137,8 +135,6 @@ function __tcpArguments(args) {
   const callback = typeof values[values.length - 1] === 'function' ? values.pop() : null;
   const options = __tcpInput(values);
   __tcpValidateOptions(options);
-  options.port = __tcpPort(options.port === undefined ? 0 : options.port);
-  options.host = options.host || (options.lookup ? 'localhost' : '127.0.0.1');
   return { options, callback };
 }
 function __tcpValidateOptions(options) {
@@ -186,45 +182,6 @@ function __serverFollow(server, signal) {
   signal.addEventListener('abort', close, __abortListenOptions);
   server.once('close', () => signal.removeEventListener('abort', close));
 }
-const __tcpNeedsLookup = ({ path, host, lookup }) => typeof lookup === 'function' && path === undefined && !globalThis.__ttIsIP(host);
-// The host's addresses from the caller's `lookup`: the next one is tried when one refuses.
-function __tcpLookup(socket, options) {
-  const { host, family = 0, hints = 0, lookup } = options;
-  const all = __tcpAutoSelectFamily && options.autoSelectFamily !== false && family === 0;
-  const answer = (error, address, kind) => {
-    const found = Array.isArray(address) ? address : [{ address, family: kind }];
-    if (socket.destroyed) return;
-    if (error) { socket.emit('lookup', error, undefined, undefined, host); __tcpLater(() => socket.destroy(error)); return; }
-    for (const one of found) socket.emit('lookup', null, one.address, one.family, host);
-    socket._tcpNext = found.map((one) => ({ ...options, host: one.address }));
-    socket._tcpErrors = [];
-    __tcpOpenNext(socket);
-  };
-  lookup(host, all ? { family, hints, all } : { family, hints }, answer);
-}
-function __tcpOpenNext(socket) {
-  const address = socket._tcpNext.shift();
-  socket._tcpTried = { address: address.host, port: address.port };
-  socket._tcpOpen(address);
-}
-// An address refused the connection: true when the next one is tried.
-function __tcpTryNext(socket, error) {
-  if (!socket.connecting || !socket._tcpNext) return false;
-  const { address, port } = socket._tcpTried;
-  const failure = Object.assign(new Error(`connect ${error.code} ${address}:${port}`), { errno: error.errno, code: error.code, syscall: 'connect', address, port });
-  socket._tcpErrors.push(failure);
-  if (!socket._tcpNext.length) return false;
-  __tcpSockets.delete(socket._tcpId);
-  __tcpOpenNext(socket);
-  return true;
-}
-// What the socket reports once every address failed: as Node, one error of its own or all of them.
-function __tcpConnectError(socket, error) {
-  if (!socket.connecting) return __tcpBrokenError(error);
-  const errors = socket._tcpErrors || [];
-  if (errors.length < 2) return errors[0] || __tcpSystemError(error, 'connect', socket._tcpTarget);
-  return Object.assign(new AggregateError(errors), { code: errors[0].code });
-}
 // What broke an open connection: the peer reset it, or takes nothing more.
 function __tcpBrokenError(error) {
   if (!error.errno) return error;
@@ -235,8 +192,6 @@ function __tcpCheckDelay(delay, name) {
   if (typeof delay !== 'number') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.${__usageReceived(delay)}`);
   if (!(delay >= 0 && delay < Infinity)) throw __codecError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be a non-negative finite number. Received ${delay}`);
 }
-// What the transport is told: options can hold anything else, also an object that refers to itself.
-const __tcpWhere = ({ host, port, path, localAddress, localPort, remote }) => ({ host, port, path, localAddress, localPort, remote });
 // Written in parts, so that no single write is too large for the transport.
 const __TCP_PART = 4 * 1024 * 1024;
 class __TcpSocket extends __Duplex {
@@ -260,15 +215,11 @@ class __TcpSocket extends __Duplex {
     if (this.destroyed) throw __streamError('ERR_SOCKET_CLOSED', 'TCP socket is destroyed');
     if (this._tcpId !== null) throw __streamError('ERR_SOCKET_CONNECTING', 'TCP socket already has a connection');
     if (callback) this.once('connect', callback);
-    this.connecting = true; this._tcpTarget = options; __tcpResource(this, 'TCPWRAP');
-    if (options.path === undefined && !globalThis.__ttIsIP(options.host)) this._host = options.host; // whom a TLS socket over it asks for
-    if (__tcpNeedsLookup(options)) __tcpLookup(this, options);
-    else this._tcpOpen(options);
+    const target = options.path === undefined && __tcpTarget(options);
+    this.connecting = true; __tcpResource(this, 'TCPWRAP');
+    if (options.path === undefined) __tcpSeek(this, target);
+    else __tcpOpenPath(this, options.path);
     return this;
-  }
-  _tcpOpen(target) {
-    try { this._tcpAttach(__tcpNative('connect', this._tcpConnectOptions(__tcpWhere(target))).id); }
-    catch (error) { if (!__tcpTryNext(this, error)) { const failure = __tcpConnectError(this, error); __tcpLater(() => this.destroy(failure)); } }
   }
   _tcpConnectOptions(options) { return options; }
   _tcpAttach(id) {
@@ -317,7 +268,7 @@ class __TcpSocket extends __Duplex {
     __tcpNative('end', { id: this._tcpId }); __tcpPreparePoll();
   }
   _destroy(error, callback) {
-    this.connecting = false; this.pending = false;
+    this.connecting = false; this.pending = false; __tcpEndTrial(this);
     if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId, linger: this._tcpLingers }); __tcpSockets.delete(this._tcpId); }
     this._tcpId = null; this._tcpNativeClosed = true;
     this._tcpHadError = Boolean(error);
@@ -386,6 +337,7 @@ class __TcpSocket extends __Duplex {
   unref() { return __tcpReference(this, false); }
 }
 function __tcpConnected(socket, event) {
+  __tcpEndTrial(socket);
   Object.assign(socket, event.address); socket.connecting = false; socket.pending = false;
   socket._tcpActivity(); socket.emit('connect'); socket.emit('ready');
   socket._tcpSend(); if (socket._tcpFinal) socket._tcpFinish();
@@ -416,9 +368,9 @@ function __tcpClosed(socket) {
   __tcpRetirePendingWrite(socket, Object.assign(__tcpFailure({ code: 'EPIPE', message: 'write EPIPE' }), { syscall: 'write' }), false);
 }
 function __tcpErrored(socket, event) {
-  if (__tcpTryNext(socket, event.error)) return;
-  const error = __tcpConnectError(socket, __tcpFailure(event.error));
   socket._tcpNativeClosed = true;
+  if (socket.connecting) { __tcpRefused(socket, event.error); return; }
+  const error = __tcpBrokenError(__tcpFailure(event.error));
   __tcpRetirePendingWrite(socket, error, true);
 }
 // Gives a write to the native side, in parts. The answer says that it is over: all taken at once,
@@ -479,21 +431,28 @@ class __TcpServer extends __EventEmitter {
     if (typeof options === 'function') { listener = options; options = {}; }
     __tcpValidateOptions(options); this._tcpOptions = options;
     this._tcpId = null; this._tcpRef = true; this._tcpAddress = null; this._tcpConnections = new Set(); this._tcpClosing = false;
+    this._tcpRound = 0; // of listen() and close(): one that waits for a name ends with the next one
     this.listening = false;
     if (listener) this.on('connection', listener);
   }
   listen(...args) {
     const held = __tcpHeldServer(args);
     const { options, callback } = __tcpArguments(args);
-    if (this.listening) throw __streamError('ERR_SERVER_ALREADY_LISTEN', 'TCP server is already listening');
+    if (this.listening) throw __streamError('ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
     if (callback) this.once('listening', callback);
     __serverFollow(this, options.signal);
-    __tcpResource(this, 'TCPSERVERWRAP');
-    try { this._tcpListen(options, held); } catch (error) { const resource = this._tcpResource, failure = __tcpListenError(error, options); __tcpLater(() => { __tcpDestroyResource(this, resource); this.emit('error', failure); }); }
+    this._tcpRound++;
+    if (!held && options.path === undefined) __tcpListenAtPort(this, options);
+    else this._tcpStart(options, held);
     return this;
   }
-  _tcpListen({ signal, ...address }, held) {
-    const result = held ? { id: held._tcpId, address: held._tcpAddress } : __tcpNative('listen', this._tcpListenOptions(address));
+  _tcpStart(options, held) {
+    __tcpResource(this, 'TCPSERVERWRAP');
+    const resource = this._tcpResource;
+    try { this._tcpListen(options, held); } catch (error) { __tcpLater(() => { __tcpDestroyResource(this, resource); this.emit('error', error); }); }
+  }
+  _tcpListen(options, held) {
+    const result = held ? { id: held._tcpId, address: held._tcpAddress } : __tcpListenAt(this, options);
     this._tcpId = result.id; this._tcpAddress = result.address; this.listening = true; this._tcpClosing = false;
     __tcpServers.set(result.id, this); __tcpReference(this, this._tcpRef);
     if (held) this._tlsRenew?.();
@@ -512,8 +471,9 @@ class __TcpServer extends __EventEmitter {
   address() { return this._tcpAddress; }
   getConnections(callback) { __tcpLater(() => callback(null, this._tcpConnections.size)); }
   close(callback) {
-    if (!this.listening) { if (callback) __tcpLater(() => callback(__streamError('ERR_SERVER_NOT_RUNNING', 'TCP server is not running'))); return this; }
-    if (callback) this.once('close', () => callback());
+    const error = this.listening ? undefined : __streamError('ERR_SERVER_NOT_RUNNING', 'Server is not running.');
+    this._tcpRound++;
+    if (callback) this.once('close', () => callback(error));
     if (__tcpServers.delete(this._tcpId)) __tcpNative('close', { id: this._tcpId });
     this._tcpId = null; this._tcpAddress = null; this.listening = false; this._tcpClosing = true;
     __tcpPreparePoll(); this._tcpCheckClosed(); return this;

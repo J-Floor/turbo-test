@@ -84,8 +84,14 @@ function __fetchResponse(init, incoming) {
   globalThis.__ttSetStatusText(response, incoming.statusMessage);
   return { response, fail: opened.fail };
 }
+// In a DOM environment fetch stays on this machine.
+function __fetchCheckHost(host) {
+  if ((globalThis.__ttEnvName || 'node') === 'node' || /^(localhost|127(\.\d+){3}|\[::1\])$/.test(host)) return;
+  throw __codecError(Error, 'ERR_FETCH_UNSUPPORTED_HOST', 'fetch in a DOM environment supports loopback addresses only');
+}
 // The transport behind fetch: a hidden global, as the other hooks the shared runtime reads.
 Object.defineProperty(globalThis, '__ttFetchHttp', { configurable: true, writable: true, value: (url, init) => new Promise((resolve, reject) => {
+  __fetchCheckHost(new URL(url).hostname);
   const headers = Object.fromEntries(init.headers);
   headers['accept-encoding'] = __fetchAcceptEncoding(headers);
   let fail = null;
@@ -118,7 +124,7 @@ const __zlib = Object.assign({}, __nodeZlib); __zlib.default = __zlib;
 /* __TT_NODE_ZLIB_CONSTANTS__ */
 /* __TT_NODE_COMPRESSION_STREAMS__ */
 const __tty = {}; __tty.default = __tty;
-const __dns = { lookup: (_h, _o, cb) => { const c = typeof _o === 'function' ? _o : cb; if (c) c(null, '127.0.0.1', 4); }, resolve: (_h, cb) => cb && cb(null, []), promises: { lookup: () => Promise.resolve({ address: '127.0.0.1', family: 4 }), resolve: () => Promise.resolve([]) } }; __dns.default = __dns;
+const __dns = { promises: {} }; __dns.default = __dns;
 // Distinct classes: http/1 messages are EventEmitters too, and must not pass `instanceof Http2Server*`.
 class __Http2ServerRequest extends __Readable {}
 class __Http2ServerResponse extends __EventEmitter {}

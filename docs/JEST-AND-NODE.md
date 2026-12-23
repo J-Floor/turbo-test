@@ -200,7 +200,7 @@ complete database execution environment.
 IPv4-mapped addresses; this does not itself provide socket transport.
 
 The host I/O surface supports synchronous `spawnSync`/`execFileSync`/`execSync` and
-loopback HTTP/1.0–1.1 with content-length or chunked bodies. A connection carries many
+HTTP/1.0–1.1 with content-length or chunked bodies. A connection carries many
 requests, as in Node: keep-alive by HTTP version and `Connection` header, pipelined requests
 answered in order, `keepAliveTimeout`, `headersTimeout`, `requestTimeout`,
 `maxRequestsPerSocket`, and `clientError` with a writable socket. All requests of a
@@ -208,7 +208,7 @@ connection share one `net.Socket` (or `tls.TLSSocket`), with its byte counts, ti
 events. An open server or connection does not hold the end of a test file.
 HTTP socket state reflects the real connection. Node mode also has native HTTPS clients
 with certificate verification and streamed responses, and `tls.connect` and
-`tls.createServer` on loopback (see below).
+`tls.createServer` (see below).
 HTTP and HTTPS Agents pool connections as in Node 24: `keepAlive`, `maxSockets`,
 `maxTotalSockets`, `maxFreeSockets`, `scheduling`, `timeout`, the `free` event,
 `createConnection`, and a global agent that keeps connections alive. A request sent on a
@@ -229,17 +229,18 @@ cleanup rules for children that intentionally outlive the parent. Windows asynch
 pipes/IPC, advanced serialization, handle transfer and AbortSignal remain unsupported. This remains a
 bounded process surface, not a complete MongoDB driver execution environment.
 
-Raw `net.Socket` / `net.Server` transport supports literal IPv4/IPv6 loopback addresses
-and `localhost`, real ephemeral ports, binary Duplex reads/writes, half-close,
-backpressure, connection errors, idle timeouts and referenced/unreferenced handles.
-Raw TCP uses a separate native handle table from HTTP. Unix uses nonblocking connects
-and kernel readiness polling; other targets use a bounded 250 ms connect fallback.
-`setNoDelay` changes the native option; Unix `setKeepAlive` also changes native
-keepalive options. Unix-domain stream sockets and HTTP `socketPath` clients are supported
-on Unix; other targets report a capability error. Hostname resolution, imported file
-descriptors and custom lookup/local-bind options report explicit capability errors.
-A write is limited to 32 MiB and native reads are bounded per poll. These additions
-provide local TCP transport, rather than full Node networking or MongoDB compatibility.
+`net.Socket` and `net.Server` connect to and listen on any IPv4 or IPv6 address, with a zone where one
+is needed (`fe80::1%eth0`). As in Node, names go through `dns.lookup` or the `lookup` option, the
+addresses found are tried in turn (`autoSelectFamily`, with its events and its `AggregateError`), a
+server without a host takes both families on `::`, and errors have Node's code, message and address.
+Binary Duplex reads and writes, half-close, backpressure, idle timeouts, `localAddress`, `localPort`,
+`setNoDelay`, `setKeepAlive` and referenced and unreferenced handles work. A connect never holds the
+event loop on Unix; other targets wait 250 ms at most for a connection, and have no `localAddress`,
+`ipv6Only` or keepalive options. Unix-domain stream sockets and HTTP `socketPath` clients are supported
+on Unix. The options `onread`, `reusePort`, `pauseOnConnect` and `blockList` and a listening `fd` report an
+explicit error.
+
+`dns.lookup` and `dns.promises.lookup` ask the system's resolver, with the options and errors of Node.
 
 `node:dgram` sockets are real UDP sockets on the TCP handles' event loop: `bind`, `send`,
 `connect`, membership, options, buffer sizes, `lookup`, `signal` and block lists work as in
@@ -304,7 +305,7 @@ The Unix file-stream backend supports piping downloads to real files in bounded
 chunks and closes descriptors before pipeline completion. Custom filesystem
 callbacks, abort-signal options and other unlisted file-stream options are not added.
 
-`https.createServer` serves on loopback in the Node environment with `key`, `cert`,
+`https.createServer` serves in the Node environment with `key`, `cert`,
 `ca`, `crl`, `requestCert`, `rejectUnauthorized`, `ALPNProtocols`, `minVersion`, `maxVersion`,
 `secureProtocol` and `addContext`; requests take `cert`, `key`, `crl` and the version options.
 Only TLS 1.2 and 1.3 exist. Requests and servers also take `pfx`, `passphrase` (PKCS#12 and
@@ -312,7 +313,7 @@ encrypted PKCS#8 keys), `ciphers` and `secureContext`; requests take `checkServe
 `lookup` and `socketPath`. A server's `SNICallback`, `ALPNCallback`, TLS sessions and encrypted
 PKCS#1 keys are not added.
 
-`tls.connect` and `tls.createServer` use the TCP transport of `node:net` (loopback and Unix paths)
+`tls.connect` and `tls.createServer` use the TCP transport of `node:net` (also over Unix paths)
 with the same certificate and version options, plus `checkServerIdentity`, `servername`,
 `secureContext`, `allowPartialTrustChain`, `handshakeTimeout` (none unless it is given),
 `addContext` (each context judges the clients that name it, by its own `ca` and `crl`) and
@@ -429,8 +430,8 @@ The public filesystem surface remains a subset. `fs.readlink`, `statfs`, `utimes
   [object compatibility](LEGACY-ADDON-BRIDGE.md#objects-and-references), and
   [the bridge guide](LEGACY-ADDON-BRIDGE.md).
 
-- `fetch` supports `data:` URLs and the native loopback HTTP transport; HTTPS and non-loopback
-  network requests remain unsupported. It decodes `gzip`, `deflate`, `br` and `zstd` bodies as they
+- `fetch` supports `data:` URLs and plain HTTP; HTTPS remains unsupported, and in a DOM environment
+  so do addresses that are not loopback. It decodes `gzip`, `deflate`, `br` and `zstd` bodies as they
   are read, sends `accept-encoding` and fails on corrupt data as Node 24 does. `fs.watch` drains OS notifications without waiting on the test thread; `persistent: false`
   and `unref()` currently report an unsupported-capability error. `fs.cpSync` supports recursive
   copies and symlinks, creates missing destination parents, and rejects directory copies into

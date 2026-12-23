@@ -37,7 +37,7 @@ fn flag(args: &Value, key: &str) -> bool {
 }
 
 /// An IP address with an optional zone (`fe80::1%eth0`), as libuv reads one.
-fn zoned(address: &str) -> Result<(IpAddr, u32)> {
+pub(crate) fn zoned(address: &str) -> Result<(IpAddr, u32)> {
     let (ip, zone) = address.split_once('%').unwrap_or((address, ""));
     let ip = ip.parse().map_err(|_| invalid())?;
     Ok((ip, crate::udp_options::zone_index(zone)))
@@ -62,7 +62,7 @@ fn zone(address: SocketAddr) -> String {
         _ => String::new(),
     }
 }
-fn address_value(address: SocketAddr) -> Value {
+pub(crate) fn address_value(address: SocketAddr) -> Value {
     let family = if address.is_ipv4() { "IPv4" } else { "IPv6" };
     json!({"address":format!("{}{}", address.ip(), zone(address)),"family":family,"port":address.port()})
 }
@@ -279,14 +279,22 @@ impl Datagrams {
     /// The caller names the lookup, and `poll` has the answer under that id.
     fn lookup(&mut self, args: &Value) -> Result<Value> {
         let family = args["family"].as_u64().unwrap_or(0);
+        let hints = args["hints"].as_i64().unwrap_or(0) as i32;
         self.lookups
-            .ask(text(args, "id")?, text(args, "host")?, family)?;
+            .ask(text(args, "id")?, text(args, "host")?, family, hints)?;
         Ok(Value::Null)
     }
     fn poll_lookups(&mut self, events: &mut Vec<Value>) {
-        for (id, addresses) in self.lookups.answered() {
-            let addresses: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
-            events.push(json!({"id":id,"kind":"lookup","addresses":addresses}));
+        for (id, found) in self.lookups.answered() {
+            events.push(match found {
+                Ok(addresses) => {
+                    let addresses: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+                    json!({"id":id,"kind":"lookup","addresses":addresses})
+                }
+                Err((errno, code)) => {
+                    json!({"id":id,"kind":"lookup","failed":{"errno":errno,"code":code}})
+                }
+            });
         }
     }
     fn bind(&mut self, id: u64, args: &Value) -> Result<Value> {

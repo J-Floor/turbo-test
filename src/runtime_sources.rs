@@ -307,9 +307,21 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_BLOCKLIST__ */",
                 include_str!("node_blocklist.js"),
             ),
-            ("/* __TT_NODE_TCP__ */", include_str!("node_tcp.js")),
+            (
+                "/* __TT_NODE_TCP__ */",
+                concat!(
+                    include_str!("node_tcp.js"),
+                    include_str!("node_tcp_connect.js")
+                ),
+            ),
             ("/* __TT_NODE_DGRAM__ */", include_str!("node_dgram.js")),
-            ("/* __TT_NODE_DNS__ */", include_str!("node_dns.js")),
+            (
+                "/* __TT_NODE_DNS__ */",
+                concat!(
+                    include_str!("node_dns.js"),
+                    include_str!("node_dns_lookup.js")
+                ),
+            ),
             ("/* __TT_NODE_TLS_CA__ */", include_str!("node_tls_ca.js")),
             (
                 "/* __TT_NODE_TLS_IDENTITY__ */",
