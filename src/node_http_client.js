@@ -6,7 +6,7 @@ const __kHttpPath = Symbol('kPath'), __kHttpError = Symbol('kError');
 const __httpInformational = (status) => status >= 100 && status < 200 && status !== 101;
 function __httpUrlOptions(url) {
   const { protocol, hostname, hash, search, pathname, href, port, username, password } = url;
-  const options = { __proto__: null, protocol, hostname: hostname.startsWith('[') ? hostname.slice(1, -1) : hostname, hash, search, pathname, path: `${pathname || ''}${search || ''}`, href };
+  const options = { __proto__: null, ...url, protocol, hostname: hostname.startsWith('[') ? hostname.slice(1, -1) : hostname, hash, search, pathname, path: `${pathname || ''}${search || ''}`, href };
   if (port !== '') options.port = Number(port);
   if (username || password) options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
   return options;
