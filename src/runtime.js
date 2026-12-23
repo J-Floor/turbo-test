@@ -7125,10 +7125,7 @@ globalThis.__ttMockSettled = (key) => {
   for (const wake of waiting) wake();
 };
 function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, importOriginal }) {
-  if (making && __ttInPrepass() && __ttEarlyReads.has(e)) {
-    __ttDeferHoisted(spec, factory, dir, making);
-    return [false];
-  }
+  if (making && __ttInPrepass() && __ttEarlyReads.has(e)) return __ttDeferHoisted(spec, factory, dir, making);
   // The entry's mock prepass (__ttMockPrepass) runs factories outside the module's scope; a
   // throw there is not registered — the module's own vi.mock call re-runs it in scope.
   // Until then an import of the module gets the original instead of waiting for it.
@@ -7138,10 +7135,10 @@ function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, imp
   }
   // a hoisted call's factory reading a binding not initialised yet runs on first import
   // (turbo-test#205); any other throw registers the error stand-in now
-  return [true, !isDoMock && e instanceof ReferenceError && typeof factory === 'function'
-    ? __ttLazyFactoryMock(() => __ttRunFactory(factory, importOriginal, making), vitest)
-    : __ttFactoryErrorMock(e, vitest)];
+  const lazy = !isDoMock && __ttMayRunLater(e, factory);
+  return [true, lazy ? __ttLazyFactoryMock(() => __ttRunFactory(factory, importOriginal, making), vitest) : __ttFactoryErrorMock(e, vitest)];
 }
+const __ttMayRunLater = (e, factory) => e instanceof ReferenceError && typeof factory === 'function';
 // The prepass marks the factories that read a variable of the file at once: they are not even tried
 // before the file runs, so each still runs once.
 const __ttLateFactories = new WeakSet();
@@ -7149,6 +7146,13 @@ globalThis.__ttLateFactory = (factory) => { __ttLateFactories.add(factory); retu
 function __ttDeferHoisted(spec, factory, dir, making) {
   __ttPrepassMocks.add(__ttPrepassKey(spec)); // the file's own call leaves it alone
   __ttDeferMock({ spec: String(spec), factory, dir, making, key: __ttMockKey(spec) });
+  return [false];
+}
+// In the file's own call an async factory can still come before a `let`: once more after the
+// file has run, when all its variables are there.
+function __ttOnceMore(made, run) {
+  if (!(made instanceof Promise) || __ttInPrepass()) return made;
+  return made.catch((e) => { if (!__ttIsTooEarly(e)) throw e; return run(); });
 }
 // the factory's mock: [false] when nothing is registered
 function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
@@ -7156,19 +7160,11 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   // factory's first arg — `vi.mock('x', async (importOriginal) => ({...await importOriginal(), y}))`.
   const importOriginal = () => __ttOriginal(dir, spec);
   const making = __ttMakingOf(dir, spec, vitest);
-  if (making && __ttLateFactories.has(factory) && __ttInPrepass()) {
-    __ttDeferHoisted(spec, factory, dir, making);
-    return [false];
-  }
   // ours, outside the try: an error here is the runtime's, not the factory's
   const leave = __ttEnterFactory(making);
   try {
     let made = typeof factory === 'function' ? factory(importOriginal) : factory;
-    // In the file's own call an async factory can still come before a `let`: once more after the
-    // file has run, when all its variables are there.
-    if (made instanceof Promise && !isDoMock && !__ttInPrepass()) {
-      made = made.catch((e) => { if (!__ttIsTooEarly(e)) throw e; return __ttRunFactory(factory, importOriginal, making); });
-    }
+    if (!isDoMock) made = __ttOnceMore(made, () => __ttRunFactory(factory, importOriginal, making));
     return [true, __ttWatchFactory(making, made)];
   }
   catch (e) { return __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, importOriginal }); }
@@ -7176,6 +7172,8 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
 }
 function __ttMockMake(spec, factory, vitest, isDoMock, dir) {
   __ttForgetFactory(dir, spec);
+  const late = __ttLateFactories.has(factory) && __ttInPrepass() && __ttMakingOf(dir, spec, vitest);
+  if (late) return __ttDeferHoisted(spec, factory, dir, late);
   return __ttIsGenerated(factory) ? __ttAutomockOf(dir, spec, factory === __ttSpyMock) : __ttFactoryExports(spec, factory, vitest, isDoMock, dir);
 }
 // The calling module's dir: the module-runner's __ttDir, else (ESM graph, where modules have
