@@ -7,5 +7,5 @@ mod modes;
 #[test]
 fn text_conversions_match_node() {
     let source = include_str!("data/buffer-text/text.test.cjs");
-    modes::matches_node("buffer-text", &[("text.test.cjs", source)], 9);
+    modes::matches_node("buffer-text", &[("text.test.cjs", source)], 10);
 }

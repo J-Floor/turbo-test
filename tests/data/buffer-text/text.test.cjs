@@ -73,6 +73,14 @@ test('ranges, odd addresses and shared memory', () => {
   assert.strictEqual(new Uint8Array(shared.buffer)[0], 0);
 });
 
+test('a text longer than a string can be', () => {
+  // zeroed memory that nobody writes to costs nothing
+  const zeros = Buffer.alloc(0x1fffffe9);
+  for (const [encoding, length] of [['latin1', 0x1fffffe9], ['hex', 0x0ffffff5], ['base64', 0x18000000], ['base64url', 0x18000000]]) {
+    assert.throws(() => zeros.toString(encoding, 0, length), { name: 'Error', code: 'ERR_STRING_TOO_LONG' }, encoding);
+  }
+});
+
 test('text becomes bytes', () => {
   const cases = [
     ['é漢😀', 'utf8', 'c3a9e6bca2f09f9880'],

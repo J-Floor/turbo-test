@@ -243,12 +243,16 @@ function __bufferUnitString(bytes) {
   return __bufferCharString(units);
 }
 const __bufferUtf8String = __utf8Decode; // Node keeps a BOM
-const __bufferBase64String = (bytes) => (__bufferNative.toBase64 ? __bufferNative.toBase64.call(bytes) : globalThis.__b64encodeBytes(bytes));
+// These codecs of V8 fail only when the text is longer than a string can be.
+function __bufferNativeText(encode, bytes) {
+  try { return encode.call(bytes); } catch { throw __textTooLong(); }
+}
+const __bufferBase64String = (bytes) => (__bufferNative.toBase64 ? __bufferNativeText(__bufferNative.toBase64, bytes) : globalThis.__b64encodeBytes(bytes));
 const __bufferStringDecoders = Object.assign(Object.create(null), {
   utf8: __bufferUtf8String, 'utf-8': __bufferUtf8String,
   latin1: __bufferLatin1String, binary: __bufferLatin1String, ascii: __bufferAsciiString,
   ucs2: __bufferUtf16String, 'ucs-2': __bufferUtf16String, utf16le: __bufferUtf16String, 'utf-16le': __bufferUtf16String,
-  hex: (bytes) => (__bufferNative.toHex ? __bufferNative.toHex.call(bytes) : Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')),
+  hex: (bytes) => (__bufferNative.toHex ? __bufferNativeText(__bufferNative.toHex, bytes) : Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')),
   base64: __bufferBase64String,
   // base64url: RFC 4648 §5 — `+` → `-`, `/` → `_`, no `=` padding (Node WHATWG, turbo-test#260).
   base64url: (bytes) => __bufferBase64String(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
