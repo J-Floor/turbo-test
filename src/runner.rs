@@ -628,11 +628,17 @@ fn export_conditions(
         // environment.
         return match (esm, require_fallback) {
             (true, true) => (
-                &["node", "import", "default", "require"],
+                &["node", "import", "module-sync", "default", "require"],
                 &["main", "module"],
             ),
-            (true, false) => (&["node", "import", "default"], &["main", "module"]),
-            (false, _) => (&["node", "require", "default"], &["main", "module"]),
+            (true, false) => (
+                &["node", "import", "module-sync", "default"],
+                &["main", "module"],
+            ),
+            (false, _) => (
+                &["node", "require", "module-sync", "default"],
+                &["main", "module"],
+            ),
         };
     }
     if NODE_ENV_RESOLUTION.with(|c| c.get()) {
@@ -670,7 +676,10 @@ fn node_env_conditions(
             mains,
         ),
         (true, false) => (&["development", "node", "import", "default"], mains),
-        (false, _) => (&["development", "node", "require", "default"], mains),
+        (false, _) => (
+            &["development", "node", "require", "module-sync", "default"],
+            mains,
+        ),
     }
 }
 
@@ -1235,6 +1244,8 @@ fn resolve_via_oxc_from(
                     spec,
                 )
                 .map_err(|_| e)
+            } else if crate::vite_modules::enabled() {
+                Err(e) // only Node resolves here, which has no such fallback
             } else {
                 resolve_with_recorded_inputs(&resolver_for(config_dir, true), lookup_dir, spec)
             }
@@ -10496,6 +10507,39 @@ fn throw_module_not_found(scope: &mut v8::PinScope, spec: &str, importer: v8::Lo
     }
 }
 
+/// Node's error where a package has the module that `spec` names, but does not export it, and for
+/// an unknown `node:` module.
+fn package_refusal(
+    spec: &str,
+    from: &Path,
+    importer: Option<&str>,
+) -> Option<crate::package_errors::Refusal> {
+    if let Some(refusal) = crate::package_errors::unknown_builtin(spec) {
+        return Some(refusal);
+    }
+    let bare = !spec.starts_with(['.', '/']);
+    let folder = if from.is_dir() { from } else { from.parent()? };
+    let resolver = bare.then(|| resolver_for(folder, importer.is_some()))?;
+    let error = resolver.resolve(folder, spec).err()?;
+    crate::package_errors::refused(&error, importer)
+}
+
+/// `__ttPackageRefusal(spec, from, isImport)`: `[message, code]`, or undefined.
+fn native_package_refusal(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let spec = args.get(0).to_rust_string_lossy(scope);
+    let from = args.get(1).to_rust_string_lossy(scope);
+    let importer = args.get(2).boolean_value(scope).then_some(from.as_str());
+    let Some((message, code)) = package_refusal(&spec, Path::new(&from), importer) else {
+        return;
+    };
+    let parts = [message.as_str(), code].map(|text| v8::String::new(scope, text).unwrap().into());
+    rv.set(v8::Array::new_with_elements(scope, &parts).into());
+}
+
 /// __ttRequireStack() -> the paths of the CJS modules executing, innermost first.
 fn native_require_stack(
     scope: &mut v8::PinScope,
@@ -12164,11 +12208,8 @@ fn import_not_found(
     root: &Path,
     as_written: bool,
 ) -> (String, &'static str) {
-    if spec.starts_with("node:") {
-        return (
-            format!("No such built-in module: {spec}"),
-            "ERR_UNKNOWN_BUILTIN_MODULE",
-        );
+    if let Some(refusal) = package_refusal(spec, Path::new(importer), Some(importer)) {
+        return refusal;
     }
     let id = import_not_found_id(spec, importer, root, as_written);
     let name = match id {
@@ -13660,6 +13701,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(scope, global, "__ttResolveSpec", native_resolve_spec);
     bind_fn(scope, global, "__ttRequireResolve", native_require_resolve);
     bind_fn(scope, global, "__ttRequireStack", native_require_stack);
+    bind_fn(scope, global, "__ttPackageRefusal", native_package_refusal);
     bind_fn(scope, global, "__ttCache", native_require_cache);
     bind_fn(scope, global, "__ttRunMicrotasks", run_microtasks);
     crate::fs_path::bind(scope, global);

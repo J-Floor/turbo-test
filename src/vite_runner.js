@@ -39,6 +39,7 @@ const __viteRunner = (() => {
   const isUnresolved = ({ code, message }) => code === 'ERR_LOAD_URL' || /Failed to load url|^Cannot find module '/.test(message);
   function notFound(cause, url, importer, dynamic) {
     if (!isUnresolved(cause)) return cause;
+    if (url.startsWith('node:')) return __refusalError(globalThis.__ttPackageRefusal(url, importer || '', true));
     const fromRoot = dynamic && url.startsWith('.') && importer;
     const id = fromRoot ? '/' + __path.relative('', __path.resolve(globalThis.__dirnameOf(importer), url)) : url;
     const kind = /^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/.test(id) ? 'package' : 'module';

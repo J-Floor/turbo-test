@@ -18,6 +18,11 @@ function __usageTypeError(name, kind, type, value) {
   const message = `The "${name}" ${kind} must be of type ${type}.` + __usageReceived(value);
   return Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
 }
+function __requireCallback(callback) {
+  if (typeof callback === 'function') return;
+  const message = 'The "callback" argument must be of type function.' + __usageReceived(callback);
+  throw Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
+}
 function __processRss() {
   const rss = __usageNative('__ttResidentSetSize', 'memoryUsage')();
   if (rss === undefined) throw Object.assign(new Error('process.memoryUsage: the resident set size is unavailable'), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });

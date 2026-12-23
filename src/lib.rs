@@ -67,6 +67,7 @@ pub mod node_sqlite_copies;
 pub mod node_sqlite_native;
 pub mod node_sqlite_statement;
 pub mod node_sqlite_table;
+mod package_errors;
 mod page_url;
 pub mod parse_error;
 mod plugin_canvas_axe;

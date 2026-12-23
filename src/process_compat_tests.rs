@@ -38,7 +38,7 @@ fn cancellation_reaps_children_without_a_javascript_result() {
 }
 
 #[test]
-fn max_buffer_bounds_captured_bytes_and_reports_overflow() {
+fn more_than_max_buffer_ends_the_child() {
     let mut request = shell("printf 12345678901234567890");
     request["maxBuffer"] = json!(8);
     let result = spawn(&request, Vec::new()).unwrap();
@@ -46,7 +46,7 @@ fn max_buffer_bounds_captured_bytes_and_reports_overflow() {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(result["stdout"].as_str().unwrap())
         .unwrap();
-    assert_eq!(bytes, b"12345678");
+    assert_eq!(bytes, b"12345678901234567890");
 }
 
 #[test]

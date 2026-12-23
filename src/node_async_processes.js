@@ -125,6 +125,7 @@ function __asyncChildStreams(child, modes) {
   [child.stdin, child.stdout, child.stderr] = child.stdio;
 }
 function __asyncChildSpawnError(child, data) {
+  if (data.errno) child.exitCode = data.errno;
   child.emit('error', data.code ? __processSpawnError('spawn', child.spawnfile, child.spawnargs.slice(1), data) : __asyncChildError(data));
 }
 function __asyncChildData(child, event) {

@@ -85,7 +85,10 @@ globalThis.process = {
   cwd: () => globalThis.__ttProcessCwd || globalThis.__cwd || '/',
   chdir: (directory) => __processChdir(directory),
   dlopen: (module, filename) => __ttProcessDlopen(module, filename),
-  nextTick: (fn, ...a) => __loop.nextTicks.push(__captureAsyncContext(() => fn(...a))),
+  nextTick(callback, ...a) {
+    __requireCallback(callback);
+    __loop.nextTicks.push(__captureAsyncContext(() => callback(...a)));
+  },
   getBuiltinModule: (id) => __getBuiltinModule(id),
   // the real clock (real time plus the drive loop's jumps) since the runtime started
   // (turbo-test#178; it was a constant [0, 0])
@@ -711,12 +714,42 @@ function __cancelTimer(x) {
   if (waiting) waiting.spec.cleared = true;
   __clearTimer(id);
 }
+// Node leaves a timer alone that is cleared as one of the other kind (an immediate, or not); the fake
+// clock (sinon) refuses it.
+function __clearsTimer(immediate) {
+  return (x) => { if (!__isTimerObject(x) || (x instanceof __Immediate) === immediate) __cancelTimer(x); };
+}
+const __isTimerObject = (x) => x !== null && typeof x === 'object';
+function __waitingFakeTimer(x) {
+  if (__loop.legacyJobs) return undefined;
+  const id = Number(__isTimerObject(x) ? __handleSpecs.get(x)?.id : x);
+  return __loop.fmacro.find((timer) => timer.id === id);
+}
+function __fakeTimerMaker({ immediate, interval }) {
+  if (immediate) return 'setImmediate';
+  return interval == null ? 'setTimeout' : 'setInterval';
+}
+function __clearsFakeTimer(immediate, name) {
+  return (x) => {
+    const timer = __waitingFakeTimer(x);
+    if (timer && Boolean(timer.immediate) !== immediate) {
+      throw new Error(`Cannot clear timer: timer created with ${__fakeTimerMaker(timer)}() but cleared with ${name}()`);
+    }
+    __cancelTimer(x);
+  };
+}
+function __requireFakeCallback(callback) {
+  if (callback === undefined) throw new Error('Callback must be provided to timer calls');
+  if (typeof callback !== 'function') throw new TypeError(`[ERR_INVALID_CALLBACK]: Callback must be a function. Received ${callback} of type ${typeof callback}`);
+}
 const __timerApply = Reflect.apply;
 function __timerFns(fake, handles) {
   const out = (spec, Handle) => (handles ? new Handle(spec) : spec.id);
-  const clear = __cancelTimer;
+  const clears = fake ? __clearsFakeTimer : __clearsTimer;
+  const requires = fake ? __requireFakeCallback : __requireCallback;
   // Node calls a callback with its handle as `this`, the fake clock (sinon) without one
   const start = (Handle, cb, a, ...how) => {
+    requires(cb);
     if (fake || !handles) return out(__newTimer(() => cb(...a), ...how), Handle);
     const handle = out(__newTimer(() => __timerApply(cb, handle, a), ...how), Handle);
     return handle;
@@ -728,9 +761,9 @@ function __timerFns(fake, handles) {
     setTimeout: (cb, d, ...a) => start(__Timeout, cb, a, fake ? d : __nodeDelay(d), null, fake, false, !fake && __clamped(d)),
     setInterval: (cb, d, ...a) => start(__Timeout, cb, a, fake ? d : __nodeDelay(d), Math.max(1, d | 0), fake, false, !fake && __clamped(d)),
     setImmediate: (cb, ...a) => start(__Immediate, cb, a, 0, null, fake, true),
-    clearTimeout: (x) => clear(x),
-    clearInterval: (x) => clear(x),
-    clearImmediate: (x) => clear(x),
+    clearTimeout: clears(false, 'clearTimeout'),
+    clearInterval: clears(false, 'clearInterval'),
+    clearImmediate: clears(true, 'clearImmediate'),
   };
 }
 // the runner's own timers (numeric ids), the global and node:timers ones, and the fake clock's
@@ -987,7 +1020,10 @@ function __checkFake() {
   if (!__loop.fake) throw new Error('A function to advance timers was called but the timers APIs are not mocked. Call `vi.useFakeTimers()` in the test file first.');
 }
 if (typeof globalThis.queueMicrotask !== 'function') {
-  globalThis.queueMicrotask = (cb) => Promise.resolve().then(cb);
+  globalThis.queueMicrotask = function queueMicrotask(callback) {
+    __requireCallback(callback);
+    Promise.resolve().then(callback);
+  };
 }
 
 const __realJobs = { nextTick: process.nextTick, queueMicrotask: globalThis.queueMicrotask };
@@ -2043,6 +2079,8 @@ const __ttMetaGlob = { glob() { throw new Error('[module runner] "import.meta.gl
 // the parent URL (no file check), builtins as `node:` URLs, packages by the ESM conditions.
 // Node's `Cannot find package 'X' imported from Y` for a package name we couldn't resolve.
 const __ttMetaMissing = (spec, from) => {
+  const refused = __refusalError(globalThis.__ttPackageRefusal(spec, from, true));
+  if (refused) return refused;
   const pkg = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
   const e = new Error(`Cannot find package '${pkg}' imported from ${from}`);
   e.code = 'ERR_MODULE_NOT_FOUND';
@@ -4470,7 +4508,12 @@ globalThis.__keys = (o) =>
   o && (typeof o === 'object' || typeof o === 'function') ? Object.keys(o) : [];
 // Node's MODULE_NOT_FOUND error for `spec`: the message lists the require stack (the requiring
 // module, the modules loading it, the test file)
-globalThis.__ttModuleNotFound = (spec, importer) => {
+// (require.resolve() looks for a file, also of an unknown `node:` module)
+const __resolveNotFound = (spec, importer) => (spec.startsWith('node:') ? __notFoundFrom : globalThis.__ttModuleNotFound)(spec, importer);
+const __refusalError = (refusal) => refusal && Object.assign(new Error(refusal[0]), { code: refusal[1] });
+const __requireRefusal = (spec, importer) => __refusalError(globalThis.__ttPackageRefusal(spec, importer || globalThis.__ttFile || '', false));
+globalThis.__ttModuleNotFound = (spec, importer) => __requireRefusal(spec, importer) || __notFoundFrom(spec, importer);
+const __notFoundFrom = (spec, importer) => {
   const stack = [];
   const add = (p) => { if (p && !stack.includes(p)) stack.push(p); };
   add(importer);
@@ -4725,7 +4768,7 @@ globalThis.__mkRequire = (dir, isEsm, importer, caller = importer) => {
     const hooked = caller && __ttHooksResolve(String(spec), caller, 'require');
     if (hooked) return hooked;
     const r = globalThis.__ttRequireResolve(dir, String(spec), isEsm === undefined ? true : !!isEsm);
-    if (r === undefined) throw globalThis.__ttModuleNotFound(String(spec), importer);
+    if (r === undefined) throw __resolveNotFound(String(spec), importer);
     return r;
   };
   req.cache = __requireCache;

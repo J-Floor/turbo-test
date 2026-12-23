@@ -104,15 +104,17 @@ fn drain_pipe(
     overflow: &Overflow,
 ) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 65536]; // as Node reads, which keeps the read that is too much
     loop {
         let count = pipe.read(&mut chunk)?;
         if count == 0 {
             return Ok(bytes);
         }
-        let available = maximum.saturating_sub(bytes.len());
-        bytes.extend_from_slice(&chunk[..count.min(available)]);
-        if count > available {
+        if overflow.seen() {
+            continue; // Node has closed the pipes
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() > maximum {
             overflow.found();
         }
     }
