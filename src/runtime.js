@@ -6911,6 +6911,19 @@ globalThis.__ttRequiredNamespace = (namespace) => {
 // Node's namespace of a CommonJS module (vitest imports a package through Node): `default` and
 // `'module.exports'` are `module.exports`, then its own enumerable names; any other name reads
 // `module.exports` too (vitest's interop). Writes go to `module.exports`.
+// (each read through a Proxy of the namespace asks for a name, and a package can have thousands:
+// they are looked up, never listed)
+function __ttNodeNames(m) {
+  let list, known;
+  return (k) => {
+    if (typeof k !== 'string') return false;
+    if (k === 'default' || k === 'module.exports') return true;
+    const names = __ttCjsNames.get(m);
+    if (!names) return Object.prototype.propertyIsEnumerable.call(m, k);
+    if (names !== list) { list = names; known = new Set(names); }
+    return known.has(k);
+  };
+}
 const __ttNodeViews = new WeakMap();
 function __ttNodeNs(m) {
   let v = __ttNodeViews.get(m);
@@ -6920,13 +6933,14 @@ function __ttNodeNs(m) {
       for (const k of __ttCjsNames.get(m) || Object.keys(m)) ks.add(k);
       return [...ks].sort();
     };
+    const isName = __ttNodeNames(m);
     // (no `then` but one that is an export: the namespace of a promise is no promise)
-    const read = (k) => (k === 'default' || k === 'module.exports' ? m : k !== 'then' || keys().includes(k) ? m[k] : undefined);
+    const read = (k) => (k === 'default' || k === 'module.exports' ? m : k !== 'then' || isName(k) ? m[k] : undefined);
     v = new Proxy(Object.create(null), {
       get: (t, k) => read(k),
       has: (t, k) => k === 'default' || k === 'module.exports' || k in m,
       ownKeys: () => keys(),
-      getOwnPropertyDescriptor: (t, k) => (typeof k === 'string' && keys().includes(k)
+      getOwnPropertyDescriptor: (t, k) => (isName(k)
         ? { value: read(k), writable: true, enumerable: true, configurable: true }
         : undefined),
       defineProperty: (t, k, d) => Reflect.defineProperty(m, k, d),

@@ -40,6 +40,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- In Vite mode, reading an import of a CommonJS package with thousands of exports (`ts.isIdentifier`) took
+  0.1 ms or more for each read. It takes no longer than for a small package now.
 - `vi.mock` and `vi.doMock` with a factory stand for a package that is not installed, or a file that is not
   there, as in Vitest. The import failed with `Cannot find package`.
 - An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
