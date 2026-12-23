@@ -1,5 +1,6 @@
-// node:sqlite (Node 22 LTS API: DatabaseSync, StatementSync, constants), over the engine in
-// node_sqlite.rs. Every call is one JSON request and one JSON response (`__ttSqlite`).
+// node:sqlite (DatabaseSync, StatementSync, constants), over the engine in node_sqlite.rs. Every
+// call is one JSON request and one JSON response (`__ttSqlite`); a function that SQLite is to call,
+// and the object that a new statement belongs to, go beside the request.
 const __sqlite = (() => {
   const OPTION_DEFAULTS = {
     open: true,
@@ -26,8 +27,9 @@ const __sqlite = (() => {
     if (errcode !== undefined) Object.assign(error, { errcode, errstr });
     return error;
   }
-  function nativeCall(request) {
-    const reply = JSON.parse(globalThis.__ttSqlite(__nativeJson(request)));
+  // Throws what a function that SQLite called has thrown, as the same object.
+  function nativeCall(request, ...values) {
+    const reply = JSON.parse(globalThis.__ttSqlite(__nativeJson(request), ...values));
     if (reply.error) throw makeError(reply.error);
     return reply.ok;
   }
@@ -81,18 +83,12 @@ const __sqlite = (() => {
     return !(nodeAtLeast(24) && value instanceof ArrayBuffer);
   }
   function splitArguments(args) {
-    if (!isNamedObject(args[0])) return { named: [], positional: args.map(encode) };
+    if (!isNamedObject(args[0])) return { positional: args.map(encode) };
     const named = Object.keys(args[0]).map((key) => [key, encode(args[0][key])]);
     return { named, positional: args.slice(1).map(encode) };
   }
 
   // ---- DatabaseSync options and arguments ----
-  function booleanOption(options, key) {
-    const value = options[key];
-    if (value === undefined) return OPTION_DEFAULTS[key];
-    if (typeof value !== 'boolean') argumentType(`The "options.${key}" argument must be a boolean.`);
-    return value;
-  }
   function timeoutOption(options) {
     if (options.timeout === undefined) return 0;
     if (!Number.isInteger(options.timeout)) argumentType('The "options.timeout" argument must be an integer.');
@@ -100,13 +96,23 @@ const __sqlite = (() => {
   }
   // Like Node, an `options` that is passed at all must be an object, `undefined` included.
   function readOptions(passed, options) {
-    if (passed && (options === null || typeof options !== 'object')) {
-      argumentType('The "options" argument must be an object.');
-    }
+    if (passed) requireObject(options, 'options');
     const source = passed ? options : {};
-    const settings = { timeout: timeoutOption(source) };
-    for (const key of Object.keys(OPTION_DEFAULTS)) settings[key] = booleanOption(source, key);
-    return settings;
+    return { timeout: timeoutOption(source), ...booleanOptions(source, OPTION_DEFAULTS) };
+  }
+  const isObject = (value) => (typeof value === 'object' && value !== null) || typeof value === 'function';
+  function requireObject(value, name) {
+    if (!isObject(value)) argumentType(`The "${name}" argument must be an object.`);
+  }
+  // The named boolean options, in the order Node reads them; the ones not given are `defaults`.
+  function booleanOptions(options, defaults) {
+    const chosen = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = options[key];
+      if (value === undefined) continue;
+      chosen[key] = requireBoolean(value, `options.${key}`);
+    }
+    return chosen;
   }
   function locationOf(path) {
     let text = null;
@@ -125,62 +131,76 @@ const __sqlite = (() => {
     if (typeof value !== 'boolean') argumentType(`The "${name}" argument must be a boolean.`);
     return value;
   }
-  function openState(database, message = 'database is not open') {
+  function openState(database) {
     const state = states.get(database);
-    if (!state.id) invalidState(message);
+    if (!state.id) invalidState('database is not open');
     return state;
   }
 
+  function statementFlags({ returnArrays, readBigInts, allowBareNamedParameters, allowUnknownNamedParameters }, options) {
+    const flags = { returnArrays, readBigInts, allowBareNamedParameters, allowUnknownNamedParameters };
+    if (options === undefined) return flags;
+    requireObject(options, 'options');
+    return booleanOptions(options, flags);
+  }
+  // `DatabaseSync.function(name[, options], fn)`: the options are there only with three arguments.
+  const FUNCTION_DEFAULTS = { useBigIntArguments: false, varargs: false, deterministic: false, directOnly: false };
+  function functionOptions(args) {
+    if (args.length < 3) return FUNCTION_DEFAULTS;
+    requireObject(args[1], 'options');
+    return booleanOptions(args[1], FUNCTION_DEFAULTS);
+  }
+  function requireFunction(value, name) {
+    if (typeof value !== 'function') argumentType(`The "${name}" argument must be a function.`);
+    return value;
+  }
+
+  // The engine keeps the statement until `close()`, or until this object is collected.
   class StatementSync {
-    #database;
-    #sql;
-    #expanded;
+    #id;
     #flags;
 
-    constructor(token, database, sql, expanded) {
+    constructor(token, id, sql, flags) {
       if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
-      const { readBigInts, returnArrays, allowBareNamedParameters, allowUnknownNamedParameters } = states.get(database);
-      this.#database = database;
-      this.#sql = sql;
-      this.#expanded = expanded;
-      this.#flags = { readBigInts, returnArrays, allowBareNamedParameters, allowUnknownNamedParameters };
+      this.#flags = flags;
+      this.#id = nativeCall({ op: 'prepare', id, sql }, this);
+    }
+    #call(op, request) {
+      return nativeCall({ op, statement: this.#id, bigints: this.#flags.readBigInts, ...request });
     }
     #execute(op, args) {
-      const { id } = openState(this.#database, 'statement has been finalized');
-      const flags = this.#flags;
-      const reply = nativeCall({
-        op, id, sql: this.#sql, ...splitArguments(args),
-        bare: flags.allowBareNamedParameters, unknown: flags.allowUnknownNamedParameters, bigints: flags.readBigInts,
-      });
-      this.#expanded = reply.expanded;
-      return reply;
+      const { allowBareNamedParameters: bare, allowUnknownNamedParameters: unknown } = this.#flags;
+      return this.#call(op, { ...splitArguments(args), bare, unknown });
     }
     #counter(text) {
       return this.#flags.readBigInts ? BigInt(text) : Number(text);
     }
+    #setFlag(flag, enabled, name = flag) {
+      this.#call('source');
+      this.#flags[flag] = requireBoolean(enabled, name);
+    }
     get sourceSQL() {
-      openState(this.#database, 'statement has been finalized');
-      return this.#sql;
+      return this.#call('source');
     }
     get expandedSQL() {
-      openState(this.#database, 'statement has been finalized');
-      return this.#expanded;
+      const sql = this.#call('expanded');
+      if (sql === null) fail('Error', 'ERR_SQLITE_ERROR', 'Expanded SQL text would exceed configured limits');
+      return sql;
     }
     setAllowBareNamedParameters(enabled) {
-      this.#flags.allowBareNamedParameters = requireBoolean(enabled, 'allowBareNamedParameters');
+      this.#setFlag('allowBareNamedParameters', enabled);
     }
     setAllowUnknownNamedParameters(enabled) {
-      this.#flags.allowUnknownNamedParameters = requireBoolean(enabled, 'allowUnknownNamedParameters');
+      this.#setFlag('allowUnknownNamedParameters', enabled, 'enabled');
     }
     setReadBigInts(enabled) {
-      this.#flags.readBigInts = requireBoolean(enabled, 'readBigInts');
+      this.#setFlag('readBigInts', enabled);
     }
     setReturnArrays(enabled) {
-      this.#flags.returnArrays = requireBoolean(enabled, 'returnArrays');
+      this.#setFlag('returnArrays', enabled);
     }
     columns() {
-      const { id } = openState(this.#database, 'statement has been finalized');
-      return nativeCall({ op: 'columns', id, sql: this.#sql }).map((column) => Object.assign(Object.create(null), {
+      return this.#call('columns').map((column) => Object.assign(Object.create(null), {
         column: column.column, database: column.database, name: column.name, table: column.table, type: column.type,
       }));
     }
@@ -197,42 +217,47 @@ const __sqlite = (() => {
       return rows.map((cells) => shapeRow(columns, cells, this.#flags.returnArrays));
     }
     iterate(...args) {
-      const { cursor, columns } = this.#execute('iterate', args);
-      return new StatementSyncIterator(CONSTRUCT, this.#database, cursor, columns, this.#flags.returnArrays);
+      const generation = this.#execute('iterate', args);
+      return new StatementSyncIterator(CONSTRUCT, (op) => this.#call(op, { generation }), this.#flags);
+    }
+    close() {
+      this.#call('finalize');
+    }
+    [Symbol.dispose]() {
+      try { this.#call('source'); } catch { return; }
+      this.close();
     }
   }
 
   // Node's iterator results have no prototype.
   const iteratorResult = (value, done) => Object.assign(Object.create(null), { done, value });
-  // Rows are stepped one `next()` at a time; the engine keeps the statement behind `cursor`.
+  // Rows are stepped one `next()` at a time, with the flags the statement has then.
   const IteratorBase = globalThis.Iterator || Object;
   class StatementSyncIterator extends IteratorBase {
-    #database;
-    #cursor;
+    #call;
+    #flags;
     #columns;
-    #asArray;
     #finished = false;
 
-    constructor(token, database, cursor, columns, asArray) {
+    constructor(token, call, flags) {
       super();
       if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
-      this.#database = database;
-      this.#cursor = cursor;
-      this.#columns = columns;
-      this.#asArray = asArray;
+      this.#call = call;
+      this.#flags = flags;
     }
     next() {
-      openState(this.#database, 'statement has been finalized');
-      if (this.#finished) return iteratorResult(null, true);
-      // A failed step leaves the iterator active: the next call fails the same way.
-      const reply = nativeCall({ op: 'next', cursor: this.#cursor });
-      this.#finished = Boolean(reply.done);
-      if (reply.done) return iteratorResult(null, true);
-      return iteratorResult(shapeRow(this.#columns, reply.row, this.#asArray), false);
+      if (this.#finished) return this.return();
+      const reply = this.#call('next');
+      if (reply.done) {
+        this.#finished = true;
+        return iteratorResult(null, true);
+      }
+      if (reply.columns) this.#columns = reply.columns;
+      return iteratorResult(shapeRow(this.#columns, reply.row, this.#flags.returnArrays), false);
     }
+    // After the end it only asks whether the statement is still there.
     return() {
-      openState(this.#database, 'statement has been finalized');
-      if (!this.#finished) nativeCall({ op: 'finish', cursor: this.#cursor });
+      this.#call(this.#finished ? 'source' : 'finish');
       this.#finished = true;
       return iteratorResult(null, true);
     }
@@ -280,14 +305,22 @@ const __sqlite = (() => {
       const { id } = openState(this);
       nativeCall({ op: 'defensive', id, active: requireBoolean(active, 'active') });
     }
-    prepare(sql) {
-      const { id } = openState(this);
+    prepare(sql, options) {
+      const state = openState(this);
       requireSql(sql);
-      const { expanded } = nativeCall({ op: 'prepare', id, sql });
-      return new StatementSync(CONSTRUCT, this, sql, expanded);
+      return new StatementSync(CONSTRUCT, state.id, sql, statementFlags(state, options));
     }
+    function(...args) {
+      const { id } = openState(this);
+      const [name] = args;
+      if (typeof name !== 'string') argumentType('The "name" argument must be a string.');
+      const { varargs, ...options } = functionOptions(args);
+      const callback = requireFunction(args[args.length < 3 ? 1 : 2], 'function');
+      nativeCall({ op: 'function', id, name, count: varargs ? -1 : callback.length, ...options }, undefined, callback);
+    }
+    // As in Node, this says nothing when the database is closed, or cannot close inside a callback.
     [Symbol.dispose]() {
-      if (states.get(this).id) this.close();
+      try { this.close(); } catch { /* it stays as it is */ }
     }
   }
 

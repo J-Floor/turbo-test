@@ -1,52 +1,110 @@
 //! The engine behind `node:sqlite` (`DatabaseSync` / `StatementSync`): bundled SQLite through
-//! rusqlite. `node_sqlite.js` speaks to it with one JSON request per call and gets one JSON
-//! response (`call`); the V8 binding is `node_sqlite_native.rs`. Connections live in a
-//! thread-local table (one worker thread per V8 isolate) until `close()` or `reset()`.
+//! rusqlite's bindings. `node_sqlite.js` speaks to it with one JSON request per call and gets one
+//! JSON response (`call`); the V8 binding is `node_sqlite_native.rs`, a prepared statement is
+//! `node_sqlite_statement.rs`. Connections live in a thread-local table (one worker thread per V8
+//! isolate) until `close()` or `reset()`.
+//!
+//! SQLite calls JavaScript functions in the middle of a request (`node_sqlite_callbacks.rs`), and
+//! those send requests of their own. So no borrow of the tables is held while SQLite runs.
 //!
 //! Value cells cross the boundary losslessly: JSON `null`, strings and finite numbers are
 //! themselves; integers, blobs and non-finite reals are tagged objects (`{"int": "…"}`,
 //! `{"blob": "<base64>"}`, `{"real": "…"}`). JavaScript numbers are always sent as `{"real"}`
 //! so that no float is rounded by a JSON parser.
 
+use crate::node_sqlite_callbacks as callbacks;
+use crate::node_sqlite_statement::Statement;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{
     config::DbConfig,
-    fallible_iterator::FallibleIterator,
+    ffi,
     types::{Value, ValueRef},
-    Batch, Connection, OpenFlags, Row, Rows, Statement,
+    Connection, OpenFlags,
 };
 use serde_json::{json, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::CStr;
-use std::mem::ManuallyDrop;
-use std::ptr::NonNull;
+use std::ffi::{c_int, CStr, CString};
+use std::rc::Rc;
 use std::time::Duration;
 
 /// 2^53 - 1: the largest integer a JavaScript number holds exactly.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// Everything this thread holds open. One value, so the drop order is defined: fields drop in
-/// declaration order, hence the cursors always go before the connections they borrow.
+/// The first number of statements at which `sweep` looks for the ones JavaScript has dropped.
+const SWEEP_AT: usize = 256;
+
+/// Everything this thread holds open.
 struct Registry {
-    cursors: RefCell<HashMap<u32, Cursor>>,
-    // Boxed: an open cursor's statement points at its connection, which must not move.
-    databases: RefCell<HashMap<u32, Box<Connection>>>,
-    next_cursor: Cell<u32>,
+    statements: RefCell<HashMap<u32, Rc<Statement>>>,
+    databases: RefCell<HashMap<u32, Rc<Database>>>,
+    next_statement: Cell<u32>,
     next_database: Cell<u32>,
+    sweep_at: Cell<usize>,
+}
+
+/// An open connection. Its statements hold it too, so it closes after the last of them.
+pub struct Database {
+    connection: Connection,
+    id: u32,
+    /// How many JavaScript callbacks of this connection are running now.
+    pub depth: Rc<Cell<u32>>,
+}
+
+impl Database {
+    pub fn handle(&self) -> *mut ffi::sqlite3 {
+        // SAFETY: the pointer is used only while `self` keeps the connection open.
+        unsafe { self.connection.handle() }
+    }
+
+    /// The error of a result code that is not `SQLITE_OK`, as SQLite describes it now.
+    pub fn check(&self, code: c_int) -> Result<(), Fault> {
+        match code {
+            ffi::SQLITE_OK => Ok(()),
+            _ => Err(self.fault()),
+        }
+    }
+
+    pub fn fault(&self) -> Fault {
+        let handle = self.handle();
+        // SAFETY: the connection is open; the message is copied before SQLite is called again.
+        let (code, message) = unsafe {
+            let message = CStr::from_ptr(ffi::sqlite3_errmsg(handle));
+            (
+                ffi::sqlite3_extended_errcode(handle),
+                message.to_string_lossy().into_owned(),
+            )
+        };
+        Fault::sqlite(code, message)
+    }
+}
+
+/// One call from JavaScript: the JSON request, and the V8 values that came with it.
+pub struct Request {
+    body: Json,
+    pub values: callbacks::Values,
+}
+
+impl std::ops::Deref for Request {
+    type Target = Json;
+
+    fn deref(&self) -> &Json {
+        &self.body
+    }
 }
 
 thread_local! {
     static REGISTRY: Registry = Registry {
-        cursors: RefCell::new(HashMap::new()),
+        statements: RefCell::new(HashMap::new()),
         databases: RefCell::new(HashMap::new()),
-        next_cursor: Cell::new(1),
+        next_statement: Cell::new(1),
         next_database: Cell::new(1),
+        sweep_at: Cell::new(SWEEP_AT),
     };
 }
 
 /// The next id after `next` that `in_use` does not hold, so a wrapped counter never replaces a
-/// live entry (dropping a connection that cursors still borrow).
+/// live entry.
 fn fresh_id(next: &Cell<u32>, in_use: impl Fn(u32) -> bool) -> u32 {
     loop {
         let id = next.get();
@@ -57,52 +115,49 @@ fn fresh_id(next: &Cell<u32>, in_use: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
-/// Close every connection this thread still holds (cursors first: they borrow the connection).
+/// Close every connection this thread still holds.
 pub fn reset() {
-    REGISTRY.with(|registry| {
-        registry.cursors.borrow_mut().clear();
-        registry.databases.borrow_mut().clear();
+    drop_statements(|_| true);
+    let databases = REGISTRY.with(|registry| registry.databases.take());
+    drop(databases);
+}
+
+/// Finalize the statements that `doomed` picks. SQLite can call back while it finalizes, so they
+/// leave the table first.
+fn drop_statements(doomed: impl Fn(&Statement) -> bool) {
+    let dropped: Vec<_> = REGISTRY.with(|registry| {
+        let mut statements = registry.statements.borrow_mut();
+        statements
+            .extract_if(|_, statement| doomed(statement))
+            .collect()
     });
+    drop(dropped);
 }
 
-/// A statement being stepped one row at a time by `iterate()`.
-///
-/// `rows` borrows `statement`, which borrows its connection in `Registry::databases`; both
-/// borrows are extended to `'static` in `open_cursor`. The statement is owned through a raw
-/// pointer (`Box::into_raw`) so that nothing retags it after `rows` borrowed it, and `Drop`
-/// drops `rows` first and frees the statement second.
-struct Cursor {
-    rows: ManuallyDrop<Rows<'static>>,
-    statement: NonNull<Statement<'static>>,
-    database: u32,
-    big_ints: bool,
-    /// The error a step failed with: Node steps again and fails the same way until `return()`.
-    failure: Option<Fault>,
-}
-
-impl Drop for Cursor {
-    fn drop(&mut self) {
-        // SAFETY: `rows` is dropped exactly once, here, before the statement it borrows is freed;
-        // `statement` came from `Box::into_raw` in `open_cursor` and is freed exactly once, here.
-        unsafe {
-            ManuallyDrop::drop(&mut self.rows);
-            drop(Box::from_raw(self.statement.as_ptr()));
-        }
+/// Finalize the statements whose JavaScript object is gone, as Node does when it collects one.
+/// Each sweep waits until the table has doubled, so that `prepare` stays cheap.
+fn sweep() {
+    let count = || REGISTRY.with(|registry| registry.statements.borrow().len());
+    if count() < REGISTRY.with(|registry| registry.sweep_at.get()) {
+        return;
     }
+    drop_statements(Statement::is_abandoned);
+    let next = (count() * 2).max(SWEEP_AT);
+    REGISTRY.with(|registry| registry.sweep_at.set(next));
 }
 
-#[derive(Clone)]
 /// An error as Node throws it: the JavaScript class, its `code` and message, and for a SQLite
 /// failure its `errcode` / `errstr`.
-struct Fault {
+#[derive(Debug)]
+pub struct Fault {
     class: &'static str,
-    code: &'static str,
-    message: String,
+    pub code: &'static str,
+    pub message: String,
     sqlite: Option<(i32, String)>,
 }
 
 impl Fault {
-    fn new(class: &'static str, code: &'static str, message: impl Into<String>) -> Fault {
+    pub fn new(class: &'static str, code: &'static str, message: impl Into<String>) -> Fault {
         Fault {
             class,
             code,
@@ -111,8 +166,15 @@ impl Fault {
         }
     }
 
-    fn state(message: impl Into<String>) -> Fault {
+    pub fn state(message: impl Into<String>) -> Fault {
         Fault::new("Error", "ERR_INVALID_STATE", message)
+    }
+
+    pub fn sqlite(code: c_int, message: String) -> Fault {
+        Fault {
+            sqlite: Some((code, error_string(code))),
+            ..Fault::new("Error", "ERR_SQLITE_ERROR", message)
+        }
     }
 
     fn to_json(&self) -> Json {
@@ -139,26 +201,27 @@ impl From<rusqlite::Error> for Fault {
                 failure.extended_code,
                 message.clone().unwrap_or_else(|| error.to_string()),
             ),
-            // a prepare failure: `msg` is SQLite's own text, without the SQL and offset
-            rusqlite::Error::SqlInputError { error, msg, .. } => (error.extended_code, msg.clone()),
             other => (rusqlite::ffi::SQLITE_ERROR, other.to_string()),
         };
-        Fault {
-            sqlite: Some((code, error_string(code))),
-            ..Fault::new("Error", "ERR_SQLITE_ERROR", message)
-        }
+        Fault::sqlite(code, message)
     }
 }
 
-fn text<'a>(request: &'a Json, key: &str) -> &'a str {
+/// A string for SQLite, which ends at a null character as it does in Node.
+pub fn c_text(text: &str) -> CString {
+    let end = text.find('\0').unwrap_or(text.len());
+    CString::new(&text[..end]).unwrap_or_default()
+}
+
+pub fn text<'a>(request: &'a Json, key: &str) -> &'a str {
     request[key].as_str().unwrap_or("")
 }
 
-fn flag(request: &Json, key: &str) -> bool {
+pub fn flag(request: &Json, key: &str) -> bool {
     request[key].as_bool().unwrap_or(false)
 }
 
-fn items<'a>(request: &'a Json, key: &str) -> &'a [Json] {
+pub fn items<'a>(request: &'a Json, key: &str) -> &'a [Json] {
     request[key].as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -166,15 +229,29 @@ fn not_open() -> Fault {
     Fault::state("database is not open")
 }
 
-fn with_database<T>(
-    request: &Json,
-    work: impl FnOnce(&Connection) -> Result<T, Fault>,
-) -> Result<T, Fault> {
-    let id = request["id"].as_u64().unwrap_or(0) as u32;
-    REGISTRY.with(|registry| match registry.databases.borrow().get(&id) {
-        Some(database) => work(database),
-        None => Err(not_open()),
-    })
+fn number(request: &Json, key: &str) -> u32 {
+    request[key].as_u64().unwrap_or(0) as u32
+}
+
+fn database_of(request: &Request) -> Result<Rc<Database>, Fault> {
+    let id = number(request, "id");
+    let found = REGISTRY.with(|registry| registry.databases.borrow().get(&id).cloned());
+    found.ok_or_else(not_open)
+}
+
+fn statement_of(request: &Request) -> Result<Rc<Statement>, Fault> {
+    let id = number(request, "statement");
+    let found = REGISTRY.with(|registry| registry.statements.borrow().get(&id).cloned());
+    found.ok_or_else(|| Fault::state("statement has been finalized"))
+}
+
+/// The statement, unless it is running: SQLite cannot enter one twice.
+fn idle_statement(request: &Request) -> Result<Rc<Statement>, Fault> {
+    let statement = statement_of(request)?;
+    if statement.is_busy() {
+        return Err(Fault::state("statement is already being executed"));
+    }
+    Ok(statement)
 }
 
 fn open_flags(read_only: bool) -> OpenFlags {
@@ -214,89 +291,104 @@ fn open_fault(error: rusqlite::Error, location: &str) -> Fault {
     fault
 }
 
-fn open(request: &Json) -> Result<Json, Fault> {
+fn open(request: &Request) -> Result<Json, Fault> {
     let flags = open_flags(flag(request, "readOnly"));
     let location = text(request, "location");
-    let database = Connection::open_with_flags(location, flags)
+    let connection = Connection::open_with_flags(location, flags)
         .map_err(|error| open_fault(error, location))?;
-    configure(&database, request)?;
+    configure(&connection, request)?;
     let id = REGISTRY.with(|registry| {
-        let id = fresh_id(&registry.next_database, |id| {
-            registry.databases.borrow().contains_key(&id)
-        });
-        registry
-            .databases
-            .borrow_mut()
-            .insert(id, Box::new(database));
+        let mut databases = registry.databases.borrow_mut();
+        let id = fresh_id(&registry.next_database, |id| databases.contains_key(&id));
+        let database = Database {
+            connection,
+            id,
+            depth: Rc::new(Cell::new(0)),
+        };
+        databases.insert(id, Rc::new(database));
         id
     });
     Ok(json!(id))
 }
 
-fn close(request: &Json) -> Result<Json, Fault> {
-    let id = request["id"].as_u64().unwrap_or(0) as u32;
-    let closed = REGISTRY.with(|registry| {
-        let mut cursors = registry.cursors.borrow_mut();
-        cursors.retain(|_, cursor| cursor.database != id);
-        registry.databases.borrow_mut().remove(&id)
-    });
-    closed.map(|_| Json::Null).ok_or_else(not_open)
+fn close(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    if database.depth.get() > 0 {
+        return Err(Fault::state(
+            "database cannot be closed while in a callback",
+        ));
+    }
+    drop_statements(|statement| statement.database.id == database.id);
+    REGISTRY.with(|registry| registry.databases.borrow_mut().remove(&database.id));
+    Ok(Json::Null)
 }
 
-fn exec(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| {
-        database.execute_batch(text(request, "sql"))?;
-        Ok(Json::Null)
-    })
-}
-
-fn defensive(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| {
-        let active = flag(request, "active");
-        database.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)?;
-        Ok(Json::Null)
-    })
-}
-
-/// The first statement of `sql`, as Node prepares it: text after it is ignored.
-fn first_statement<'a>(database: &'a Connection, sql: &str) -> Result<Statement<'a>, Fault> {
-    let first = Batch::new(database, sql).next()?;
-    first.ok_or_else(|| {
-        Fault::new(
-            "TypeError",
-            "ERR_INVALID_ARG_VALUE",
-            "The SQL query contains no statements.",
+fn exec(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    let sql = c_text(text(request, "sql"));
+    // SAFETY: the connection is open and `sql` ends with a null character.
+    let code = unsafe {
+        ffi::sqlite3_exec(
+            database.handle(),
+            sql.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
-    })
+    };
+    database.check(code).map(|()| Json::Null)
 }
 
-fn prepare(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| {
-        let statement = first_statement(database, text(request, "sql"))?;
-        Ok(json!({"expanded": statement.expanded_sql()}))
-    })
+fn defensive(request: &Request) -> Result<Json, Fault> {
+    let active = flag(request, "active");
+    let database = database_of(request)?;
+    let connection = &database.connection;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)?;
+    Ok(Json::Null)
 }
 
-fn in_transaction(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| Ok(json!(!database.is_autocommit())))
+fn prepare(request: &Request) -> Result<Json, Fault> {
+    let database = database_of(request)?;
+    let owner = request.values.owner.clone();
+    let statement = Statement::prepare(database, text(request, "sql"), owner)?;
+    sweep();
+    let id = REGISTRY.with(|registry| {
+        let mut statements = registry.statements.borrow_mut();
+        let id = fresh_id(&registry.next_statement, |id| statements.contains_key(&id));
+        statements.insert(id, Rc::new(statement));
+        id
+    });
+    Ok(json!(id))
 }
 
-fn columns(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| {
-        let statement = first_statement(database, text(request, "sql"))?;
-        let types = statement.columns();
-        let described = statement.columns_with_metadata();
-        let columns = described.iter().zip(&types).map(|(column, declared)| {
-            json!({
-                "column": column.origin_name(),
-                "database": column.database_name(),
-                "name": column.name(),
-                "table": column.table_name(),
-                "type": declared.decl_type(),
-            })
-        });
-        Ok(Json::Array(columns.collect()))
-    })
+/// `close()` of a statement.
+fn finalize(request: &Request) -> Result<Json, Fault> {
+    let statement = idle_statement(request)?;
+    let id = number(request, "statement");
+    REGISTRY.with(|registry| registry.statements.borrow_mut().remove(&id));
+    drop(statement);
+    Ok(Json::Null)
+}
+
+fn in_transaction(request: &Request) -> Result<Json, Fault> {
+    Ok(json!(!database_of(request)?.connection.is_autocommit()))
+}
+
+fn define_function(request: &Request) -> Result<Json, Fault> {
+    callbacks::define_function(&*database_of(request)?, request)?;
+    Ok(Json::Null)
+}
+
+fn columns(request: &Request) -> Result<Json, Fault> {
+    Ok(statement_of(request)?.columns())
+}
+
+fn source_sql(request: &Request) -> Result<Json, Fault> {
+    Ok(json!(statement_of(request)?.source_sql()))
+}
+
+fn expanded_sql(request: &Request) -> Result<Json, Fault> {
+    Ok(json!(statement_of(request)?.expanded_sql()))
 }
 
 fn unbindable(index: usize) -> Fault {
@@ -318,7 +410,7 @@ fn parse_integer(digits: &str) -> Result<Value, Fault> {
 }
 
 /// The SQLite value for one encoded JavaScript argument, bound to parameter `index`.
-fn to_value(cell: &Json, index: usize) -> Result<Value, Fault> {
+pub fn to_value(cell: &Json, index: usize) -> Result<Value, Fault> {
     let tagged = cell.as_object().and_then(|object| object.iter().next());
     match (cell, tagged) {
         (Json::Null, _) => Ok(Value::Null),
@@ -343,84 +435,7 @@ fn tagged_value(tag: &str, digits: &str, index: usize) -> Result<Value, Fault> {
     }
 }
 
-fn bind_value(statement: &mut Statement<'_>, index: usize, cell: &Json) -> Result<(), Fault> {
-    statement.raw_bind_parameter(index, to_value(cell, index)?)?;
-    Ok(())
-}
-
-/// The parameter's name, unless it is anonymous: `?` has none, and `?NNN` is positional too.
-fn parameter_name<'a>(statement: &'a Statement<'_>, index: usize) -> Option<&'a str> {
-    statement
-        .parameter_name(index)
-        .filter(|name| !name.starts_with('?'))
-}
-
-/// Node's "bare" names: each parameter without its prefix character, so that the key `1` binds
-/// `?1`. Only a plain `?` has no name.
-fn bare_names(statement: &Statement<'_>) -> Result<HashMap<String, usize>, Fault> {
-    let mut names = HashMap::new();
-    for index in 1..=statement.parameter_count() {
-        let Some(full) = statement.parameter_name(index) else {
-            continue;
-        };
-        let bare: String = full.chars().skip(1).collect();
-        if let Some(earlier) = names.insert(bare.clone(), index) {
-            let first = statement.parameter_name(earlier).unwrap_or("");
-            return Err(Fault::state(format!(
-                "Cannot create bare named parameter '{bare}' because of conflicting names '{first}' and '{full}'."
-            )));
-        }
-    }
-    Ok(names)
-}
-
-/// The index a named key binds to: the key as written, else (when allowed) without its prefix.
-fn named_index(
-    statement: &Statement<'_>,
-    key: &str,
-    bare: &mut Option<HashMap<String, usize>>,
-    allow_bare: bool,
-) -> Result<Option<usize>, Fault> {
-    if let Some(index) = statement.parameter_index(key)? {
-        return Ok(Some(index));
-    }
-    if !allow_bare {
-        return Ok(None);
-    }
-    if bare.is_none() {
-        *bare = Some(bare_names(statement)?);
-    }
-    Ok(bare.as_ref().and_then(|names| names.get(key)).copied())
-}
-
-fn bind_named(statement: &mut Statement<'_>, request: &Json) -> Result<(), Fault> {
-    let mut bare = None;
-    for pair in items(request, "named") {
-        let key = pair[0].as_str().unwrap_or("");
-        let index = named_index(statement, key, &mut bare, flag(request, "bare"))?;
-        match index {
-            Some(index) => bind_value(statement, index, &pair[1])?,
-            None if flag(request, "unknown") => {}
-            None => return Err(Fault::state(format!("Unknown named parameter '{key}'"))),
-        }
-    }
-    Ok(())
-}
-
-/// Anonymous values fill the parameters that have no name, in order.
-fn bind_positional(statement: &mut Statement<'_>, request: &Json) -> Result<(), Fault> {
-    let mut index = 1;
-    for cell in items(request, "positional") {
-        while parameter_name(statement, index).is_some() {
-            index += 1;
-        }
-        bind_value(statement, index, cell)?;
-        index += 1;
-    }
-    Ok(())
-}
-
-fn out_of_range(value: i64) -> Fault {
+pub fn out_of_range(value: i64) -> Fault {
     Fault::new(
         "RangeError",
         "ERR_OUT_OF_RANGE",
@@ -446,7 +461,7 @@ fn real_cell(value: f64) -> Json {
     }
 }
 
-fn cell(value: ValueRef<'_>, big_ints: bool) -> Result<Json, Fault> {
+pub fn cell(value: ValueRef<'_>, big_ints: bool) -> Result<Json, Fault> {
     match value {
         ValueRef::Null => Ok(Json::Null),
         ValueRef::Integer(integer) => integer_cell(integer, big_ints),
@@ -456,145 +471,58 @@ fn cell(value: ValueRef<'_>, big_ints: bool) -> Result<Json, Fault> {
     }
 }
 
-fn read_row(row: &Row<'_>, big_ints: bool) -> Result<Json, Fault> {
-    let cells = (0..row.as_ref().column_count())
-        .map(|column| cell(row.get_ref(column)?, big_ints))
-        .collect::<Result<Vec<_>, Fault>>()?;
-    Ok(Json::Array(cells))
-}
-
-/// Step the statement: `get` stops after the first row, `run` reads none, `all` keeps every row.
-fn step(statement: &mut Statement<'_>, request: &Json) -> Result<Vec<Json>, Fault> {
-    let operation = text(request, "op");
-    let mut kept = Vec::new();
-    let mut rows = statement.raw_query();
-    while let Some(row) = rows.next()? {
-        if operation != "run" {
-            kept.push(read_row(row, flag(request, "bigints"))?);
-        }
-        if operation == "get" {
-            break;
-        }
-    }
-    Ok(kept)
-}
-
-/// `run`, `get` and `all`: bind, step, and report the rows with the connection's counters.
-fn column_names(statement: &Statement<'_>) -> Vec<String> {
-    let names = statement.column_names();
-    names.into_iter().map(String::from).collect()
-}
-
-fn bind_all(statement: &mut Statement<'_>, request: &Json) -> Result<(), Fault> {
-    bind_named(statement, request)?;
-    bind_positional(statement, request)
-}
-
-fn query(request: &Json) -> Result<Json, Fault> {
-    with_database(request, |database| {
-        let mut statement = first_statement(database, text(request, "sql"))?;
-        bind_all(&mut statement, request)?;
-        let expanded = statement.expanded_sql();
-        let names = column_names(&statement);
-        let rows = step(&mut statement, request)?;
-        drop(statement);
-        Ok(json!({
-            "expanded": expanded,
-            "columns": names,
-            "rows": rows,
-            "changes": database.changes().to_string(),
-            "rowid": database.last_insert_rowid().to_string(),
-        }))
-    })
-}
-
-fn open_cursor(statement: Statement<'_>, database: u32, big_ints: bool) -> Cursor {
-    let statement = NonNull::from(Box::leak(Box::new(statement))).cast::<Statement<'static>>();
-    // SAFETY: the statement is heap-allocated and owned through `statement` alone (freed in
-    // `Cursor::drop`), so it neither moves nor is retagged while `rows` borrows it. The extended
-    // lifetimes never outlive their referents: a cursor lives only in `Registry::cursors`, its
-    // connection is boxed in `Registry::databases`, `close` and `reset` drop every cursor before
-    // the connection, and `Registry` declares `cursors` before `databases`, so thread teardown
-    // drops them in that order too. `Cursor::drop` drops `rows` before freeing the statement.
-    let rows = unsafe { (*statement.as_ptr()).raw_query() };
-    Cursor {
-        rows: ManuallyDrop::new(rows),
-        statement,
-        database,
-        big_ints,
-        failure: None,
+/// `run`, `get` and `all`: bind, step, and report the rows, or the connection's counters.
+fn query(request: &Request) -> Result<Json, Fault> {
+    let statement = idle_statement(request)?;
+    statement.restart(request)?;
+    let _busy = statement.occupy();
+    let big_ints = flag(request, "bigints");
+    match text(request, "op") {
+        "run" => statement.run(),
+        "get" => statement.first_row(big_ints),
+        _ => statement.every_row(big_ints),
     }
 }
 
-/// `iterate`: bind the statement and keep it, unstepped, behind a cursor id.
-fn iterate(request: &Json) -> Result<Json, Fault> {
-    let database = request["id"].as_u64().unwrap_or(0) as u32;
-    with_database(request, |connection| {
-        let mut statement = first_statement(connection, text(request, "sql"))?;
-        bind_all(&mut statement, request)?;
-        let (expanded, columns) = (statement.expanded_sql(), column_names(&statement));
-        let cursor = open_cursor(statement, database, flag(request, "bigints"));
-        let id = REGISTRY.with(|registry| {
-            let id = fresh_id(&registry.next_cursor, |id| {
-                registry.cursors.borrow().contains_key(&id)
-            });
-            registry.cursors.borrow_mut().insert(id, cursor);
-            id
-        });
-        Ok(json!({"cursor": id, "expanded": expanded, "columns": columns}))
-    })
+/// `iterate`: bind the statement and leave it unstepped. Its iterators know by the generation
+/// whether they are still the last one.
+fn iterate(request: &Request) -> Result<Json, Fault> {
+    let statement = idle_statement(request)?;
+    statement.restart(request)?;
+    Ok(json!(statement.generation()))
 }
 
-fn step_cursor(cursor: &mut Cursor) -> Result<Option<Json>, Fault> {
-    let big_ints = cursor.big_ints;
-    match cursor.rows.next()? {
-        Some(row) => Ok(Some(read_row(row, big_ints)?)),
-        None => Ok(None),
+/// `next`: one more row, or `{"done": true}`.
+fn next(request: &Request) -> Result<Json, Fault> {
+    let statement = idle_statement(request)?;
+    if number(request, "generation") != statement.generation() {
+        return Err(Fault::state("iterator was invalidated"));
     }
+    let _busy = statement.occupy();
+    statement.next_row(flag(request, "bigints"))
 }
 
-/// `next`: one more row, `{"done": true}` (the cursor is then gone), or the error of a failed step
-/// (the cursor stays, and fails the same way again).
-fn next(request: &Json) -> Result<Json, Fault> {
-    let id = request["cursor"].as_u64().unwrap_or(0) as u32;
-    REGISTRY.with(|registry| {
-        let mut cursors = registry.cursors.borrow_mut();
-        let cursor = cursors.get_mut(&id).ok_or_else(not_open)?;
-        let stepped = match &cursor.failure {
-            Some(failure) => Err(failure.clone()),
-            None => step_cursor(cursor),
-        };
-        if let Err(failure) = &stepped {
-            cursor.failure = Some(failure.clone());
-        }
-        if matches!(stepped, Ok(None)) {
-            cursors.remove(&id);
-        }
-        Ok(match stepped? {
-            Some(row) => json!({"row": row}),
-            None => json!({"done": true}),
-        })
-    })
-}
-
-/// `finish`: drop a cursor, which resets its statement.
-fn finish(request: &Json) -> Result<Json, Fault> {
-    let id = request["cursor"].as_u64().unwrap_or(0) as u32;
-    REGISTRY.with(|registry| registry.cursors.borrow_mut().remove(&id));
+/// `finish`: `return()` of an iterator.
+fn finish(request: &Request) -> Result<Json, Fault> {
+    idle_statement(request)?.reset();
     Ok(Json::Null)
 }
 
-type Operation = fn(&Json) -> Result<Json, Fault>;
+type Operation = fn(&Request) -> Result<Json, Fault>;
 
 const OPERATIONS: &[(&str, Operation)] = &[
     ("open", open),
     ("close", close),
     ("exec", exec),
     ("prepare", prepare),
+    ("finalize", finalize),
+    ("function", define_function),
     ("transaction", in_transaction),
-    ("columns", columns),
-    ("run", query),
     ("defensive", defensive),
+    ("columns", columns),
+    ("source", source_sql),
+    ("expanded", expanded_sql),
+    ("run", query),
     ("get", query),
     ("all", query),
     ("iterate", iterate),
@@ -602,7 +530,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("finish", finish),
 ];
 
-fn dispatch(request: &Json) -> Result<Json, Fault> {
+fn dispatch(request: &Request) -> Result<Json, Fault> {
     let operation = text(request, "op");
     match OPERATIONS.iter().find(|(name, _)| *name == operation) {
         Some((_, handler)) => handler(request),
@@ -613,10 +541,10 @@ fn dispatch(request: &Json) -> Result<Json, Fault> {
 }
 
 /// One request in, one response out: `{"ok": …}` or `{"error": {type, code, message, …}}`.
-pub fn call(request: &str) -> String {
+pub fn call(request: &str, values: callbacks::Values) -> String {
     let outcome = serde_json::from_str::<Json>(request)
         .map_err(|error| Fault::state(error.to_string()))
-        .and_then(|parsed| dispatch(&parsed));
+        .and_then(|body| dispatch(&Request { body, values }));
     match outcome {
         Ok(value) => json!({"ok": value}),
         Err(fault) => json!({"error": fault.to_json()}),

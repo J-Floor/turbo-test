@@ -32,6 +32,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `module.registerHooks`: resolve and load hooks as in Node 24, for what Vitest leaves to Node, which is
   packages, built-in modules and `require()`. Vite's `loadConfigFromFile` and `createServer` use one for
   the native config loader.
+- `node:sqlite`: `DatabaseSync.function()` defines SQL functions in JavaScript, which can use the same
+  database. `StatementSync` has `close()` and `Symbol.dispose`, `prepare()` takes options, and a
+  statement stays prepared: its iterator ends when it runs again, and `run()` steps once, as in Node.
 
 ### Fixed
 

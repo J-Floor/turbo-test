@@ -1,7 +1,7 @@
 use super::*;
 
 fn send(request: Json) -> Json {
-    serde_json::from_str(&call(&request.to_string())).unwrap()
+    serde_json::from_str(&call(&request.to_string(), Default::default())).unwrap()
 }
 
 fn open_memory() -> u64 {
@@ -25,8 +25,20 @@ fn real(value: &str) -> Json {
     json!({"real": value})
 }
 
+fn prepared(id: u64, sql: &str) -> Json {
+    send(json!({"op": "prepare", "id": id, "sql": sql}))
+}
+
 fn statement(op: &str, id: u64, sql: &str, extra: Json) -> Json {
-    let mut request = json!({"op": op, "id": id, "sql": sql, "bare": true});
+    let prepared = prepared(id, sql);
+    match prepared.get("ok") {
+        Some(statement) => execute(op, statement, extra),
+        None => prepared,
+    }
+}
+
+fn execute(op: &str, statement: &Json, extra: Json) -> Json {
+    let mut request = json!({"op": op, "statement": statement, "bare": true});
     for (key, value) in extra.as_object().unwrap() {
         request[key] = value.clone();
     }
@@ -57,7 +69,6 @@ fn rows_round_trip_with_column_names_and_every_value_type() {
     );
     assert_eq!(inserted["ok"]["changes"], "1");
     assert_eq!(inserted["ok"]["rowid"], "1");
-    assert_eq!(inserted["ok"]["rows"], json!([]));
     let all = statement("all", id, "SELECT * FROM t", json!({}));
     assert_eq!(all["ok"]["columns"], json!(["a", "b", "c", "d"]));
     assert_eq!(
@@ -230,22 +241,17 @@ fn unknown_named_parameters_throw_unless_allowed() {
 }
 
 #[test]
-fn ambiguous_bare_names_are_refused() {
+fn ambiguous_bare_names_are_refused_once() {
     let id = open_memory();
-    let reply = statement(
-        "get",
-        id,
-        "SELECT $k, @k",
-        json!({"named": [["k", real("1")]]}),
-    );
+    let select = prepared(id, "SELECT $k, @k")["ok"].clone();
+    let reply = execute("get", &select, json!({"named": [["k", real("1")]]}));
     assert_eq!(
         error_of(&reply).2,
         "Cannot create bare named parameter 'k' because of conflicting names '$k' and '@k'."
     );
-    let exact = statement(
+    let exact = execute(
         "get",
-        id,
-        "SELECT $k, @k",
+        &select,
         json!({"named": [["$k", real("1")], ["@k", real("2")]]}),
     );
     assert_eq!(exact["ok"]["rows"], json!([[1.0, 2.0]]));
@@ -327,22 +333,17 @@ fn syntax_errors_come_from_exec_and_prepare() {
 }
 
 #[test]
-fn prepare_reports_the_statement_with_unbound_values_as_null() {
+fn the_expanded_sql_has_the_bound_values() {
     let id = open_memory();
-    let reply = send(json!({"op": "prepare", "id": id, "sql": "SELECT ?, :n"}));
-    assert_eq!(reply["ok"]["expanded"], "SELECT NULL, NULL");
-}
-
-#[test]
-fn running_reports_the_expanded_sql_of_the_bound_values() {
-    let id = open_memory();
-    let reply = statement(
+    let select = prepared(id, "SELECT ? a, :n b")["ok"].clone();
+    let expanded = || execute("expanded", &select, json!({}))["ok"].clone();
+    assert_eq!(expanded(), "SELECT NULL a, NULL b");
+    execute(
         "get",
-        id,
-        "SELECT ? a, :n b",
+        &select,
         json!({"positional": ["x"], "named": [[":n", real("2")]]}),
     );
-    assert_eq!(reply["ok"]["expanded"], "SELECT 'x' a, 2.0 b");
+    assert_eq!(expanded(), "SELECT 'x' a, 2.0 b");
 }
 
 #[test]
@@ -353,7 +354,7 @@ fn run_reports_changes_and_the_last_row_id() {
     assert_eq!(update["ok"]["changes"], "2");
     assert_eq!(update["ok"]["rowid"], "3");
     let select = statement("run", id, "SELECT * FROM r", json!({}));
-    assert_eq!(select["ok"]["rows"], json!([]), "run keeps no rows");
+    assert_eq!(select["ok"].get("rows"), None, "run keeps no rows");
     assert_eq!(select["ok"]["changes"], "2", "a SELECT leaves the counters");
 }
 
@@ -423,8 +424,8 @@ fn transactions_are_visible() {
 fn columns_describe_origin_and_declared_type() {
     let id = open_memory();
     exec_ok(id, "CREATE TABLE cols(a INTEGER, b TEXT)");
-    let reply =
-        send(json!({"op": "columns", "id": id, "sql": "SELECT a, b AS x, 1 + 1 AS y FROM cols"}));
+    let sql = "SELECT a, b AS x, 1 + 1 AS y FROM cols";
+    let reply = statement("columns", id, sql, json!({}));
     assert_eq!(
         reply["ok"],
         json!([
@@ -487,7 +488,7 @@ fn closed_and_unknown_databases_are_invalid_state() {
     for request in [
         json!({"op": "close", "id": id}),
         json!({"op": "exec", "id": id, "sql": "SELECT 1"}),
-        json!({"op": "all", "id": id, "sql": "SELECT 1"}),
+        json!({"op": "prepare", "id": id, "sql": "SELECT 1"}),
         json!({"op": "exec", "sql": "SELECT 1"}),
     ] {
         let reply = send(request);
@@ -510,7 +511,7 @@ fn reset_closes_every_connection() {
 
 #[test]
 fn malformed_and_unknown_requests_are_reported() {
-    let garbage: Json = serde_json::from_str(&call("{")).unwrap();
+    let garbage: Json = serde_json::from_str(&call("{", Default::default())).unwrap();
     assert_eq!(garbage["error"]["code"], "ERR_INVALID_STATE");
     let unknown = send(json!({"op": "vacuum"}));
     assert_eq!(
@@ -525,29 +526,26 @@ fn only_the_first_statement_is_prepared() {
     let reply = statement("all", id, "SELECT 1 AS a; SELECT 2 AS b", json!({}));
     assert_eq!(reply["ok"]["columns"], json!(["a"]));
     assert_eq!(reply["ok"]["rows"], json!([[1]]));
-    let prepared = send(json!({"op": "prepare", "id": id, "sql": "-- note\nSELECT 3; garbage"}));
-    assert_eq!(prepared["ok"]["expanded"], "-- note\nSELECT 3;");
+    let sql = "-- note\nSELECT 3; garbage";
+    for op in ["source", "expanded"] {
+        let reply = statement(op, id, sql, json!({}));
+        assert_eq!(reply["ok"], "-- note\nSELECT 3;");
+    }
 }
 
 #[test]
 fn sql_without_a_statement_is_refused() {
     let id = open_memory();
     for sql in ["", "   ", "-- just a comment"] {
-        for request in [
-            json!({"op": "prepare", "id": id, "sql": sql}),
-            json!({"op": "columns", "id": id, "sql": sql}),
-            json!({"op": "all", "id": id, "sql": sql}),
-        ] {
-            assert_eq!(
-                error_of(&send(request)),
-                (
-                    "TypeError",
-                    "ERR_INVALID_ARG_VALUE",
-                    "The SQL query contains no statements."
-                ),
-                "{sql:?}"
-            );
-        }
+        assert_eq!(
+            error_of(&prepared(id, sql)),
+            (
+                "TypeError",
+                "ERR_INVALID_ARG_VALUE",
+                "The SQL query contains no statements."
+            ),
+            "{sql:?}"
+        );
     }
 }
 
@@ -559,54 +557,73 @@ fn errors_without_a_sqlite_failure_are_still_sqlite_errors() {
     assert_eq!(reply["error"]["errstr"], "SQL logic error");
 }
 
-fn start(id: u64, sql: &str, extra: Json) -> Json {
-    statement("iterate", id, sql, extra)["ok"].clone()
+/// A started iterator: its statement and generation.
+fn start(id: u64, sql: &str, extra: Json) -> (Json, Json) {
+    let select = prepared(id, sql)["ok"].clone();
+    let generation = execute("iterate", &select, extra)["ok"].clone();
+    (select, generation)
 }
 
-fn pull(cursor: &Json) -> Json {
-    send(json!({"op": "next", "cursor": cursor}))
+fn pull_with((select, generation): &(Json, Json), big_ints: bool) -> Json {
+    let extra = json!({"generation": generation, "bigints": big_ints});
+    execute("next", select, extra)
+}
+
+fn pull(iterator: &(Json, Json)) -> Json {
+    pull_with(iterator, false)
+}
+
+fn finish(iterator: &(Json, Json)) -> Json {
+    execute("finish", &iterator.0, json!({}))
 }
 
 #[test]
-fn a_cursor_steps_one_row_at_a_time_until_done() {
+fn an_iterator_steps_one_row_at_a_time_until_done() {
     let id = open_memory();
-    let started = start(
-        id,
-        "SELECT ? AS n UNION ALL SELECT 2",
-        json!({"positional": ["x"]}),
-    );
-    assert_eq!(started["columns"], json!(["n"]));
-    assert_eq!(started["expanded"], "SELECT 'x' AS n UNION ALL SELECT 2");
-    let cursor = &started["cursor"];
-    assert_eq!(pull(cursor)["ok"], json!({"row": ["x"]}));
-    assert_eq!(pull(cursor)["ok"], json!({"row": [2]}));
-    assert_eq!(pull(cursor)["ok"], json!({"done": true}));
-    assert_eq!(error_of(&pull(cursor)).1, "ERR_INVALID_STATE");
+    let sql = "SELECT ? AS n UNION ALL SELECT 2";
+    let rows = start(id, sql, json!({"positional": ["x"]}));
+    assert_eq!(pull(&rows)["ok"], json!({"row": ["x"], "columns": ["n"]}));
+    assert_eq!(pull(&rows)["ok"], json!({"row": [2]}));
+    assert_eq!(pull(&rows)["ok"], json!({"done": true}));
 }
 
 #[test]
-fn a_cursor_reads_big_ints_when_asked_and_reports_step_errors() {
+fn an_iterator_ends_when_its_statement_runs_again() {
     let id = open_memory();
-    let wide = start(id, "SELECT 9007199254740993", json!({"bigints": true}));
+    let rows = start(id, "SELECT 1 AS n UNION ALL SELECT 2", json!({}));
     assert_eq!(
-        pull(&wide["cursor"])["ok"],
-        json!({"row": [{"int": "9007199254740993"}]})
+        execute("get", &rows.0, json!({}))["ok"]["rows"],
+        json!([[1]])
     );
-    let narrow = start(id, "SELECT 9007199254740993", json!({}));
-    let failed = pull(&narrow["cursor"]);
-    assert_eq!(error_of(&failed).1, "ERR_OUT_OF_RANGE");
-    assert_eq!(
-        pull(&narrow["cursor"]),
-        failed,
-        "it fails the same way again"
-    );
-    let finished = send(json!({"op": "finish", "cursor": narrow["cursor"]}));
-    assert_eq!(finished["ok"], Json::Null);
-    assert_eq!(error_of(&pull(&narrow["cursor"])).1, "ERR_INVALID_STATE");
+    let invalid = ("Error", "ERR_INVALID_STATE", "iterator was invalidated");
+    assert_eq!(error_of(&pull(&rows)), invalid);
 }
 
 #[test]
-fn binding_errors_surface_when_the_cursor_is_created() {
+fn an_iterator_reads_big_ints_when_asked_and_goes_on_after_an_error() {
+    let id = open_memory();
+    let sql = "SELECT 9007199254740993 AS n UNION ALL SELECT 2";
+    let wide = pull_with(&start(id, sql, json!({})), true);
+    assert_eq!(wide["ok"]["row"], json!([{"int": "9007199254740993"}]));
+    let narrow = start(id, sql, json!({}));
+    assert_eq!(error_of(&pull(&narrow)).1, "ERR_OUT_OF_RANGE");
+    assert_eq!(pull(&narrow)["ok"]["row"], json!([2]), "as in Node");
+}
+
+#[test]
+fn an_iterator_learns_the_names_again_when_the_schema_changes() {
+    let id = open_memory();
+    exec_ok(id, "CREATE TABLE wide(a); INSERT INTO wide VALUES (1)");
+    let rows = start(id, "SELECT * FROM wide", json!({}));
+    exec_ok(id, "ALTER TABLE wide ADD COLUMN b DEFAULT 5");
+    assert_eq!(
+        pull(&rows)["ok"],
+        json!({"row": [1, 5], "columns": ["a", "b"]})
+    );
+}
+
+#[test]
+fn binding_errors_surface_when_the_iterator_is_created() {
     let id = open_memory();
     let reply = statement(
         "iterate",
@@ -618,54 +635,64 @@ fn binding_errors_surface_when_the_cursor_is_created() {
 }
 
 #[test]
-fn an_open_cursor_holds_its_table_until_finished() {
+fn an_open_iterator_holds_its_table_until_finished() {
     let id = open_memory();
     exec_ok(id, "CREATE TABLE held(a); INSERT INTO held VALUES (1), (2)");
-    let started = start(id, "SELECT a FROM held", json!({}));
-    assert_eq!(pull(&started["cursor"])["ok"], json!({"row": [1]}));
+    let rows = start(id, "SELECT a FROM held", json!({}));
+    assert_eq!(pull(&rows)["ok"]["row"], json!([1]));
     let drop_sql = json!({"op": "exec", "id": id, "sql": "DROP TABLE held"});
     assert_eq!(
         send(drop_sql.clone())["error"]["message"],
         "database table is locked"
     );
-    let finished = send(json!({"op": "finish", "cursor": started["cursor"]}));
-    assert_eq!(finished["ok"], Json::Null);
+    assert_eq!(finish(&rows)["ok"], Json::Null);
     assert_eq!(send(drop_sql)["ok"], Json::Null);
-    let again = send(json!({"op": "finish", "cursor": started["cursor"]}));
-    assert_eq!(again["ok"], Json::Null, "finishing twice is harmless");
+    assert_eq!(
+        finish(&rows)["ok"],
+        Json::Null,
+        "finishing twice is harmless"
+    );
 }
 
 #[test]
-fn closing_or_resetting_a_database_drops_its_cursors() {
+fn closing_or_resetting_a_database_finalizes_its_statements() {
     let first = open_memory();
     let second = open_memory();
-    let on_first = start(first, "SELECT 1 UNION ALL SELECT 2", json!({}));
-    let on_second = start(second, "SELECT 1 UNION ALL SELECT 2", json!({}));
+    let sql = "SELECT 1 AS n UNION ALL SELECT 2";
+    let on_first = start(first, sql, json!({}));
+    let on_second = start(second, sql, json!({}));
+    let gone = ("Error", "ERR_INVALID_STATE", "statement has been finalized");
     assert_eq!(send(json!({"op": "close", "id": first}))["ok"], Json::Null);
-    assert_eq!(error_of(&pull(&on_first["cursor"])).1, "ERR_INVALID_STATE");
-    assert_eq!(pull(&on_second["cursor"])["ok"], json!({"row": [1]}));
+    assert_eq!(error_of(&pull(&on_first)), gone);
+    assert_eq!(pull(&on_second)["ok"]["row"], json!([1]));
     reset();
-    assert_eq!(error_of(&pull(&on_second["cursor"])).1, "ERR_INVALID_STATE");
+    assert_eq!(error_of(&pull(&on_second)), gone);
+}
+
+#[test]
+fn a_statement_finalizes_once() {
+    let id = open_memory();
+    let select = prepared(id, "SELECT 1")["ok"].clone();
+    assert_eq!(execute("finalize", &select, json!({}))["ok"], Json::Null);
+    let again = execute("finalize", &select, json!({}));
+    assert_eq!(error_of(&again).2, "statement has been finalized");
 }
 
 #[test]
 fn ids_that_wrap_around_skip_the_ones_in_use() {
     let first = open_memory();
-    let cursor = start(first, "SELECT 1 UNION ALL SELECT 2", json!({}))["cursor"].clone();
+    let rows = start(first, "SELECT 1 UNION ALL SELECT 2", json!({}));
     REGISTRY.with(|registry| {
         registry.next_database.set(first as u32);
-        registry.next_cursor.set(cursor.as_u64().unwrap() as u32);
+        let statement = rows.0.as_u64().unwrap() as u32;
+        registry.next_statement.set(statement);
     });
     let second = open_memory();
     assert_ne!(second, first);
-    let other = start(second, "SELECT 5", json!({}))["cursor"].clone();
-    assert_ne!(other, cursor);
-    assert_eq!(
-        pull(&cursor)["ok"],
-        json!({"row": [1]}),
-        "the first cursor survives"
-    );
-    assert_eq!(pull(&other)["ok"], json!({"row": [5]}));
+    let other = start(second, "SELECT 5", json!({}));
+    assert_ne!(other.0, rows.0);
+    assert_eq!(pull(&rows)["ok"]["row"], json!([1]), "the first survives");
+    assert_eq!(pull(&other)["ok"]["row"], json!([5]));
     REGISTRY.with(|registry| registry.next_database.set(u32::MAX));
     let last = open_memory();
     let wrapped = open_memory();
