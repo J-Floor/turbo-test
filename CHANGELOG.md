@@ -46,6 +46,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - Text with half a surrogate pair reaches SQLite and child processes with U+FFFD in its place, as in
   Node. The call failed.
 - `stream.duplexPair`: a side that is destroyed ends the other side, as in Node 24.
+- `node:sqlite` opens databases with the defensive flag, as Node 24 does, and has the `defensive` option
+  and `enableDefensive()`.
 - `server.listen(otherServer)` takes over the open socket of the other server.
 - The global `WebSocket` works in a DOM environment again.
 - The `url` option of a DOM environment, from the config or the file, decides `location`, `document.URL`

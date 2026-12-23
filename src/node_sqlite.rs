@@ -197,6 +197,10 @@ fn configure(database: &Connection, request: &Json) -> Result<(), Fault> {
     let double_quotes = flag(request, "doubleQuotes");
     database.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, double_quotes)?;
     database.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, double_quotes)?;
+    database.set_db_config(
+        DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
+        flag(request, "defensive"),
+    )?;
     Ok(())
 }
 
@@ -242,6 +246,14 @@ fn close(request: &Json) -> Result<Json, Fault> {
 fn exec(request: &Json) -> Result<Json, Fault> {
     with_database(request, |database| {
         database.execute_batch(text(request, "sql"))?;
+        Ok(Json::Null)
+    })
+}
+
+fn defensive(request: &Json) -> Result<Json, Fault> {
+    with_database(request, |database| {
+        let active = flag(request, "active");
+        database.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)?;
         Ok(Json::Null)
     })
 }
@@ -582,6 +594,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("transaction", in_transaction),
     ("columns", columns),
     ("run", query),
+    ("defensive", defensive),
     ("get", query),
     ("all", query),
     ("iterate", iterate),

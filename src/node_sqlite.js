@@ -11,6 +11,7 @@ const __sqlite = (() => {
     returnArrays: false,
     allowBareNamedParameters: true,
     allowUnknownNamedParameters: false,
+    get defensive() { return nodeAtLeast(24); },
   };
   const UNBINDABLE = { unbindable: true };
   const CONSTRUCT = Symbol('construct');
@@ -261,7 +262,7 @@ const __sqlite = (() => {
       const state = states.get(this);
       if (state.id) invalidState('database is already open');
       state.id = nativeCall({
-        op: 'open', location: state.location, readOnly: state.readOnly, timeout: state.timeout,
+        op: 'open', location: state.location, defensive: state.defensive, readOnly: state.readOnly, timeout: state.timeout,
         foreignKeys: state.enableForeignKeyConstraints, doubleQuotes: state.enableDoubleQuotedStringLiterals,
       });
     }
@@ -274,6 +275,10 @@ const __sqlite = (() => {
       const { id } = openState(this);
       requireSql(sql);
       nativeCall({ op: 'exec', id, sql });
+    }
+    enableDefensive(active) {
+      const { id } = openState(this);
+      nativeCall({ op: 'defensive', id, active: requireBoolean(active, 'active') });
     }
     prepare(sql) {
       const { id } = openState(this);
