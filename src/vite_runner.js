@@ -13,6 +13,7 @@ const __viteRunner = (() => {
   // resolved id -> { raw, factory } (factory undefined: automock)
   const mocks = new Map();
   const mockExports = new Map();
+  const mockFiles = new Set(); // the keys of the mocks from files in __mocks__
   const fetchCache = new Map();
   const resolveCache = new Map();
   const externalCache = new Map();
@@ -368,10 +369,17 @@ const __viteRunner = (() => {
   }
 
   const mockIdOf = (key) => 'mock:' + key;
+  // a mock that failed is made anew for the next import
+  function keepMock(key, made) {
+    mockExports.set(key, made);
+    made.catch(() => { if (mockExports.get(key) === made) mockExports.delete(key); });
+    return made;
+  }
   // the mock of a module without a factory: a file in __mocks__, else one made from the module
   function generatedMock(key, mock, reply, callstack) {
     const mockFile = mock.spy ? null : manualMockFile(reply.file || key);
     if (mockFile) {
+      mockFiles.add(key);
       const mockReply = fetchModule(mockFile, mock.importer || state.entry);
       return mockReply.externalize ? importExternal(mockReply) : inlined(mockReply, callstack.concat(key));
     }
@@ -386,9 +394,7 @@ const __viteRunner = (() => {
     const mockId = mockIdOf(key);
     if (mockExports.has(key) && !pendingFactories.has(mockId)) return mockExports.get(key);
     if (typeof mock.factory !== 'function') {
-      const generated = (async () => generatedMock(key, mock, reply, callstack))();
-      mockExports.set(key, generated);
-      return generated;
+      return keepMock(key, (async () => generatedMock(key, mock, reply, callstack))());
     }
     const pending = resolveMockOnce(mockId, [...callstack, mockId], async () => {
       const exports = await factoryExports(mock, () => importActualReply(reply, [...callstack, mockId]));
@@ -409,8 +415,7 @@ const __viteRunner = (() => {
         },
       });
     });
-    mockExports.set(key, pending);
-    return pending;
+    return keepMock(key, pending);
   }
 
   // A module that is not there, or that Vite cannot transform, has the error of its import in the
@@ -486,7 +491,9 @@ const __viteRunner = (() => {
   function resetModules() {
     const skip = [/\/vitest\/dist\//, /vitest-virtual-\w+\/dist/, /@vitest\/dist/];
     for (const [id] of modules) if (!skip.some((re) => re.test(id))) modules.delete(id);
-    mockExports.clear();
+    // (what a factory gave stays, and what was made from a module)
+    for (const key of mockFiles) mockExports.delete(key);
+    mockFiles.clear();
     externalCache.clear(); // Node keeps what it has loaded, and a hook can answer anew
   }
 
