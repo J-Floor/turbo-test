@@ -32,6 +32,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- In the Vite module mode with `isolate: false`, the mocks of a file end with it.
 - With `isolate: false` every file keeps what a setup file has defined on the window: a
   `ResizeObserver`, properties of `navigator`, sizes of elements. It was gone from the second file on.
 - The `jsdom` and `happy-dom` environments have no `Worker` or `SharedWorker`, as in Vitest.

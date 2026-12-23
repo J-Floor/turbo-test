@@ -9,6 +9,7 @@ const __viteRunner = (() => {
   const state = { project: '', env: 'ssr', entry: '', stack: [], viteDebug: false };
   // id -> { exports, promise, evaluated, file, url }
   let modules = new Map();
+  let setupMocks = new Map(); // what the setup files of a kept isolate have mocked
   // resolved id -> { raw, factory } (factory undefined: automock)
   const mocks = new Map();
   const mockExports = new Map();
@@ -451,15 +452,25 @@ const __viteRunner = (() => {
   async function runSetup(project, env, setupFiles) {
     prepareRunner(project, env, '');
     for (const file of setupFiles) await runImport(file, undefined, []);
+    setupMocks = new Map(mocks);
   }
 
   async function runEntry(entry, project, env) {
+    resetMocks();
     prepareRunner(project, env, entry);
     await runImport(entry, undefined, []);
   }
 
-  function reset() { modules = new Map(); mocks.clear(); mockExports.clear(); pendingFactories.clear(); waitListeners.clear(); fetchCache.clear(); resolveCache.clear(); externalCache.clear(); state.stack = []; }
+  // The mocks of a file end with it; those of the setup files, which run once, are there again.
+  function resetMocks() {
+    for (const [key, mock] of mocks) if (setupMocks.get(key) !== mock) mockExports.delete(key);
+    mocks.clear();
+    for (const [key, mock] of setupMocks) mocks.set(key, mock);
+    pendingFactories.clear();
+    waitListeners.clear();
+    state.stack = [];
+  }
 
-  return { runFile, runSetup, runEntry, reset, CODE_DEFINITION };
+  return { runFile, runSetup, runEntry, CODE_DEFINITION };
 })();
 globalThis.__viteRunner = __viteRunner;
