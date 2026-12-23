@@ -16848,16 +16848,32 @@ fn drain_microtasks(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     }
 }
 
-/// Drain V8 foreground platform tasks (such as async WebAssembly.compile / instantiate
-/// completion callbacks and GC tasks) without blocking.
-fn pump_v8_platform(scope: &mut v8::PinScope) -> bool {
+/// Which of V8's own tasks a turn has run.
+#[derive(Debug, PartialEq)]
+enum V8Tasks {
+    None,
+    All,
+    /// Its time was up, and more may be left.
+    Some,
+}
+
+/// Runs V8's foreground tasks (such as the end of an async WebAssembly.compile, and GC tasks)
+/// without blocking, for 2 ms of a turn at most: on a single GC thread, marking is a task that posts
+/// itself anew until it is over, and would hold up every timer and handle for that long.
+fn pump_v8_platform(scope: &mut v8::PinScope) -> V8Tasks {
     let platform = v8::V8::get_current_platform();
-    let mut ran = false;
-    for _ in 0..64 {
-        if !v8::Platform::pump_message_loop(&platform, scope, false) {
-            break;
+    run_v8_tasks(|| v8::Platform::pump_message_loop(&platform, scope, false))
+}
+
+/// `next` runs one task, and says whether there was one.
+fn run_v8_tasks(mut next: impl FnMut() -> bool) -> V8Tasks {
+    let start = std::time::Instant::now();
+    let mut ran = V8Tasks::None;
+    while next() {
+        if start.elapsed() >= std::time::Duration::from_millis(2) {
+            return V8Tasks::Some;
         }
-        ran = true;
+        ran = V8Tasks::All;
     }
     ran
 }
@@ -16870,10 +16886,15 @@ fn step_macrotask(
     global: v8::Local<v8::Object>,
     promise: v8::Local<v8::Promise>,
 ) -> bool {
-    if pump_v8_platform(scope) {
+    let tasks = pump_v8_platform(scope);
+    if tasks == V8Tasks::All || crate::napi_host::run_native_task(scope) {
         return true;
     }
-    if crate::napi_host::run_native_task(scope) {
+    // no wait for a timer or a handle while V8 has tasks: only what is due now has its turn
+    if tasks == V8Tasks::Some && call_global_number(scope, global, "__ttNextWait") != 0.0 {
+        if poll_handles(scope, global, Some(0.0)) == Some(true) {
+            drain_microtasks(scope, global);
+        }
         return true;
     }
     let progressed = pace_backend_io(scope, global);
@@ -16928,13 +16949,25 @@ impl Sources {
 /// process has had the time to answer. Then give every source its turn. True when one had
 /// something, or an addon's work is still to come.
 fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> bool {
+    poll_handles(scope, global, None).unwrap_or_else(|| {
+        pace_real_wait(scope, global);
+        false
+    })
+}
+
+/// Waits for the open handles, until the next timer or `delay` in ms, and hands over what they have:
+/// whether that was anything. `None` without open handles.
+fn poll_handles(
+    scope: &mut v8::PinScope,
+    global: v8::Local<v8::Object>,
+    delay: Option<f64>,
+) -> Option<bool> {
     // every environment: a DOM test can hold handles too
     let sources = Sources::open(scope, global);
     if sources.none() {
-        pace_real_wait(scope, global);
-        return false;
+        return None;
     }
-    let delay = call_global_number(scope, global, "__ttNextWait");
+    let delay = delay.unwrap_or_else(|| call_global_number(scope, global, "__ttNextWait"));
     call_global_bool(scope, global, "__ttPaced");
     let timeout = crate::io_wait::timeout(delay);
     let woken = crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
@@ -16948,7 +16981,7 @@ fn pace_backend_io(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) -> b
     if sources.sockets {
         progressed |= call_global_bool(scope, global, "__ttTcpPump");
     }
-    progressed
+    Some(progressed)
 }
 
 /// A file that has started a process or read a file's times waits in real time also when nothing

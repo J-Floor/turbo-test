@@ -546,6 +546,25 @@ fn end_worker_reuse_and_forget_registry_drop_the_persistent_isolate() {
 }
 
 #[test]
+fn v8_tasks_leave_the_rest_of_a_turn_to_timers() {
+    let mut left = 3;
+    let few = || {
+        left -= 1;
+        left >= 0
+    };
+    assert_eq!(run_v8_tasks(few), V8Tasks::All);
+    assert_eq!(run_v8_tasks(|| false), V8Tasks::None);
+    let mut ran = 0;
+    let endless = || {
+        ran += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    };
+    assert_eq!(run_v8_tasks(endless), V8Tasks::Some);
+    assert!(ran <= 2, "{ran}");
+}
+
+#[test]
 fn drive_loop_gives_up_after_its_turn_budget() {
     let err = with_context(|scope, global| {
         eval(

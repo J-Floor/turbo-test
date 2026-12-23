@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- Timers and handles have their turn while V8 collects garbage: the marking of a large heap held up
+  the event loop for as long as it took.
 - `readFile`, `writeFile` and `appendFile` of `node:fs` obey `signal`, and the promised writes take an
   iterable. The signal was ignored, and an iterable was written as `[object AsyncGenerator]`.
 - With `isolate: false` a file that closes descriptor 1 or 2 closes it for itself only.
