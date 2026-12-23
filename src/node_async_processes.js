@@ -123,9 +123,7 @@ function __asyncChildStreams(child, modes) {
   [child.stdin, child.stdout, child.stderr] = child.stdio;
 }
 function __asyncChildSpawnError(child, data) {
-  const error = __asyncChildError(data);
-  Object.assign(error, { path: child.spawnfile, spawnargs: child.spawnargs.slice(1), syscall: 'spawn ' + child.spawnfile });
-  child.emit('error', error);
+  child.emit('error', data.code ? __processSpawnError('spawn', child.spawnfile, child.spawnargs.slice(1), data) : __asyncChildError(data));
 }
 function __asyncChildData(child, event) {
   const stream = child._pipes[event.fd];
@@ -355,14 +353,14 @@ function __execOutput(chunks, encoding) {
 }
 function __execError(error, command, code, signal, child, stdout, stderr) {
   if (!error && code === 0 && !signal) return null;
-  error ||= Object.assign(new Error('Command failed: ' + command + (stderr ? '\n' + stderr : '')), { code, killed: child.killed, signal });
-  return Object.assign(error, { cmd: command, stdout, stderr });
+  error ||= Object.assign(__processFailure(command, stderr), { code, killed: child.killed, signal });
+  return Object.assign(error, { cmd: command });
 }
 function __execPromisified(execute) {
   return (...args) => {
     let child;
     const promise = new Promise((resolve, reject) => {
-      child = execute(...args, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }));
+      child = execute(...args, (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout, stderr }));
     });
     promise.child = child;
     return promise;

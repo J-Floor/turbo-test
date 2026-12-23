@@ -4072,16 +4072,29 @@ const __fsConstants = {
 };
 __fs.constants = __fsConstants;
 __fs.promises.constants = __fsConstants;
-// os.constants: libuv's priorities everywhere; the host's signals; the errno numbers that Linux and
-// macOS share (left empty on Windows, whose numbering differs)
+// os.constants: libuv's priorities everywhere; the host's signals; the errno numbers of Linux and
+// macOS (left empty on Windows, whose numbering differs)
 __os.constants = {
   priority: { PRIORITY_LOW: 19, PRIORITY_BELOW_NORMAL: 10, PRIORITY_NORMAL: 0, PRIORITY_ABOVE_NORMAL: -7, PRIORITY_HIGH: -14, PRIORITY_HIGHEST: -20 },
   signals: __platformConstants.signals,
   errno: {},
 };
 if ((globalThis.__ttPlatform || 'darwin') !== 'win32') {
-  const names = ['EPERM', 'ENOENT', 'ESRCH', 'EINTR', 'EIO', 'ENXIO', 'E2BIG', 'ENOEXEC', 'EBADF', 'ECHILD', null, 'ENOMEM', 'EACCES', 'EFAULT', 'ENOTBLK', 'EBUSY', 'EEXIST', 'EXDEV', 'ENODEV', 'ENOTDIR', 'EISDIR', 'EINVAL', 'ENFILE', 'EMFILE', 'ENOTTY', 'ETXTBSY', 'EFBIG', 'ENOSPC', 'ESPIPE', 'EROFS', 'EMLINK', 'EPIPE', 'EDOM', 'ERANGE'];
+  const names = ['EPERM', 'ENOENT', 'ESRCH', 'EINTR', 'EIO', 'ENXIO', 'E2BIG', 'ENOEXEC', 'EBADF', 'ECHILD', null, 'ENOMEM', 'EACCES', 'EFAULT', null, 'EBUSY', 'EEXIST', 'EXDEV', 'ENODEV', 'ENOTDIR', 'EISDIR', 'EINVAL', 'ENFILE', 'EMFILE', 'ENOTTY', 'ETXTBSY', 'EFBIG', 'ENOSPC', 'ESPIPE', 'EROFS', 'EMLINK', 'EPIPE', 'EDOM', 'ERANGE'];
   names.forEach((n, i) => { if (n) __os.constants.errno[n] = i + 1; });
+  const differing = { // [Linux, macOS]
+    EAGAIN: [11, 35], EWOULDBLOCK: [11, 35], EDEADLK: [35, 11], ENAMETOOLONG: [36, 63], ENOLCK: [37, 77],
+    ENOSYS: [38, 78], ENOTEMPTY: [39, 66], ELOOP: [40, 62], ENOMSG: [42, 91], EIDRM: [43, 90], ENOSTR: [60, 99],
+    ENODATA: [61, 96], ETIME: [62, 101], ENOSR: [63, 98], ENOLINK: [67, 97], EPROTO: [71, 100], EMULTIHOP: [72, 95],
+    EBADMSG: [74, 94], EOVERFLOW: [75, 84], EILSEQ: [84, 92], ENOTSOCK: [88, 38], EDESTADDRREQ: [89, 39],
+    EMSGSIZE: [90, 40], EPROTOTYPE: [91, 41], ENOPROTOOPT: [92, 42], EPROTONOSUPPORT: [93, 43], EOPNOTSUPP: [95, 102],
+    ENOTSUP: [95, 45], EAFNOSUPPORT: [97, 47], EADDRINUSE: [98, 48], EADDRNOTAVAIL: [99, 49], ENETDOWN: [100, 50],
+    ENETUNREACH: [101, 51], ENETRESET: [102, 52], ECONNABORTED: [103, 53], ECONNRESET: [104, 54], ENOBUFS: [105, 55],
+    EISCONN: [106, 56], ENOTCONN: [107, 57], ETIMEDOUT: [110, 60], ECONNREFUSED: [111, 61], EHOSTUNREACH: [113, 65],
+    EALREADY: [114, 37], EINPROGRESS: [115, 36], ESTALE: [116, 70], EDQUOT: [122, 69], ECANCELED: [125, 89],
+  };
+  const column = globalThis.__ttPlatform === 'linux' ? 0 : 1;
+  for (const [name, numbers] of Object.entries(differing)) __os.constants.errno[name] = numbers[column];
 }
 const __constants = Object.assign({}, __os.constants.errno, __os.constants.priority, __os.constants.signals, __fsConstants);
 // the global timers (vi.useFakeTimers drives these same functions)

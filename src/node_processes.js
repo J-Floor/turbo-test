@@ -133,14 +133,23 @@ function __processDecode(bytes, encoding) {
 function __processCollected(bytes, mode, encoding) {
   return mode === 'pipe' ? __processDecode(bytes, encoding) : null;
 }
+// libuv's error for a child that did not start, or was ended for its time or its output.
+function __processSpawnError(call, file, args, { code, errno }) {
+  const number = errno ?? -globalThis.__nodeBuiltins.os.constants.errno[code];
+  return Object.assign(new Error(`${call} ${file} ${code}`), { errno: number, code, syscall: `${call} ${file}`, path: file, spawnargs: args });
+}
+// Node's `Command failed: ` with the whole command, then what the child wrote to stderr.
+function __processFailure(command, stderr) {
+  const said = stderr && stderr.length ? `\n${stderr}` : '';
+  return new Error(`Command failed: ${command}${said}`);
+}
 function __processResult(result, { file, args, stdio }, encoding) {
   result.stdout = __processCollected(result.stdout, stdio[1], encoding);
   result.stderr = __processCollected(result.stderr, stdio[2], encoding);
-  result.output = result.pid === 0 ? null : [null, result.stdout, result.stderr, ...stdio.slice(3).map(() => null)];
-  if (result.error) {
-    const details = result.error;
-    result.error = Object.assign(new Error('spawnSync ' + file + ' ' + details.code), details, { syscall: 'spawnSync ' + file, path: file, spawnargs: args });
-  } else delete result.error;
+  result.output = [null, result.stdout, result.stderr, ...stdio.slice(3).map(() => null)];
+  if (result.pid === 0) Object.assign(result, { output: null, stdout: undefined, stderr: undefined }); // never started
+  if (result.error) result.error = __processSpawnError('spawnSync', file, args, result.error);
+  else delete result.error;
   return result;
 }
 function __spawnSync(file, args = [], options = {}) {
@@ -158,18 +167,17 @@ function __spawnSync(file, args = [], options = {}) {
 }
 function __processChecked(result, command) {
   if (!result.error && result.status === 0) return result.stdout;
-  const error = result.error || new Error('Command failed: ' + command);
-  for (const key of ['pid', 'status', 'signal', 'stdout', 'stderr', 'output']) error[key] = result[key];
-  throw error;
+  throw Object.assign(result.error || __processFailure(command, result.stderr), result);
 }
 // Unless stdio is given, execSync and execFileSync pass the child's stderr on to the parent's.
 function __processRelayStderr(options, result) {
-  if (options.stdio === undefined && result.stderr && result.stderr.length) process.stderr.write(result.stderr);
+  if (options?.stdio === undefined && result.stderr && result.stderr.length) process.stderr.write(result.stderr);
   return result;
 }
 function __execFileSync(file, args = [], options = {}) {
   if (!Array.isArray(args) && args && typeof args === 'object') { options = args; args = []; }
-  return __processChecked(__processRelayStderr(options || {}, __spawnSync(file, args, options)), file);
+  const command = [file].concat(args || []).join(' ');
+  return __processChecked(__processRelayStderr(options, __spawnSync(file, args, options)), command);
 }
 function __execSync(command, options = {}) {
   __processString(command, 'command');
