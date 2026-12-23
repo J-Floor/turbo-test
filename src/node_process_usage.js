@@ -69,7 +69,7 @@ const __processUptime = () => __usageNative('__ttUptime', 'uptime')() + __loop.w
 // pending setImmediate (timers of an earlier file are not this run's), fake-clock timers included.
 // Before them, a name per open and referenced watcher, child process and net handle; HTTP's
 // connections are not reported.
-const __activeHandles = [() => Array.from(__fsWatchers).filter((watcher) => watcher._refed).map(() => 'FSEventWrap')];
+const __activeHandles = [() => Array.from(__fsWatchers.values()).filter((watcher) => watcher._refed).map(() => 'FSEventWrap')];
 function __processActiveResourcesInfo() {
   const pending = [...__loop.macro, ...__loop.fmacro].filter((timer) => timer.gen >= __loop.gen);
   const timeouts = pending.filter((timer) => !timer.immediate).map(() => 'Timeout');

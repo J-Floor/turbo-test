@@ -17,7 +17,7 @@ function __asyncChildHasRefed() {
 }
 function __asyncChildOtherWork() {
   // Loop is kept alive by something OTHER than our own poll timer.
-  if (__loop.internal.some((timer) => timer.gen === __loop.gen)) return true;
+  if (__fsWatchers.size || __loop.internal.some((timer) => timer.gen === __loop.gen)) return true;
   return __loop.macro.some((timer) => timer.gen === __loop.gen && timer.id !== __asyncChildTimer);
 }
 function __asyncChildStopPoll() {

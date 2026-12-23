@@ -17326,9 +17326,10 @@ fn poll_handles(
     let delay = delay.unwrap_or_else(|| call_global_number(scope, global, "__ttNextWait"));
     call_global_bool(scope, global, "__ttPaced");
     let timeout = crate::io_wait::timeout(delay);
-    let woken = crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
-    let mut progressed = sources.addon;
-    if woken && sources.watchers {
+    crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
+    // an open watcher keeps the loop alive too: its next event can come at any time
+    let mut progressed = sources.addon || sources.watchers;
+    if crate::fs_watch::has_events() {
         progressed |= call_global_bool(scope, global, "__ttFsWatchPump");
     }
     if sources.children {

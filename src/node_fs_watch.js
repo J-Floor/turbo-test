@@ -4,8 +4,9 @@ function __watchNative(operation, args) {
   if (result.error) throw Object.assign(new Error(result.error.message), result.error);
   return result.value;
 }
-// the open watchers, for process.getActiveResourcesInfo
-const __fsWatchers = new Set();
+// The open watchers by their native id. None has a timer: an event ends the wait of the drive loop,
+// which asks once which of them have something. A development server watches thousands of files.
+const __fsWatchers = new Map();
 class __FSWatcher extends __EventEmitter {
   constructor(path, options) {
     super();
@@ -15,9 +16,8 @@ class __FSWatcher extends __EventEmitter {
     this._id = __watchNative('open', { path, recursive: !!options.recursive });
     // as for a timer: a test run does not wait for a watcher, so only the flag is kept
     this._refed = options.persistent !== false;
-    __fsWatchers.add(this);
+    __fsWatchers.set(this._id, this);
     this._look = __captureAsyncContext(() => this._poll());
-    this._timer = __realTimers.setInterval(this._look, 10);
     const signal = options.signal;
     if (signal) {
       if (signal.aborted) this.close();
@@ -44,10 +44,9 @@ class __FSWatcher extends __EventEmitter {
   }
   close() {
     if (this._id === null) return;
-    __realTimers.clearInterval(this._timer);
     __watchNative('close', { id: this._id });
+    __fsWatchers.delete(this._id);
     this._id = null;
-    __fsWatchers.delete(this);
     __realJobs.queueMicrotask(() => this.emit('close'));
   }
   ref() { this._refed = true; return this; }
@@ -55,13 +54,14 @@ class __FSWatcher extends __EventEmitter {
 }
 // An event has come in while the drive loop waited.
 globalThis.__ttFsWatchPump = () => {
-  for (const watcher of [...__fsWatchers]) watcher._look();
+  // one that an earlier one's listener has closed is gone from the map
+  for (const id of __watchNative('ready', {})) __fsWatchers.get(id)?._look();
   return true;
 };
 // The native watchers of a file end with it: the next file finds none, and closing one later does
 // nothing.
 function __fsWatchReset() {
-  for (const watcher of __fsWatchers) watcher._id = null;
+  for (const watcher of __fsWatchers.values()) watcher._id = null;
   __fsWatchers.clear();
 }
 function __watchSignal(signal) {

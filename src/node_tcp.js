@@ -29,7 +29,7 @@ function __tcpNative(operation, args = {}, bytes) {
 // As in Node after what promises already have to do, not in the middle of it.
 const __tcpLater = (fn) => __realJobs.nextTick(fn);
 function __tcpOtherWork() {
-  if (__loop.nextTicks.length) return true;
+  if (__loop.nextTicks.length || __fsWatchers.size) return true;
   if (__loop.internal.some(timer => timer.gen === __loop.gen)) return true;
   return __loop.macro.some(timer => timer.gen === __loop.gen && timer.id !== __tcpPollTimer);
 }

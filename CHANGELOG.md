@@ -35,6 +35,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
+  timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands
+  of files, took 4 GB more than in Vitest and more than twice the time. A listener can close another
+  watcher that has an event too; that raised `Missing watch id`.
 - All timers that are due run before the event loop looks at its sockets and child processes again.
   It looked after each timer, so work that many timers started at once ran one after the other.
 - `crypto.subtle` and the callback forms of `scrypt`, `pbkdf2`, `hkdf` and `generateKeyPair` give timers
