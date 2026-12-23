@@ -995,35 +995,40 @@ globalThis.__ttMockFactoryError = (m) => {
 
 // await any async mock-factory results before the native loader drains them; a rejected factory
 // registers the error stand-in
-async function __ttSettlePendingMock(m) {
+function __ttSettlePendingMock(m) {
   if (!m.exports || typeof m.exports.then !== 'function') return;
+  return m.settled ||= __ttSettleMade(m); // (the queue and the end of the factory both ask)
+}
+async function __ttSettleMade(m) {
   try { m.exports = __ttStrictMock(await m.exports, m.key, m.spec, m.vitest !== false); }
   catch (e) {
-    if (m.early && __ttIsTooEarly(e)) return __ttLeaveToFile(m);
-    m.exports = __ttFactoryErrorMock(e, m.vitest !== false);
+    if (m.early?.factory && __ttEarlyReads.has(e)) __ttDeferMock(m.early);
+    else m.exports = __ttFactoryErrorMock(e, m.vitest !== false);
   }
 }
-const __ttLeftMocks = new Set(); // by prepass key
 const __ttIsTooEarly = (e) => e instanceof ReferenceError && / before initialization$/.test(e.message);
-// A factory of the prepass read a variable the file has not made yet: the file's own vi.mock call
-// runs it again. An import made until then gets the original.
-function __ttLeaveToFile(m) {
-  m.left = true;
-  __ttPrepassMocks.delete(m.early.prepassKey);
-  __ttLeftMocks.add(m.early.prepassKey);
-  globalThis.__ttRegisterMock(m.early.dir, m.spec, undefined);
-}
+// The errors of reading a variable of the file before the file has run.
+const __ttEarlyReads = new WeakSet();
 // (each on its own: one that never finishes holds up no other)
 // Without one it has settled at the return: a module that loads from a promise job asks for this too,
 // and no other job runs before that one ends.
+// A factory of the prepass is waited for only where the file imports its module statically. The
+// others are left running, for the import() that wants them: the test itself may have to let one go on.
 globalThis.__resolvePendingMocks = () => {
-  const waiting = (globalThis.__pendingMocks || []).filter((m) => typeof m.exports?.then === 'function');
-  return waiting.length ? __ttSettlePendingMocks(waiting) : Promise.resolve();
+  const needed = __ttNeededMocks.splice(0);
+  const waiting = (globalThis.__pendingMocks || [])
+    .filter((m) => typeof m.exports?.then === 'function' && (!m.early || needed.includes(m.early.making)));
+  return waiting.length ? Promise.all(waiting.map(__ttSettled)) : Promise.resolve();
 };
-async function __ttSettlePendingMocks(waiting) {
-  await Promise.all(waiting.map(__ttSettlePendingMock));
-  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => !m.left);
-}
+const __ttSettled = (m) => (m.early ? __ttAsyncFactories.get(m.early.making)?.done : __ttSettlePendingMock(m));
+const __ttNeededMocks = [];
+globalThis.__ttNeedMocksOf = (file) => {
+  __ttNeededMocks.push(...globalThis.__ttMocksBelow(globalThis.__dirnameOf(file), file));
+};
+// The queue without what a module's own calls put there: a factory of the prepass stays.
+globalThis.__ttDropOwnMocks = () => {
+  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => m.early);
+};
 
 // hooks for the Rust drive loop
 globalThis.__drainNextTicks = () => __loop.drainNextTicks();
@@ -6831,7 +6836,7 @@ globalThis.__ttImportWait = (dir, spec) => {
 };
 // ... and the promise the module-runner's lowered import() chains its require() on:
 // Promise.resolve() when nothing is pending, so the timing is unchanged.
-globalThis.__ttImportReady = (dir, spec) => globalThis.__ttImportWait(dir, spec) || Promise.resolve();
+globalThis.__ttImportReady = (dir, spec) => globalThis.__ttImportWait(dir, spec) || __ttMockReady(dir, spec) || Promise.resolve();
 // Register `exports` as the mock of `spec` from `dir` now; false when it cannot be (no loader
 // registry yet).
 function __ttRegisterMockNow(dir, spec, exports, key) {
@@ -6997,15 +7002,46 @@ const __ttMockWaiters = new Map();
 const __ttAsyncFactories = new Map();
 function __ttWatchFactory(key, made) {
   if (key && made instanceof Promise) {
-    const state = { made, finished: false };
+    const state = { finished: false };
     __ttAsyncFactories.set(key, state);
-    const finish = () => {
+    const finish = async () => {
+      if (__ttAsyncFactories.get(key) === state) await __ttRegisterFinished(key, made);
       state.finished = true;
-      if (__ttMockWaiters.has(key)) __ttRegisterFinished(key);
     };
-    made.then(finish, finish);
+    state.done = made.then(finish, finish);
   }
   return made;
+}
+// The mocks whose factory waits for the first import, as every factory does in vitest: it reads a
+// variable of the file, which is not there before the file runs. By mock key.
+const __ttDeferredMocks = new Map();
+function __ttDeferMock(mock) {
+  __ttDeferredMocks.set(mock.making, mock);
+  if (__ttMockWaiters.has(mock.making)) __ttStartDeferred(mock.making);
+}
+// Run the deferred factory of `key`, and those its factory waits for. (not in the prepass: the
+// variables are not there yet, and a waiting factory can wait on)
+function __ttStartDeferred(key, seen = new Set()) {
+  if (__ttInPrepass() || seen.has(key)) return;
+  seen.add(key);
+  const mock = __ttDeferredMocks.get(key);
+  if (mock) { __ttDeferredMocks.delete(key); __ttRunDeferred(mock); }
+  for (const next of __ttFactoryWaits.get(key) || []) __ttStartDeferred(next, seen);
+}
+function __ttRunDeferred({ spec, factory, dir, key, making }) {
+  // (as a doMock's: what it throws now is final)
+  const [, made] = __ttFactoryExports(spec, factory, true, true, dir);
+  if (typeof made?.then !== 'function') return __ttRegisterMockNow(dir, spec, __ttStrictMock(made, key, spec, true), key);
+  __ttQueueMock(spec, made, true, key);
+  globalThis.__pendingMocks.at(-1).early = { dir, making };
+}
+// A later mock or unmock of the module takes the place of a factory that has not finished.
+function __ttForgetFactory(dir, spec) {
+  if (!__ttDeferredMocks.size && !__ttAsyncFactories.size) return;
+  const key = dir && globalThis.__ttResolveSpec(dir, String(spec));
+  __ttDeferredMocks.delete(key);
+  __ttAsyncFactories.delete(key);
+  globalThis.__pendingMocks = (globalThis.__pendingMocks || []).filter((m) => m.early?.making !== key);
 }
 let __ttBodyTimeout; // of the test that started last; none while the file loads
 function __ttMockWaitLimit() {
@@ -7015,17 +7051,17 @@ function __ttMockWaitLimit() {
 }
 // A factory still running keeps its mock in the making after the prepass: an import of the module
 // must not get the original.
-globalThis.__ttFactoryRunning = (key) => __ttAsyncFactories.get(key)?.finished === false;
-// Register the mock an import waits for as soon as its factory has finished, out of the queue.
-async function __ttRegisterFinished(key) {
-  const { made } = __ttAsyncFactories.get(key);
+globalThis.__ttFactoryRunning = (key) => __ttDeferredMocks.has(key) || __ttAsyncFactories.get(key)?.finished === false;
+// Register a mock of the prepass, or one an import waits for, as soon as its factory has finished,
+// out of the queue.
+async function __ttRegisterFinished(key, made) {
   const queue = globalThis.__pendingMocks || [];
-  const at = queue.findIndex((m) => m.made === made);
+  const at = queue.findIndex((m) => m.made === made && (m.early || __ttMockWaiters.has(key)));
   if (at < 0) return;
   const [pending] = queue.splice(at, 1);
   await __ttSettlePendingMock(pending);
-  if (pending.left) return;
-  globalThis.__ttRegisterMock(__ttMockDir(), key, pending.exports);
+  if (__ttDeferredMocks.has(key)) return;
+  globalThis.__ttRegisterMock(pending.early?.dir || __ttMockDir(), pending.early ? pending.spec : key, pending.exports);
 }
 // The original modules being loaded right now, each as the factories whose code loads it.
 const __ttLoads = [];
@@ -7069,14 +7105,30 @@ globalThis.__ttMockWait = (key) => new Promise((done) => {
   const expire = () => { if (__ttDeadlineHeld(keys)) __ttHeldDeadlines.push(start); else end(true); };
   start();
   __ttMockWaiters.set(key, [...(__ttMockWaiters.get(key) || []), () => end(false)]);
-  if (__ttAsyncFactories.get(key)?.finished) __ttRegisterFinished(key);
+  __ttStartDeferred(key);
 });
+// The wait of a load that is no import(): none while the hoisted factories are being started.
+globalThis.__ttMockNow = (key) => (__ttFlushing || __ttInPrepass() ? undefined : globalThis.__ttMockWait(key));
+// What an import() that became a require waits for, if anything.
+function __ttMockReady(dir, spec) {
+  if (!__ttDeferredMocks.size && !__ttAsyncFactories.size) return undefined;
+  const key = globalThis.__ttResolveSpec(dir, String(spec));
+  if (!globalThis.__ttFactoryRunning(key)) return __ttWaitBelow(dir, String(spec));
+  const use = globalThis.__ttFactoryUse(key);
+  if (use === 'own') return undefined;
+  return globalThis.__ttMockWait(key).then((expired) => { if (expired && use === 'outside') throw __ttNeverCame(key, dir); });
+}
+const __ttNeverCame = (key, from) => new Error(`[turbo-test] import() of ${key} from ${from} waited for its vi.mock factory, which never finished`);
 globalThis.__ttMockSettled = (key) => {
   const waiting = __ttMockWaiters.get(key) || [];
   __ttMockWaiters.delete(key);
   for (const wake of waiting) wake();
 };
 function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, importOriginal }) {
+  if (making && __ttInPrepass() && __ttEarlyReads.has(e)) {
+    __ttDeferHoisted(spec, factory, dir, making);
+    return [false];
+  }
   // The entry's mock prepass (__ttMockPrepass) runs factories outside the module's scope; a
   // throw there is not registered — the module's own vi.mock call re-runs it in scope.
   // Until then an import of the module gets the original instead of waiting for it.
@@ -7090,19 +7142,31 @@ function __ttFactoryThrew(e, { spec, factory, vitest, isDoMock, dir, making, imp
     ? __ttLazyFactoryMock(() => __ttRunFactory(factory, importOriginal, making), vitest)
     : __ttFactoryErrorMock(e, vitest)];
 }
+// The prepass marks the factories that read a variable of the file at once: they are not even tried
+// before the file runs, so each still runs once.
+const __ttLateFactories = new WeakSet();
+globalThis.__ttLateFactory = (factory) => { __ttLateFactories.add(factory); return factory; };
+function __ttDeferHoisted(spec, factory, dir, making) {
+  __ttPrepassMocks.add(__ttPrepassKey(spec)); // the file's own call leaves it alone
+  __ttDeferMock({ spec: String(spec), factory, dir, making, key: __ttMockKey(spec) });
+}
 // the factory's mock: [false] when nothing is registered
 function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   // vitest passes `importOriginal` (a fn returning the real module, as a Promise) as the
   // factory's first arg — `vi.mock('x', async (importOriginal) => ({...await importOriginal(), y}))`.
   const importOriginal = () => __ttOriginal(dir, spec);
   const making = __ttMakingOf(dir, spec, vitest);
+  if (making && __ttLateFactories.has(factory) && __ttInPrepass()) {
+    __ttDeferHoisted(spec, factory, dir, making);
+    return [false];
+  }
   // ours, outside the try: an error here is the runtime's, not the factory's
   const leave = __ttEnterFactory(making);
   try {
     let made = typeof factory === 'function' ? factory(importOriginal) : factory;
     // In the file's own call an async factory can still come before a `let`: once more after the
     // file has run, when all its variables are there.
-    if (made instanceof Promise && !isDoMock && !globalThis.__ttMockPrepass) {
+    if (made instanceof Promise && !isDoMock && !__ttInPrepass()) {
       made = made.catch((e) => { if (!__ttIsTooEarly(e)) throw e; return __ttRunFactory(factory, importOriginal, making); });
     }
     return [true, __ttWatchFactory(making, made)];
@@ -7111,6 +7175,7 @@ function __ttFactoryExports(spec, factory, vitest, isDoMock, dir) {
   finally { leave(); }
 }
 function __ttMockMake(spec, factory, vitest, isDoMock, dir) {
+  __ttForgetFactory(dir, spec);
   return __ttIsGenerated(factory) ? __ttAutomockOf(dir, spec, factory === __ttSpyMock) : __ttFactoryExports(spec, factory, vitest, isDoMock, dir);
 }
 // The calling module's dir: the module-runner's __ttDir, else (ESM graph, where modules have
@@ -7362,12 +7427,11 @@ globalThis.__ttJestLazyRun = __ttJestLazyRun;
 const __ttAwaitOwnMock = (...mock) => !globalThis.__ttMockPrepass && globalThis.__ttRegisterMock && __ttAwaitDoMock(...mock);
 // Async (Promise) factory branch of __ttMockRegister: a doMock (not hoisted: it applies to
 // later imports) waits on its own; a hoisted vi.mock is awaited by the loader's resolve + drain.
-function __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports) {
-  // (the queue of the file's own calls is dropped after its body: the prepass has registered them)
-  const own = isDoMock || (vitest && __ttLeftMocks.has(__ttPrepassKey(spec)));
-  if (own && __ttAwaitOwnMock(dir, spec, exports, key, vitest)) return;
+function __ttRegisterAsyncMock(spec, factory, vitest, isDoMock, dir, key, exports) {
+  if (isDoMock && __ttAwaitOwnMock(dir, spec, exports, key, vitest)) return;
   __ttQueueMock(spec, exports, vitest, key);
-  if (vitest && globalThis.__ttMockPrepass) globalThis.__pendingMocks.at(-1).early = { dir, prepassKey: __ttPrepassKey(spec) };
+  const making = __ttInPrepass() && exports instanceof Promise && __ttMakingOf(dir, spec, vitest);
+  if (making) globalThis.__pendingMocks.at(-1).early = { spec: String(spec), factory, dir, making, key };
 }
 // __ttMock's registration of the made mock
 function __ttTryRegisterNow(dir, spec, exports, key) {
@@ -7379,7 +7443,7 @@ function __ttMockRegister(spec, factory, vitest, isDoMock, dir, key, exports) {
   // ran in THIS module's scope, so it shares the test's bindings). Async (Promise) factory:
   // queue for __resolvePendingMocks (run_entry_mocks prepass / drain).
   if (globalThis.__ttMockPrepass) __ttPrepassMocks.add(__ttPrepassKey(spec));
-  if (exports && typeof exports.then === 'function') return __ttRegisterAsyncMock(spec, vitest, isDoMock, dir, key, exports);
+  if (exports && typeof exports.then === 'function') return __ttRegisterAsyncMock(spec, factory, vitest, isDoMock, dir, key, exports);
   const final = !__ttIsGenerated(factory) ? __ttStrictMock(exports, key, String(spec), vitest) : exports;
   if (__ttTryRegisterNow(dir, spec, final, key)) return;
   __ttQueueMock(spec, final, vitest, key);
@@ -7537,6 +7601,7 @@ function __viUnmockClear(spec) {
   if (globalThis.__pendingMocks) globalThis.__pendingMocks = globalThis.__pendingMocks.filter((m) => m.spec !== String(spec));
   const pending = __ttDoMockKey(globalThis.__ttDir || globalThis.__ttEntryDir, spec);
   if (pending) __ttDoMockWaits.delete(pending);
+  __ttForgetFactory(globalThis.__ttDir || globalThis.__ttEntryDir, spec);
 }
 function __viUnmock(spec) {
   __viUnmockClear(spec);
@@ -9896,7 +9961,11 @@ function __jestEach(register, table, data) {
 // factories mention (__ttScopeNames) resolve through getters / setters the file itself registers
 // when it runs (__ttScopeBind); read before that, a name is in its temporal dead zone.
 // One scope per file (the test file, each setup file: turbo-test#205), keyed by its path.
-const __tdz = (k) => new ReferenceError(`Cannot access '${k}' before initialization`);
+const __tdz = (k) => {
+  const error = new ReferenceError(`Cannot access '${k}' before initialization`);
+  __ttEarlyReads.add(error);
+  return error;
+};
 const __scopes = new Map();
 const __mkScope = () => {
   // `early`: the values of the `var`s among them before the file runs (they are never in a dead zone)
@@ -11737,7 +11806,7 @@ globalThis.__ttResetForNextFile = () => {
   // mock-prepass scratch (turbo-test specific) — must be empty before the next file hoists.
   globalThis.__pendingMocks = [];
   __ttPrepassMocks.clear();
-  __ttLeftMocks.clear();
+  __ttDeferredMocks.clear(); __ttNeededMocks.length = 0;
   __ttDoMockWaits.clear();
   __ttMockWaiters.clear();
   __ttFactoryWaits.clear();

@@ -3570,12 +3570,9 @@ fn await_setup_wrapper<'s>(
     run_event_loop(scope, global, promise, 100_000)
 }
 
+/// Empty the queue of mocks, but for the factories of a prepass that still run.
 fn reset_pending_mocks(scope: &mut v8::PinScope) {
-    let global = scope.get_current_context().global(scope);
-    if let Some(key) = v8::String::new(scope, "__pendingMocks") {
-        let empty = v8::Array::new(scope, 0);
-        global.set(scope, key.into(), empty.into());
-    }
+    run_js(scope, "globalThis.__ttDropOwnMocks();");
 }
 
 fn load_setup_bundle_error(scope: &mut v8::PinScope, target: &Path) -> Option<String> {
@@ -3767,18 +3764,66 @@ fn run_entry_mocks(scope: &mut v8::PinScope, entry: &Path) -> Result<(), String>
     // (turbo-test#464). The untransformed path handles the mock-less case without building a
     // bundled prepass.
     if mocks.is_empty() {
-        if extract_hoisted(&src).is_empty() {
-            return Ok(());
+        let prepass = match extract_hoisted(&src).is_empty() {
+            true => Ok(()),
+            false => run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks),
+        };
+        // (a setup file's factory can still run)
+        if MOCKS_IN_MAKING.with(|making| !making.borrow().is_empty()) {
+            resolve_needed_mocks(scope, entry);
         }
-        return run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks);
+        return prepass;
     }
     mark_hoisted_mocks(entry, dir, &mocks);
+    let mocks = mark_late_factories(entry, &src, mocks);
     let prepass = match project_root(entry) {
         Some(root) => run_project_mock_prepass(scope, entry, &src, &root, &mocks),
         None => run_entry_mocks_untransformed(scope, entry, &src, &entry_dir, &mocks),
     };
     keep_running_mocks(scope);
     prepass
+}
+
+/// Mark each `vi.mock` factory that uses a variable of the file in its own body: the prepass leaves
+/// it for the first import of its module (runtime.js `__ttLateFactory`).
+fn mark_late_factories(
+    entry: &Path,
+    src: &str,
+    mocks: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let vars = entry_vars(entry);
+    let late: Vec<String> = factory_bindings(entry, src)
+        .into_iter()
+        .map(|(name, _)| name)
+        // (the prepass has a React of its own)
+        .filter(|name| !vars.contains(name) && name != "React")
+        .collect();
+    if late.is_empty() {
+        return mocks;
+    }
+    let hoisted = extract_hoisted(src).join("\n");
+    let late: Vec<String> = late
+        .into_iter()
+        .filter(|name| !crate::mock_scope::mentions(&hoisted, name))
+        .collect();
+    let of_vitest = extract_mock_calls(src, ["vi.mock(", "vi.mock("]);
+    mocks
+        .into_iter()
+        .map(|mock| {
+            if of_vitest.contains(&mock) && crate::mock_scope::uses_at_once(&mock.1, &late) {
+                (mock.0, format!("globalThis.__ttLateFactory({})", mock.1))
+            } else {
+                mock
+            }
+        })
+        .collect()
+}
+
+/// Wait for the factories of the prepass whose modules the file `entry` imports statically.
+fn resolve_needed_mocks(scope: &mut v8::PinScope, entry: &Path) {
+    let file = js_string_literal(&entry.to_string_lossy());
+    run_js(scope, &format!("globalThis.__ttNeedMocksOf({file});"));
+    resolve_pending_mocks(scope);
 }
 
 /// After the prepass only the mocks of factories still running are in the making.
@@ -3978,17 +4023,55 @@ fn import_after_mock(
     let expired = args.get(0).boolean_value(scope);
     let mocked = REGISTRY.with(|r| r.borrow().mocks.contains_key(&wait.abs));
     if expired && !mocked && !wait.in_factory_body {
-        let message = format!(
-            "[turbo-test] import() of {} from {} waited for its vi.mock factory, which never finished",
-            wait.abs.display(),
-            wait.referrer
-        );
-        throw(scope, &message);
+        throw_never_mocked(scope, "import()", &wait.abs, &wait.referrer);
         return;
     }
     if let Some(namespace) = dynamic_import_namespace(scope, &wait.abs, wait.is_builtin) {
         rv.set(namespace);
     }
+}
+
+fn throw_never_mocked(scope: &mut v8::PinScope, load: &str, abs: &Path, referrer: &str) {
+    let message = format!(
+        "[turbo-test] {load} of {} from {referrer} waited for its vi.mock factory, which never finished",
+        abs.display()
+    );
+    throw(scope, &message);
+}
+
+/// A static import or a `require` of `spec` cannot wait as an `import()` does: run the loop until a
+/// mock still in the making is there. `None` with an error thrown when it cannot be: the original
+/// in its place would go unnoticed.
+fn settle_mock_now(scope: &mut v8::PinScope, spec: &str, dir: &Path, importer: &str) -> Option<()> {
+    if MOCKS_IN_MAKING.with(|making| making.borrow().is_empty())
+        || (in_node_modules(dir) && !inlined_dep(dir))
+    {
+        return Some(());
+    }
+    let Some(key) = runtime_mock_key(spec, dir) else {
+        return Some(());
+    };
+    if mock_wait(scope, &key) != Some(false) {
+        return Some(());
+    }
+    let Some(wait) = mock_wait_promise(scope, "__ttMockNow", &key) else {
+        return Some(());
+    };
+    let global = scope.get_current_context().global(scope);
+    let _ = run_patient_loop(scope, global, wait, (100_000, FILE_PATIENCE));
+    let expired = match wait.state() {
+        v8::PromiseState::Pending => true,
+        _ => wait.result(scope).boolean_value(scope),
+    };
+    if expired {
+        throw_never_mocked(scope, "the import", &key, importer);
+        return None;
+    }
+    if let Some(error) = mock_factory_error(scope, &key) {
+        scope.throw_exception(error);
+        return None;
+    }
+    Some(())
 }
 
 fn run_project_mock_prepass(
@@ -3999,13 +4082,7 @@ fn run_project_mock_prepass(
     mocks: &[(String, String)],
 ) -> Result<(), String> {
     let p = write_entry_prepass(root, src, mocks);
-    {
-        let global = scope.get_current_context().global(scope);
-        if let Some(key) = v8::String::new(scope, "__pendingMocks") {
-            let empty = v8::Array::new(scope, 0);
-            global.set(scope, key.into(), empty.into());
-        }
-    }
+    reset_pending_mocks(scope);
     if mr_enabled() {
         run_entry_mocks_mr(scope, entry, src, &p);
         return Ok(());
@@ -4080,7 +4157,7 @@ fn run_entry_mocks_untransformed(
         "globalThis.__ttDir = globalThis.__ttPrevDir; globalThis.__ttNoLazyJestMock = false;",
     );
     prepass?;
-    resolve_pending_mocks(scope);
+    resolve_needed_mocks(scope, entry);
     drain_pending_mocks(scope, dir, false);
     // These registrations are this file's prepass: the module's own vi.mock call keeps them
     // instead of re-running the factory.
@@ -4185,7 +4262,7 @@ fn run_entry_mocks_mr(scope: &mut v8::PinScope, entry: &Path, src: &str, p: &Pat
     }
     flush_prepass_mocks(scope);
     set_mock_prepass(scope, false);
-    resolve_pending_mocks(scope);
+    resolve_needed_mocks(scope, entry);
     drain_pending_mocks(scope, entry.parent().unwrap_or(Path::new(".")), false);
     RESOLVING_MOCKS.with(|f| f.set(prev_resolving));
 }
@@ -4292,7 +4369,7 @@ fn run_entry_mocks_bundled(scope: &mut v8::PinScope, entry: &Path, p: &Path) {
     flush_prepass_mocks(scope);
     scope.perform_microtask_checkpoint();
     set_mock_prepass(scope, false);
-    resolve_pending_mocks(scope);
+    resolve_needed_mocks(scope, entry);
     drain_pending_mocks(scope, entry.parent().unwrap_or(Path::new(".")), false);
 }
 
@@ -8245,11 +8322,7 @@ fn settle_module_mocks(scope: &mut v8::PinScope, abs: &Path, drain_mocks: bool) 
         // entry module: its vi.mock()s were already pre-registered by run_entry_mocks (before
         // its imports loaded). Discard the re-pushed pending mocks so we don't double-register
         // with fresh vi.fn()s the already-imported modules aren't bound to.
-        let g = scope.get_current_context().global(scope);
-        if let Some(k) = v8::String::new(scope, "__pendingMocks") {
-            let empty = v8::Array::new(scope, 0);
-            g.set(scope, k.into(), empty.into());
-        }
+        reset_pending_mocks(scope);
     }
 }
 
@@ -8819,6 +8892,9 @@ fn native_require_scoped(
     let dir = args.get(0).to_rust_string_lossy(scope);
     let spec = args.get(1).to_rust_string_lossy(scope);
     let esm = native_require_esm_flag(scope, &args);
+    if settle_mock_now(scope, &spec, Path::new(&dir), &dir).is_none() {
+        return;
+    }
     if require_pre_resolve(scope, &mut rv, &dir, &spec) {
         return;
     }
@@ -10693,6 +10769,7 @@ fn load_module_request(scope: &mut v8::PinScope, abs: &Path, dir: &Path, spec: &
     if jest_esm_mocks::registered(scope, dir, spec).is_some() {
         return Some(());
     }
+    settle_mock_now(scope, spec, dir, &abs.to_string_lossy())?;
     if is_test_api_module(spec) {
         ensure_vitest_builtin(scope)?;
         return Some(());

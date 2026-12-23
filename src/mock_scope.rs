@@ -163,7 +163,7 @@ fn declaration_bindings(decl: &Declaration, add: &mut dyn FnMut(&str, bool)) {
 }
 
 /// Whether `text` mentions `name` as a whole identifier.
-fn mentions(text: &str, name: &str) -> bool {
+pub fn mentions(text: &str, name: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(at, _)| {
         !text[..at].chars().next_back().is_some_and(ident)
@@ -193,11 +193,12 @@ pub fn binder(bindings: &[Binding], file: &Path) -> String {
 
 /// `src` with the binder statement placed where it registers its getters before anything the file
 /// loads can run a retained factory (turbo-test#401): right after the first top-level statement
-/// that loads nothing and ends its line (the declaration of a `mock…` const, the `jest.mock`
-/// call …; a directive prologue stays in front), with a `;` in front, so no position moves; the getters read the bindings
-/// live, so one read before its declaration still throws the language's own TDZ error. Without
-/// such a statement (the file opens with an import / require, or is one line) it goes on a line
-/// of its own at the end, after which every binding has run.
+/// that ends its line (a directive prologue stays in front), with a `;` in front, so no position
+/// moves; the getters read the bindings live, so one read before its declaration still throws the
+/// language's own TDZ error. That statement can be an import: the imports of an ES module run
+/// before all its statements anyway, and those of CommonJS code are `require`s of which the ones
+/// a mock is for come after the hoisted mocks. Without such a statement (the file is one line) it
+/// goes on a line of its own at the end, after which every binding has run.
 pub fn place_binder(path: &Path, src: &str, binder: &str) -> String {
     match bind_at(path, src) {
         Some(at) => format!("{};{binder}{}", &src[..at], &src[at..]),
@@ -205,8 +206,7 @@ pub fn place_binder(path: &Path, src: &str, binder: &str) -> String {
     }
 }
 
-/// The end of the first top-level statement, before any that loads a module, whose line ends
-/// with it.
+/// The end of the first top-level statement whose line ends with it.
 fn bind_at(path: &Path, src: &str) -> Option<usize> {
     let alloc = Allocator::default();
     let stype = SourceType::from_path(path).unwrap_or_default();
@@ -227,7 +227,6 @@ fn bind_point(body: &[Statement], src: &str, upto: usize) -> Option<usize> {
     body[..upto]
         .iter()
         .enumerate()
-        .take_while(|(_, s)| !loads(s, src))
         .map(|(i, s)| (i, s.span().end as usize))
         .find(|&(i, end)| ends_line(i, end))
         .map(|(_, end)| end)
@@ -240,8 +239,7 @@ const BINDER: &str = "globalThis.__ttScopeBind(";
 /// statement [`place_binder`] put in the authored source moved up to where [`bind_at`] would put
 /// it in this code (turbo-test#429). A file that opens with an import gets its binder at the end
 /// of the source, but its transform runs the mocks' setup (a `mock…` const, the `jest.mock`
-/// calls) before the imports, so the binder belongs after the first statement there that loads
-/// nothing: then a factory a later import runs (a decorator applied at load) reads the binding.
+/// calls) before the imports, so the binder belongs after the first statement there: then a factory a later import runs (a decorator applied at load) reads the binding.
 /// Its old place is blanked and it is appended to a line's end, so no line or column of the code
 /// moves (source maps, failure locations). `None`: nothing to move.
 pub fn relocate_binder(code: &str) -> Option<String> {
@@ -279,16 +277,39 @@ pub fn relocate_binder(code: &str) -> Option<String> {
     ))
 }
 
-/// Whether a top-level statement loads a module: an import, a re-export, or one that calls
-/// `require(`.
-fn loads(stmt: &Statement, src: &str) -> bool {
-    use oxc_span::GetSpan;
-    let span = stmt.span();
-    match stmt {
-        Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) => true,
-        Statement::ExportNamedDeclaration(e) if e.source.is_some() => true,
-        _ => src[span.start as usize..span.end as usize].contains("require("),
+/// Whether `factory` (the source of a function) reads or assigns one of `names` in its own body: a
+/// function inside it may run later, or never.
+pub fn uses_at_once(factory: &str, names: &[String]) -> bool {
+    let source = format!("({factory})");
+    [SourceType::tsx(), SourceType::ts()]
+        .into_iter()
+        .find_map(|kind| uses_in(&source, kind, names))
+        .unwrap_or(false)
+}
+
+/// `None` when `source` does not parse as `kind`.
+fn uses_in(source: &str, kind: SourceType, names: &[String]) -> Option<bool> {
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, source, kind).parse();
+    if !parsed.errors.is_empty() {
+        return None;
     }
+    let semantic = oxc_semantic::SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic;
+    let depth = |reference| {
+        let node = semantic.scoping().get_reference(reference).node_id();
+        semantic
+            .nodes()
+            .ancestor_kinds(node)
+            .filter(|kind| kind.is_function_like())
+            .count()
+    };
+    let free = semantic.scoping().root_unresolved_references();
+    Some(free.iter().any(|(name, references)| {
+        names.iter().any(|known| *known == name.to_string())
+            && references.iter().any(|&r| depth(r) == 1)
+    }))
 }
 
 /// `code` (sloppy-mode script text) run with the names of `bindings` resolved through the test

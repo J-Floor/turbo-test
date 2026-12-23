@@ -81,7 +81,7 @@ fn binder_and_scope_text() {
 }
 
 #[test]
-fn the_binder_goes_after_the_first_line_ending_statement_that_loads_nothing() {
+fn the_binder_goes_after_the_first_line_ending_statement() {
     let ts = std::path::Path::new("/p/a.test.ts");
     let at = |src: &str| place_binder(ts, src, "B();");
     // after the first declaration, ahead of the require / import (#401); the directive prologue
@@ -108,7 +108,7 @@ fn the_binder_goes_after_the_first_line_ending_statement_that_loads_nothing() {
 fn the_transformed_code_gets_its_binder_ahead_of_the_requires() {
     let bind = "globalThis.__ttScopeBind(\"/p/a.test.ts\", { m: () => m }, {});";
     // the #429 shape: the hoisted setup first, the requires after, the binder at the end; it
-    // moves to the end of the first line-ending statement that loads nothing, its old place is
+    // moves to the end of the first line-ending statement, its old place is
     // blanked, so every line and column stays where it was
     let code = format!("const m = new Set();\njest.mock(\"./d\", () => ({{ d: () => m }}));\nvar import_s = require(\"./s\");\ntest(\"t\", () => {{}});\n{bind}");
     let moved = relocate_binder(&code).unwrap();
@@ -137,8 +137,6 @@ fn the_transformed_code_gets_its_binder_ahead_of_the_requires() {
 fn a_binder_with_nowhere_earlier_to_go_stays() {
     let bind = "globalThis.__ttScopeBind(\"/p/a.test.ts\", { m: () => m }, {});";
     for code in [
-        // the code loads first: as early as it can run
-        format!("var import_s = require(\"./s\");\nconst m = 1;\n{bind}"),
         // already right after the first line-ending statement
         format!("const m = 1;\n{bind}\nvar import_s = require(\"./s\");\n"),
         // no binder
@@ -149,28 +147,44 @@ fn a_binder_with_nowhere_earlier_to_go_stays() {
 }
 
 #[test]
-fn the_binder_falls_back_to_the_end_when_the_file_loads_first() {
+fn the_binder_goes_after_the_first_import() {
     let ts = std::path::Path::new("/p/a.test.ts");
     let at = |src: &str| place_binder(ts, src, "B();");
-    for src in [
-        "import { y } from './y';\nconst m = 1;\n",
-        "export * from './y';\nconst m = 1;\n",
-        "export { y } from './y';\nconst m = 1;\n",
-        "const { y } = require('./y');\nconst m = 1;\n",
-        "const m = 1; f();",
-        "",
+    for (first, rest) in [
+        ("import { y } from './y';", "\nconst m = 1;\n"),
+        ("export * from './y';", "\nconst m = 1;\n"),
+        ("const { y } = require('./y');", "\nconst m = 1;\n"),
+        ("const m = 1;", "\nexport { m };\n"),
+        ("export { m };", "\nconst m = 1;\n"),
     ] {
+        assert_eq!(at(&format!("{first}{rest}")), format!("{first};B();{rest}"));
+    }
+    // the end, when no statement ends its line
+    for src in ["const m = 1; f();", ""] {
         assert_eq!(at(src), format!("{src}\nB();"), "{src:?}");
     }
-    // a local export list loads nothing
-    assert_eq!(
-        at("const m = 1;\nexport { m };\n"),
-        "const m = 1;;B();\nexport { m };\n"
-    );
-    assert_eq!(
-        at("export { m };\nconst m = 1;\n"),
-        "export { m };;B();\nconst m = 1;\n"
-    );
+}
+
+#[test]
+fn a_use_at_once_is_in_the_factorys_own_body() {
+    let names = ["x".to_string()];
+    for (factory, expected) in [
+        ("() => ({ v: x })", true),
+        (
+            "async (o) => { const a = await o(); return { ...a, v: x() }; }",
+            true,
+        ),
+        ("() => { x = 1; return {}; }", true),
+        ("function () { return { v: x as string }; }", true),
+        ("() => ({ v: () => x })", false),
+        ("() => { const x = 1; return { x }; }", false),
+        ("(x) => ({ v: x })", false),
+        ("() => ({ x: 1, y: o.x })", false),
+        ("x", false),
+        ("", false),
+    ] {
+        assert_eq!(uses_at_once(factory, &names), expected, "{factory}");
+    }
 }
 
 #[test]

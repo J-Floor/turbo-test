@@ -35,7 +35,8 @@ fn mocks_below(spec: &str, dir: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut open: Vec<PathBuf> = resolve_spec(spec, dir).into_iter().collect();
     while let Some(file) = open.pop() {
-        if !seen.insert(file.clone()) || !is_followed(&file) {
+        // (what a loaded module imports is loaded: it waits for nothing more)
+        if !seen.insert(file.clone()) || !is_followed(&file) || is_loaded(&file) {
             continue;
         }
         let dir = file.parent().unwrap_or(Path::new("."));
