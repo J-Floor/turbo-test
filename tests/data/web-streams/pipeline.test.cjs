@@ -351,6 +351,24 @@ test('a signal that is aborted before stops a pipeline of any steps, before a No
   await every(cases);
 });
 
+test('another listener of the signal cannot keep an abort from a pipe', async () => {
+  // the signal of a DOM is that DOM's, where a listener can
+  if (typeof document !== 'undefined') return;
+  const runs = {
+    pipeTo: (signal) => new ReadableStream().pipeTo(new WritableStream(), { signal }),
+    pipeline: (signal) => promises.pipeline(new PassThrough(), nodeSink().stream, { signal }),
+    finished: (signal) => promises.finished(new ReadableStream(), { signal }),
+    addAbortSignal: (signal) => addAbortSignal(signal, new ReadableStream()).getReader().read(),
+  };
+  await every(Object.entries(runs).map(([name, run]) => [name, async () => {
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', (event) => event.stopImmediatePropagation?.());
+    const ended = Promise.race([failure(run(controller.signal)), sleep(500).then(() => ({ name: 'hung' }))]);
+    controller.abort();
+    return [(await ended).name];
+  }, ['AbortError']]));
+});
+
 test('the codec streams are steps', async () => {
   const text = async (source) => { const chunks = []; for await (const chunk of source) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks).toString(); };
   assert.strictEqual(await promises.pipeline(letters(), new CompressionStream('gzip'), new DecompressionStream('gzip'), text), 'ab');

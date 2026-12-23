@@ -137,7 +137,7 @@ function __webPipeSettled(pipe) {
 function __webPipeFinish(pipe, failure) {
   __webWriterRelease(pipe.writer);
   __webReaderRelease(pipe.reader);
-  if (pipe.signal !== undefined) pipe.signal.removeEventListener('abort', pipe.abort);
+  pipe.release();
   if (failure === undefined) pipe.done.resolve(undefined);
   else pipe.done.reject(failure.error);
 }
@@ -209,11 +209,11 @@ function __webPipe(source, destination, options) {
   const reader = __webReaderOf(new __WebReadableStreamDefaultReader(source.object));
   const writer = __webWriterOf(new __WebWritableStreamDefaultWriter(destination.object));
   source.disturbed = true;
-  const pipe = { source, destination, options, signal, reader, writer, stopping: false, write: __webResolved(undefined), done: __webDeferred(), abort: undefined };
+  const pipe = { source, destination, options, signal, reader, writer, stopping: false, write: __webResolved(undefined), done: __webDeferred(), release: __webNoop };
   if (signal !== undefined) {
-    pipe.abort = () => __webPipeAbort(pipe);
-    if (signal.aborted) { pipe.abort(); return pipe.done.promise; }
-    signal.addEventListener('abort', pipe.abort);
+    if (signal.aborted) { __webPipeAbort(pipe); return pipe.done.promise; }
+    const listening = __addAbortListener(signal, () => __webPipeAbort(pipe));
+    pipe.release = () => listening[Symbol.dispose]();
   }
   __webPipeCheck(pipe);
   __webPipeLoop(pipe);
