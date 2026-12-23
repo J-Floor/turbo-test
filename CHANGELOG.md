@@ -64,6 +64,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `node:sqlite` opens databases with the defensive flag, as Node 24 does, and has the `defensive` option
   and `enableDefensive()`.
 - `spawnSync` and `execFileSync` collect the pipes beyond stderr; they were refused.
+- The tests of a long file no longer become slower one by one. Each turn of the event loop left its V8
+  handles behind until the file ended, more than a gigabyte in a file of some minutes.
+- On Linux a child process starts without a fork, which took longer the more memory the test file used.
+  A script that names no interpreter runs in `/bin/sh`, and the child gets its environment in the given
+  order, as in Node.
 - `spawnSync` returns the error `EBADF` when `stdio` names a descriptor that is not open. It threw.
 - `http.get` and `http.request` use what a URL object carries besides its parts, such as `method`.
 - `server.maxConnections` closes the connections past it, with the event `drop`. It had no effect.
