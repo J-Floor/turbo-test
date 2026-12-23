@@ -6069,13 +6069,20 @@ const __chai = globalThis.__ttLoadChai && globalThis.__ttLoadChai(__NodeEventTar
 delete globalThis.__ttLoadChai;
 if (!__chai || typeof __chai.Assertion !== 'function') throw new Error('turbo-test: chai is not loaded');
 const __cu = __chai.util;
-function __v5SoftFailure(assertion,error) {
-  if (!__cu.flag(assertion,'soft')) throw error;
-  (__v5AssertionOwner(assertion).softErrors ||= []).push(error);
+// An expect.soft failure goes to the test at once, as an error of its own, and the test goes on.
+// Under .resolves / .rejects it is the promise that fails (__v5AsyncAssertion).
+function __v5SoftOwner(assertion) {
+  if (!__cu.flag(assertion,'soft') || __cu.flag(assertion,'promise')) return null;
+  const owner=__v5AssertionOwner(assertion);
+  if (!owner) throw new Error('expect.soft() can only be used inside a test');
+  return owner;
 }
-function __v5MatcherResult(assertion,result) {
-  if (__cu.flag(assertion,'soft') && result && typeof result.then==='function') return result.catch(error=>__v5SoftFailure(assertion,error));
-  return result;
+function __v5SoftError(owner,error) {
+  if (!owner) throw error;
+  owner.failWith(error);
+}
+function __v5SoftResult(owner,result) {
+  return owner && typeof result?.then==='function' ? result.then(__noop,owner.failWith) : result;
 }
 // the `vitest` module's assert / chai / should exports (runner.rs vitest_exports)
 Object.defineProperty(globalThis, '__ttVitestChai', { value: __chai });
@@ -6087,10 +6094,10 @@ function __attachMatcher(name) {
     const promise = __cu.flag(this, 'promise') || '';
     // `.rejects.toThrow()` checks the rejection as a thrown error (vitest wraps it in a thrower)
     const actual = promise === 'rejects' && (name === 'toThrow' || name === 'toThrowError') ? () => { throw obj; } : obj;
-    try { return __v5MatcherResult(this,makeExpect(actual, !!__cu.flag(this, 'negate'), __cu.flag(this, 'message'), promise,__cu.flag(this,'__ttLocalExpect'),__v5AssertionOwner(this))[name](...args)); }
-    catch (error) {
-      __v5SoftFailure(this,error);
-    }
+    const owner = __v5SoftOwner(this);
+    // No function of its own around the matcher: each frame takes one of the ten a stack has.
+    try { return __v5SoftResult(owner, makeExpect(actual, !!__cu.flag(this, 'negate'), __cu.flag(this, 'message'), promise,__cu.flag(this,'__ttLocalExpect'),__v5AssertionOwner(this))[name](...args)); }
+    catch (error) { __v5SoftError(owner, error); }
   });
 }
 for (const name of Object.keys(makeExpect(undefined))) __attachMatcher(name);
@@ -6152,7 +6159,7 @@ function __asyncProperty(kind) {
         ).catch((err) => {
           if (err instanceof Error && error.stack) err.stack = error.stack.replace(error.message, err.message);
           throw err;
-        }), error, kind,__v5AssertionOwner(this));
+        }), error, kind,__v5AssertionOwner(this),__cu.flag(this,'soft'));
       };
     } });
     return proxy;
@@ -11313,7 +11320,7 @@ function __emptySuite(suite, ancestors, summary, skipAll, record) {
 // a suite's hook error: its failure line and its error
 function __suiteHookError(suite, summary, suiteErrors, hook, e) {
   summary.failures.push(`${suite.name || '<root>'} ${hook}: ${(e && e.message) || String(e)}`);
-  suiteErrors.push(__errorInfo(e));
+  suiteErrors.push(...__failErrors(e).map(__errorInfo));
 }
 // A test that does not run is reported `skipped` (`todo` for it.todo / inside describe.todo),
 // as vitest's JSON reporter does — -t-filtered ones included (#63).
@@ -11407,7 +11414,6 @@ function __resetTestSnap(t, label) {
   __snap.assertCount = 0;
   __snap.expectedAssertions = null;
   __snap.hasAssertions = !globalThis.__ttJestProject && __ttConfig.expect?.requireAssertions ? new Error('expected any number of assertion, but got none') : false;
-  t.softErrors = [];
   __v5ResetLocalExpect(t);
 }
 // The test function, as vitest wraps it (withTimeout(withCancel(withAwaitAsyncAssertions(
@@ -11452,11 +11458,16 @@ function __runTestBody(t, ctx, timeoutMs) {
     __snap.currentTest = t;
     return fn(ctx);
   };
-  return __vtLimit(() => __vtSettle(() => __vtSettle(async () => await body()), arm));
+  const finished = async () => {
+    const result = await body();
+    // only for a promise nobody waits for: another turn would change the order for every test
+    if (t.promises.some(({ awaited }) => !awaited())) await __v5SettleAssertions(t);
+    return result;
+  };
+  return __vtLimit(() => __vtSettle(() => __vtSettle(finished), arm));
 }
 // expect.assertions(n) / hasAssertions() enforcement (vitest: checked after the test body).
 function __checkAssertions(test) {
-  __v5CheckSoftAssertions(test);
   const state=__v5AssertionState(test);
   const {assertionCalls:count,expectedAssertionsNumber:expected,isExpectingAssertions:required}=state;
   if (expected != null && count !== expected) {
@@ -11471,16 +11482,12 @@ function __attemptError(task, run, e) {
     task.result.pending = true;
     task.result.note = e.note;
     task.result.state = 'skip';
-  } else run.lastErr = e;
+  } else run.failWith(e);
 }
 function __attemptState(task, run) {
   // a failed attempt fails the test even after a passed repeat; a passed one keeps a failed
   // repeat's state (vitest's failTask / `state !== 'fail'`)
-  if (task.result.state === 'run' || (!run.ok && !task.result.pending)) task.result.state = run.ok ? 'pass' : 'fail';
-  if (!run.ok && !task.result.pending) {
-    run.attemptErrors.push(run.lastErr);
-    task.result.errors = run.attemptErrors;
-  }
+  if (task.result.state === 'run') task.result.state = 'pass';
 }
 // Jest's test.failing body (jest-circus _callCircusTest, turbo-test#402): a body that throws,
 // rejects or times out is the success; one that completes fails with Jest's message. Its hooks
@@ -11535,7 +11542,6 @@ async function __runAttemptLifecycle(t, chain, ctx, timeoutMs, run) {
     await __runBody(t, ctx, timeoutMs);
     __checkBodyAssertions(t);
     await null;
-    run.ok = true;
   } catch (e) { __attemptError(task, run, e); }
   __attemptState(task, run);
   await null;
@@ -11569,9 +11575,10 @@ function __beginAttempt(t, label, run, repeat) {
   const task = t.task;
   task.result.retryCount = run.retries;
   task.result.repeatCount = repeat;
-  run.ok = false;
+  run.ok = true;
   t.onFinished = [];
   t.onFailed = [];
+  t.promises = [];
   run.lastErr = undefined;
   __resetTestSnap(t, label);
   return run.attemptErrors.length;
@@ -11602,6 +11609,14 @@ function __failMessage(lastErr) {
   if (globalThis.__TT_STACK) msg += __failMessageStack(lastErr);
   return msg;
 }
+// The errors of a test's attempts, for its record.
+function __recordErrors(run) {
+  return { failure_messages: run.attemptErrors.map(__failureMessage), errors: run.attemptErrors.map(__errorInfo) };
+}
+// vitest keeps the errors of the attempts before the one that passed; jest does not
+function __passErrors(run) {
+  return run.attemptErrors.length && !globalThis.__ttJestProject ? __recordErrors(run) : null;
+}
 // a run test's record; returns whether it failed
 function __recordTest(t, chain, summary, label, run, timing, dur) {
   const task = t.task;
@@ -11619,13 +11634,13 @@ function __recordTest(t, chain, summary, label, run, timing, dur) {
   // a passing it.fails is vitest's `expected fail` in the summary footer (#78)
   if (run.ok) {
     summary.passed++;
-    summary.tests.push(__testRecord(t, chain, 'passed', t.fails ? { ...timing, expected_fail: true } : timing));
+    summary.tests.push(__testRecord(t, chain, 'passed', { ...timing, ...(t.fails && { expected_fail: true }), ...__passErrors(run) }));
     return false;
   }
   summary.failed++;
   const msg = __failMessage(run.lastErr);
   summary.failures.push(`${label}: ${msg}`);
-  summary.tests.push(__testRecord(t, chain, 'failed', { ...timing, message: msg, failure_messages: run.attemptErrors.map(__failureMessage), errors: run.attemptErrors.map(__errorInfo) }));
+  summary.tests.push(__testRecord(t, chain, 'failed', { ...timing, message: msg, ...__recordErrors(run) }));
   return true;
 }
 // An attempt's end: it.fails inverted; whether the repeat stands failed — a repeat after a
@@ -11639,6 +11654,13 @@ function __retryAttempt(task, run) {
   task.result.state = 'run';
   run.retries++;
   return false;
+}
+// What one failure reports: vitest's failTask takes the errors of an array and of an AggregateError
+// one by one (an empty one leaves nothing to report but itself).
+function __failErrors(e) {
+  if (globalThis.__ttJestProject) return [e];
+  const errors = (Array.isArray(e) ? e : [e]).flatMap((one) => (one instanceof AggregateError ? one.errors : [one]));
+  return errors.length ? errors : [e];
 }
 // Pre-await bookkeeping for __runTest: sets up `task.result`, the retry state and the global
 // log context. Kept sync so __runTest's first suspension is the same `await null` as before.
@@ -11665,11 +11687,13 @@ function __runTestSetup(t, chain) {
   run.failWith = (e) => {
     if (task.result.pending) return;
     run.ok = false;
-    run.lastErr = e;
-    run.attemptErrors.push(e);
+    const errors = __failErrors(e);
+    run.lastErr = errors.at(-1);
+    run.attemptErrors.push(...errors);
     task.result.state = 'fail';
     task.result.errors = run.attemptErrors;
   };
+  t.failWith = run.failWith;
   // `{ repeats: n }` (turbo-test#257): 1 + n repeats, each retried up to `retry` times
   const repeats = t.repeats > 0 ? t.repeats : 0;
   __ttEnterUnhandledTest(run, t, chain);

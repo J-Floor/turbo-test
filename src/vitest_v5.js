@@ -1,8 +1,10 @@
 // Vitest v5 shared APIs; Jest retains its own assertion and mock contract.
-function __v5AsyncAssertion(promise, site, kind, owner) {
-  if (globalThis.__ttJestProject || !owner) return promise;
+function __v5AsyncAssertion(assertion, site, kind, owner, soft) {
+  if (globalThis.__ttJestProject || !owner) return assertion;
+  const promise = soft ? assertion.then(__noop, owner.failWith) : assertion;
   let awaited = false;
   promise.catch(__noop);
+  owner.promises.push({ promise, awaited: () => awaited });
   owner.onFinished.push(() => {
     if (!awaited) {
       const error = new Error(`The promise returned by expect().${kind} was not awaited. This assertion is asynchronous and must be awaited.`);
@@ -14,6 +16,12 @@ function __v5AsyncAssertion(promise, site, kind, owner) {
     if (['then','catch','finally'].includes(key)) { awaited = true; return target[key].bind(target); }
     return Reflect.get(target,key,target);
   }});
+}
+// Vitest's withAwaitAsyncAssertions: what an assertion that nobody awaited finds counts too.
+async function __v5SettleAssertions(test) {
+  const settled = await Promise.allSettled(test.promises.map(({ promise }) => promise));
+  const errors = settled.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
+  if (errors.length) throw errors;
 }
 function __v5WhenAction(type, value) {
   switch(type) {
@@ -266,10 +274,6 @@ function __v5BenchFor(context) {
 }
 function __v5SyncTemporalClock() {
   if (!__loop.fake || __loop.faked.has('Temporal')) __v5InstallTemporal();
-}
-function __v5CheckSoftAssertions(test=__snap.currentTest) {
-  const errors=test?.softErrors;
-  if (errors?.length) throw new AggregateError(errors,'Soft assertions failed');
 }
 async function __v5FinishTestFixtures(ctx,run) {
   try {await __v5ReleaseTestFixtures(ctx);}catch(error){run.failWith(error);}

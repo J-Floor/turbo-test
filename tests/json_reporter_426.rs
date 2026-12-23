@@ -145,7 +145,8 @@ it('soft then timeout', async () => { expect.soft(1).toBe(2); await new Promise(
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| a["failureMessages"][0].as_str().unwrap())
+        .flat_map(|a| a["failureMessages"].as_array().unwrap())
+        .map(|m| m.as_str().unwrap())
         .map(|m| m.lines().next().unwrap())
         .collect();
     assert_eq!(
@@ -153,6 +154,7 @@ it('soft then timeout', async () => { expect.soft(1).toBe(2); await new Promise(
         vec![
             "Error: expected 'a' to be '$&' // Object.is equality",
             "Error: Timed out in waitFor!",
+            "AssertionError: expected 1 to be 2 // Object.is equality",
             "Error: Test timed out in 30ms.",
         ]
     );

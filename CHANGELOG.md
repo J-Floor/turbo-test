@@ -53,6 +53,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - The items of `localStorage` and `sessionStorage` are properties of them, as in a browser.
 - `expect.poll` takes its interval and timeout from the config, also with the project's own Vite. A
   matcher that passes settles as many promise steps later as in Vitest.
+- Each failed `expect.soft` is an error of its own, with its message, diff and stack, in every report. All
+  but the first were lines in the message of one error. Outside a test `expect.soft` throws, as in Vitest.
+  The JSON report also has the errors of a test that passed in a retry.
 - The time that work takes counts for the timers already set: a chain of short timers with work in
   between held up all others. An immediate runs before the timers of the turn that set it.
 - A failed child process has Node's error: the message with the whole command and what the child wrote
