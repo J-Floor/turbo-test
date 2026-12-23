@@ -7120,9 +7120,12 @@ function __ttWaitBelow(dir, spec) {
 // others when it is over, also when it has failed: they look again.
 const __ttAsyncLoads = new Map();
 let __ttAsyncLoadId = 0;
-async function __ttAsyncBody(load, [file, body]) {
+// The exports of the module when it is the target and vi.resetModules has dropped it since: the
+// import() that waits for it still gets it, and later ones a new one.
+async function __ttAsyncBody(load, [file, body, module], target) {
   try { await body; } catch (error) { globalThis.__ttAsyncDone(load, file, error); throw error; }
-  globalThis.__ttAsyncDone(load, file);
+  const kept = globalThis.__ttAsyncDone(load, file);
+  return kept || file !== target ? undefined : globalThis.__ttToESM(module.exports);
 }
 globalThis.__ttLoadAsync = async (target, referrer) => {
   const load = ++__ttAsyncLoadId;
@@ -7135,7 +7138,8 @@ globalThis.__ttLoadAsync = async (target, referrer) => {
     for (;;) {
       const step = globalThis.__ttAsyncStep(load, target, referrer);
       if (step === undefined) return;
-      await (typeof step === 'number' ? __ttAsyncLoads.get(step) : __ttAsyncBody(load, step));
+      const dropped = await (typeof step === 'number' ? __ttAsyncLoads.get(step) : __ttAsyncBody(load, step, target));
+      if (dropped) return dropped;
     }
   } finally { globalThis.__ttAsyncEnd(load); __ttAsyncLoads.delete(load); over(); }
 };

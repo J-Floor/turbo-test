@@ -239,7 +239,8 @@ fn named_exports(export: &ExportNamedDeclaration) -> Vec<String> {
 }
 
 /// `__ttAsyncStep(load, target, referrer)`: goes on with a load until it has to wait. Undefined when
-/// the target is loaded, the number of another load to wait for, or `[file, body]`.
+/// the target is loaded, the number of another load to wait for, or
+/// `[file, body, module]`.
 pub(super) fn native_step(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -263,7 +264,11 @@ pub(super) fn native_step(
                 return;
             };
             let body = v8::Local::new(scope, &body);
-            rv.set(v8::Array::new_with_elements(scope, &[name.into(), body]).into());
+            let Some((_, module, _)) = begun_module(scope, &file) else {
+                return;
+            };
+            let step = [name.into(), body, module.into()];
+            rv.set(v8::Array::new_with_elements(scope, &step).into());
         }
     }
 }
@@ -427,15 +432,18 @@ fn run_async_body(scope: &mut v8::PinScope, abs: &Path) -> Option<v8::Global<v8:
 }
 
 /// `__ttAsyncDone(load, file)` once the body of `file` has ended, `(load, file, error)` when it
-/// rejected. A module that `vi.resetModules` has dropped in the meantime is not registered.
+/// rejected. False for a module that `vi.resetModules` has dropped in the meantime: it is not
+/// registered.
 pub(super) fn native_done(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    mut rv: v8::ReturnValue,
 ) {
     let load = args.get(0).number_value(scope).unwrap_or(0.0) as u64;
     let file = path_argument(scope, &args, 1);
-    if !is_of(load, &file) {
+    let kept = is_of(load, &file);
+    rv.set_bool(kept);
+    if !kept {
         return;
     }
     if args.length() > 2 {

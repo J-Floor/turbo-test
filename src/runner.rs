@@ -4052,6 +4052,11 @@ fn import_after_mock(
     let Some(wait) = unpack_mock_wait(scope, args.data()) else {
         return;
     };
+    // the module that the load made, where vi.resetModules has dropped it since
+    if args.get(0).is_object() {
+        rv.set(args.get(0));
+        return;
+    }
     let expired = args.get(0).boolean_value(scope);
     let mocked = REGISTRY.with(|r| r.borrow().mocks.contains_key(&wait.abs));
     if expired && !mocked && !wait.in_factory_body {
@@ -11508,7 +11513,8 @@ fn builtin_import_key(scope: &mut v8::PinScope, from: Option<&Path>, spec: &str)
 fn builtin_key_from(scope: &mut v8::PinScope, dir: Option<&Path>, spec: &str) -> PathBuf {
     ensure_node_builtin(scope, spec);
     // Jest's native ES modules have mocks of their own, which are looked up before this
-    let dir = dir.filter(|_| !jest_esm_mocks::native_mode());
+    let jest = JEST_PROJECT.with(|project| project.get()) || jest_esm_mocks::native_mode();
+    let dir = dir.filter(|_| !jest);
     dir.and_then(|dir| applicable_builtin_mock_key(&dir.to_string_lossy(), spec))
         .unwrap_or_else(|| PathBuf::from(format!("<node:{spec}>")))
 }
