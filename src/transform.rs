@@ -237,6 +237,13 @@ impl<'a> oxc_ast_visit::Visit<'a> for FreePaths {
         }
         oxc_ast_visit::walk::walk_object_property(self, it);
     }
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        it: &oxc_ast::ast::AssignmentTargetPropertyIdentifier<'a>,
+    ) {
+        self.push(&it.binding, true);
+        oxc_ast_visit::walk::walk_assignment_target_property_identifier(self, it);
+    }
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         self.push(it, false);
     }
@@ -259,13 +266,15 @@ fn bundled_files(code: &str, root: &Path) -> Vec<(usize, std::path::PathBuf)> {
     files
 }
 
-/// The free `__filename` / `__dirname` of `code`, in order; none when it does not parse.
-fn free_paths(code: &str) -> Vec<(u32, u32, bool)> {
+/// The free `__filename` / `__dirname` of `code`, in order, and where its first statement after
+/// the directives starts; none when it does not parse.
+fn free_paths(code: &str) -> (Vec<(u32, u32, bool)>, usize) {
     use oxc_ast_visit::Visit;
+    use oxc_span::GetSpan;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::cjs()).parse();
     if !parsed.errors.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let scoping = SemanticBuilder::new()
         .build(&parsed.program)
@@ -282,21 +291,35 @@ fn free_paths(code: &str) -> Vec<(u32, u32, bool)> {
         found: Vec::new(),
     };
     paths.visit_program(&parsed.program);
-    paths.found
+    paths.found.sort_unstable();
+    let body = parsed.program.body.first();
+    (
+        paths.found,
+        body.map_or(0, |first| first.span().start as usize),
+    )
 }
 
-/// The text for one of them, in `file`.
-fn module_path_text(name: &str, file: &Path, shorthand: bool) -> String {
+/// `name` in `file`, which a package may also assign: a variable of its own.
+fn module_path_variable(name: &str, index: usize, shorthand: bool) -> String {
+    let variable = format!("__tt{name}{index}");
+    if shorthand {
+        format!("{name}: {variable}")
+    } else {
+        variable
+    }
+}
+
+/// What gives that variable its value.
+fn module_path_value(name: &str, index: usize, file: &Path) -> String {
     let path = match name {
         "__dirname" => file.parent().unwrap_or(file),
         _ => file,
     };
-    let literal = serde_json::Value::from(path.to_string_lossy()).to_string();
-    if shorthand {
-        format!("{name}: {literal}")
-    } else {
-        literal
-    }
+    let literal = serde_json::Value::from(path.to_string_lossy());
+    format!(
+        "var {} = {literal}; ",
+        module_path_variable(name, index, false)
+    )
 }
 
 /// An esbuild package bundle runs in its entry's CommonJS wrapper: give each bundled file its own
@@ -306,14 +329,19 @@ pub fn fill_module_paths(code: String, root: &Path) -> String {
         return code;
     }
     let files = bundled_files(&code, root);
+    let (paths, body) = free_paths(&code);
     let mut out = code.clone();
-    for (start, end, shorthand) in free_paths(&code).into_iter().rev() {
+    let mut values = std::collections::BTreeSet::new();
+    for (start, end, shorthand) in paths.into_iter().rev() {
         let (start, end) = (start as usize, end as usize);
-        if let Some((_, file)) = files.iter().rev().find(|(at, _)| *at <= start) {
-            let text = module_path_text(&code[start..end], file, shorthand);
-            out.replace_range(start..end, &text);
+        if let Some(index) = files.iter().rposition(|(at, _)| *at <= start) {
+            let name = &code[start..end];
+            out.replace_range(start..end, &module_path_variable(name, index, shorthand));
+            values.insert(module_path_value(name, index, &files[index].1));
         }
     }
+    // on the first statement's line, so that every line keeps its number
+    out.insert_str(body, &values.into_iter().collect::<String>());
     out
 }
 

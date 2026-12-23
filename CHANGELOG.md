@@ -32,6 +32,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A bundled package may assign `__dirname` or `__filename`. In the esbuild bundle that was a syntax
+  error.
 - `vi.mock(path, { spy: true })` and `vi.doMock` with it spy on the module's functions and keep what
   they do. The options were taken for the mock itself, so every export was missing.
 - A test that closes file descriptor 1 or 2, or opens a `net.Socket` on it, no longer closes the

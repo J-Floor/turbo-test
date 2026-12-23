@@ -6333,7 +6333,8 @@ fn esbuild_bundle_dep_cjs(abs: &Path) -> Option<String> {
     // v4: package interop `__ttToESMDep`, `export *` of Node's names (turbo-test#133)
     // v5: package ES modules marked "pkg" (turbo-test#159)
     // v6: each module's own `__filename` and `__dirname`
-    "mr-dep-v6".hash(&mut h);
+    // v7: which it may assign
+    "mr-dep-v7".hash(&mut h);
     let cache = cache_dir().join(format!("mrdep-{:016x}.cjs", h.finish()));
     if let Ok(c) = std::fs::read_to_string(&cache) {
         CACHE_HITS.fetch_add(1, Ordering::Relaxed);
