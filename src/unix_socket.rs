@@ -80,6 +80,8 @@ mod platform {
         Ok(())
     }
     pub fn bind(path: &str) -> io::Result<TcpListener> {
+        // std refuses a path that is too long without the system's number
+        address(path)?;
         let socket = UnixListener::bind(path)?;
         socket.set_nonblocking(true)?;
         // TcpListener is an owning stream-listener descriptor; accept uses raw I/O below.

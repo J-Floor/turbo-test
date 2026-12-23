@@ -1753,6 +1753,15 @@ mod tests {
         assert_eq!(response("close", r#"{"id":0}"#), json!({"value":null}));
     }
     #[test]
+    fn a_socket_path_that_is_too_long_is_the_systems_einval() {
+        let args = json!({"path":format!("/tmp/{}", "x".repeat(200))}).to_string();
+        for operation in ["listen", "connect"] {
+            let error = &response(operation, &args)["error"];
+            assert_eq!(error["code"], "EINVAL", "{operation}");
+            assert_eq!(error["errno"], -libc::EINVAL, "{operation}");
+        }
+    }
+    #[test]
     fn actual_syscall_errors_and_connect_result_ownership_are_preserved() {
         assert_eq!(owned_socket(-1).unwrap_err().code, "ERR_TCP_IO");
         assert_eq!(cloexec(-1).unwrap_err().code, "EBADF");
