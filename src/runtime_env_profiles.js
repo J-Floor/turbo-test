@@ -16,6 +16,8 @@ globalThis.__ttApplyEnvProfile = (env) => {
   __ttInstallCssEscape(g);
   __ttVitestDomUrl(g);
   __ttDomNavigator(g, env);
+  // jsdom has no layout and no observers of it: a library that looks for them takes its other way.
+  if (env === 'jsdom') for (const name of ['ResizeObserver', 'ResizeObserverEntry', 'ResizeObserverSize', 'IntersectionObserver', 'IntersectionObserverEntry']) delete g[name];
   __ttWindowScrollProps(g);
   __ttPreserveRawViewTransitionName(g);
   // Document.currentScript is null (not undefined) in browsers, jsdom, and happy-dom.
