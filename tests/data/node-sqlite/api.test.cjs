@@ -108,6 +108,49 @@ test('serialize() and deserialize() copy a database', () => {
   assert.throws(() => value(copy, 'swap()'), stateError('database cannot be deserialized while in a callback'));
 });
 
+test('deserialize() leaves a database that is read alone', async () => {
+  const locked = { code: 'ERR_SQLITE_ERROR', errcode: 5, message: 'database is locked' };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-busy-'));
+  const db = numbers();
+  db.exec('WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 50) INSERT INTO numbers SELECT zeroblob(4000) FROM c');
+  const bytes = db.serialize();
+  try {
+    let asked = 0;
+    const progress = () => {
+      asked += 1;
+      assert.throws(() => db.deserialize(bytes), locked);
+      assert.throws(() => db.deserialize(bytes, { dbName: 'main\0x' }), locked);
+      db.exec("ATTACH ':memory:' AS other");
+      db.deserialize(bytes, { dbName: 'other' });
+      db.exec('DETACH other');
+    };
+    const total = await backup(db, path.join(dir, 'a.db'), { rate: 20, progress });
+    assert.ok(asked > 1 && total > 50);
+    assert.equal(value(new DatabaseSync(path.join(dir, 'a.db')), '(SELECT count(*) FROM numbers)'), 50);
+    db.deserialize(bytes);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  db.exec('BEGIN; DELETE FROM numbers');
+  const select = db.prepare('SELECT 1');
+  assert.throws(() => db.deserialize(bytes), locked);
+  assert.throws(() => select.get(), stateError('statement has been finalized'));
+  db.exec('ROLLBACK; BEGIN');
+  db.deserialize(bytes);
+  assert.equal(value(db, '(SELECT count(*) FROM numbers)'), 50);
+});
+
+test('an iterator gets the names again after an older one ended', () => {
+  const db = numbers(1, 2);
+  const select = db.prepare('SELECT * FROM numbers');
+  const older = select.iterate();
+  const newer = select.iterate();
+  newer.next();
+  older.return();
+  db.exec('ALTER TABLE numbers ADD COLUMN m DEFAULT 5');
+  assert.deepEqual({ ...newer.next().value }, { n: 1, m: 5 });
+});
+
 test('setAuthorizer() allows, denies and ignores', () => {
   const db = orchard();
   db.exec("INSERT INTO fruit VALUES (1, 'apple')");
@@ -185,6 +228,19 @@ test('createTagStore() keeps statements by their SQL', () => {
   assert.throws(() => db.createTagStore(0), rangeError('The "maxSize" argument must be a positive integer.'));
 });
 
+test('a running iterator of a tag store goes on', () => {
+  if (!globalThis.it && !process.version.startsWith('v24.')) return; // Node 26 ends it
+  const db = numbers(1, 2, 3);
+  const bytes = db.serialize();
+  const running = db.createTagStore().iterate`SELECT n FROM numbers`;
+  running.next();
+  assert.throws(() => db.deserialize(bytes), { errcode: 5, message: 'database is locked' });
+  assert.equal(running.next().value.n, 2);
+  db.close();
+  assert.equal(running.next().value.n, 3);
+  assert.equal(running.next().done, true);
+});
+
 test('limits are read, set and given to the constructor', () => {
   const db = orchard({ limits: { attach: 0 } });
   assert.equal(db.limits.attach, 0);
@@ -218,6 +274,16 @@ test('a length that is no count is refused', () => {
     assert.throws(() => db.function('f', callback), { code: 'ERR_SQLITE_ERROR', errcode: 0, message: 'not an error' });
     assert.throws(() => db.aggregate('f', { start: 0, step: callback }), { code: 'ERR_SQLITE_ERROR', errcode: 0, message: 'not an error' });
   }
+});
+
+test('a length that is no whole number still gives a count', () => {
+  if (!globalThis.it && !process.version.startsWith('v24.')) return;
+  for (const [length, call] of [[1.5, 'f(1)'], [true, 'f(1)'], ['2', 'f()'], [null, 'f()'], [{}, 'f()']]) {
+    const db = orchard();
+    assert.equal(db.function('f', Object.defineProperty(() => 7, 'length', { value: length })), undefined);
+    assert.equal(value(db, call), 7);
+  }
+  assert.throws(() => orchard().aggregate('f'), { name: 'TypeError', message: "Cannot read properties of undefined (reading 'start')" });
 });
 
 test('extensions load only when they are allowed', () => {

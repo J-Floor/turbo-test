@@ -58,6 +58,10 @@ impl<T> Table<T> {
         drop(dropped);
     }
 
+    pub fn any(&self, wanted: impl Fn(&T) -> bool) -> bool {
+        self.entries.borrow().values().any(|entry| wanted(entry))
+    }
+
     /// Drop the entries of `ids`, all of them after they have left the table.
     pub fn drop_all(&self, ids: impl IntoIterator<Item = u32>) {
         let dropped: Vec<_> = ids.into_iter().map(|id| self.remove(id)).collect();

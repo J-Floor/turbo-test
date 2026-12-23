@@ -38,6 +38,8 @@ pub struct Statement {
     named: Cell<bool>,
     id: u32,
     bytes: i64,
+    /// It belongs to a tag store.
+    is_tagged: bool,
 }
 
 impl Drop for Statement {
@@ -80,6 +82,7 @@ impl Statement {
         database: Rc<Database>,
         sql: &str,
         owner: Option<v8::Weak<v8::Value>>,
+        is_tagged: bool,
     ) -> Result<Statement, Fault> {
         let sql = c_text(sql);
         let mut handle = std::ptr::null_mut();
@@ -98,6 +101,7 @@ impl Statement {
         BYTES.set(BYTES.get() + bytes);
         Ok(Statement {
             bytes,
+            is_tagged,
             handle,
             database,
             owner,
@@ -125,6 +129,12 @@ impl Statement {
         !self.is_busy() && self.owner.as_ref().is_some_and(v8::Weak::is_empty)
     }
 
+    /// An iterator of a tag store has begun and not ended.
+    pub fn outlives_close(&self) -> bool {
+        // SAFETY: the statement is live.
+        self.is_tagged && unsafe { ffi::sqlite3_stmt_busy(self.raw()) } != 0
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy.get()
     }
@@ -137,7 +147,9 @@ impl Statement {
         self.generation.get()
     }
 
+    /// SQLite may prepare it anew when it runs again, so its iterator needs the names again.
     pub fn reset(&self) -> c_int {
+        self.named.set(false);
         // SAFETY: the handle is live until `Drop`, here and in every call below.
         unsafe { ffi::sqlite3_reset(self.raw()) }
     }
@@ -145,7 +157,6 @@ impl Statement {
     /// Reset the statement, which ends its iterators, and bind the values of the request.
     pub fn restart(&self, request: &Json) -> Result<(), Fault> {
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.named.set(false);
         self.database.check(self.reset())?;
         self.database
             .check(unsafe { ffi::sqlite3_clear_bindings(self.raw()) })?;

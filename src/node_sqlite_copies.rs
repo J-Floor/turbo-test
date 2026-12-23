@@ -27,7 +27,14 @@ pub fn serialize(database: &Database, name: &str) -> Result<Json, Fault> {
     }
 }
 
-/// Replace a database of the connection by `bytes`.
+pub fn is_in_transaction(database: &Database, name: &str) -> bool {
+    let name = c_text(name);
+    // SAFETY: the connection is open. The state is negative when there is no such database.
+    let state = unsafe { ffi::sqlite3_txn_state(database.handle(), name.as_ptr()) };
+    state > ffi::SQLITE_TXN_NONE
+}
+
+/// Replace a database of the connection by `bytes`. The caller has made sure that nothing reads it.
 pub fn deserialize(database: &Database, name: &str, bytes: &[u8]) -> Result<(), Fault> {
     let name = c_text(name);
     let size = bytes.len();
@@ -59,7 +66,9 @@ pub fn deserialize(database: &Database, name: &str, bytes: &[u8]) -> Result<(), 
 pub struct Backup {
     handle: *mut ffi::sqlite3_backup,
     destination: *mut ffi::sqlite3,
-    _source: Rc<Database>,
+    source: Rc<Database>,
+    /// The database of the source connection, such as `main`.
+    name: String,
 }
 
 impl Drop for Backup {
@@ -82,7 +91,8 @@ impl Backup {
         let mut backup = Backup {
             handle: std::ptr::null_mut(),
             destination: std::ptr::null_mut(),
-            _source: source.clone(),
+            source: source.clone(),
+            name: from.to_string(),
         };
         let out = &mut backup.destination;
         // SAFETY: the strings end with a null character; `backup` releases what is opened.
@@ -98,6 +108,14 @@ impl Backup {
             return Err(sqlite_fault(backup.destination));
         }
         Ok(backup)
+    }
+
+    /// Whether it reads the database `name` of a connection.
+    pub fn copies(&self, database: &Database, name: &str) -> bool {
+        // (as SQLite gets them, which ends a name at a null character)
+        let (own, other) = (c_text(&self.name), c_text(name));
+        let same = own.as_bytes().eq_ignore_ascii_case(other.as_bytes());
+        same && std::ptr::eq(&*self.source, database)
     }
 
     /// Copy `pages` more pages. A locked database is tried again.

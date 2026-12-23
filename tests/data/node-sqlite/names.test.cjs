@@ -12,7 +12,9 @@ const surface = `(() => {
   const names = (object) => Reflect.ownKeys(object).map(String).filter((key) => !['constructor', 'createSession', 'applyChangeset'].includes(key)).sort();
   const enumerable = (object) => names(object).filter((key) => Object.keys(object).includes(key));
   const { DatabaseSync, StatementSync, constants, backup } = sqlite;
+  const lengths = (one) => names(one.prototype).map((key) => one.prototype[key]?.length);
   return JSON.stringify({
+    lengths: [DatabaseSync, StatementSync].map((one) => [one.length, lengths(one)]),
     module: Object.keys(sqlite).filter((key) => key !== 'Session'), constants, backup: [backup.name, backup.length],
     prototypes: [DatabaseSync, StatementSync, store.constructor].map((one) => [one.name, names(one.prototype), enumerable(one.prototype)]),
     iterator: names(Object.getPrototypeOf(statement.iterate())).filter((key) => key !== 'Symbol(Symbol.iterator)'),

@@ -7,7 +7,7 @@ mod modes;
 #[test]
 fn the_api_matches_node() {
     let source = include_str!("data/node-sqlite/api.test.cjs");
-    modes::matches_node("sqlite-api", &[("api.test.cjs", source)], 13);
+    modes::matches_node("sqlite-api", &[("api.test.cjs", source)], 17);
 }
 
 #[test]

@@ -198,12 +198,13 @@ const __sqlite = (() => {
     if (state.authorizing > 0) refuseAuthorizer();
     return state;
   }
+  // Node's have the length 0, whatever they take.
+  function showMethod(prototype, key) {
+    Object.defineProperty(prototype[key], 'length', { value: 0 });
+    if (key !== 'constructor') Object.defineProperty(prototype, key, { enumerable: true });
+  }
   function showMethods(...classes) {
-    for (const { prototype } of classes) {
-      for (const key of Reflect.ownKeys(prototype)) {
-        if (key !== 'constructor') Object.defineProperty(prototype, key, { enumerable: true });
-      }
-    }
+    for (const { prototype } of classes) Reflect.ownKeys(prototype).forEach((key) => showMethod(prototype, key));
   }
   // The objects of a class share the functions: V8 would keep a hidden class for each object.
   function defineGetters(object, getters) {
@@ -216,8 +217,15 @@ const __sqlite = (() => {
     requireObject(options, 'options');
     return booleanOptions(options, flags);
   }
-  // A length that is no integer gives a count that SQLite refuses, as in Node.
-  const argumentCount = (callback) => (isInt32(callback.length) ? callback.length : 2 ** 31 - 1);
+  // Node reads a number without its fraction, `true` as 1 and any other value as 0. SQLite refuses
+  // the count of what does not fit, and of `undefined`.
+  const REFUSED_COUNT = 2 ** 31 - 1;
+  function argumentCount({ length }) {
+    if (length === undefined) return REFUSED_COUNT;
+    if (typeof length !== 'number') return length === true ? 1 : 0;
+    const count = Math.trunc(length) + 0;
+    return isInt32(count) ? count : REFUSED_COUNT;
+  }
   // `DatabaseSync.function(name[, options], fn)`: the options are there only with three arguments.
   const FUNCTION_DEFAULTS = { useBigIntArguments: false, varargs: false, deterministic: false, directOnly: false };
   function functionOptions(args) {
@@ -228,9 +236,12 @@ const __sqlite = (() => {
 
   // `DatabaseSync.aggregate(name, options)`. The value of the group is not an argument of the SQL.
   const AGGREGATE_DEFAULTS = { useBigIntArguments: false, varargs: false, directOnly: false };
-  const inverseCount = (inverse) => (isInt32(inverse?.length) ? inverse.length : 0);
+  function inverseCount(inverse) {
+    const count = inverse === undefined ? 0 : argumentCount(inverse);
+    return count === REFUSED_COUNT ? 0 : count;
+  }
   function aggregateOptions(options) {
-    const { start } = options;
+    const start = options.start;
     if (start === undefined) argumentType('The "options.start" argument must be a function or a primitive value.');
     const step = requireFunction(options.step, 'options.step');
     const { result } = options;
@@ -278,11 +289,11 @@ const __sqlite = (() => {
     #state;
     #flags;
 
-    constructor(token, state, sql, flags) {
+    constructor(token, state, sql, flags, tagged = false) {
       if (token !== CONSTRUCT) fail('Error', 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
       this.#state = state;
       this.#flags = flags;
-      this.#id = nativeCall({ op: 'prepare', id: state.id, sql }, this);
+      this.#id = nativeCall({ op: 'prepare', id: state.id, sql, tagged }, this);
       defineGetters(this, StatementSync.#getters);
     }
     static #getters = {
@@ -428,7 +439,7 @@ const __sqlite = (() => {
       const state = usableState(this.#database);
       const sql = templateSql(strings, values.length);
       const entry = this.#cached(sql, state)
-        ?? { opening: state.opening, statement: new StatementSync(CONSTRUCT, state, sql, statementFlags(state)) };
+        ?? { opening: state.opening, statement: new StatementSync(CONSTRUCT, state, sql, statementFlags(state), true) };
       this.#statements.set(sql, entry);
       if (this.#statements.size > this.#capacity) this.#statements.delete(this.#statements.keys().next().value);
       return runTemplate(entry.statement, op, values);

@@ -321,10 +321,20 @@ fn limit(request: &Request) -> Result<Json, Fault> {
 fn close(request: &Request) -> Result<Json, Fault> {
     let database = outside_callbacks(request, "closed")?;
     REGISTRY.with(|registry| {
-        registry.statements.drop_all(database.statements.take());
+        finalize_statements(registry, &database);
         registry.databases.remove(database.id);
     });
     Ok(Json::Null)
+}
+
+/// As in Node, a running iterator of a tag store goes on, and keeps its connection open.
+fn finalize_statements(registry: &Registry, database: &Database) {
+    let statement = |id: &u32| registry.statements.get(*id);
+    let survives = |id: &u32| statement(id).is_some_and(|statement| statement.outlives_close());
+    let (kept, dropped) = database.statements.take().into_iter().partition(survives);
+    database.statements.replace(kept);
+    let dropped: HashSet<u32> = dropped;
+    registry.statements.drop_all(dropped);
 }
 
 /// The database, unless one of its callbacks is running.
@@ -400,7 +410,8 @@ fn location(request: &Request) -> Result<Json, Fault> {
 fn prepare(request: &Request) -> Result<Json, Fault> {
     let database = database_of(request)?;
     let owner = request.values.owner.clone();
-    let statement = Statement::prepare(database, text(request, "sql"), owner)?;
+    let is_tagged = flag(request, "tagged");
+    let statement = Statement::prepare(database, text(request, "sql"), owner, is_tagged)?;
     Ok(REGISTRY.with(|registry| {
         registry.statements.sweep(Statement::is_abandoned);
         json!(registry.statements.insert(|id| statement.known_as(id)))
@@ -460,9 +471,21 @@ fn deserialize(request: &Request) -> Result<Json, Fault> {
         return Ok(Json::Null);
     }
     let bytes = bytes_of(request, "bytes")?;
-    let statements = database.statements.take();
-    REGISTRY.with(|registry| registry.statements.drop_all(statements));
-    copies::deserialize(&database, text(request, "name"), &bytes)?;
+    let name = text(request, "name");
+    let is_copied = REGISTRY.with(|registry| {
+        finalize_statements(registry, &database);
+        registry
+            .backups
+            .any(|backup| backup.copies(&database, name))
+    });
+    // SQLite frees the pages at once, also those that a transaction or a backup is reading.
+    if is_copied || copies::is_in_transaction(&database, name) {
+        return Err(Fault::sqlite(
+            ffi::SQLITE_BUSY,
+            error_string(ffi::SQLITE_BUSY),
+        ));
+    }
+    copies::deserialize(&database, name, &bytes)?;
     Ok(Json::Null)
 }
 
