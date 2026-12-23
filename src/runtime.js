@@ -141,6 +141,7 @@ const __loop = {
   realJobFunctions: null,
   seq: 1,
   now: 0,          // logical (real) clock (ms)
+  turn: 0,         // `now` when the running timer or immediate began
   fnow: 0,         // fake clock (ms): only vi.advanceTimersByTime / runAllTimers / ... move it
   gen: 0,          // file generation (isolate-reuse): timers from a prior file are dropped, unrun
   droppedGen: 0,   // last generation whose stale timers were purged
@@ -199,9 +200,9 @@ function __arm(s) {
   // `immediate`: a setImmediate (jest's legacy runAllImmediates)
   if (s.fake) __loop.fmacro.push({ id: s.id, seq: __loop.seq++, due: __loop.fnow + __fakeDelay(s.delay), cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
   else {
-    // an immediate keeps its place before a timer set earlier in this turn, however slow the turn is
-    if (!s.immediate) __catchUpClock();
-    const due = __loop.now + Math.max(0, s.delay | 0);
+    __catchUpClock();
+    // an immediate is due when its turn began: before every timer the turn sets, however slow it is
+    const due = s.immediate ? __loop.turn : __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
     __loop.macro.push({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
@@ -375,12 +376,12 @@ function __hostCallback(fn, ...args) {
 // due first — so a hung test (no user timers) still advances to its timeout and rejects.
 __loop.ticks = 0;
 function __fireInternalTimer(it) {
-  __loop.now = Math.max(__loop.now, it.due);
+  __loop.turn = __loop.now = Math.max(__loop.now, it.due);
   __clearInternal(it.id);
   try { it.cb(); } catch (e) { __reportUncaught(e, it.cb); }
 }
 function __fireMacroTimer(m) {
-  __loop.now = Math.max(__loop.now, m.due);
+  __loop.turn = __loop.now = Math.max(__loop.now, m.due);
   if (m.interval == null) __clearTimer(m.id);
   else m.ord = m.due = __loop.now + m.interval;
   try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); }

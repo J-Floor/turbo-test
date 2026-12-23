@@ -24,6 +24,36 @@ test('timers run in the order of their times, also after work', async () => {
   assert.deepStrictEqual(order, ['25 + 1', '30', '25 + 10']);
 });
 
+test('immediates come before the timers of their turn', async () => {
+  for (const ms of [0, 0.4, 0.8, 1, 3]) {
+    for (let round = 0; round < 20; round++) {
+      const order = [];
+      await turn(0);
+      await new Promise((resolve) => setTimeout(() => {
+        setImmediate(() => order.push('immediate 1'));
+        setTimeout(() => order.push('timer 1'), 0);
+        work(ms);
+        setTimeout(() => order.push('timer 2'), 0);
+        setImmediate(() => order.push('immediate 2'));
+        setTimeout(resolve, 5);
+      }, 0));
+      assert.deepStrictEqual(order, ['immediate 1', 'immediate 2', 'timer 1', 'timer 2']);
+    }
+  }
+});
+
+test('an interval that is cleared by its own immediate runs once', async () => {
+  let ticks = 0;
+  const interval = setInterval(() => {
+    ticks++;
+    work(15);
+    setTimeout(() => {}, 50);
+    setImmediate(() => clearInterval(interval));
+  }, 5);
+  await turn(60);
+  assert.strictEqual(ticks, 1);
+});
+
 test('an interval keeps its pace beside the chain', async () => {
   let ticks = 0;
   const interval = setInterval(() => { ticks++; }, 20);
