@@ -13662,6 +13662,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(scope, global, "__ttRequireStack", native_require_stack);
     bind_fn(scope, global, "__ttCache", native_require_cache);
     bind_fn(scope, global, "__ttRunMicrotasks", run_microtasks);
+    crate::fs_path::bind(scope, global);
     bind_fn(scope, global, "__fs_existsSync", fs_exists_sync);
     bind_fn(scope, global, "__ttFsWatch", crate::fs_watch::native_watch);
     bind_fn(scope, global, "__ttFsGlobMatch", fs_glob_match);
@@ -14473,8 +14474,8 @@ fn fs_exists_sync(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = args.get(0).to_rust_string_lossy(scope);
-    rv.set_bool(Path::new(&p).exists());
+    let p = crate::fs_path::path(scope, args.get(0));
+    rv.set_bool(p.exists());
 }
 
 /// The Node error code and description of an OS error (`EEXIST`, "file already exists"), as
@@ -14535,7 +14536,7 @@ fn fs_temp_suffix() -> std::io::Result<String> {
     Ok(suffix)
 }
 
-fn fs_private_directory(path: &str) -> std::io::Result<()> {
+fn fs_private_directory(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -14545,17 +14546,23 @@ fn fs_private_directory(path: &str) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn fs_temp_directory(prefix: &str) -> Result<String, (std::io::Error, String)> {
+fn fs_temp_directory(prefix: &Path) -> Result<PathBuf, (std::io::Error, PathBuf)> {
     fs_temp_directory_with(prefix, fs_temp_suffix)
 }
 
+fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
+    let mut path = prefix.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
 fn fs_temp_directory_with(
-    prefix: &str,
+    prefix: &Path,
     mut suffix: impl FnMut() -> std::io::Result<String>,
-) -> Result<String, (std::io::Error, String)> {
+) -> Result<PathBuf, (std::io::Error, PathBuf)> {
     for _ in 0..128 {
         let suffix = suffix().map_err(|e| (e, prefix.to_owned()))?;
-        let path = format!("{prefix}{suffix}");
+        let path = with_suffix(prefix, &suffix);
         match fs_private_directory(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -14573,12 +14580,12 @@ fn fs_mkdtemp(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let prefix = args.get(0).to_rust_string_lossy(scope);
+    let prefix = crate::fs_path::path(scope, args.get(0));
     match fs_temp_directory(&prefix) {
-        Ok(path) => rv.set(v8::String::new(scope, &path).unwrap().into()),
+        Ok(path) => rv.set(crate::fs_path::string(scope, path.as_os_str()).into()),
         Err((error, path)) => {
             let path = if args.get(1).boolean_value(scope) {
-                format!("{prefix}XXXXXX")
+                with_suffix(&prefix, "XXXXXX")
             } else {
                 path
             };
@@ -14601,7 +14608,7 @@ fn fs_same_file(_source: &std::fs::File, _destination: &std::fs::File) -> std::i
     Ok(false)
 }
 
-fn fs_copy_source(path: &str) -> std::io::Result<std::fs::File> {
+fn fs_copy_source(path: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::File::open(path)?;
     if file.metadata()?.is_dir() {
         #[cfg(target_os = "macos")]
@@ -14616,7 +14623,7 @@ fn fs_copy_source(path: &str) -> std::io::Result<std::fs::File> {
 /// The destination of a copy, created with the source's mode as libuv does (not 0o666, which
 /// would leave a private file readable until the copy is done).
 fn fs_copy_output(
-    destination: &str,
+    destination: &Path,
     flags: i32,
     source: &std::fs::File,
 ) -> std::io::Result<std::fs::File> {
@@ -14657,7 +14664,7 @@ fn fs_copy_stream(mut input: std::fs::File, mut output: std::fs::File) -> std::i
 }
 
 #[cfg(windows)]
-fn fs_copy_windows(source: &str, destination: &str) -> std::io::Result<()> {
+fn fs_copy_windows(source: &Path, destination: &Path) -> std::io::Result<()> {
     if crate::canon::canonicalize(source)?
         == crate::canon::canonicalize(destination).unwrap_or_default()
     {
@@ -14666,7 +14673,7 @@ fn fs_copy_windows(source: &str, destination: &str) -> std::io::Result<()> {
     std::fs::copy(source, destination).map(|_| ())
 }
 
-fn fs_copy_bytes(source: &str, destination: &str, flags: i32) -> std::io::Result<()> {
+fn fs_copy_bytes(source: &Path, destination: &Path, flags: i32) -> std::io::Result<()> {
     let input = fs_copy_source(source)?;
     if flags & 4 != 0 {
         return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
@@ -14690,9 +14697,10 @@ pub(crate) fn throw_fs_dest_error(
     scope: &mut v8::PinScope,
     error: &std::io::Error,
     syscall: &str,
-    source: &str,
-    destination: &str,
+    source: &Path,
+    destination: &Path,
 ) {
+    let (source, destination) = (source.to_string_lossy(), destination.to_string_lossy());
     let (code, description) = errno_name(error).unwrap_or(("EIO", "i/o error"));
     let message = format!("{code}: {description}, {syscall} '{source}' -> '{destination}'");
     let message = v8::String::new(scope, &message).unwrap();
@@ -14701,8 +14709,8 @@ pub(crate) fn throw_fs_dest_error(
     for (key, value) in [
         ("code", code),
         ("syscall", syscall),
-        ("path", source),
-        ("dest", destination),
+        ("path", &*source),
+        ("dest", &*destination),
     ] {
         let key = v8::String::new(scope, key).unwrap();
         let value = v8::String::new(scope, value).unwrap();
@@ -14719,8 +14727,8 @@ fn fs_copy_file(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let source = args.get(0).to_rust_string_lossy(scope);
-    let destination = args.get(1).to_rust_string_lossy(scope);
+    let source = crate::fs_path::path(scope, args.get(0));
+    let destination = crate::fs_path::path(scope, args.get(1));
     let flags = args.get(2).int32_value(scope).unwrap_or(0);
     if let Err(error) = fs_copy_bytes(&source, &destination, flags) {
         throw_fs_dest_error(scope, &error, "copyfile", &source, &destination);
@@ -14734,13 +14742,14 @@ fn fs_symlink_sync(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let target = args.get(0).to_rust_string_lossy(scope);
-    let path = args.get(1).to_rust_string_lossy(scope);
+    let target = crate::fs_path::path(scope, args.get(0));
+    let path = crate::fs_path::path(scope, args.get(1));
     #[cfg(unix)]
     let res = std::os::unix::fs::symlink(&target, &path);
     #[cfg(not(unix))]
     let res = std::os::windows::fs::symlink_file(&target, &path);
     if let Err(e) = res {
+        let (target, path) = (target.to_string_lossy(), path.to_string_lossy());
         let (code, desc) = errno_name(&e).unwrap_or(("EIO", "i/o error"));
         let msg = format!("{code}: {desc}, symlink '{target}' -> '{path}'");
         let msg = v8::String::new(scope, &msg).unwrap();
@@ -14749,8 +14758,8 @@ fn fs_symlink_sync(
             for (k, v) in [
                 ("code", code),
                 ("syscall", "symlink"),
-                ("path", &target),
-                ("dest", &path),
+                ("path", &*target),
+                ("dest", &*path),
             ] {
                 let k = v8::String::new(scope, k).unwrap();
                 let v = v8::String::new(scope, v).unwrap();
@@ -14767,9 +14776,10 @@ pub(crate) fn throw_fs_error(
     scope: &mut v8::PinScope,
     e: &std::io::Error,
     syscall: &str,
-    path: &str,
+    path: impl AsRef<Path>,
 ) {
-    throw_fs_error_at(scope, e, syscall, Some(path));
+    let path = path.as_ref().to_string_lossy();
+    throw_fs_error_at(scope, e, syscall, Some(&path));
 }
 
 /// throw_fs_error for a call Node reports without a path (`EISDIR: …, read`).
@@ -14808,10 +14818,10 @@ fn fs_readlink(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let path = args.get(0).to_rust_string_lossy(scope);
+    let path = crate::fs_path::path(scope, args.get(0));
     match std::fs::read_link(&path) {
         Ok(target) => {
-            let value = v8_str!(scope, &target.to_string_lossy());
+            let value = crate::fs_path::string(scope, target.as_os_str());
             rv.set(value.into());
         }
         Err(error) => throw_fs_error(scope, &error, "readlink", &path),
@@ -14823,10 +14833,10 @@ fn fs_realpath(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let path = args.get(0).to_rust_string_lossy(scope);
+    let path = crate::fs_path::path(scope, args.get(0));
     match crate::canon::canonicalize(&path) {
         Ok(real) => {
-            let value = v8_str!(scope, &real.to_string_lossy());
+            let value = crate::fs_path::string(scope, real.as_os_str());
             rv.set(value.into());
         }
         Err(error) => throw_fs_error(scope, &error, "realpath", &path),
@@ -14841,7 +14851,7 @@ fn fs_read_file(
     mut rv: v8::ReturnValue,
 ) {
     use std::io::Read;
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     let mut file = match std::fs::File::open(&p) {
         Ok(f) => f,
         Err(e) => return throw_fs_error(scope, &e, "open", &p),
@@ -14869,7 +14879,7 @@ fn fs_write_file(
     _rv: v8::ReturnValue,
 ) {
     use std::io::Write;
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     let data = args.get(1);
     let bytes = match v8::Local::<v8::ArrayBufferView>::try_from(data) {
         Ok(view) => {
@@ -14918,14 +14928,14 @@ fn fs_mkdir(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     let recursive = args.get(1).boolean_value(scope);
     let mode = file_mode(scope, args.get(2), 0o777);
-    let first = Path::new(&p)
+    let first = p
         .ancestors()
         .take_while(|a| recursive && !a.as_os_str().is_empty() && !a.exists())
         .last()
-        .map(|a| a.to_string_lossy().into_owned());
+        .map(Path::to_path_buf);
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(recursive);
     #[cfg(unix)]
@@ -14936,14 +14946,14 @@ fn fs_mkdir(
         return throw_fs_error(scope, &e, "mkdir", &p);
     }
     if let Some(first) = first {
-        rv.set(v8::String::new(scope, &first).unwrap().into());
+        rv.set(crate::fs_path::string(scope, first.as_os_str()).into());
     }
 }
 
 /// native fs.rmdir / unlink / rm-tree(path, op): remove a directory (`rmdir`), a file
 /// (`unlink`) or a whole tree (`rm`), with Node's error for that syscall.
 fn fs_remove(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     let op = args.get(1).to_rust_string_lossy(scope);
     let res = match op.as_str() {
         "rmdir" => std::fs::remove_dir(&p),
@@ -14987,7 +14997,7 @@ fn fs_readdir(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     // fs.opendir names its own syscall, and Node's error for it carries no path
     let opendir = args.get(1).is_string();
     let entries = match std::fs::read_dir(&p) {
@@ -14995,18 +15005,18 @@ fn fs_readdir(
         Err(e) if opendir => return throw_fs_error_at(scope, &e, "opendir", None),
         Err(e) => return throw_fs_error(scope, &e, "scandir", &p),
     };
-    let mut list: Vec<(String, u32)> = entries
+    let mut list: Vec<(std::ffi::OsString, u32)> = entries
         .flatten()
         .map(|e| {
             let bits = e.file_type().map(file_type_bits).unwrap_or(0);
-            (e.file_name().to_string_lossy().into_owned(), bits)
+            (e.file_name(), bits)
         })
         .collect();
-    list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    list.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
     let items: Vec<v8::Local<v8::Value>> = list
         .iter()
         .map(|(name, bits)| {
-            let name = v8::String::new(scope, name).unwrap().into();
+            let name = crate::fs_path::string(scope, name).into();
             let bits = v8::Integer::new_from_unsigned(scope, *bits).into();
             v8::Array::new_with_elements(scope, &[name, bits]).into()
         })
@@ -15018,7 +15028,7 @@ fn fs_readdir(
 /// blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs); a failure throws Node's
 /// `stat` / `lstat` error.
 fn fs_stat(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let p = args.get(0).to_rust_string_lossy(scope);
+    let p = crate::fs_path::path(scope, args.get(0));
     let lstat = args.get(1).boolean_value(scope);
     let res = if lstat {
         std::fs::symlink_metadata(&p)

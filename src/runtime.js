@@ -2201,13 +2201,29 @@ Object.defineProperty(__path.format, 'name', { value: 'bound _format', configura
 __path.posix = __path;
 __path.win32 = Object.assign({}, __path, { sep: '\\', delimiter: ';' });
 /* __TT_NODE_PATH_GLOB__ */
+// Paths are strings in here, also where a name is not UTF-8 (src/fs_path.rs says how). A test file
+// gets the name in the encoding it asked for: text, bytes, or the bytes as another text.
+const __fsIsBytes = (value) => Buffer.isBuffer(value) || value instanceof Uint8Array;
+function __fsBytes(name) {
+  if (name.isWellFormed()) return Buffer.from(name);
+  const { buffer, byteLength } = globalThis.__ttPathBytes(name);
+  return Buffer.from(buffer, 0, byteLength);
+}
+const __fsText = (name) => (typeof name !== 'string' || name.isWellFormed() ? name : __fsBytes(name).toString());
+function __fsNamed(name, encoding) {
+  if (!encoding || encoding === 'utf8' || encoding === 'utf-8') return __fsText(name);
+  const bytes = __fsBytes(name);
+  return encoding === 'buffer' ? bytes : __hashOutput(bytes, encoding);
+}
 // A path argument as Node takes it: a `file:` URL (fileURLToPath), a Buffer, or a string.
 const __fsPathValue = (p) => {
+  if (__fsIsBytes(p)) return globalThis.__ttPathOfBytes(p);
   if (p !== null && typeof p === 'object' && typeof p.href === 'string' && typeof p.protocol === 'string') return globalThis.__fileURLToPath(p);
   return String(p);
 };
 const __fsPath = (p) => {
   const path = __fsPathValue(p);
+  if (path.includes('\0')) throw __argValueError('path', 'must be a string, Uint8Array, or URL without null bytes', p);
   return globalThis.__ttChdirActive && !__path.isAbsolute(path) ? __path.resolve(path) : path;
 };
 // Vitest's: a test that ends its process has failed. (Jest ends the run there, which is not done here.)
@@ -2278,40 +2294,41 @@ const __readdirIsDir = (full, type) => {
   }
   return false;
 };
-const __readdirEntry = (name, type, dir, base, opts) => {
-  const full = (dir.endsWith('/') ? dir + name : dir + '/' + name);
-  const value = opts.withFileTypes ? new Dirent(name, type, dir) : full.slice(base.length + (base.endsWith('/') ? 0 : 1));
-  return { full, value };
-};
-const __readdirText = (p, options) => {
-  const base = __fsPath(p);
-  const opts = typeof options === 'object' && options !== null ? options : {};
-  const read = (dir) => globalThis.__fs_readdir(dir);
-  if (!opts.recursive) return read(base).map(([name, type]) => (opts.withFileTypes ? new Dirent(name, type, base) : name));
+const __readdirJoin = (dir, name) => (dir.endsWith('/') ? dir + name : dir + '/' + name);
+// the entries [name, type, folder] under `base`
+const __readdirEntries = (base, recursive) => {
+  if (!recursive) return globalThis.__fs_readdir(base).map(([name, type]) => [name, type, base]);
   const out = [], queue = [base];
   for (let i = 0; i < queue.length; i++) {
-    for (const [name, type] of read(queue[i])) {
-      const { full, value } = __readdirEntry(name, type, queue[i], base, opts);
-      out.push(value);
+    const dir = queue[i];
+    for (const [name, type] of globalThis.__fs_readdir(dir)) {
+      out.push([name, type, dir]);
+      const full = __readdirJoin(dir, name);
       if (__readdirIsDir(full, type)) queue.push(full);
     }
   }
   return out;
 };
-// `encoding: 'buffer'` (or any other): the names as bytes, or as those bytes in the encoding.
-function __readdirNamed(name, encoding) {
-  const bytes = Buffer.from(name);
-  return encoding === 'buffer' ? bytes : bytes.toString(encoding);
+const __readdirNames = (path) => globalThis.__fs_readdir(path).map(([name]) => name);
+// The folder of a Dirent: the path as it was given, and bytes below one of bytes or for names of bytes.
+function __readdirFolder(dir, base, given, encoding) {
+  if (dir === base) return __fsIsBytes(given) ? given : __fsText(dir);
+  return __fsNamed(dir, __fsIsBytes(given) || encoding === 'buffer' ? 'buffer' : undefined);
+}
+function __readdirDirents(entries, base, given, encoding) {
+  const folders = new Map();
+  return entries.map(([name, type, dir]) => {
+    if (!folders.has(dir)) folders.set(dir, __readdirFolder(dir, base, given, encoding));
+    return new Dirent(__fsNamed(name, encoding), type, folders.get(dir));
+  });
 }
 const __readdir = (p, options) => {
-  const found = __readdirText(p, options);
-  const encoding = __encodingOf(options);
-  if (!encoding || encoding === 'utf8' || encoding === 'utf-8') return found;
-  return found.map((entry) => {
-    if (typeof entry === 'string') return __readdirNamed(entry, encoding);
-    entry.name = __readdirNamed(entry.name, encoding);
-    return entry;
-  });
+  const base = __fsPath(p), encoding = __encodingOf(options);
+  const { recursive, withFileTypes } = typeof options === 'object' && options !== null ? options : {};
+  const entries = __readdirEntries(base, recursive);
+  if (withFileTypes) return __readdirDirents(entries, base, p, encoding);
+  const cut = base.length + (base.endsWith('/') ? 0 : 1);
+  return entries.map(([name, , dir]) => __fsNamed(dir === base ? name : __readdirJoin(dir, name).slice(cut), encoding));
 };
 // readFileSync / writeFileSync / appendFileSync / mkdirSync / rmSync / rmdirSync / unlinkSync
 // with Node's errors and options (turbo-test#86): a string with an encoding, else a Buffer; no
@@ -2344,7 +2361,7 @@ const __writeFile = (p, data, append, options) => {
 };
 // mkdir(path, mode) or mkdir(path, { recursive, mode })
 const __mkdirMode = (options) => __fsFileMode(options !== null && typeof options === 'object' ? options.mode : options, 'mode');
-const __mkdir = (p, options) => globalThis.__fs_mkdir(__fsPath(p), !!(options && typeof options === 'object' && options.recursive), __mkdirMode(options));
+const __mkdir = (p, options) => __fsText(globalThis.__fs_mkdir(__fsPath(p), !!(options && typeof options === 'object' && options.recursive), __mkdirMode(options)));
 const __rm = (p, options) => {
   const path = __fsPath(p), o = options || {};
   const st = __rmStatOrNull(path, o);
@@ -2361,6 +2378,7 @@ const __rmStatOrNull = (path, o) => {
 };
 // Build Node's `rm` EISDIR SystemError for a directory passed without recursive.
 const __rmEisDir = (path) => {
+  path = __fsText(path);
   const e = new Error(`Path is a directory: rm returned EISDIR (is a directory) ${path}`);
   Object.defineProperty(e, 'name', { value: 'SystemError', configurable: true, writable: true });
   Object.assign(e, { code: 'ERR_FS_EISDIR', errno: 21, syscall: 'rm', path });
@@ -2453,7 +2471,7 @@ const __promisedCall = (operation) => new Promise((resolve, reject) => {
 const __promised = (f) => (...a) => __promisedCall(() => f(...a));
 const __fsArgumentError = (code, message, Type = TypeError) => Object.assign(new Type(message), { code });
 const __fsCheckedPath = (value, name) => {
-  const valid = typeof value === 'string' || Buffer.isBuffer(value) || value instanceof URL;
+  const valid = typeof value === 'string' || __fsIsBytes(value) || value instanceof URL;
   if (!valid) throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be a string, Buffer, or URL`);
   const path = __fsPath(value);
   if (path.includes('\0')) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The "${name}" argument must not contain null bytes`);
@@ -2478,12 +2496,7 @@ const __tempEncoding = (options) => {
 };
 const __tempOperation = (prefix, options, sync) => {
   const path = __fsCheckedPath(prefix, 'prefix'), encoding = __tempEncoding(options);
-  return () => {
-    const result = globalThis.__fs_mkdtemp(path, sync);
-    if (encoding === 'utf8' || encoding === 'utf-8') return result;
-    const bytes = Buffer.from(result);
-    return encoding === 'buffer' ? bytes : __hashOutput(bytes, encoding);
-  };
+  return () => __fsNamed(globalThis.__fs_mkdtemp(path, sync), encoding);
 };
 const __mkdtempSync = (prefix, options) => __tempOperation(prefix, options, true)();
 const __mkdtemp = (prefix, options, callback) => {
@@ -2502,13 +2515,10 @@ const __copyOperation = (source, destination, mode) => {
 };
 const __realpathNative = (value, options) => {
   const path = __fsCheckedPath(value, 'path'), encoding = __tempEncoding(options);
-  const result = globalThis.__fs_realpath(path);
-  if (encoding === 'utf8' || encoding === 'utf-8') return result;
-  const bytes = Buffer.from(result);
-  return encoding === 'buffer' ? bytes : __hashOutput(bytes, encoding);
+  return __fsNamed(globalThis.__fs_realpath(path), encoding);
 };
 const __realpathSync = (value, options) => {
-  const path = Buffer.isBuffer(value) || value instanceof URL ? value : String(value);
+  const path = __fsIsBytes(value) || value instanceof URL ? value : String(value);
   return __realpathNative(path, options);
 };
 __realpathSync.native = __realpathNative;

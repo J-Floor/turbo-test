@@ -50,6 +50,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   emits `listening`, no longer when `listen` returns.
 - undici reads a body that came before it was asked for. Its `text()` never ended.
 - `dns.lookup` asks the system. It answered `127.0.0.1` for every name.
+- File names that are not UTF-8 keep their bytes: every form of `node:fs` takes them as Buffers and gives
+  them back with `encoding: 'buffer'`, also in a recursive `readdir`. They became other names before.
 - An open `fs.watch` waits without a timer, and its queue takes memory only when events come. Each one ran a
   timer every 10 ms and held 1.2 MB, so a test that starts a development server, which watches thousands
   of files, took 4 GB more than in Vitest and more than twice the time. A listener can close another

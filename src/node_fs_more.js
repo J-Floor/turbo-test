@@ -50,9 +50,7 @@ const __readlinkEncoding = (options) => {
 // fs.promises.readlink names its path argument 'oldPath', as Node does
 const __readlinkNamed = (name) => (p, options) => {
   const path = __fsCheckedPath(p, name), encoding = __readlinkEncoding(options);
-  const target = globalThis.__fs_readlink(path);
-  if (encoding === 'utf8' || encoding === 'utf-8') return target;
-  return encoding === 'buffer' ? Buffer.from(target) : __hashOutput(Buffer.from(target), encoding);
+  return __fsNamed(globalThis.__fs_readlink(path), encoding);
 };
 const __readlinkSync = __readlinkNamed('path'), __readlinkPromised = __readlinkNamed('oldPath');
 
@@ -82,7 +80,8 @@ Object.assign(FileHandle.prototype, {
 const __mkdtempDisposableSync = (prefix, options) => {
   const path = __mkdtempSync(prefix, options);
   // Node resolves against the working directory; the prefix is normally absolute already
-  const full = /^(?:[A-Za-z]:)?[\\/]/.test(String(path)) ? String(path) : __path.join(process.cwd(), String(path));
+  const made = __fsPathValue(path);
+  const full = /^(?:[A-Za-z]:)?[\\/]/.test(made) ? made : __path.join(process.cwd(), made);
   let removed = false;
   const remove = () => {
     if (removed) return;
@@ -101,14 +100,14 @@ const __sinceNode = (version, value) => ({ enumerable: true, configurable: true,
 // the async cp: its own walker, so the filter runs per entry while the copy goes on (the parent
 // exists and the earlier siblings are copied before a child's filter is called), as in Node
 async function __cpEntryAsync(source, destination, options, ancestors, top) {
-  if (options.filter !== undefined && !(await options.filter(source, destination))) return;
+  if (options.filter !== undefined && !(await options.filter(__fsText(source), __fsText(destination)))) return;
   const stats = __cpCheckPaths(source, destination, options);
   if (top) __cpCheckParents(source, stats.srcStat, destination);
   await __cpDispatch(source, destination, options, ancestors, stats, __cpCheckedDirectoryAsync);
 }
 async function __cpDirectoryAsync(source, destination, options, ancestors, stats) {
   const created = __cpPrepareDirectory(source, destination, options, stats.destStat);
-  for (const name of __readdir(source)) await __cpEntryAsync(__path.join(source, name), __path.join(destination, name), options, ancestors, false);
+  for (const name of __readdirNames(source)) await __cpEntryAsync(__path.join(source, name), __path.join(destination, name), options, ancestors, false);
   __cpFinishDirectory(destination, stats.srcStat, created);
 }
 async function __cpCheckedDirectoryAsync(source, destination, options, ancestors, stats) {

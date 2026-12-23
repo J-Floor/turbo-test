@@ -1345,7 +1345,7 @@ fn forced_clone_failure_preserves_existing_source_and_destination() {
     let dest = dir.join("dest");
     std::fs::write(&source, b"source bytes").unwrap();
     std::fs::write(&dest, b"keep destination").unwrap();
-    let error = fs_copy_bytes(source.to_str().unwrap(), dest.to_str().unwrap(), 4).unwrap_err();
+    let error = fs_copy_bytes(&source, &dest, 4).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
     assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
     assert_eq!(std::fs::read(&dest).unwrap(), b"keep destination");
@@ -1359,7 +1359,7 @@ fn copy_to_a_hardlink_does_not_truncate_either_alias() {
     let dest = dir.join("alias");
     std::fs::write(&source, b"preserved alias bytes").unwrap();
     std::fs::hard_link(&source, &dest).unwrap();
-    fs_copy_bytes(source.to_str().unwrap(), dest.to_str().unwrap(), 0).unwrap();
+    fs_copy_bytes(&source, &dest, 0).unwrap();
     assert_eq!(std::fs::read(&source).unwrap(), b"preserved alias bytes");
     assert_eq!(std::fs::read(&dest).unwrap(), b"preserved alias bytes");
     std::fs::remove_dir_all(dir).unwrap();
@@ -1418,13 +1418,13 @@ fn temporary_directory_collisions_retry_without_modifying_existing_directories()
     let marker = Path::new(&existing).join("marker");
     std::fs::write(&marker, b"existing contents").unwrap();
     let mut calls = 0;
-    let created = fs_temp_directory_with(&prefix, || {
+    let created = fs_temp_directory_with(Path::new(&prefix), || {
         calls += 1;
         Ok(if calls == 1 { "AAAAAA" } else { "BBBBBB" }.into())
     })
     .unwrap();
     assert_eq!(calls, 2);
-    assert_eq!(created, format!("{prefix}BBBBBB"));
+    assert_eq!(created, Path::new(&format!("{prefix}BBBBBB")));
     assert!(Path::new(&created).is_dir());
     assert_eq!(std::fs::read(&marker).unwrap(), b"existing contents");
     std::fs::remove_dir_all(dir).unwrap();
@@ -1437,21 +1437,21 @@ fn temporary_directory_collision_exhaustion_and_entropy_failure_are_real_errors(
     let existing = format!("{prefix}AAAAAA");
     std::fs::create_dir(&existing).unwrap();
     let mut calls = 0;
-    let (error, path) = fs_temp_directory_with(&prefix, || {
+    let (error, path) = fs_temp_directory_with(Path::new(&prefix), || {
         calls += 1;
         Ok("AAAAAA".into())
     })
     .unwrap_err();
     assert_eq!(calls, 128);
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    assert_eq!(path, prefix);
+    assert_eq!(path, Path::new(&prefix));
     assert!(Path::new(&existing).is_dir());
-    let (error, path) = fs_temp_directory_with(&prefix, || {
+    let (error, path) = fs_temp_directory_with(Path::new(&prefix), || {
         Err(std::io::Error::other("entropy unavailable"))
     })
     .unwrap_err();
     assert_eq!(error.to_string(), "entropy unavailable");
-    assert_eq!(path, prefix);
+    assert_eq!(path, Path::new(&prefix));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

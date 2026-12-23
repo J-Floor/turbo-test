@@ -17,7 +17,7 @@ function __fsLater(callback, args) {
 // ERR_FS_* (rm's EISDIR) is an operation result
 const __fsThrowsNow = (error) => typeof (error && error.code) === 'string' && /^ERR_(?!FS_)/.test(error.code);
 function __fsPathArg(value) {
-  if (typeof value === 'string' || Buffer.isBuffer(value) || value instanceof URL) return;
+  if (typeof value === 'string' || __fsIsBytes(value) || value instanceof URL) return;
   throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.' + __usageReceived(value));
 }
 function __fsSettle(operation, shape) {

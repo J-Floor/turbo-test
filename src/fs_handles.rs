@@ -10,9 +10,14 @@ use std::mem::ManuallyDrop;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
 
 fn text(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index: i32) -> String {
     args.get(index).to_rust_string_lossy(scope)
+}
+
+fn path_arg(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index: i32) -> PathBuf {
+    crate::fs_path::path(scope, args.get(index))
 }
 
 fn integer(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index: i32) -> i64 {
@@ -20,7 +25,7 @@ fn integer(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments, index
 }
 
 /// Set the result of a path call, or throw Node's error for it.
-fn path_result(scope: &mut v8::PinScope, result: std::io::Result<()>, syscall: &str, path: &str) {
+fn path_result(scope: &mut v8::PinScope, result: std::io::Result<()>, syscall: &str, path: &Path) {
     if let Err(error) = result {
         throw_fs_error(scope, &error, syscall, path);
     }
@@ -54,9 +59,9 @@ fn os_result(status: libc::c_int) -> std::io::Result<libc::c_int> {
     Ok(status)
 }
 
-fn c_path(path: &str) -> std::ffi::CString {
+fn c_path(path: &Path) -> std::ffi::CString {
     // the JS side rejects a path with a NUL byte before it gets here
-    std::ffi::CString::new(std::ffi::OsStr::new(path).as_bytes()).unwrap_or_default()
+    std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
 }
 
 /// native __fs_access(path, mode): access(2) with the R_OK / W_OK / X_OK bits
@@ -65,7 +70,7 @@ pub fn native_access(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     let mode = integer(scope, &args, 1) as libc::c_int;
     let status = unsafe { libc::access(c_path(&path).as_ptr(), mode) };
     path_result(scope, os_result(status).map(drop), "access", &path);
@@ -77,7 +82,7 @@ pub fn native_chmod(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     let mode = std::fs::Permissions::from_mode(integer(scope, &args, 1) as u32);
     path_result(scope, std::fs::set_permissions(&path, mode), "chmod", &path);
 }
@@ -88,8 +93,8 @@ pub fn native_rename(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let from = text(scope, &args, 0);
-    let to = text(scope, &args, 1);
+    let from = path_arg(scope, &args, 0);
+    let to = path_arg(scope, &args, 1);
     if let Err(error) = std::fs::rename(&from, &to) {
         throw_fs_dest_error(scope, &error, "rename", &from, &to);
     }
@@ -101,8 +106,8 @@ pub fn native_link(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let existing = text(scope, &args, 0);
-    let new = text(scope, &args, 1);
+    let existing = path_arg(scope, &args, 0);
+    let new = path_arg(scope, &args, 1);
     if let Err(error) = std::fs::hard_link(&existing, &new) {
         throw_fs_dest_error(scope, &error, "link", &existing, &new);
     }
@@ -182,7 +187,7 @@ pub fn native_utimes(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     let stamps = times(scope, &args);
     let nofollow = args.get(3).boolean_value(scope);
     let flags = if nofollow {
@@ -224,7 +229,7 @@ pub fn native_chown(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     let uid = integer(scope, &args, 1) as libc::uid_t;
     let gid = integer(scope, &args, 2) as libc::gid_t;
     let nofollow = args.get(3).boolean_value(scope);
@@ -261,7 +266,7 @@ pub fn native_statfs(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     // SAFETY: statfs is plain integers, for which all-zero bytes are a valid value.
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: statfs writes only into `buf`; the path is a NUL-terminated copy alive for the call.
@@ -326,7 +331,7 @@ pub fn native_open(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let path = text(scope, &args, 0);
+    let path = path_arg(scope, &args, 0);
     let flags = integer(scope, &args, 1) as libc::c_int | libc::O_CLOEXEC;
     let mode = integer(scope, &args, 2) as libc::c_uint;
     let fd = unsafe { libc::open(c_path(&path).as_ptr(), flags, mode) };

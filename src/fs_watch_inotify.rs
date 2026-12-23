@@ -64,9 +64,8 @@ impl Table {
         // SAFETY: `text` is a C string that outlives the call.
         let key = checked(unsafe { libc::inotify_add_watch(inotify, text.as_ptr(), EVENTS) })?;
         self.names.entry(key).or_insert_with(|| {
-            let bytes = given.as_bytes();
-            let start = bytes.iter().rposition(|&byte| byte == b'/');
-            byte_text(&bytes[start.map_or(0, |at| at + 1)..])
+            let last = given.rsplit('/').next();
+            last.unwrap_or_default().to_string()
         });
         Ok(key)
     }

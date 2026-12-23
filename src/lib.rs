@@ -33,6 +33,7 @@ pub mod esm_spy;
 pub mod failure;
 #[cfg(unix)]
 pub mod fs_handles;
+mod fs_path;
 mod fs_watch;
 #[cfg(windows)]
 pub mod fs_windows;

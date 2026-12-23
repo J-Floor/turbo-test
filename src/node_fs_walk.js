@@ -18,7 +18,7 @@ function __cpOptions(options) {
   return options;
 }
 function __cpPath(value, name) {
-  if (typeof value !== 'string' && !Buffer.isBuffer(value) && !(value instanceof URL)) {
+  if (typeof value !== 'string' && !__fsIsBytes(value) && !(value instanceof URL)) {
     throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer or URL.` + __usageReceived(value));
   }
   return __fsCheckedPath(value, name);
@@ -47,6 +47,7 @@ const __cpKinds = {
 };
 function __cpError(code, detail, path) {
   const [prefix, name, errno] = __cpKinds[code];
+  detail = __fsText(detail); path = __fsText(path);
   const error = new Error(`${prefix}: cp returned ${name} (${detail}) ${path}`);
   Object.assign(error, { code, errno, syscall: 'cp', path, info: { message: detail, path, syscall: 'cp', errno, code: name } });
   return Object.defineProperty(error, 'name', { value: 'SystemError', writable: true, configurable: true });
@@ -135,13 +136,13 @@ function __cpFinishDirectory(destination, srcStat, created) {
 }
 function __cpDirectory(source, destination, options, ancestors, stats) {
   const created = __cpPrepareDirectory(source, destination, options, stats.destStat);
-  for (const name of __readdir(source)) __cpEntry(__path.join(source, name), __path.join(destination, name), options, ancestors, false);
+  for (const name of __readdirNames(source)) __cpEntry(__path.join(source, name), __path.join(destination, name), options, ancestors, false);
   __cpFinishDirectory(destination, stats.srcStat, created);
 }
 function __cpPrepareLink(source, destination) {
   const existing = __fs.lstatSync(destination, { throwIfNoEntry: false });
   if (!existing) return;
-  if (!existing.isSymbolicLink()) throw __fsArgumentError('EEXIST', 'Destination already exists: ' + destination, Error);
+  if (!existing.isSymbolicLink()) throw __fsArgumentError('EEXIST', 'Destination already exists: ' + __fsText(destination), Error);
   if (__cpSameFile(source, destination)) throw __cpError('ERR_FS_CP_EINVAL', 'src and dest cannot be the same', destination);
   __fs.unlinkSync(destination);
 }
@@ -160,7 +161,7 @@ function __cpResolvedDestination(destination) {
     if (next === parent) break;
     parent = next;
   }
-  return __path.join(__fs.realpathSync(parent), ...missing);
+  return __path.join(globalThis.__fs_realpath(__fsPath(parent)), ...missing);
 }
 function __cpValidateDirectoryDestination(real, destination) {
   const relative = __path.relative(real, __cpResolvedDestination(destination));
@@ -182,7 +183,7 @@ function __cpCheckedDirectory(source, destination, options, ancestors, stats) {
 }
 function __cpFilterAllowed(source, destination, options) {
   if (options.filter === undefined) return true;
-  const result = options.filter(source, destination);
+  const result = options.filter(__fsText(source), __fsText(destination));
   if (globalThis.__ttIsPromise(result)) throw __fsArgumentError('ERR_INVALID_RETURN_VALUE', 'The filter function must not return a Promise');
   return !!result;
 }
@@ -227,11 +228,11 @@ function __globVisible(pattern, relative) {
 }
 function __globExcluded(relative, entry, options) {
   const excluded = options.exclude;
-  if (typeof excluded === 'function') return !!excluded(options.withFileTypes ? entry : relative);
+  if (typeof excluded === 'function') return !!excluded(options.withFileTypes ? __globEntry(entry) : __fsText(relative));
   return Array.isArray(excluded) && excluded.some(glob => __globMatch(String(glob), relative));
 }
 function __globReadDirectory(dir) {
-  try { return __readdir(dir, { withFileTypes: true }); }
+  try { return globalThis.__fs_readdir(dir).map(([name, type]) => new Dirent(name, type, dir)); }
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
 }
 function __globCanDescend(pattern, path) {
@@ -244,11 +245,13 @@ function __globRelative(pattern, base, full) {
 function __globSkipEntry(pattern, relative, entry, options) {
   return !__globVisible(pattern, relative) || __globExcluded(relative, entry, options);
 }
+// what a test file sees of an entry
+const __globEntry = ({ name, parentPath, [__kType]: type }) => new Dirent(__fsText(name), type, __fsText(parentPath));
 function __globDirectory(base, dir, pattern, options, out) {
   for (const entry of __globReadDirectory(dir)) {
     const full = __path.join(dir, entry.name), relative = __globRelative(pattern, base, full);
     if (__globSkipEntry(pattern, relative, entry, options)) continue;
-    if (__globMatch(pattern, relative)) out.set(relative, options.withFileTypes ? entry : relative);
+    if (__globMatch(pattern, relative)) out.set(relative, options.withFileTypes ? __globEntry(entry) : __fsText(relative));
     if (entry.isDirectory() && __globCanDescend(pattern, relative)) __globDirectory(base, full, pattern, options, out);
   }
 }

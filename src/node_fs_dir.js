@@ -42,16 +42,17 @@ const __dirBufferSize = (size) => {
   if (typeof size !== 'number') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "options.bufferSize" property must be of type number.' + __usageReceived(size));
   if (!Number.isInteger(size) || size < 1 || size > 4294967295) throw __fsArgumentError('ERR_OUT_OF_RANGE', `The value of "options.bufferSize" is out of range. It must be >= 1 && <= 4294967295. Received ${size}`, RangeError);
 };
-const __dirEntries = (path, recursive) => {
+const __dirEntries = (path, given, { recursive, encoding }) => {
   const names = globalThis.__fs_readdir(path, 'opendir');
-  if (recursive) return __readdir(path, { withFileTypes: true, recursive: true });
-  return names.map(([name, type]) => new Dirent(name, type, path));
+  const entries = recursive === true ? __readdirEntries(path, true) : names.map(([name, type]) => [name, type, path]);
+  return __readdirDirents(entries, path, given, encoding);
 };
 const __opendirSync = (p, options) => {
   const path = __fsCheckedPath(p, 'path');
-  const opts = typeof options === 'object' && options !== null ? options : {};
+  const opts = typeof options === 'object' && options !== null ? options : { encoding: options };
   __dirBufferSize(opts.bufferSize);
-  return new Dir(path, __dirEntries(path, opts.recursive === true));
+  const given = __fsIsBytes(p) ? p : path;
+  return new Dir(given, __dirEntries(path, given, opts));
 };
 Object.assign(__fs, { Dir, opendirSync: __opendirSync });
 __fs.promises.opendir = __promised(__opendirSync);

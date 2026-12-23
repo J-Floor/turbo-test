@@ -47,7 +47,8 @@ fn operation(name: &str, args: &Value) -> io::Result<Value> {
             // the path as the guest wrote it, before a change of folder was applied
             let given = args["given"].as_str().unwrap_or(path);
             let recursive = args["recursive"].as_bool().unwrap_or(false);
-            backend::open(Path::new(path), given, recursive).map(|key| json!(key))
+            backend::open(&crate::fs_path::of_byte_text(path), given, recursive)
+                .map(|key| json!(key))
         }
         // whether one watch can cover the folders below its own
         "recursive" => Ok(json!(backend::RECURSIVE)),

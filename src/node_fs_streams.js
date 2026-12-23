@@ -23,9 +23,10 @@ function __fsStreamValidate(path, options) {
   const end = __fsStreamPosition(options.end, 'end');
   if (end !== null && end < (start || 0)) throw __fsArgumentError('ERR_OUT_OF_RANGE', 'start must not exceed end', RangeError);
 }
+const __fsStreamPath = ({ fd }, path) => (fd === null && !__fsIsBytes(path) ? __fsCheckedPath(path, 'path') : path);
 function __fsStreamInit(stream, path, options, writing) {
   stream.fd = options.fd === undefined ? null : __fdChecked(options.fd);
-  stream.path = stream.fd === null ? __fsCheckedPath(path, 'path') : path;
+  stream.path = __fsStreamPath(stream, path);
   stream.flags = options.flags === undefined ? (writing ? 'w' : 'r') : options.flags;
   stream.mode = options.mode === undefined ? 0o666 : options.mode;
   stream.pos = __fsStreamPosition(options.start, 'start');
