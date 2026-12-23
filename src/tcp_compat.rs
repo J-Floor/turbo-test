@@ -3,7 +3,7 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -491,6 +491,7 @@ struct Transport {
     lingering: Vec<Lingering>,
     /// The connections that the present round has not come to.
     round: std::collections::VecDeque<u64>,
+    ready: crate::ready_order::ReadyOrder,
     datagrams: crate::udp_compat::Datagrams,
 }
 impl Transport {
@@ -524,12 +525,18 @@ impl Transport {
         );
         Ok(json!({"id":id,"address":address}))
     }
+    fn add(&mut self, id: u64, connection: Connection) {
+        if let Some(socket) = connection.socket.tcp() {
+            self.ready.watch(id, socket, connection.connecting);
+        }
+        self.connections.insert(id, connection);
+    }
     fn connect(&mut self, args: &Value) -> Result<Value> {
         let (tcp, refused) = client_socket(args)?;
         let mut connection = client_connection(args, tcp)?;
         connection.failed = refused;
         let id = self.id()?;
-        self.connections.insert(id, connection);
+        self.add(id, connection);
         Ok(json!({"id":id}))
     }
     /// `net.Socket({ fd })`: a descriptor of this process, which the socket owns from now on.
@@ -538,7 +545,7 @@ impl Transport {
         connection.read_closed = !flag(args, "readable")?;
         connection.write_closed = !flag(args, "writable")?;
         let id = self.id()?;
-        self.connections.insert(id, connection);
+        self.add(id, connection);
         Ok(json!({"id":id}))
     }
     fn send(&mut self, args: &Value) -> Result<Value> {
@@ -728,7 +735,7 @@ impl Transport {
             None => Connection::new(socket, false)?,
         };
         let id = self.id()?;
-        self.connections.insert(id, connection);
+        self.add(id, connection);
         events.push(json!({"kind":"accept","server":server,"id":id,"address":address}));
         Ok(())
     }
@@ -750,18 +757,20 @@ impl Transport {
         Ok(json!({"events":events,"more":true}))
     }
     fn begin_round(&mut self, events: &mut Vec<Value>) {
-        // the order in which they were opened, and none that this round accepts
+        // the order in which something came for them, then the rest in the order in which they were
+        // opened, and none that this round accepts
         // (the guest steps through the ones over its streams itself)
         let polled = self.connections.iter();
         let polled = polled.filter(|(_, connection)| connection.socket.tcp().is_some());
-        let mut ids = polled.map(|(id, _)| *id).collect::<Vec<_>>();
-        ids.sort_unstable();
-        self.round = ids.into();
+        let mut rest = polled.map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        self.round = self.ready.take().into();
+        self.round.retain(|id| rest.remove(id));
+        self.round.extend(rest);
         for connection in self.connections.values_mut() {
             connection.pieces = 0;
         }
         self.lingering.retain_mut(Lingering::drain);
-        for server in self.listeners.keys().copied().collect::<Vec<_>>() {
+        for server in self.listeners.keys().copied().collect::<BTreeSet<_>>() {
             accept_completed(server, self.accept(server, events), events);
         }
     }
@@ -806,6 +815,7 @@ impl Transport {
         self.connections.clear();
         self.lingering.clear();
         self.round.clear();
+        self.ready = Default::default();
         self.datagrams.clear();
         Ok(Value::Null)
     }
@@ -1394,6 +1404,25 @@ mod tests {
         table.close(&json!({"id":second})).unwrap();
         while table.poll(&json!({"next":true})).unwrap()["more"] == true {}
         assert!(table.round.is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_connection_whose_data_came_first_is_read_first() {
+        let mut table = Transport::default();
+        let (_, first, first_peer) = pair(&mut table, "127.0.0.1");
+        let (_, second, second_peer) = pair(&mut table, "127.0.0.1");
+        for order in [[first, second], [second, first], [first, second]] {
+            round(&mut table);
+            for id in order {
+                write(&mut table, id, b"request");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let events = round(&mut table);
+            let data = events.iter().filter(|event| event["kind"] == "data");
+            let seen = data.map(|event| event["id"].as_u64().unwrap());
+            let peer = |id: u64| if id == first { first_peer } else { second_peer };
+            assert_eq!(seen.collect::<Vec<_>>(), order.map(peer));
+        }
     }
     fn until(table: &mut Transport, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
