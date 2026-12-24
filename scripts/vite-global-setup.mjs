@@ -103,5 +103,18 @@ export async function runGlobalTeardowns() {
   return passed;
 }
 
-// What `inject` gives in the tests of a project, which can be more than JSON knows.
-export const provided = (project) => serialize({ ...project.getProvidedContext() }).toString("base64");
+// What `inject` gives in the tests of a project, which can be more than JSON knows. Bun's `serialize`
+// writes a format that only Bun reads: there it is JSON, and what JSON would lose is an error.
+export function provided(project) {
+  const values = { ...project.getProvidedContext() };
+  return process.versions.bun ? "json:" + JSON.stringify(values, onlyJson) : serialize(values).toString("base64");
+}
+function onlyJson(key) {
+  const value = this[key];
+  if (typeof value === "bigint" || !isPlain(value)) throw new TypeError(`provide: with Bun, "${key}" can hold only what JSON holds`);
+  return value;
+}
+function isPlain(value) {
+  if (value === null || typeof value !== "object") return true;
+  return [Object.prototype, Array.prototype, null].includes(Object.getPrototypeOf(value));
+}

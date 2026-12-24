@@ -77,6 +77,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A run with Bun in the place of Node (`bunx --bun`) starts where Vite serves the project. `provide` then takes what
+  JSON can hold, and a `globalSetup` that never settles is not noticed.
 - The output of a child process arrives in the order in which it was written: stderr before stdout, if the
   child wrote there first. All of it is there when `exit` is emitted. A child can have more than 255 pipes.
 - `vi.mock(name, { spy: true })` of a CommonJS package keeps the package's functions. They were `undefined`.

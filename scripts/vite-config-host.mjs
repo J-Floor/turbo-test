@@ -5,7 +5,7 @@
 //
 // Usage: node vite-config-host.mjs <root> [--config <file>] [--mode <name>] [vitest CLI filters...]
 import { createRequire } from "node:module";
-import { writeSync } from "node:fs";
+import { createReadStream, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -31,7 +31,9 @@ const hold = rest.includes("--hold");
 const PROTOCOL = "\u0001jos ";
 const pipesAt = rest.indexOf("--pipes");
 const [requestPipe, replyPipe] = pipesAt < 0 ? [] : rest.splice(pipesAt, 2)[1].split(",").map(Number);
-const requests = requestPipe === undefined ? process.stdin : new Socket({ fd: requestPipe, readable: true, writable: false });
+// (Bun stands in for Node under `bunx --bun`, and a Socket of its own never reads from a given descriptor)
+const openRequests = (fd) => (process.versions.bun ? createReadStream(null, { fd }) : new Socket({ fd, readable: true, writable: false }));
+const requests = requestPipe === undefined ? process.stdin : openRequests(requestPipe);
 function tell(reply) {
   const line = Buffer.from(PROTOCOL + JSON.stringify(reply) + "\n");
   if (replyPipe === undefined) return process.stdout.write(line);

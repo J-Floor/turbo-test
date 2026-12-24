@@ -187,12 +187,17 @@ function __v5InstallTemporal() {
 const __v5Provided = Object.create(null);
 const __v5GlobalTeardowns = [];
 let __v5ProvidedWire;
+// (JSON comes from a host that runs in Bun)
+function __v5Unwire(wire) {
+  if (wire.startsWith('json:')) return JSON.parse(wire.slice(5));
+  return __getBuiltinModule('node:v8').deserialize(Buffer.from(wire,'base64'));
+}
 globalThis.__ttInject = key => {
   const wire=__ttConfig.provided ?? process.env.TURBO_VITEST_PROVIDED;
   if (wire && wire!==__v5ProvidedWire) {
     // (a reused isolate: the last file's project can have given others)
     for (const name of Object.keys(__v5Provided)) delete __v5Provided[name];
-    Object.assign(__v5Provided,__getBuiltinModule('node:v8').deserialize(Buffer.from(wire,'base64')));
+    Object.assign(__v5Provided,__v5Unwire(wire));
     __v5ProvidedWire=wire;
   }
   return Object.hasOwn(__v5Provided,key) ? __v5Provided[key] : __ttConfig.provide?.[key];
