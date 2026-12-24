@@ -81,5 +81,8 @@ test('a detached child leads a session', async () => {
 
 test('a child blocks and ignores no signal', async () => {
   const text = await both('/bin/grep', ['-E', 'Sig(Blk|Ign)', '/proc/self/status'], {});
-  assert.strictEqual(text, 'SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n');
+  // The C library keeps signals 32 and 33 for itself: nobody can reset one that was already ignored.
+  const reserved = 0x180000000n;
+  const signals = [...text.matchAll(/Sig(Blk|Ign):\t(\w+)/g)].map(([, name, set]) => [name, BigInt(`0x${set}`) & ~reserved]);
+  assert.deepStrictEqual(signals, [['Blk', 0n], ['Ign', 0n]]);
 });
