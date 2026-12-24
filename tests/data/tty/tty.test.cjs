@@ -8,6 +8,14 @@ const { execFileSync } = require('node:child_process');
 
 // The controlling end of a new terminal. Nothing opens its other end, so it echoes what is written.
 const terminal = () => fs.openSync('/dev/ptmx', fs.constants.O_RDWR | fs.constants.O_NOCTTY);
+// (the system echoes a little later, and the descriptor of a stream does not wait)
+const echo = async (fd) => {
+  const bytes = Buffer.alloc(16);
+  for (;;) {
+    try { return bytes.toString('utf8', 0, fs.readSync(fd, bytes)); } catch (error) { if (error.code !== 'EAGAIN') throw error; }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+};
 
 test('a terminal reads, and gives its descriptor back when it is destroyed', async () => {
   const fd = terminal();
@@ -42,8 +50,7 @@ test('a write stream writes and knows its size', async () => {
   assert.deepEqual([stream.isTTY, stream.columns, stream.rows], [true, 0, 0]);
   assert.deepEqual(stream.getWindowSize(), [0, 0]);
   await new Promise((resolve) => stream.write('out\n', resolve));
-  const echoed = Buffer.alloc(16);
-  assert.equal(echoed.toString('utf8', 0, fs.readSync(fd, echoed)), 'out\r\n');
+  assert.equal(await echo(fd), 'out\r\n');
   stream.destroy();
 });
 
