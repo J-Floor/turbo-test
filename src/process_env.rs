@@ -1,8 +1,10 @@
 //! `process.env`: an object that keeps every value as a string, as the environment does in Node.
-//! Only writes are intercepted. Reads, `in`, `delete` and the list of names are those of an ordinary
-//! object. A name that is a number is an ordinary element, as in Node 24.
+//! Only writes are intercepted, and a `delete` is watched for TZ. Reads, `in` and the list of names
+//! are those of an ordinary object. A name that is a number is an ordinary element, as in Node 24.
 use std::cell::Cell;
 use v8::Intercepted;
+
+const ZONE: &str = "TZ";
 
 thread_local! {
     /// The write under way is this module's own, and goes to the object.
@@ -15,11 +17,13 @@ pub(crate) fn native_process_env(
     _: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
+    crate::time_zone::reset(scope);
     let template = v8::ObjectTemplate::new(scope);
     template.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
             .setter(set_named)
-            .definer(define_named),
+            .definer(define_named)
+            .deleter(delete_named),
     );
     if let Some(environment) = template.new_instance(scope) {
         let (mark, yes) = (mark(scope), v8::Boolean::new(scope, true));
@@ -81,6 +85,18 @@ fn define_named<'s>(
     Intercepted::kYes
 }
 
+fn delete_named<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: v8::Local<'s, v8::Name>,
+    _: v8::PropertyCallbackArguments<'s>,
+    _: v8::ReturnValue<v8::Boolean>,
+) -> Intercepted {
+    if name.is_string() && name.to_rust_string_lossy(scope) == ZONE && !in_jest_project(scope) {
+        crate::time_zone::changed(scope, None);
+    }
+    Intercepted::kNo
+}
+
 /// Jest gives its tests a copy of the environment that is an ordinary object: it keeps a number.
 fn passes(scope: &mut v8::PinScope) -> bool {
     STORING.get() || in_jest_project(scope)
@@ -107,13 +123,18 @@ fn store(
     let Some(name) = v8::Local::<v8::Value>::from(name).to_string(scope) else {
         return;
     };
-    if is_name(&name.to_rust_string_lossy(scope)) {
+    let text = name.to_rust_string_lossy(scope);
+    if is_name(&text) {
         let Some(value) = until_nul(scope, value) else {
             return;
         };
         STORING.set(true);
         environment.create_data_property(scope, name.into(), value.into());
         STORING.set(false);
+        if text == ZONE {
+            let value = value.to_rust_string_lossy(scope);
+            crate::time_zone::changed(scope, Some(&value));
+        }
     }
 }
 

@@ -126,6 +126,7 @@ mod stdin_compat;
 mod stdio_fds;
 pub(crate) mod ready_order;
 pub mod tcp_compat;
+mod time_zone;
 #[cfg(unix)]
 mod tty_compat;
 pub(crate) mod udp_compat;
