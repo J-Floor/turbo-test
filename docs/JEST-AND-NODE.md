@@ -394,7 +394,7 @@ The thread ends with its worker, and with the test file at the latest. The other
 `eventLoopUtilization()`, `cpuUsage()` and `getHeapStatistics()` of the Worker throw an error that names them.
 Limits that were not set read as -1 in `resourceLimits`. Native addons run one at a time in the whole process,
 but a JavaScript callback of an addon may wait for a worker that calls an addon too. An addon that holds a lock of its
-own across such a callback can still block both.
+own across such a callback can still block both, and so can JavaScript that an addon calls while it is being loaded.
 
 An ES import of a missing export fails the whole file, so the built-in modules' ES exports carry
 Node 22's public names even where turbo-test has no implementation: such a name throws

@@ -296,6 +296,7 @@ unsafe fn resource_and_name(env: napi_env, resource: napi_value, name: napi_valu
     if !resource.is_null() {
         to_object(s, resource)?;
     }
+    let _outside = InJs::enter();
     val_arg(name)?
         .to_string(s)
         .ok_or(napi_string_expected)

@@ -47,6 +47,7 @@ pub fn spec(name: &str) -> &'static str {
         "huge.test.ts" => include_str!("huge.test.ts"),
         "init.test.ts" => include_str!("init.test.ts"),
         "init_lock.test.ts" => include_str!("init_lock.test.ts"),
+        "init_lock_worker.test.ts" => include_str!("init_lock_worker.test.ts"),
         "reentry.test.ts" => include_str!("reentry.test.ts"),
         "worker.test.ts" => include_str!("worker.test.ts"),
         "reload.test.ts" => include_str!("reload.test.ts"),

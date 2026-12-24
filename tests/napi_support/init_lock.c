@@ -16,13 +16,14 @@ static napi_value f_max_inside(napi_env env, napi_callback_info info) {
 
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     atomic_fetch_add(&g_inside, 1);
+    napi_value f;
+    napi_create_function(env, "maxInside", NAPI_AUTO_LENGTH, f_max_inside, NULL, &f);
+    /* a call that can run JS, where the host lets other threads go on once the init is over */
+    napi_set_named_property(env, exports, "maxInside", f);
     for (int i = 0; i < 50 && atomic_load(&g_inside) < 2; i++) usleep(10000);
     int now = atomic_load(&g_inside), seen = atomic_load(&g_max);
     while (now > seen && !atomic_compare_exchange_weak(&g_max, &seen, now)) {
     }
     atomic_fetch_sub(&g_inside, 1);
-    napi_value f;
-    napi_create_function(env, "maxInside", NAPI_AUTO_LENGTH, f_max_inside, NULL, &f);
-    napi_set_named_property(env, exports, "maxInside", f);
     return exports;
 }

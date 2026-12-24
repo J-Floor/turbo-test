@@ -499,7 +499,8 @@ pub struct AsyncCleanupHook {
 /// Process-global lock serializing native `.node` addon entry across worker threads (the shared
 /// addon's internal state isn't thread-safe). A thread that has a `worker_threads.Worker` beside it,
 /// or is one, lets it go while the addon runs JS: that JS may wait for the other thread, which may
-/// call an addon too. A lock of the addon's own that it holds across such a call stays held.
+/// call an addon too. A lock of the addon's own that it holds across such a call stays held, and so does
+/// this one during an addon's module init.
 static ADDON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 thread_local! {
     /// The lock, while this thread has it.
@@ -507,6 +508,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// Whether JS that an addon called runs now, and not the addon.
     static IN_JS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether an addon's module init runs, which keeps the lock throughout.
+    static IN_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn holds_addon_lock() -> bool {
     HELD.with(|held| held.borrow().is_some())
@@ -519,6 +522,9 @@ fn take_addon_lock() {
 }
 /// Only JS runs on this thread now, and it may wait for another one.
 pub(crate) fn let_addon_lock_go() {
+    if IN_INIT.get() {
+        return;
+    }
     let guard = HELD.with(|held| held.borrow_mut().take());
     drop(guard);
 }
@@ -548,6 +554,20 @@ impl Drop for InAddon {
         if !self.held_before || (self.from_js && has_threads()) {
             let_addon_lock_go();
         }
+    }
+}
+
+/// The module init of an addon. A library is initialised once for the process: a second thread that came
+/// to its init in the middle of the first one would wait there for the end of that, with the lock.
+struct InInit(bool);
+impl InInit {
+    fn enter() -> Self {
+        InInit(IN_INIT.replace(true))
+    }
+}
+impl Drop for InInit {
+    fn drop(&mut self) {
+        IN_INIT.set(self.0);
     }
 }
 
@@ -4460,7 +4480,10 @@ pub fn load_addon_with_exports(
         // workers loading the same library must not run its init at once (a require() from
         // inside a native callback or another addon's init is a same-thread re-entry).
         let exports_napi = to_napi(exports.into());
-        let result = call_addon(|| register(env_ptr, exports_napi));
+        let result = call_addon(|| {
+            let _init = InInit::enter();
+            register(env_ptr, exports_napi)
+        });
         let result = init_outcome(result, path)?;
         if let Some(exc) = (*env_ptr).last_exception.take() {
             let msg = v8::Local::new(scope_ref, &exc).to_rust_string_lossy(scope_ref);

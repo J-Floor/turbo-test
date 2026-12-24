@@ -84,6 +84,15 @@ fn module_init_is_serialized_across_workers() {
     assert_eq!(j["numPassedTests"], 2, "{}", r.all());
 }
 
+/// The same for `worker_threads.Worker`, beside which an addon lets the lock go for JS that it calls.
+#[test]
+fn module_init_is_serialized_across_worker_threads() {
+    let p = project("napi-init-worker");
+    compile_addon(&p, "init_lock");
+    p.file("a.test.ts", spec("init_lock_worker.test.ts"));
+    assert_all_pass(&p, 1);
+}
+
 #[test]
 fn reentrant_callbacks_work() {
     let p = project("napi-reentry");
