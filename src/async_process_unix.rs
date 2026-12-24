@@ -1,5 +1,6 @@
 use crate::child_spawn::{self, Channel, Spawned};
 use crate::child_stdio::{self, Extra};
+use crate::ready_order::ReadyOrder;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -14,8 +15,10 @@ use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 1_048_576;
 const CHUNK: usize = 8192;
-/// What one turn reads of an output: libuv's buffer, and what a Linux pipe holds.
+/// What one read takes of an output: libuv's buffer.
 const OUTPUT_CHUNK: usize = 65_536;
+/// The reads that libuv makes of one pipe before it goes on to the next one.
+const OUTPUT_READS: usize = 32;
 /// The IPC messages one poll moves in each direction, so that a burst leaves room for timers.
 const BURST: usize = 64;
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -69,9 +72,11 @@ fn event(id: u64, kind: &str, mut value: Value) -> Value {
 trait ReadFd: Read + AsRawFd {}
 impl<T: Read + AsRawFd> ReadFd for T {}
 struct Output {
-    fd: u8,
+    fd: i32,
     pipe: Box<dyn ReadFd>,
     paused: bool,
+    /// `ready` names it when there is something to read. None: not registered there yet.
+    watched: Option<bool>,
 }
 struct Pending {
     serial: u64,
@@ -142,6 +147,23 @@ fn drain_burst(
         }
     }
     Ok(())
+}
+/// Read a pipe until it is empty, so that no later bytes of another pipe overtake the rest of it.
+fn drain_output(id: u64, output: &mut Output, events: &mut Vec<Value>) -> bool {
+    for _ in 0..OUTPUT_READS {
+        let before = events.len();
+        if !read_output(id, output, events) {
+            return false;
+        }
+        let full = OUTPUTS.with_borrow(|outputs| {
+            let last = outputs.back();
+            last.is_some_and(|bytes| bytes.len() == OUTPUT_CHUNK)
+        });
+        if events.len() == before || !full {
+            break;
+        }
+    }
+    true
 }
 fn read_output(id: u64, output: &mut Output, events: &mut Vec<Value>) -> bool {
     if output.paused {
@@ -262,6 +284,7 @@ fn collect_outputs(child: &mut Spawned) -> Result<Vec<Output>> {
             fd: 1,
             pipe: Box::new(pipe),
             paused: false,
+            watched: None,
         });
     }
     if let Some(pipe) = child.stderr.take() {
@@ -270,6 +293,7 @@ fn collect_outputs(child: &mut Spawned) -> Result<Vec<Output>> {
             fd: 2,
             pipe: Box::new(pipe),
             paused: false,
+            watched: None,
         });
     }
     Ok(outputs)
@@ -318,6 +342,7 @@ struct Process {
     ended: Option<OwnedFd>,
     input: Option<ChildStdin>,
     outputs: Vec<Output>,
+    ready: ReadyOrder,
     extras: Vec<ExtraInput>,
     channel: Option<UnixStream>,
     writes: VecDeque<Pending>,
@@ -347,6 +372,7 @@ impl Process {
             child,
             input: None,
             outputs: Vec::new(),
+            ready: ReadyOrder::default(),
             extras: Vec::new(),
             channel,
             writes: VecDeque::new(),
@@ -382,9 +408,10 @@ impl Process {
     fn attach(&mut self, extras: Vec<Extra>) -> Result<()> {
         for Extra { fd, pipe } in extras {
             self.outputs.push(Output {
-                fd: fd as u8,
+                fd,
                 pipe: Box::new(pipe.try_clone().map_err(io_failure)?),
                 paused: false,
+                watched: None,
             });
             self.extras.push(ExtraInput {
                 fd,
@@ -395,13 +422,43 @@ impl Process {
         }
         Ok(())
     }
+    /// As in libuv, a pipe is registered at the first poll, not at the spawn: what the child wrote
+    /// until then comes in the order of the descriptors.
+    fn watch_outputs(&mut self) {
+        for output in self
+            .outputs
+            .iter_mut()
+            .filter(|output| output.watched.is_none())
+        {
+            let pipe = output.pipe.as_raw_fd();
+            output.watched = Some(self.ready.watch_readable(output.fd as u64, pipe));
+        }
+    }
+    /// Read the pipes in the order in which the child wrote to them. One that it writes to only
+    /// now waits for the next poll: another pipe, already passed over here, may hold older bytes.
+    fn read_outputs(&mut self, events: &mut Vec<Value>) {
+        self.watch_outputs();
+        let id = self.id;
+        let ready = self.ready.readable();
+        let read = if ready.len() > 1 {
+            drain_output
+        } else {
+            read_output
+        };
+        let place = |output: &Output| ready.iter().position(|fd| *fd == output.fd as u64);
+        self.outputs
+            .sort_by_key(|output| place(output).unwrap_or(usize::MAX));
+        self.outputs.retain_mut(|output| {
+            let waits = output.watched == Some(true) && place(output).is_none();
+            waits || read(id, output, events)
+        });
+    }
     fn poll(&mut self, events: &mut Vec<Value>) -> bool {
         self.check_timeout(events);
         self.write_input(events);
         let id = self.id;
         self.extras.retain_mut(|extra| extra.write(id, events));
-        self.outputs
-            .retain_mut(|pipe| read_output(id, pipe, events));
+        self.read_outputs(events);
         self.write_ipc(events);
         self.read_ipc(events);
         self.check_exit(events);
@@ -708,7 +765,7 @@ impl Process {
         Ok(Value::Null)
     }
     fn output_control(&mut self, name: &str, args: &Value) -> Result<Value> {
-        let fd = args["fd"].as_u64().unwrap_or(1) as u8;
+        let fd = args["fd"].as_i64().unwrap_or(1) as i32;
         if name == "closeOutput" {
             self.outputs.retain(|output| output.fd != fd);
             return Ok(Value::Null);

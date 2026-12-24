@@ -478,6 +478,7 @@ fn paused_output_does_not_read_and_failed_output_emits_one_terminal_error() {
         fd: 2,
         pipe: Box::new(FailingIo(std::io::ErrorKind::PermissionDenied)),
         paused: true,
+        watched: None,
     };
     let mut events = Vec::new();
     assert!(read_output(3, &mut output, &mut events));
