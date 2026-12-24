@@ -66,10 +66,15 @@ function __keyExportBody(record, options, encryption) {
   if (encryption) return [globalThis.__ttEncryptPkcs8(record.der, encryption.passphrase, encryption.cipher), 'ENCRYPTED PRIVATE KEY'];
   return [record.der, record.type === 'private' ? 'PRIVATE KEY' : 'PUBLIC KEY'];
 }
+function __keyCopy(key) {
+  const { type, der, algorithm } = __keyRecords.get(key);
+  return __keyObject(type, der, algorithm);
+}
 const __KeyObject = class KeyObject {
   constructor(token, type, der, algorithm) {
     if (token !== __keyToken) throw new TypeError('KeyObject cannot be constructed directly');
     __keyRecords.set(this, { type, der: Buffer.from(der), algorithm });
+    __copiesItself(__KeyObject, __keyCopy);
   }
   get type() { return __keyRecords.get(this).type; }
   get [Symbol.toStringTag]() { return 'KeyObject'; }

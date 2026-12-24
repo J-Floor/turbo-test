@@ -81,3 +81,24 @@ test('SocketAddress and BlockList', () => {
   assert.strictEqual(fails(() => list.addSubnet('1.1.1.1', 33))[0], 'ERR_OUT_OF_RANGE');
   assert.strictEqual(fails(() => list.addRange('2.0.0.2', '2.0.0.1'))[1].split('.')[0], "The argument 'start' must come before end");
 });
+
+test('a clone of an error or a key is one too', async () => {
+  const error = new DOMException('gone', 'AbortError');
+  const { one, list: [other] } = structuredClone({ one: error, list: [error] });
+  assert.ok(one instanceof DOMException && one !== error && one === other);
+  assert.deepStrictEqual([one.message, one.name, one.code, one.stack], ['gone', 'AbortError', 20, error.stack]);
+  const { port1, port2 } = new MessageChannel();
+  const received = new Promise((resolve) => { port2.onmessage = ({ data }) => resolve(data); });
+  port1.postMessage([error]);
+  const [sent] = await received;
+  port1.close();
+  assert.deepStrictEqual([sent instanceof DOMException, sent.message], [true, 'gone']);
+  const { KeyObject, createSecretKey } = require('node:crypto'), key = createSecretKey(Buffer.from('made up'));
+  const { copy } = structuredClone({ copy: key });
+  assert.ok(copy instanceof KeyObject && copy !== key && copy.equals(key));
+  const secret = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+  const [cloned] = structuredClone([secret]);
+  assert.ok(cloned instanceof CryptoKey && cloned !== secret);
+  assert.deepStrictEqual(await crypto.subtle.sign('HMAC', cloned, new Uint8Array(1)), await crypto.subtle.sign('HMAC', secret, new Uint8Array(1)));
+  assert.throws(() => structuredClone({ url: new URL('http://a.example/') }), { name: 'DataCloneError' });
+});

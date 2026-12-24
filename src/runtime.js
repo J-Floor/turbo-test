@@ -1428,6 +1428,13 @@ if (typeof globalThis.TextDecoder === 'undefined') {
 // ---- Web platform globals (bare V8 lacks these) ----
 // structuredClone refuses a URL and a URLSearchParams. The native half is not there yet when the
 // startup snapshot is made, so the first object marks both classes.
+const __copiedClasses = new Set();
+// structuredClone copies the instances of `Class` with `copy`; the first instance marks the class
+function __copiesItself(Class, copy) {
+  if (__copiedClasses.has(Class) || !globalThis.__ttMarkUncloneable) return;
+  __copiedClasses.add(Class);
+  globalThis.__ttMarkUncloneable(Class.prototype, copy);
+}
 let __urlsMarked = false;
 function __markUrlsUncloneable() {
   if (__urlsMarked || !globalThis.__ttMarkUncloneable) return;
@@ -1731,6 +1738,11 @@ if (typeof globalThis.DOMException === 'undefined') {
     'InUseAttributeError', 'InvalidStateError', 'SyntaxError', 'InvalidModificationError', 'NamespaceError', 'InvalidAccessError', '', 'TypeMismatchError', 'SecurityError', 'NetworkError',
     'AbortError', 'URLMismatchError', 'QuotaExceededError', 'TimeoutError', 'InvalidNodeTypeError', 'DataCloneError'];
   // `name`, `message` and `code` are on the prototype: only the stack is the error's own
+  const copyOf = (error) => {
+    const copy = new DOMException(error.message, error.name);
+    copy.stack = error.stack;
+    return copy;
+  };
   globalThis.DOMException = class DOMException extends Error {
     #name;
     #message;
@@ -1741,6 +1753,7 @@ if (typeof globalThis.DOMException === 'undefined') {
       this.#name = `${name}`;
       if ('cause' in rest) Object.defineProperty(this, 'cause', { value: rest.cause, writable: true, enumerable: false, configurable: true });
       Error.captureStackTrace(this, new.target);
+      __copiesItself(DOMException, copyOf);
     }
     get name() { return #name in this ? this.#name : 'Error'; }
     get message() { return #name in this ? this.#message : ''; }
@@ -1990,7 +2003,6 @@ if (typeof globalThis.structuredClone === 'undefined') {
       if (!__isIterableValue(t)) throw new TypeError("Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.");
       transfer = [...t];
     }
-    if (__cryptoKeys.has(value)) return __cryptoKeyCopy(value);
     return globalThis.__ttStructuredClone(value, transfer);
   };
 }
@@ -3421,6 +3433,23 @@ function __inspectOptionsOf(ctx) {
 function __formatValue(ctx, value, recurseTimes, ofView) {
   if (typeof value !== 'object' && typeof value !== 'function') return __inspectPrimitive(value, ctx);
   if (value === null) return __sty(ctx, 'null', 'null');
+  const kind = __inspectKinds[globalThis.__ttInspectKind(value)];
+  if (kind !== 'Proxy' || __standIns.has(value)) return __formatObject(ctx, value, value, recurseTimes, kind, ofView);
+  return __formatBehindProxy(ctx, value, recurseTimes);
+}
+// The traps of a proxy never run: its target is printed, or with `showProxy` both of its objects.
+function __formatBehindProxy(ctx, shown, recurseTimes) {
+  let value = shown, kind = 'Proxy';
+  while (kind === 'Proxy') {
+    const proxy = globalThis.__ttInspectParts(value);
+    if (proxy === undefined) return __sty(ctx, '<Revoked Proxy>', 'special');
+    if (ctx.showProxy) return __formatProxy(ctx, proxy, recurseTimes);
+    [value] = proxy;
+    kind = __inspectKinds[globalThis.__ttInspectKind(value)];
+  }
+  return __formatObject(ctx, value, shown, recurseTimes, kind);
+}
+function __formatObject(ctx, value, shown, recurseTimes, kind, ofView) {
   // a [util.inspect.custom](depth, options, inspect) method formats its own value
   const custom = __formatCustomInspect(ctx, value, shown, recurseTimes);
   if (custom !== null) return custom;
@@ -3441,23 +3470,6 @@ function __formatGetter(ctx, value, recurseTimes, desc, label) {
   if (!__inspectReads(ctx, desc)) return special(`[${label}]`);
   const inside = (result) => __inspectIndented(ctx, () => __formatValue(ctx, result, recurseTimes));
   try {
-  const kind = __inspectKinds[globalThis.__ttInspectKind(value)];
-  if (kind !== 'Proxy' || __standIns.has(value)) return __formatObject(ctx, value, value, recurseTimes, kind, ofView);
-  return __formatBehindProxy(ctx, value, recurseTimes);
-}
-// The traps of a proxy never run: its target is printed, or with `showProxy` both of its objects.
-function __formatBehindProxy(ctx, shown, recurseTimes) {
-  let value = shown, kind = 'Proxy';
-  while (kind === 'Proxy') {
-    const proxy = globalThis.__ttInspectParts(value);
-    if (proxy === undefined) return __sty(ctx, '<Revoked Proxy>', 'special');
-    if (ctx.showProxy) return __formatProxy(ctx, proxy, recurseTimes);
-    [value] = proxy;
-    kind = __inspectKinds[globalThis.__ttInspectKind(value)];
-  }
-  return __formatObject(ctx, value, shown, recurseTimes, kind);
-}
-function __formatObject(ctx, value, shown, recurseTimes, kind, ofView) {
     const result = desc.get.call(value), text = inside(result);
     return (result !== null && typeof result === 'object') || typeof result === 'function' ? `${special(`[${label}]`)} ${text}` : `${special(`[${label}:`)} ${text}${special(']')}`;
   } catch (error) { return `${special(`[${label}:`)} <Inspection threw (${inside(error)})>${special(']')}`; }
@@ -3639,6 +3651,21 @@ function __nodeFormat(...args) {
 // util.format's %s: strings as they are, objects inspected one level deep; a plain-tag object
 // with its own (non-Object.prototype) toString is rendered via String(value) as Node does
 // (jest-each #449; preserves Node behaviour for Error / Date / RegExp, which keep inspect).
+const __methodAt = (value, name) => {
+  for (let at = value; at !== null; at = Object.getPrototypeOf(at)) if (Object.hasOwn(at, name)) return at;
+};
+// whether the text of an object is only what a class of the language makes of it
+function __hasBuiltInToString(value) {
+  const names = ['toString', Symbol.toPrimitive].filter((name) => typeof value[name] === 'function');
+  const owners = names.map((name) => __methodAt(value, name));
+  if (owners.includes(value)) return false;
+  return owners.length === 0 || __isBuiltInPrototype(owners.find((owner) => owners.every((other) => other === owner || Object.prototype.isPrototypeOf.call(other, owner))));
+}
+const __behindProxies = (value) => {
+  let at = value;
+  while (at && globalThis.__ttIsProxy(at)) at = globalThis.__ttInspectParts(at)?.[0];
+  return at;
+};
 function __formatSpecSObject(a, options) {
   const target = __behindProxies(a);
   if (target && !__hasBuiltInToString(target)) return String(a);
@@ -3662,21 +3689,6 @@ function __formatSpecNum(c, a, options) {
   if (typeof a === 'bigint') return __formatSpecDigits(a, options);
   return __formatSpecDigits(c === 'i' ? parseInt(a) : Number(a), options);
 }
-const __methodAt = (value, name) => {
-  for (let at = value; at !== null; at = Object.getPrototypeOf(at)) if (Object.hasOwn(at, name)) return at;
-};
-// whether the text of an object is only what a class of the language makes of it
-function __hasBuiltInToString(value) {
-  const names = ['toString', Symbol.toPrimitive].filter((name) => typeof value[name] === 'function');
-  const owners = names.map((name) => __methodAt(value, name));
-  if (owners.includes(value)) return false;
-  return owners.length === 0 || __isBuiltInPrototype(owners.find((owner) => owners.every((other) => other === owner || Object.prototype.isPrototypeOf.call(other, owner))));
-}
-const __behindProxies = (value) => {
-  let at = value;
-  while (at && globalThis.__ttIsProxy(at)) at = globalThis.__ttInspectParts(at)?.[0];
-  return at;
-};
 function __formatSpecJ(a) {
   try { return JSON.stringify(a); } catch (error) {
     if (error instanceof TypeError && error.message.startsWith('Converting circular structure')) return '[Circular]';

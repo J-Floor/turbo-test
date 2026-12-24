@@ -9,6 +9,7 @@ class CryptoKey {
   constructor(token, fields) {
     if (token !== __cryptoKeyToken) throw Object.assign(new TypeError('Illegal constructor'), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
     __cryptoKeys.add(this);
+    __copiesItself(CryptoKey, __cryptoKeyCopy);
     // own properties, so that a key inside a structured clone keeps them
     for (const [name, value] of Object.entries(fields)) Object.defineProperty(this, name, { value, enumerable: true });
   }

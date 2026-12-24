@@ -129,7 +129,7 @@ matches_node! {
     the_state_of_streams_and_compose: include_str!("data/node-names/streams.test.cjs"), 9;
     the_entries_and_histograms_of_performance: include_str!("data/node-names/performance.test.cjs"), 4;
     the_parts_of_crypto: include_str!("data/node-names/crypto.test.cjs"), 8;
-    the_web_classes_and_the_addresses_of_net: include_str!("data/node-names/web.test.cjs"), 5;
+    the_web_classes_and_the_addresses_of_net: include_str!("data/node-names/web.test.cjs"), 6;
     the_options_of_inspect: include_str!("data/node-names/inspect.test.cjs"), 10;
     url_patterns: include_str!("data/node-names/url-pattern.test.cjs"), 5;
     broadcast_channels_http2_and_web_assembly: include_str!("data/node-names/channels.test.cjs"), 6;

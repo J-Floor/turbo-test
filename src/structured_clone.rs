@@ -10,8 +10,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
-/// Set once an object is marked (`worker_threads.markAsUncloneable`) or a URL is made. Only then does the
-/// serializer ask about every object it meets, so clones of unmarked data cost nothing extra.
+/// Set once an object is marked (`worker_threads.markAsUncloneable`), or a URL, a key or a DOMException
+/// is made. Only then does the serializer ask about every object it meets, so clones of unmarked data
+/// cost nothing extra.
 static MARKED: AtomicBool = AtomicBool::new(false);
 
 fn private<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> v8::Local<'s, v8::Private> {
@@ -40,30 +41,43 @@ fn throw_uncloneable<'s>(scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s,
     }
 }
 
-fn is_uncloneable(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
-    has_mark(scope, object, OBJECT_MARK) || is_of_uncloneable_class(scope, object)
+fn is_uncloneable<'s>(scope: &mut v8::PinScope<'s, '_>, object: v8::Local<'s, v8::Object>) -> bool {
+    has_mark(scope, object, OBJECT_MARK)
+        || class_mark(scope, object).is_some_and(|how| how.is_true())
 }
 
-fn is_of_uncloneable_class(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+/// How the class of `object` is cloned: `true` for not at all, or the function that copies it.
+fn class_mark<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
     let mut object = object;
+    let key = private(scope, CLASS_MARK);
     // V8 refuses a proxy by itself; reading its prototype here would run a trap
     while !object.is_proxy() {
-        let next = object.get_prototype(scope);
-        let Some(next) = next.and_then(|next| v8::Local::<v8::Object>::try_from(next).ok()) else {
-            return false;
-        };
-        if has_mark(scope, next, CLASS_MARK) {
-            return true;
+        object = object.get_prototype(scope)?.try_into().ok()?;
+        if object.has_private(scope, key).unwrap_or(false) {
+            return object.get_private(scope, key);
         }
-        object = next;
     }
-    false
+    None
+}
+
+/// The copy that its class makes of `object`, a DOMException or a key.
+fn copy_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let copy = v8::Local::<v8::Function>::try_from(class_mark(scope, object)?).ok()?;
+    let this = v8::undefined(scope).into();
+    copy.call(scope, this, &[object.into()])?.try_into().ok()
 }
 
 /// native __ttMarkUncloneable(object, how?): the structured clone of `object` (or of anything
 /// holding it) throws a DataCloneError from now on, as Node's `markAsUncloneable` makes it. A
 /// string in `how` is the message in place of the usual one; `true` says that `object` is a
-/// prototype and the mark is for its instances.
+/// prototype and the mark is for its instances. A function in `how` makes the clone of an instance
+/// of that prototype.
 pub fn native_mark_uncloneable(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -72,7 +86,7 @@ pub fn native_mark_uncloneable(
     let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let mark = if args.get(1).is_true() {
+    let mark = if args.get(1).is_true() || args.get(1).is_function() {
         CLASS_MARK
     } else {
         OBJECT_MARK
@@ -85,10 +99,15 @@ pub fn native_mark_uncloneable(
 /// The SharedArrayBuffers met while serializing, by id, for the deserializer to share.
 type Shared = Rc<RefCell<Vec<v8::Global<v8::SharedArrayBuffer>>>>;
 
-/// Before a host object's data: `process.env`, as an ordinary object. Any other number is a port's.
-const ENVIRONMENT: u32 = u32::MAX;
+/// The copies that classes made of their instances, by id: they are in the clone as they are.
+type Copies = Rc<RefCell<Vec<v8::Global<v8::Object>>>>;
 
-struct Serializer(Shared, crate::message_port::SharedPorts);
+/// Before a host object's data: `process.env`, as an ordinary object, or the id of a copy. Any other
+/// number is a port's.
+const ENVIRONMENT: u32 = u32::MAX;
+const COPY: u32 = u32::MAX - 1;
+
+struct Serializer(Shared, crate::message_port::SharedPorts, Copies);
 
 impl v8::ValueSerializerImpl for Serializer {
     fn throw_data_clone_error<'s>(
@@ -109,7 +128,10 @@ impl v8::ValueSerializerImpl for Serializer {
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
-        Some(object.internal_field_count() > 0 || is_uncloneable(scope, object))
+        let marked = object.internal_field_count() > 0
+            || has_mark(scope, object, OBJECT_MARK)
+            || class_mark(scope, object).is_some();
+        Some(marked)
     }
 
     fn write_host_object<'s>(
@@ -127,6 +149,13 @@ impl v8::ValueSerializerImpl for Serializer {
             let context = scope.get_current_context();
             return serializer.write_value(context, environment.into());
         }
+        if let Some(copy) = copy_of(scope, object) {
+            let mut copies = self.2.borrow_mut();
+            copies.push(v8::Global::new(scope, copy));
+            serializer.write_uint32(COPY);
+            serializer.write_uint32(copies.len() as u32 - 1);
+            return Some(true);
+        }
         self.1.write(scope, object, serializer)
     }
 
@@ -141,7 +170,7 @@ impl v8::ValueSerializerImpl for Serializer {
     }
 }
 
-struct Deserializer(Shared, crate::message_port::SharedPorts);
+struct Deserializer(Shared, crate::message_port::SharedPorts, Copies);
 
 impl v8::ValueDeserializerImpl for Deserializer {
     fn read_host_object<'s>(
@@ -156,6 +185,12 @@ impl v8::ValueDeserializerImpl for Deserializer {
         if kind == ENVIRONMENT {
             let context = scope.get_current_context();
             return deserializer.read_value(context)?.try_into().ok();
+        }
+        if kind == COPY {
+            let mut id = 0;
+            let copies = self.2.borrow();
+            let read = deserializer.read_uint32(&mut id);
+            return read.then(|| v8::Local::new(scope, &copies[id as usize]));
         }
         self.1.read(scope, kind)
     }
@@ -254,8 +289,9 @@ pub fn native_structured_clone<'s>(
     };
     let context = scope.get_current_context();
     let shared = Shared::default();
-    let serializer =
-        v8::ValueSerializer::new(scope, Box::new(Serializer(shared.clone(), ports.clone())));
+    let copies = Copies::default();
+    let delegate = Serializer(shared.clone(), ports.clone(), copies.clone());
+    let serializer = v8::ValueSerializer::new(scope, Box::new(delegate));
     serializer.write_header();
     for (id, ab) in transfer.iter().enumerate() {
         serializer.transfer_array_buffer(id as u32, *ab);
@@ -272,8 +308,8 @@ pub fn native_structured_clone<'s>(
             v8::ArrayBuffer::with_backing_store(scope, &store)
         })
         .collect();
-    let deserializer =
-        v8::ValueDeserializer::new(scope, Box::new(Deserializer(shared, ports.clone())), &data);
+    let delegate = Deserializer(shared, ports.clone(), copies);
+    let deserializer = v8::ValueDeserializer::new(scope, Box::new(delegate), &data);
     deserializer.read_header(context);
     for (id, ab) in moved.into_iter().enumerate() {
         deserializer.transfer_array_buffer(id as u32, ab);
