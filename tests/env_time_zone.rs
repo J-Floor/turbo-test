@@ -149,3 +149,30 @@ it('has the zone of the setup file', () => expect(new Date(0).getHours()).toBe(1
         modes::passes_in(&modes::project("env-time-zone", &files), mode, 8);
     }
 }
+
+const WORKERS: &str = "import { Worker } from 'node:worker_threads';
+import { expect, it } from 'vitest';
+const run = (code, options) => new Promise((resolve, reject) => {
+  const w = new Worker(`const { parentPort, workerData } = require('node:worker_threads'); parentPort.postMessage((() => { ${code} })());`, { eval: true, workerData: new SharedArrayBuffer(8), ...options });
+  w.once('message', resolve); w.once('error', reject);
+});
+const zone = 'return [new Date(0).getHours(), Intl.DateTimeFormat().resolvedOptions().timeZone]';
+it('a worker has the zone of its file', async () => {
+  expect(await run(zone)).toEqual([new Date(0).getHours(), Intl.DateTimeFormat().resolvedOptions().timeZone]);
+  process.env.TZ = 'Asia/Tokyo';
+  expect(await run(zone)).toEqual([9, 'Asia/Tokyo']);
+  expect(new Date(0).getHours()).toBe(9);
+});
+it('a TZ set in a worker is not of the process', async () => {
+  expect(await run(`process.env.TZ = 'America/New_York'; ${zone}`)).toEqual([9, 'Asia/Tokyo']);
+});
+";
+
+/// A worker is in its file's zone, and has a copy of the environment, whose TZ does nothing.
+#[test]
+fn a_worker_has_the_zone_of_its_file() {
+    for mode in modes::MODES {
+        let project = modes::project("env-zone-worker", &[("a.test.js", WORKERS)]);
+        modes::passes_in(&project, mode, 2);
+    }
+}

@@ -464,7 +464,7 @@ fn read<'s>(
 }
 
 // ---- the worker's thread ----
-fn run(link: Arc<Link>, heap_mb: Option<usize>) {
+fn run(link: Arc<Link>, heap_mb: Option<usize>, zone: Option<String>) {
     link.to_worker.received_here();
     OWN.with(|own| *own.borrow_mut() = Some(link.clone()));
     INSIDE.set(true);
@@ -493,6 +493,7 @@ fn run(link: Arc<Link>, heap_mb: Option<usize>) {
         let context = framework_snapshot().new_context(scope, false);
         let scope = &mut v8::ContextScope::new(scope, context);
         let global = context.global(scope);
+        crate::time_zone::enter(scope, zone);
         install_natives(scope, global);
         // import() needs a script to come from; the entry is named by its full path
         run_js(
@@ -575,11 +576,11 @@ fn native_start(
     let heap_mb = args.get(0).uint32_value(scope).filter(|mb| *mb > 0);
     let link = Arc::new(Link::default());
     link.to_creator.received_here();
-    let theirs = link.clone();
+    let (theirs, zone) = (link.clone(), crate::time_zone::own());
     let started = std::thread::Builder::new()
         .name("node-worker".into())
         .stack_size(16 << 20)
-        .spawn(move || run(theirs, heap_mb.map(|mb| mb as usize)));
+        .spawn(move || run(theirs, heap_mb.map(|mb| mb as usize), zone));
     let thread = match started {
         Ok(thread) => thread,
         Err(error) => return throw(scope, &format!("a worker's thread cannot start: {error}")),

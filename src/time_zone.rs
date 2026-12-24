@@ -1,31 +1,49 @@
 //! `process.env.TZ`, set while the tests run. Files run side by side in one process, where Node has
 //! a process for each: the zone is that of the file's isolate, for its dates and for `Intl`.
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ffi::CString;
 
 thread_local! {
-    /// This thread's isolate has a zone that is not the process's.
-    static OWN: Cell<bool> = const { Cell::new(false) };
+    /// The zone of this thread's isolate, when it is not the process's.
+    static OWN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 const UTC: &str = "UTC";
 
-/// `process.env.TZ` is now `value`, or gone.
+/// `process.env.TZ` is now `value`, or gone. The environment of a worker is a copy, whose TZ does
+/// nothing.
 pub(crate) fn changed(scope: &mut v8::PinScope, value: Option<&str>) {
-    let zone = value.map_or_else(system_zone, zone_of);
-    if !OWN.get() && zone == v8::icu::get_default_time_zone() {
+    if crate::runner::worker_thread::inside() {
         return;
     }
-    OWN.set(true);
-    if !set(scope, &zone) {
-        // what names no zone gives dates in UTC
-        set(scope, UTC);
+    let zone = value.map_or_else(system_zone, zone_of);
+    let has_own = OWN.with(|own| own.borrow().is_some());
+    if has_own || zone != v8::icu::get_default_time_zone() {
+        enter(scope, Some(zone));
     }
+}
+
+/// The zone of this thread's file, for a worker that it starts.
+pub(crate) fn own() -> Option<String> {
+    OWN.with(|own| own.borrow().clone())
+}
+
+pub(crate) fn enter(scope: &mut v8::PinScope, zone: Option<String>) {
+    let Some(zone) = zone else {
+        return;
+    };
+    // what names no zone gives dates in UTC
+    let known = set(scope, &zone);
+    let zone = if known { zone } else { UTC.into() };
+    if !known {
+        set(scope, &zone);
+    }
+    OWN.with(|own| own.replace(Some(zone)));
 }
 
 /// A new context: an isolate that goes on to another file leaves the zone of the last one.
 pub(crate) fn reset(scope: &mut v8::PinScope) {
-    if OWN.replace(false) {
+    if !crate::runner::worker_thread::inside() && OWN.with(|own| own.take()).is_some() {
         scope.set_time_zone_override(None);
     }
 }
