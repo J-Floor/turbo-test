@@ -3,11 +3,11 @@ function __v5AsyncAssertion(assertion, site, kind, owner, soft) {
   if (globalThis.__ttJestProject || !owner) return assertion;
   // Vitest's assertion settles after this many jobs: what the test goes on with comes after the
   // jobs of the code under test that the same rejection started.
-  const recorded = assertion.finally(__noop);
+  const recorded = assertion.finally(() => { owner.promises.splice(owner.promises.indexOf(promise), 1); });
   const promise = soft ? recorded.then(__noop, owner.failWith) : recorded;
   let awaited = false;
   promise.catch(__noop);
-  owner.promises.push({ promise, awaited: () => awaited });
+  (owner.promises ??= []).push(promise);
   owner.onFinished.push(() => {
     if (!awaited) {
       const error = new Error(`The promise returned by expect().${kind} was not awaited. This assertion is asynchronous and must be awaited.`);
@@ -20,10 +20,10 @@ function __v5AsyncAssertion(assertion, site, kind, owner, soft) {
     return Reflect.get(target,key,target);
   }});
 }
-// Vitest's withAwaitAsyncAssertions: what an assertion that nobody awaited finds counts too.
-async function __v5SettleAssertions(test) {
-  const settled = await Promise.allSettled(test.promises.map(({ promise }) => promise));
-  const errors = settled.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
+// Vitest's withAwaitAsyncAssertions: what an assertion finds counts too when it has not settled by the
+// end of the test, whoever waits for it.
+function __v5AssertionErrors(settled) {
+  const errors = settled.flatMap((result) => (result.status === 'rejected' && result.reason ? [result.reason] : []));
   if (errors.length) throw errors;
 }
 function __v5WhenAction(type, value) {

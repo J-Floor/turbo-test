@@ -44,3 +44,24 @@ fn an_awaited_assertion_settles_as_in_vitest() {
         modes::passes_in(&project, mode, 2);
     }
 }
+
+const DROPPED: &str = "import { expect, it } from 'vitest';
+const later = (settle) => new Promise((resolve, reject) => setTimeout(() => settle(resolve, reject), 20));
+const one = () => later((resolve) => resolve(1));
+it.fails('waits when something is chained', () => { expect(one()).resolves.toBe(2).then(() => {}); });
+it.fails('and for a soft one', () => { expect.soft(one()).resolves.toBe(2).then(() => {}); });
+it.fails('and when the error is caught', () => { expect(one()).resolves.toBe(2).catch(() => {}); });
+it('passes when it holds', () => { expect(one()).resolves.toBe(1).then(() => {}); });
+it('leaves an awaited failure to the test', async () => {
+  await expect(expect(one()).resolves.toBe(2)).rejects.toThrow('expected 1 to be 2');
+});
+";
+
+/// An assertion that fails after the end of the test's function fails the test.
+#[test]
+fn an_assertion_that_is_not_waited_for_still_counts() {
+    for mode in modes::MODES {
+        let project = modes::project("async-expect-dropped", &[("a.test.js", DROPPED)]);
+        modes::passes_in(&project, mode, 5);
+    }
+}

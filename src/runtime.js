@@ -11560,8 +11560,8 @@ function __runTestBody(t, ctx, timeoutMs) {
   };
   const finished = async () => {
     const result = await body();
-    // only for a promise nobody waits for: another turn would change the order for every test
-    if (t.promises.some(({ awaited }) => !awaited())) await __v5SettleAssertions(t);
+    // (only a test that had an assertion of a promise takes these jobs)
+    if (t.promises) __v5AssertionErrors(await Promise.allSettled(t.promises));
     return result;
   };
   return __vtLimit(() => __vtSettle(() => __vtSettle(finished), arm));
@@ -11678,7 +11678,7 @@ function __beginAttempt(t, label, run, repeat) {
   run.ok = true;
   t.onFinished = [];
   t.onFailed = [];
-  t.promises = [];
+  t.promises = null;
   run.lastErr = undefined;
   __resetTestSnap(t, label);
   return run.attemptErrors.length;
