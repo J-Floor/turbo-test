@@ -72,7 +72,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - `captureRejections` of `EventEmitter`, streams and servers.
 - `BroadcastChannel` and `navigator.locks` within one test file. They do not reach a `Worker`, which is a Node
   process of its own here: a message to its channel is lost, and its locks are separate.
-- `URLPattern`, `receiveMessageOnPort`, `WebAssembly.compileStreaming`
+- `URLPattern`, `WebAssembly.compileStreaming`
   and `instantiateStreaming`, the constants and packed settings of `node:http2`, `tls.getCiphers`,
   `tls.SecureContext`, `TLSSocket.getX509Certificate`, `Symbol.asyncDispose` of servers and
   `Symbol.dispose` of child processes.

@@ -122,12 +122,12 @@ pub mod x509_compat;
 
 pub(crate) mod host_lookup;
 pub(crate) mod network_interfaces;
+pub(crate) mod ready_order;
 mod socket_reset;
 #[cfg(unix)]
 mod stdin_compat;
 #[cfg(unix)]
 mod stdio_fds;
-pub(crate) mod ready_order;
 pub mod tcp_compat;
 mod time_zone;
 #[cfg(unix)]
