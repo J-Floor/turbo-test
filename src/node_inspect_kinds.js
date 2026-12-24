@@ -97,7 +97,8 @@ function __plainPrefix(value, { ctor, tag }) {
 
 // ---- keys ----
 function __rawKeys(value, showHidden) {
-  if (showHidden) return Reflect.ownKeys(value);
+  // (the runner's mark on a module is nothing of the module's)
+  if (showHidden) return Reflect.ownKeys(value).filter((key) => key !== __ttEsmMark);
   let keys;
   // (a module that has not run yet has names without values)
   try { keys = Object.keys(value); } catch { keys = Object.getOwnPropertyNames(value); }

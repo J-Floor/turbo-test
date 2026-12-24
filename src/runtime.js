@@ -3195,7 +3195,8 @@ const __inspectDefaults = Object.seal({ showHidden: false, depth: 2, colors: fal
 // inspect.styles names the colour of a type, inspect.colors its codes; both can be changed
 function __styleWithColor(str, type) {
   const style = __inspectStyles[type];
-  if (type === 'regexp' && style === 'red') return __highlightRegExp(str);
+  // (one of a class of its own begins with the name of that)
+  if (type === 'regexp' && style === 'red' && str[0] === '/') return __highlightRegExp(str);
   const codes = __util.inspect.colors[style];
   return codes === undefined ? str : `\x1b[${codes[0]}m${str}\x1b[${codes[1]}m`;
 }
@@ -4533,7 +4534,7 @@ globalThis.__ttOrderedNs = (ns, order) => {
   if (!v) {
     const at = new Map(order.map((k, i) => [k, i]));
     const rank = (k) => (at.has(k) ? at.get(k) : order.length);
-    v = new Proxy(ns, {
+    v = __standIn(new Proxy(ns, {
       ownKeys: (t) => {
         const keys = Reflect.ownKeys(t);
         const names = keys.filter((k) => typeof k === 'string');
@@ -4541,7 +4542,7 @@ globalThis.__ttOrderedNs = (ns, order) => {
         names.sort((a, b) => rank(a) - rank(b));
         return [...names, ...keys.filter((k) => typeof k !== 'string')];
       },
-    });
+    }));
     __ttOrderedViews.set(ns, v);
     __ttOrderedTargets.set(v, ns);
   }
@@ -4583,14 +4584,14 @@ globalThis.__ttNs = (ns) => {
   if (ns === null || typeof ns !== 'object' || !__ttNsInfo.has(__ttNsTarget(ns))) return ns;
   let view = __ttNsViews.get(ns);
   if (view === undefined) {
-    view = new Proxy(ns, {
+    view = __standIn(new Proxy(ns, {
       get: (t, k) => globalThis.__ttR(t, k),
       getOwnPropertyDescriptor: (t, k) => {
         const d = Reflect.getOwnPropertyDescriptor(t, k);
         if (d !== undefined && 'value' in d) d.value = globalThis.__ttR(t, k);
         return d;
       },
-    });
+    }));
     __ttNsViews.set(ns, view);
     __ttNsRaw.set(view, ns);
   }
@@ -6879,7 +6880,7 @@ const __ttCjsViews = new WeakMap();
 function __ttCjsView(m) {
   let v = __ttCjsViews.get(m);
   if (!v) {
-    v = new Proxy(m, {
+    v = __standIn(new Proxy(m, {
       get: (t, k, r) => (k === 'default' ? t : Reflect.get(t, k, t)),
       has: (t, k) => k === 'default' || k in t,
       getOwnPropertyDescriptor: (t, k) => {
@@ -6887,7 +6888,7 @@ function __ttCjsView(m) {
         if (k !== 'default' || (d && !d.configurable)) return d;
         return { value: t, writable: true, enumerable: d ? d.enumerable : false, configurable: true };
       },
-    });
+    }));
     __ttCjsViews.set(m, v);
   }
   return v;
@@ -6901,7 +6902,7 @@ function __ttEsmNs(m) {
   if (!d || !d.configurable) return m;
   let v = __ttEsmViews.get(m);
   if (!v) {
-    v = new Proxy(m, {
+    v = __standIn(new Proxy(m, {
       get: (t, k) => (k === '__esModule' ? undefined : k === Symbol.toStringTag ? 'Module' : Reflect.get(t, k, t)),
       has: (t, k) => k !== '__esModule' && k in t,
       // a package's (marked "pkg"): Node's namespace, its names sorted (turbo-test#159)
@@ -6911,7 +6912,7 @@ function __ttEsmNs(m) {
         return [...keys.filter((k) => typeof k === 'string').sort(), ...keys.filter((k) => typeof k !== 'string')];
       },
       getOwnPropertyDescriptor: (t, k) => (k === '__esModule' ? undefined : Reflect.getOwnPropertyDescriptor(t, k)),
-    });
+    }));
     __ttEsmViews.set(m, v);
   }
   return v;
@@ -7010,10 +7011,10 @@ const __ttReexportsRead = new WeakMap();
 function __ttReexportedThrough(m) {
   let view = __ttReexportsRead.get(m);
   if (!view) {
-    __ttReexportsRead.set(m, view = new Proxy(__ttReexported(m), {
+    __ttReexportsRead.set(m, view = __standIn(new Proxy(__ttReexported(m), {
       get: (names, k) => (k in names ? names[k] : m[k]),
       has: (names, k) => k in names || k in m,
-    }));
+    })));
   }
   return view;
 }
