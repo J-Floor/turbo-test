@@ -132,8 +132,9 @@ function __eqPrimitives(a, b, strict) {
   if (!__isPrimOrNull(a) || !__isPrimOrNull(b)) return false;
   return Object.is(a, b) || (!strict && a == b);
 }
+// `strict` is a boolean, or 'shape': strict, but for the class (assert.Assert's skipPrototype)
 function __deepEq(a, b, strict, seen = { pairs: new Map(), others: new Set() }) {
   if (__isPrimOrNull(a) || __isPrimOrNull(b)) return __eqPrimitives(a, b, strict);
   if (a === b) return true;
-  return (!strict || __eqSameClass(a, b)) && __eqObjects(a, b, strict, seen);
+  return (strict !== true || __eqSameClass(a, b)) && __eqObjects(a, b, strict, seen);
 }

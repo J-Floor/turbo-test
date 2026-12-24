@@ -60,12 +60,21 @@ function __resetAsyncContext() {
   __asyncFrameActivated = false;
 }
 class __AsyncLocalStorage {
-  constructor() { this._enabled = true; this._version = 0; }
+  #defaultValue;
+  #name;
+  constructor(options = {}) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) throw __usageTypeError('options', 'argument', 'object', options);
+    this.#defaultValue = options.defaultValue;
+    this.#name = options.name === undefined ? '' : `${options.name}`;
+    this._enabled = true;
+    this._version = 0;
+  }
+  get name() { return this.#name; }
   getStore() {
-    if (!this._enabled) return undefined;
+    if (!this._enabled) return this.#defaultValue;
     const frame = __asyncFrame();
     const record = frame && frame.stores.get(this);
-    return record && record.version === this._version ? record.value : undefined;
+    return record && record.version === this._version ? record.value : this.#defaultValue;
   }
   _frame(store) {
     const frame = __asyncCopyFrame();
@@ -82,9 +91,7 @@ class __AsyncLocalStorage {
     __asyncSetFrame(this._frame(store));
   }
   exit(fn, ...args) {
-    const frame = __asyncCopyFrame();
-    frame.stores.delete(this);
-    return __asyncCallStorage(this, frame, fn, args);
+    return __asyncCallStorage(this, this._frame(undefined), fn, args);
   }
   disable() {
     this._enabled = false;

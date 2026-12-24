@@ -136,6 +136,7 @@ pub(crate) mod udp_options;
 pub(crate) mod ts_cjs_interop;
 pub(crate) mod tsc_worker;
 
+pub(crate) mod runtime_parts;
 pub(crate) mod runtime_profile;
 
 pub(crate) mod unhandled;

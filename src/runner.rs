@@ -14210,6 +14210,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttRuntimePart",
+        crate::runtime_parts::native_part,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttNodeFacts",
+        crate::process_compat::native_node_facts,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttUrlSet",
         crate::whatwg_url::native_url_set,
     );

@@ -1,0 +1,150 @@
+# The public names of Node 24 that are not there yet, for tests/node_names.rs: `object: names`.
+# `*` stands for an object that has none of Node's names. The names of the ES module that throw
+# when they are used (src/node_surface.js) count as missing.
+
+# Deprecated in Node 24 and gone in later versions.
+node:assert: CallTracker
+node:assert.strict: CallTracker
+
+# Parts of Node itself: its own modules and bindings, and how it hides frames in stacks.
+node:http.validateHeaderName: withoutStackTrace
+node:http.validateHeaderValue: withoutStackTrace
+node:os.homedir: withoutStackTrace
+node:os.hostname: withoutStackTrace
+node:os.uptime: withoutStackTrace
+node:process: moduleLoadList binding
+node:stream.Readable: ReadableState
+node:stream.Writable: WritableState
+node:stream/web: ReadableStreamTee
+
+# `node:module` here is not the loader that Node's CommonJS modules go through.
+node:module: runMain
+node:module.Module.prototype: *
+
+# V8 calls the formatter of stacks natively here; tests can still set one.
+Error: prepareStackTrace
+
+# A diagnostic report has the parts of a real Node process that are not here.
+node:process.report: writeReport directory filename compact excludeNetwork signal reportOnFatalError reportOnSignal reportOnUncaughtException excludeEnv
+
+# The milestones of a Node process (bootstrap, loop start) have no counterpart here.
+node:perf_hooks.Performance.prototype: toJSON nodeTiming Symbol(nodejs.util.inspect.custom)
+
+# Statistics of histograms that Node added late; what `createHistogram()` returns lacks them too.
+node:perf_hooks: createSlidingWindowHistogram importHistogram
+
+# The fields of a CryptoKey are its own here, so that a structured clone keeps them.
+CryptoKey.prototype: type extractable algorithm usages Symbol(nodejs.util.inspect.custom)
+
+# Sessions of node:sqlite are not there yet.
+node:sqlite: Session
+node:sqlite.DatabaseSync.prototype: createSession applyChangeset
+
+# Not done yet.
+node:buffer.Buffer.prototype: subarray Symbol(nodejs.util.inspect.custom)
+node:buffer.Blob.prototype: Symbol(nodejs.util.inspect.custom)
+node:buffer.File.prototype: Symbol(nodejs.util.inspect.custom)
+node:child_process.ChildProcess.prototype: spawn Symbol(Symbol.dispose)
+node:cluster: Worker setupPrimary setupMaster fork disconnect
+node:console: Symbol(Symbol.toStringTag)
+node:console.Console.prototype: dirxml
+node:console.Console: Symbol(Symbol.hasInstance)
+node:crypto: argon2 argon2Sync checkPrime checkPrimeSync createDiffieHellman createDiffieHellmanGroup createMac generatePrime generatePrimeSync getCipherInfo getDiffieHellman getMacs parsePKCS12 generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt randomUUIDv7 setEngine getFips setFips encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup Hash Hmac Sign Verify secureHeapUsed fips prng pseudoRandomBytes rng
+node:crypto.KeyObject.prototype: type
+node:crypto.constants: OPENSSL_VERSION_NUMBER SSL_OP_ALLOW_NO_DHE_KEX SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION SSL_OP_CIPHER_SERVER_PREFERENCE SSL_OP_CISCO_ANYCONNECT SSL_OP_COOKIE_EXCHANGE SSL_OP_CRYPTOPRO_TLSEXT_BUG SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS SSL_OP_LEGACY_SERVER_CONNECT SSL_OP_NO_COMPRESSION SSL_OP_NO_ENCRYPT_THEN_MAC SSL_OP_NO_QUERY_MTU SSL_OP_NO_RENEGOTIATION SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION SSL_OP_NO_SSLv2 SSL_OP_NO_SSLv3 SSL_OP_NO_TICKET SSL_OP_NO_TLSv1 SSL_OP_NO_TLSv1_1 SSL_OP_NO_TLSv1_2 SSL_OP_NO_TLSv1_3 SSL_OP_PRIORITIZE_CHACHA SSL_OP_TLS_ROLLBACK_BUG ENGINE_METHOD_RSA ENGINE_METHOD_DSA ENGINE_METHOD_DH ENGINE_METHOD_RAND ENGINE_METHOD_EC ENGINE_METHOD_CIPHERS ENGINE_METHOD_DIGESTS ENGINE_METHOD_PKEY_METHS ENGINE_METHOD_PKEY_ASN1_METHS ENGINE_METHOD_NONE DH_CHECK_P_NOT_PRIME DH_UNABLE_TO_CHECK_GENERATOR TLS1_VERSION TLS1_1_VERSION TLS1_2_VERSION TLS1_3_VERSION defaultCipherList
+node:dgram.Socket.prototype: bindSync connectSync
+node:diagnostics_channel.Channel: Symbol(Symbol.hasInstance)
+node:dns: lookupService resolveTlsa
+node:dns.Resolver.prototype: resolveTlsa
+node:dns.promises: lookupService resolveTlsa
+node:fs: Utf8Stream
+node:fs.exists: Symbol(nodejs.util.promisify.custom)
+node:fs.ReadStream.prototype: open
+node:fs.WriteStream.prototype: open destroySoon
+node:fs.Dir.prototype: processReadResult readSyncRecursive entries
+node:fs.constants: UV_FS_O_TEMPORARY UV_FS_O_SHORT_LIVED UV_FS_O_SEQUENTIAL UV_FS_O_RANDOM
+node:fs.promises: lchmod
+node:http: setGlobalProxyFromEnv
+node:http.OutgoingMessage.prototype: Symbol(nodejs.rejection)
+node:http.Server.prototype: Symbol(Symbol.asyncDispose) Symbol(nodejs.rejection)
+node:http.CloseEvent.prototype: *
+node:http.MessageEvent.prototype: initMessageEvent
+node:http2: getPackedSettings getUnpackedSettings performServerHandshake
+node:http2.connect: Symbol(nodejs.util.promisify.custom)
+node:http2.constants: NGHTTP2_HCAT_REQUEST NGHTTP2_HCAT_RESPONSE NGHTTP2_HCAT_PUSH_RESPONSE NGHTTP2_HCAT_HEADERS NGHTTP2_NV_FLAG_NONE NGHTTP2_NV_FLAG_NO_INDEX NGHTTP2_ERR_DEFERRED NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE NGHTTP2_ERR_INVALID_ARGUMENT NGHTTP2_ERR_STREAM_CLOSED NGHTTP2_ERR_NOMEM STREAM_OPTION_EMPTY_PAYLOAD STREAM_OPTION_GET_TRAILERS NGHTTP2_ERR_FRAME_SIZE_ERROR NGHTTP2_SESSION_SERVER NGHTTP2_SESSION_CLIENT NGHTTP2_STREAM_STATE_IDLE NGHTTP2_STREAM_STATE_OPEN NGHTTP2_STREAM_STATE_RESERVED_LOCAL NGHTTP2_STREAM_STATE_RESERVED_REMOTE NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE NGHTTP2_STREAM_STATE_CLOSED NGHTTP2_FLAG_NONE NGHTTP2_FLAG_END_STREAM NGHTTP2_FLAG_END_HEADERS NGHTTP2_FLAG_ACK NGHTTP2_FLAG_PADDED NGHTTP2_FLAG_PRIORITY DEFAULT_SETTINGS_HEADER_TABLE_SIZE DEFAULT_SETTINGS_ENABLE_PUSH DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE DEFAULT_SETTINGS_MAX_FRAME_SIZE DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE DEFAULT_SETTINGS_ENABLE_CONNECT_PROTOCOL MAX_MAX_FRAME_SIZE MIN_MAX_FRAME_SIZE MAX_INITIAL_WINDOW_SIZE NGHTTP2_SETTINGS_HEADER_TABLE_SIZE NGHTTP2_SETTINGS_ENABLE_PUSH NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE NGHTTP2_SETTINGS_MAX_FRAME_SIZE NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL PADDING_STRATEGY_NONE PADDING_STRATEGY_ALIGNED PADDING_STRATEGY_MAX PADDING_STRATEGY_CALLBACK NGHTTP2_NO_ERROR NGHTTP2_PROTOCOL_ERROR NGHTTP2_INTERNAL_ERROR NGHTTP2_FLOW_CONTROL_ERROR NGHTTP2_SETTINGS_TIMEOUT NGHTTP2_STREAM_CLOSED NGHTTP2_FRAME_SIZE_ERROR NGHTTP2_REFUSED_STREAM NGHTTP2_CANCEL NGHTTP2_COMPRESSION_ERROR NGHTTP2_CONNECT_ERROR NGHTTP2_ENHANCE_YOUR_CALM NGHTTP2_INADEQUATE_SECURITY NGHTTP2_HTTP_1_1_REQUIRED NGHTTP2_DEFAULT_WEIGHT HTTP2_HEADER_STATUS HTTP2_HEADER_METHOD HTTP2_HEADER_AUTHORITY HTTP2_HEADER_SCHEME HTTP2_HEADER_PATH HTTP2_HEADER_PROTOCOL HTTP2_HEADER_ACCEPT_ENCODING HTTP2_HEADER_ACCEPT_LANGUAGE HTTP2_HEADER_ACCEPT_RANGES HTTP2_HEADER_ACCEPT HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD HTTP2_HEADER_AGE HTTP2_HEADER_AUTHORIZATION HTTP2_HEADER_CACHE_CONTROL HTTP2_HEADER_CONNECTION HTTP2_HEADER_CONTENT_DISPOSITION HTTP2_HEADER_CONTENT_ENCODING HTTP2_HEADER_CONTENT_LENGTH HTTP2_HEADER_CONTENT_TYPE HTTP2_HEADER_COOKIE HTTP2_HEADER_DATE HTTP2_HEADER_ETAG HTTP2_HEADER_FORWARDED HTTP2_HEADER_HOST HTTP2_HEADER_IF_MODIFIED_SINCE HTTP2_HEADER_IF_NONE_MATCH HTTP2_HEADER_IF_RANGE HTTP2_HEADER_LAST_MODIFIED HTTP2_HEADER_LINK HTTP2_HEADER_LOCATION HTTP2_HEADER_RANGE HTTP2_HEADER_REFERER HTTP2_HEADER_SERVER HTTP2_HEADER_SET_COOKIE HTTP2_HEADER_STRICT_TRANSPORT_SECURITY HTTP2_HEADER_TRANSFER_ENCODING HTTP2_HEADER_TE HTTP2_HEADER_UPGRADE_INSECURE_REQUESTS HTTP2_HEADER_UPGRADE HTTP2_HEADER_USER_AGENT HTTP2_HEADER_VARY HTTP2_HEADER_X_CONTENT_TYPE_OPTIONS HTTP2_HEADER_X_FRAME_OPTIONS HTTP2_HEADER_KEEP_ALIVE HTTP2_HEADER_PROXY_CONNECTION HTTP2_HEADER_X_XSS_PROTECTION HTTP2_HEADER_ALT_SVC HTTP2_HEADER_CONTENT_SECURITY_POLICY HTTP2_HEADER_EARLY_DATA HTTP2_HEADER_EXPECT_CT HTTP2_HEADER_ORIGIN HTTP2_HEADER_PURPOSE HTTP2_HEADER_TIMING_ALLOW_ORIGIN HTTP2_HEADER_X_FORWARDED_FOR HTTP2_HEADER_PRIORITY HTTP2_HEADER_ACCEPT_CHARSET HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE HTTP2_HEADER_ALLOW HTTP2_HEADER_CONTENT_LANGUAGE HTTP2_HEADER_CONTENT_LOCATION HTTP2_HEADER_CONTENT_MD5 HTTP2_HEADER_CONTENT_RANGE HTTP2_HEADER_DNT HTTP2_HEADER_EXPECT HTTP2_HEADER_EXPIRES HTTP2_HEADER_FROM HTTP2_HEADER_IF_MATCH HTTP2_HEADER_IF_UNMODIFIED_SINCE HTTP2_HEADER_MAX_FORWARDS HTTP2_HEADER_PREFER HTTP2_HEADER_PROXY_AUTHENTICATE HTTP2_HEADER_PROXY_AUTHORIZATION HTTP2_HEADER_REFRESH HTTP2_HEADER_RETRY_AFTER HTTP2_HEADER_TRAILER HTTP2_HEADER_TK HTTP2_HEADER_VIA HTTP2_HEADER_WARNING HTTP2_HEADER_WWW_AUTHENTICATE HTTP2_HEADER_HTTP2_SETTINGS HTTP2_METHOD_ACL HTTP2_METHOD_BASELINE_CONTROL HTTP2_METHOD_BIND HTTP2_METHOD_CHECKIN HTTP2_METHOD_CHECKOUT HTTP2_METHOD_CONNECT HTTP2_METHOD_COPY HTTP2_METHOD_DELETE HTTP2_METHOD_GET HTTP2_METHOD_HEAD HTTP2_METHOD_LABEL HTTP2_METHOD_LINK HTTP2_METHOD_LOCK HTTP2_METHOD_MERGE HTTP2_METHOD_MKACTIVITY HTTP2_METHOD_MKCALENDAR HTTP2_METHOD_MKCOL HTTP2_METHOD_MKREDIRECTREF HTTP2_METHOD_MKWORKSPACE HTTP2_METHOD_MOVE HTTP2_METHOD_OPTIONS HTTP2_METHOD_ORDERPATCH HTTP2_METHOD_PATCH HTTP2_METHOD_POST HTTP2_METHOD_PRI HTTP2_METHOD_PROPFIND HTTP2_METHOD_PROPPATCH HTTP2_METHOD_PUT HTTP2_METHOD_REBIND HTTP2_METHOD_REPORT HTTP2_METHOD_SEARCH HTTP2_METHOD_TRACE HTTP2_METHOD_UNBIND HTTP2_METHOD_UNCHECKOUT HTTP2_METHOD_UNLINK HTTP2_METHOD_UNLOCK HTTP2_METHOD_UPDATE HTTP2_METHOD_UPDATEREDIRECTREF HTTP2_METHOD_VERSION_CONTROL HTTP_STATUS_CONTINUE HTTP_STATUS_SWITCHING_PROTOCOLS HTTP_STATUS_PROCESSING HTTP_STATUS_EARLY_HINTS HTTP_STATUS_OK HTTP_STATUS_CREATED HTTP_STATUS_ACCEPTED HTTP_STATUS_NON_AUTHORITATIVE_INFORMATION HTTP_STATUS_NO_CONTENT HTTP_STATUS_RESET_CONTENT HTTP_STATUS_PARTIAL_CONTENT HTTP_STATUS_MULTI_STATUS HTTP_STATUS_ALREADY_REPORTED HTTP_STATUS_IM_USED HTTP_STATUS_MULTIPLE_CHOICES HTTP_STATUS_MOVED_PERMANENTLY HTTP_STATUS_FOUND HTTP_STATUS_SEE_OTHER HTTP_STATUS_NOT_MODIFIED HTTP_STATUS_USE_PROXY HTTP_STATUS_TEMPORARY_REDIRECT HTTP_STATUS_PERMANENT_REDIRECT HTTP_STATUS_BAD_REQUEST HTTP_STATUS_UNAUTHORIZED HTTP_STATUS_PAYMENT_REQUIRED HTTP_STATUS_FORBIDDEN HTTP_STATUS_NOT_FOUND HTTP_STATUS_METHOD_NOT_ALLOWED HTTP_STATUS_NOT_ACCEPTABLE HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED HTTP_STATUS_REQUEST_TIMEOUT HTTP_STATUS_CONFLICT HTTP_STATUS_GONE HTTP_STATUS_LENGTH_REQUIRED HTTP_STATUS_PRECONDITION_FAILED HTTP_STATUS_PAYLOAD_TOO_LARGE HTTP_STATUS_URI_TOO_LONG HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE HTTP_STATUS_RANGE_NOT_SATISFIABLE HTTP_STATUS_EXPECTATION_FAILED HTTP_STATUS_TEAPOT HTTP_STATUS_MISDIRECTED_REQUEST HTTP_STATUS_UNPROCESSABLE_ENTITY HTTP_STATUS_LOCKED HTTP_STATUS_FAILED_DEPENDENCY HTTP_STATUS_TOO_EARLY HTTP_STATUS_UPGRADE_REQUIRED HTTP_STATUS_PRECONDITION_REQUIRED HTTP_STATUS_TOO_MANY_REQUESTS HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE HTTP_STATUS_UNAVAILABLE_FOR_LEGAL_REASONS HTTP_STATUS_INTERNAL_SERVER_ERROR HTTP_STATUS_NOT_IMPLEMENTED HTTP_STATUS_BAD_GATEWAY HTTP_STATUS_SERVICE_UNAVAILABLE HTTP_STATUS_GATEWAY_TIMEOUT HTTP_STATUS_HTTP_VERSION_NOT_SUPPORTED HTTP_STATUS_VARIANT_ALSO_NEGOTIATES HTTP_STATUS_INSUFFICIENT_STORAGE HTTP_STATUS_LOOP_DETECTED HTTP_STATUS_BANDWIDTH_LIMIT_EXCEEDED HTTP_STATUS_NOT_EXTENDED HTTP_STATUS_NETWORK_AUTHENTICATION_REQUIRED
+node:http2.Http2ServerRequest.prototype: *
+node:http2.Http2ServerResponse.prototype: *
+node:https.Server.prototype: Symbol(Symbol.asyncDispose)
+node:inspector: Network NetworkResources DOMStorage
+node:inspector/promises: Network NetworkResources DOMStorage
+node:net: BoundSocket
+node:net.BlockList.prototype: addAddresses addCIDR addCIDRs removeAddress removeRange removeSubnet removeCIDR clear toJSON fromJSON size Symbol(nodejs.util.inspect.custom)
+node:net.BlockList: PRIVATE_RANGES
+node:net.SocketAddress.prototype: *
+node:net.SocketAddress: isSocketAddress parse
+node:net.Server.prototype: listening Symbol(Symbol.asyncDispose) Symbol(nodejs.rejection)
+node:net.Socket.prototype: setTypeOfService getTypeOfService pending bufferSize end pause resume read bytesRead remoteAddress remoteFamily remotePort localAddress localPort localFamily
+node:os.arch: Symbol(Symbol.toPrimitive)
+node:os.availableParallelism: Symbol(Symbol.toPrimitive)
+node:os.endianness: Symbol(Symbol.toPrimitive)
+node:os.freemem: Symbol(Symbol.toPrimitive)
+node:os.homedir: Symbol(Symbol.toPrimitive)
+node:os.hostname: Symbol(Symbol.toPrimitive)
+node:os.platform: Symbol(Symbol.toPrimitive)
+node:os.release: Symbol(Symbol.toPrimitive)
+node:os.tmpdir: Symbol(Symbol.toPrimitive)
+node:os.totalmem: Symbol(Symbol.toPrimitive)
+node:os.type: Symbol(Symbol.toPrimitive)
+node:os.uptime: Symbol(Symbol.toPrimitive)
+node:os.version: Symbol(Symbol.toPrimitive)
+node:os.machine: Symbol(Symbol.toPrimitive)
+node:os.constants: UV_UDP_REUSEADDR dlopen
+node:perf_hooks: createHistogram
+node:perf_hooks.Performance.prototype: clearMarks clearMeasures clearResourceTimings getEntries getEntriesByName getEntriesByType mark measure now setResourceTimingBufferSize timeOrigin markResourceTiming onresourcetimingbufferfull
+node:perf_hooks.PerformanceMark.prototype: Symbol(Symbol.toStringTag)
+node:perf_hooks.PerformanceMeasure.prototype: Symbol(Symbol.toStringTag)
+node:perf_hooks.PerformanceObserver.prototype: Symbol(nodejs.util.inspect.custom) Symbol(Symbol.toStringTag)
+node:perf_hooks.PerformanceObserverEntryList.prototype: Symbol(nodejs.util.inspect.custom) Symbol(Symbol.toStringTag)
+node:perf_hooks.PerformanceResourceTiming.prototype: name startTime duration finalResponseHeadersStart firstInterimResponseStart renderBlockingStatus contentType contentEncoding Symbol(Symbol.toStringTag)
+node:perf_hooks.constants: NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP NODE_PERFORMANCE_ENTRY_TYPE_GC NODE_PERFORMANCE_ENTRY_TYPE_HTTP NODE_PERFORMANCE_ENTRY_TYPE_HTTP2 NODE_PERFORMANCE_ENTRY_TYPE_NET NODE_PERFORMANCE_ENTRY_TYPE_DNS NODE_PERFORMANCE_ENTRY_TYPE_QUIC NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN NODE_PERFORMANCE_MILESTONE_ENVIRONMENT NODE_PERFORMANCE_MILESTONE_NODE_START NODE_PERFORMANCE_MILESTONE_V8_START NODE_PERFORMANCE_MILESTONE_LOOP_START NODE_PERFORMANCE_MILESTONE_LOOP_EXIT NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE
+node:stream: compose
+node:stream.Readable.prototype: wrap compose readable readableDidRead readableAborted readableBuffer errored closed destroyed readableEnded Symbol(nodejs.rejection) Symbol(Symbol.asyncDispose)
+node:stream.Readable: wrap
+node:stream.Writable.prototype: pipe closed destroyed writableFinished writableObjectMode writableBuffer writableEnded errored writableAborted Symbol(nodejs.rejection) Symbol(Symbol.asyncDispose)
+node:stream.Writable: Symbol(Symbol.hasInstance)
+node:stream.Duplex.prototype: destroy writableObjectMode writableBuffer writableFinished writableEnded destroyed
+node:stream.Duplex: from
+node:stream.Stream.prototype: eventNames
+node:stream/web.ReadableStream.prototype: Symbol(nodejs.stream.disturbed) Symbol(nodejs.stream.errored) Symbol(nodejs.stream.readable) Symbol(nodejs.webstream.controllerErrorFunction) Symbol(nodejs.webstream.isClosedPromise)
+node:stream/web.WritableStream.prototype: Symbol(nodejs.stream.errored) Symbol(nodejs.stream.writable) Symbol(nodejs.webstream.controllerErrorFunction) Symbol(nodejs.webstream.isClosedPromise)
+node:stream/web.TextEncoderStream.prototype: Symbol(nodejs.util.inspect.custom)
+node:stream/web.TextDecoderStream.prototype: Symbol(nodejs.util.inspect.custom)
+node:stream/web.CompressionStream.prototype: Symbol(nodejs.util.inspect.custom)
+node:stream/web.DecompressionStream.prototype: Symbol(nodejs.util.inspect.custom)
+node:string_decoder.StringDecoder.prototype: text lastChar lastNeed lastTotal
+node:tls: getCiphers getCertificateCompressionAlgorithms setDefaultCACertificates convertALPNProtocols SecureContext
+node:tls.TLSSocket.prototype: renegotiate exportKeyingMaterial setMaxSendFragment setServername setSession getCertificate getX509Certificate setKeyCert getSharedSigalgs getEphemeralKeyInfo getFinished getPeerFinished getTLSTicket enableTrace
+node:tls.Server.prototype: getTicketKeys setTicketKeys Symbol(nodejs.rejection)
+node:trace_events: createTracing
+node:url: URLPattern
+node:url.Url.prototype: parse parseHost
+node:util: setTraceSigInt
+node:util.inspect: defaultOptions styles
+node:util.TextDecoder.prototype: Symbol(nodejs.util.inspect.custom)
+node:util.TextEncoder.prototype: Symbol(nodejs.util.inspect.custom)
+node:v8: cachedDataVersionTag getHeapSnapshot getHeapCodeStatistics getCppHeapStatistics Serializer Deserializer DefaultSerializer DefaultDeserializer writeHeapSnapshot promiseHooks queryObjects setHeapSnapshotNearHeapLimit GCProfiler isStringOneByteRepresentation startCpuProfile
+node:vm: measureMemory
+node:vm.constants: DONT_CONTEXTIFY
+node:wasi: WASI
+node:worker_threads: moveMessagePortToContext receiveMessageOnPort postMessageToThread BroadcastChannel locks
+node:zlib: ZLIB_VERNUM
+node:zlib.constants: ZLIB_VERNUM
+globalThis: BroadcastChannel URLPattern Crypto SubtleCrypto
+DOMException.prototype: *
+DOMException: INDEX_SIZE_ERR DOMSTRING_SIZE_ERR HIERARCHY_REQUEST_ERR WRONG_DOCUMENT_ERR INVALID_CHARACTER_ERR NO_DATA_ALLOWED_ERR NO_MODIFICATION_ALLOWED_ERR NOT_FOUND_ERR NOT_SUPPORTED_ERR INUSE_ATTRIBUTE_ERR INVALID_STATE_ERR SYNTAX_ERR INVALID_MODIFICATION_ERR NAMESPACE_ERR INVALID_ACCESS_ERR VALIDATION_ERR TYPE_MISMATCH_ERR SECURITY_ERR NETWORK_ERR ABORT_ERR URL_MISMATCH_ERR QUOTA_EXCEEDED_ERR TIMEOUT_ERR INVALID_NODE_TYPE_ERR DATA_CLONE_ERR
+FormData.prototype: Symbol(nodejs.util.inspect.custom)
+Headers.prototype: Symbol(nodejs.util.inspect.custom)
+Request.prototype: isReloadNavigation isHistoryNavigation attribute Symbol(nodejs.util.inspect.custom)
+Response.prototype: Symbol(nodejs.util.inspect.custom)
+WebAssembly: compileStreaming instantiateStreaming
+Navigator.prototype: locks

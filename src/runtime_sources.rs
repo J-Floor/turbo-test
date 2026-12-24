@@ -153,7 +153,13 @@ pub(crate) fn shared_runtime_source() -> String {
                 "/* __TT_NODE_URL_RESOLVE__ */",
                 include_str!("node_url_resolve.js"),
             ),
-            ("/* __TT_NODE_SURFACE__ */", include_str!("node_surface.js")),
+            (
+                "/* __TT_NODE_SURFACE__ */",
+                concat!(
+                    include_str!("node_lazy.js"),
+                    include_str!("node_surface.js")
+                ),
+            ),
             (
                 "/* __TT_NODE_MODULE_HOOKS__ */",
                 include_str!("node_module_hooks.js"),
@@ -176,6 +182,7 @@ pub(crate) fn shared_runtime_source() -> String {
                     include_str!("node_punycode.js"),
                     include_str!("node_perf_more.js"),
                     include_str!("node_small_names.js"),
+                    include_str!("node_names.js"),
                 ),
             ),
             ("/* __TT_NODE_CONSOLE__ */", include_str!("node_console.js")),
@@ -398,7 +405,10 @@ pub(crate) fn backend_runtime_source() -> String {
             ),
             (
                 "/* __TT_NODE_SMALL_NAMES_BACKEND__ */",
-                include_str!("node_small_names_backend.js"),
+                concat!(
+                    include_str!("node_small_names_backend.js"),
+                    include_str!("node_names_backend.js"),
+                ),
             ),
         ],
     )

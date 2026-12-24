@@ -498,6 +498,37 @@ fn reported_node_version() -> Option<&'static str> {
         .as_deref()
 }
 
+/// `__ttNodeFacts()`: what the Node of process.execPath says about itself, as JSON, asked once per
+/// run and only when a file reads it. Nothing when there is no Node.
+pub fn native_node_facts(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    static FACTS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let facts = FACTS.get_or_init(|| node_prints(&node_executable()?, NODE_FACTS));
+    if let Some(text) = facts
+        .as_deref()
+        .and_then(|text| v8::String::new(scope, text))
+    {
+        rv.set(text.into());
+    }
+}
+
+const NODE_FACTS: &str = "JSON.stringify({ versions: process.versions, release: process.release, \
+    config: process.config, flags: [...process.allowedNodeEnvironmentFlags] })";
+
+/// The value of an expression in Node, without what the run gives its own processes.
+fn node_prints(path: &str, expression: &str) -> Option<String> {
+    let output = Command::new(path)
+        .args(["-p", expression])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then_some(text)
+}
+
 /// A version is reported only for a major whose behaviour the run already claims: 24 (the
 /// built-in version), or up to `--node-features`. A newer Node would make libraries take paths
 /// for APIs this runtime does not have.

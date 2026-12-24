@@ -3387,8 +3387,9 @@ function __inspectPrimitive(v, ctx, plain) {
   const simple = __inspectPrimitiveSimple(v, sty);
   return simple !== null ? simple : String(v);
 }
+const __customInspectOf = (ctx, value) => (ctx.customInspect === false ? undefined : value[Symbol.for('nodejs.util.inspect.custom')]);
 function __formatCustomInspect(ctx, value, recurseTimes) {
-  const custom = value[Symbol.for('nodejs.util.inspect.custom')];
+  const custom = __customInspectOf(ctx, value);
   if (typeof custom !== 'function' || custom === __util.inspect) return null;
   // the first argument is the depth left here, the option the depth the whole call was given
   const all = ctx.depth === Infinity;
@@ -3768,6 +3769,7 @@ function __nodeInspectCtx(opts) {
   if (opts.compact !== undefined) ctx.compact = opts.compact;
   if (opts.colors) ctx.colors = true;
   if (opts.showHidden) ctx.showHidden = true;
+  ctx.customInspect = opts.customInspect;
   return ctx;
 }
 function __nodeInspect(value, opts) {

@@ -36,6 +36,16 @@ pub(crate) fn is_node() -> bool {
 
 // Cached data contains no persistent V8 handles. Every context uses the process's one
 // immutable build/flags/snapshot family; V8 rejects incompatible bytecode automatically.
+pub(crate) fn compile_cached<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: v8::Local<'s, v8::String>,
+    bytes: &[u8],
+) -> v8::Local<'s, v8::Script> {
+    if bytes.is_empty() {
+        return v8::Script::compile(scope, code, None).expect("runtime compilation");
+    }
+    compile_backend(scope, code, bytes)
+}
 fn compile_backend<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: v8::Local<'s, v8::String>,
@@ -57,11 +67,7 @@ pub(crate) fn install_backend(scope: &mut v8::PinScope) {
     let source = SOURCE.get_or_init(crate::runtime_sources::backend_runtime_source);
     let code = v8::String::new(scope, source).unwrap();
     let bytes = CACHE.lock().unwrap().clone();
-    let script = if bytes.is_empty() {
-        v8::Script::compile(scope, code, None).expect("backend runtime compilation")
-    } else {
-        compile_backend(scope, code, &bytes)
-    };
+    let script = compile_cached(scope, code, &bytes);
     script.run(scope).expect("backend runtime initialization");
     if bytes.is_empty() {
         if let Some(cache) = script.get_unbound_script(scope).create_code_cache() {
@@ -92,11 +98,7 @@ fn install_dom_inner(scope: &mut v8::PinScope, allow_code_cache: bool) {
     } else {
         Vec::new()
     };
-    let script = if bytes.is_empty() {
-        v8::Script::compile(scope, code, None).expect("DOM runtime compilation")
-    } else {
-        compile_backend(scope, code, &bytes)
-    };
+    let script = compile_cached(scope, code, &bytes);
     script.run(scope).expect("DOM runtime initialization");
     if allow_code_cache && bytes.is_empty() {
         if let Some(cache) = script.get_unbound_script(scope).create_code_cache() {

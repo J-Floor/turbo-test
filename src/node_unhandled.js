@@ -59,9 +59,16 @@ function __ttKeepException(error, handled, callback) {
   if (globalThis.__ttJestProject && owner) owner.errors.push(error);
   else if (!handled || globalThis.__ttJestProject) __ttUnhandledErrors.push(__ttUnhandledText(error));
 }
+// process.setUncaughtExceptionCaptureCallback's: it takes the error in place of the listeners
+let __uncaughtCapture = null;
+function __ttTakeUncaught(error) {
+  if (__uncaughtCapture === null) return __ttEmitUnhandled('uncaughtException', error);
+  __uncaughtCapture(error);
+  return true;
+}
 function __ttReportUnhandledException(error, callback) {
   let handled = false;
-  try { handled = __ttEmitUnhandled('uncaughtException', error); }
+  try { handled = __ttTakeUncaught(error); }
   catch (listenerError) { error = listenerError; }
   if (!__ttUncaughtSink) __ttKeepException(error, handled, callback);
   else if (!handled) __ttUncaughtSink(error);
