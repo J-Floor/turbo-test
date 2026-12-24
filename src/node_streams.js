@@ -47,9 +47,7 @@ const __streamTick = (fn) => __realJobs.nextTick(fn);
 const __streamNoop = () => {};
 function __streamError(code, message) { const error = new Error(message); error.code = code; return error; }
 function __streamInit(stream, options) {
-  stream.destroyed = false;
-  stream.closed = false;
-  stream.errored = null;
+  stream._life = { destroyed: false, closed: false, errored: null };
   stream._autoDestroy = options.autoDestroy !== false;
   stream._emitClose = options.emitClose !== false;
   if (options.destroy) stream._destroy = options.destroy;
@@ -79,7 +77,7 @@ function __streamResumeConstructed(stream) {
   if (stream._rs) __readableMaybeReadMore(stream, stream._rs);
 }
 function __streamRecordError(stream, error) {
-  if (error && !stream.errored) stream.errored = error;
+  if (error && !stream._life.errored) stream._life.errored = error;
 }
 function __streamEmitError(stream, error) {
   if (stream._errorEmitted) return;
@@ -95,7 +93,7 @@ function __streamDestroy(stream, error) {
   if (stream.destroyed) return stream;
   if (stream._ws) __writableDestroyBuffered(stream, stream._ws);
   __streamRecordError(stream, error);
-  stream.destroyed = true;
+  stream._life.destroyed = true;
   if (stream._rs) { stream._rs.buffer.length = 0; stream._rs.length = 0; }
   if (stream._constructed) __streamRunDestroy(stream, error);
   else stream._pendingDestroy = error;
@@ -107,7 +105,7 @@ function __streamRunDestroy(stream, error) {
     if (called) return;
     called = true;
     __streamRecordError(stream, failure);
-    stream.closed = true;
+    stream._life.closed = true;
     __streamTick(() => __streamEmitClose(stream, failure));
   };
   try { stream._destroy(error || null, done); } catch (failure) { done(failure); }
@@ -167,14 +165,15 @@ function __readableNewState(objectMode, highWaterMark) {
     needReadable: false, emittedReadable: false, readableListening: false,
     dataListening: false, readingMore: false, resumeScheduled: false,
     ended: false, endEmitted: false, endScheduled: false,
-    encoding: null, decoder: null };
+    readable: true, dataEmitted: false, encoding: null, decoder: null };
 }
 function __readableInit(stream, options) {
   const objectMode = Boolean(options.objectMode || options.readableObjectMode);
   stream._rs = __readableNewState(objectMode, __streamWatermark(options, objectMode, 'readable'));
-  stream.readable = options.readable !== false;
+  // the options `readable` and `writable` are a Duplex's
+  stream._rs.readable = options.readable !== false || !(stream instanceof __Duplex);
   // a Duplex without this side has nothing to wait for on it
-  stream.readableEnded = stream._rs.ended = stream._rs.endEmitted = !stream.readable;
+  stream._rs.ended = stream._rs.endEmitted = !stream._rs.readable;
   if (options.read) stream._read = options.read;
   if (options.encoding) stream.setEncoding(options.encoding);
 }
@@ -316,8 +315,12 @@ function __readableEmitValue(state, chunk) {
   if (state.encoding && Buffer.isBuffer(chunk)) return chunk.toString(state.encoding);
   return chunk;
 }
+function __readableEmitData(stream, state, chunk) {
+  state.dataEmitted = true;
+  stream.emit('data', __readableEmitValue(state, chunk));
+}
 function __readableAddChunk(stream, state, chunk) {
-  if (__readableEmitsNow(state)) stream.emit('data', __readableEmitValue(state, chunk));
+  if (__readableEmitsNow(state)) __readableEmitData(stream, state, chunk);
   else __readableBufferChunk(stream, state, chunk);
   __readableMaybeReadMore(stream, state);
 }
@@ -411,7 +414,7 @@ function __readableAfterReadEmpty(stream, state, nOrig, n) {
 }
 function __readableAfterReadEmit(stream, state, ret) {
   if (ret === null || state.errored || state.endEmitted) return;
-  stream.emit('data', __readableEmitValue(state, ret));
+  __readableEmitData(stream, state, ret);
 }
 function __readableAfterRead(stream, state, ret, nOrig, n) {
   if (ret === null && state.length <= state.highWaterMark) state.needReadable = true;
@@ -450,8 +453,6 @@ function __readableEndNow(stream) {
   const state = stream._rs;
   if (state.endEmitted || stream.destroyed || state.length > 0) return;
   state.endEmitted = true;
-  stream.readableEnded = true;
-  stream.readable = false;
   stream.emit('end');
   if (stream.allowHalfOpen === false && stream._ws) __streamTick(() => { if (!stream.writableEnded && !stream.destroyed) stream.end(); });
   __streamAutoDestroy(stream);
@@ -532,12 +533,12 @@ function __readableRelisten(stream, state) {
   else if (state.dataListening) __readableResume(stream);
   else if (!state.readableListening) state.flowing = null;
 }
-function __readableFrom(iterable, options) {
+function __readableFrom(iterable, options, Type = __Readable) {
   if (typeof iterable === 'string' || Buffer.isBuffer(iterable)) {
-    return new __Readable({ objectMode: true, ...options, read() { this.push(iterable); this.push(null); } });
+    return new Type({ objectMode: true, ...options, read() { this.push(iterable); this.push(null); } });
   }
   const source = __readableFromIterator(iterable);
-  const stream = new __Readable({ objectMode: true, highWaterMark: 1, ...options });
+  const stream = new Type({ objectMode: true, highWaterMark: 1, ...options });
   let reading = false;
   stream._read = () => {
     if (reading) return;
@@ -725,6 +726,38 @@ function __writableStateOf(stream) {
   const { length, needDrain, corked, objectMode } = stream._ws;
   return { length, needDrain, corked, objectMode, ended: stream.writableEnded, finished: stream.writableFinished, errorEmitted: Boolean(stream._errorEmitted) };
 }
+function __readableIsReadable(stream) {
+  const state = stream._rs;
+  return Boolean(state) && state.readable && !stream.destroyed && !state.endEmitted && !stream._errorEmitted;
+}
+// destroyed or failed before its end
+function __streamCutShort(stream, state, done) {
+  return Boolean(state) && state.readable !== false && state.writable !== false && Boolean(stream.destroyed || stream.errored) && !done;
+}
+// What a stream's prototype tells of its life. A setter for `destroyed`, as in Node; the others
+// only read.
+const __lifeGetters = Object.getOwnPropertyDescriptors({
+  get destroyed() { return Boolean(this._life?.destroyed); },
+  set destroyed(value) { if (this._life) this._life.destroyed = value; },
+  get closed() { return Boolean(this._life?.closed); },
+  get errored() { return this._life?.errored ?? null; },
+});
+const __writableGetters = Object.getOwnPropertyDescriptors({
+  get writable() { return __writableIsWritable(this); },
+  set writable(value) { if (this._ws) this._ws.writable = Boolean(value); },
+  get writableFinished() { return Boolean(this._ws?.finished); },
+  get writableEnded() { return Boolean(this._ws?.ended); },
+  get writableObjectMode() { return Boolean(this._ws?.objectMode); },
+  get writableBuffer() { return this._ws?.buffered.map(({ chunk, encoding, callback }) => ({ chunk, encoding, callback })); },
+  get writableLength() { return this._ws?.length; },
+  get writableHighWaterMark() { return this._ws?.highWaterMark; },
+  get writableNeedDrain() { return Boolean(this._ws?.needDrain); },
+  get writableCorked() { return this._ws?.corked ?? 0; },
+  get _writableState() { return this._ws && __writableStateOf(this); },
+});
+function __streamGetters(prototype, getters) {
+  for (const [name, getter] of Object.entries(getters)) Object.defineProperty(prototype, name, { ...getter, enumerable: false });
+}
 class __ReadableMethods extends __Stream {
   [Symbol.asyncIterator]() { return __readableIterator(this); }
   iterator(options) { return __readableIterator(this, options); }
@@ -756,6 +789,12 @@ class __ReadableMethods extends __Stream {
   get readableFlowing() { return this._rs.flowing; }
   get readableObjectMode() { return this._rs.objectMode; }
   get readableEncoding() { return this._rs.encoding; }
+  get readable() { return __readableIsReadable(this); }
+  set readable(value) { if (this._rs) this._rs.readable = Boolean(value); }
+  get readableEnded() { return Boolean(this._rs?.endEmitted); }
+  get readableDidRead() { return Boolean(this._rs?.dataEmitted); }
+  get readableAborted() { return __streamCutShort(this, this._rs, this._rs?.endEmitted); }
+  get readableBuffer() { return this._rs?.buffer; }
   // Node's state object, as far as code outside the stream reads it (the packages `ws` and `undici` do).
   get _readableState() { return __readableStateOf(this); }
 }
@@ -767,6 +806,7 @@ function __Readable(options = {}) {
 Object.setPrototypeOf(__Readable, __Stream);
 __Readable.prototype = __ReadableMethods.prototype;
 Object.defineProperty(__Readable.prototype, 'constructor', { value: __Readable });
+__streamGetters(__Readable.prototype, __lifeGetters);
 __Readable.from = __ReadableMethods.from;
 // Node's unshift(): push to the front of the buffer so a consumer can put back what read()
 // returned. Only used from user code; forwards to the buffer tail of push semantics.
@@ -802,9 +842,8 @@ function __writableInit(stream, options) {
     pendingcb: 0, afterWritePending: false, tickInfo: null, needDrain: false, ending: false, finalCalled: false,
     prefinished: false, onFinished: [], onwrite: (error) => __writableOnwrite(stream, error),
     decodeStrings: options.decodeStrings !== false, defaultEncoding: __writableDefaultEncoding(options.defaultEncoding) };
-  stream.writable = options.writable !== false;
-  stream.writableFinished = !stream.writable;
-  stream.writableEnded = !stream.writable;
+  const writable = options.writable !== false || !(stream instanceof __Duplex);
+  Object.assign(stream._ws, { writable, ended: !writable, finished: !writable });
   if (options.write) stream._write = options.write;
   if (options.writev) stream._writev = options.writev;
   if (options.final) stream._final = options.final;
@@ -1004,7 +1043,7 @@ function __writableEnd(stream, chunk, encoding, callback) {
 function __writableEnding(stream, state) {
   if (!state.ending && !stream.errored) {
     state.ending = true;
-    stream.writableEnded = true;
+    state.ended = true;
     __writableFinishMaybe(stream, state);
     return null;
   }
@@ -1059,7 +1098,7 @@ function __writableFinishTick(stream, state) {
 }
 function __writableFinish(stream, state) {
   state.pendingcb--;
-  stream.writableFinished = true;
+  state.finished = true;
   __writableCallFinished(state, null);
   stream.emit('finish');
   __streamAutoDestroy(stream);
@@ -1077,13 +1116,6 @@ class __WritableMethods extends __Stream {
   uncork() { __writableUncork(this); }
   setDefaultEncoding(encoding) { return __writableSetDefaultEncoding(this, encoding); }
   destroy(error) { return __streamDestroy(this, error); }
-  get writable() { return __writableIsWritable(this); }
-  set writable(value) { if (this._ws) this._ws.writable = value; }
-  get writableLength() { return this._ws.length; }
-  get writableHighWaterMark() { return this._ws.highWaterMark; }
-  get writableNeedDrain() { return this._ws.needDrain; }
-  get writableCorked() { return this._ws.corked; }
-  get _writableState() { return __writableStateOf(this); }
 }
 function __Writable(options = {}) {
   if (!(this instanceof __Writable)) return new __Writable(options);
@@ -1092,6 +1124,12 @@ function __Writable(options = {}) {
 Object.setPrototypeOf(__Writable, __Stream);
 __Writable.prototype = __WritableMethods.prototype;
 Object.defineProperty(__Writable.prototype, 'constructor', { value: __Writable });
+__streamGetters(__Writable.prototype, { ...__lifeGetters, ...__writableGetters });
+Object.defineProperty(__Writable.prototype, 'writableAborted', { get() { return __streamCutShort(this, this._ws, this._ws?.finished); }, configurable: true });
+// a Duplex is one too
+Object.defineProperty(__Writable, Symbol.hasInstance, { value(object) {
+  return Function.prototype[Symbol.hasInstance].call(this, object) || (this === __Writable && Boolean(object) && object._ws !== undefined);
+} });
 __Writable.prototype._writev = null;
 class __DuplexMethods extends __Readable {
   _write(chunk, encoding, callback) { __writableDefaultWrite(this, chunk, encoding, callback); }
@@ -1100,13 +1138,7 @@ class __DuplexMethods extends __Readable {
   cork() { this._ws.corked++; }
   uncork() { __writableUncork(this); }
   setDefaultEncoding(encoding) { return __writableSetDefaultEncoding(this, encoding); }
-  get writable() { return __writableIsWritable(this); }
-  set writable(value) { if (this._ws) this._ws.writable = value; }
-  get writableLength() { return this._ws.length; }
-  get writableHighWaterMark() { return this._ws.highWaterMark; }
-  get writableNeedDrain() { return this._ws.needDrain; }
-  get writableCorked() { return this._ws.corked; }
-  get _writableState() { return __writableStateOf(this); }
+  destroy(error) { return __streamDestroy(this, error); }
 }
 function __Duplex(options = {}) {
   if (!(this instanceof __Duplex)) return new __Duplex(options);
@@ -1116,6 +1148,7 @@ function __Duplex(options = {}) {
 Object.setPrototypeOf(__Duplex, __Readable);
 __Duplex.prototype = __DuplexMethods.prototype;
 Object.defineProperty(__Duplex.prototype, 'constructor', { value: __Duplex });
+__streamGetters(__Duplex.prototype, { destroyed: __lifeGetters.destroyed, ...__writableGetters });
 __Duplex.prototype._writev = null;
 // Whether the next write has to wait for the reader: not after end(), as in Node, not when this one
 // gave nothing (`before` is the length before it), and not when a _read() is still open, as no

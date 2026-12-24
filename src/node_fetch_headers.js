@@ -43,8 +43,10 @@ function __headersFill(target, init) {
 function __enumerable(proto, names) {
   for (const name of names) Object.defineProperty(proto, name, { ...Object.getOwnPropertyDescriptor(proto, name), enumerable: true });
 }
+var __headersShown; // what util.inspect prints, in the order the names came; `var`, as this file stands in a block
 globalThis.Headers = class Headers {
   #map = new Map();
+  static { __headersShown = (headers) => Object.fromEntries(Array.from(headers.#map, ([name, values]) => [name, values.join(', ')])); }
   constructor(init = undefined) {
     __headerGuards.set(this, 'none');
     __fetchMarkUncloneable(this);

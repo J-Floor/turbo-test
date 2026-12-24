@@ -264,7 +264,6 @@ globalThis.__ttRunStart = (started) => {
   __perfOrigin = started ?? __loop.lastWall;
   __uptime = globalThis.__ttUptime;
   __uptimeAtOrigin = started === undefined ? __uptime() * 1000 : 0;
-  if (globalThis.performance && !__loop.fake) globalThis.performance.timeOrigin = __perfOrigin;
   __perfReset();
 };
 // The ms since the origin and their fraction, for performance.now() and process.hrtime(). Timers go
@@ -1726,9 +1725,30 @@ if (typeof globalThis.DOMException === 'undefined') {
   const codes = ['', 'IndexSizeError', '', 'HierarchyRequestError', 'WrongDocumentError', 'InvalidCharacterError', '', 'NoModificationAllowedError', 'NotFoundError', 'NotSupportedError',
     'InUseAttributeError', 'InvalidStateError', 'SyntaxError', 'InvalidModificationError', 'NamespaceError', 'InvalidAccessError', '', 'TypeMismatchError', 'SecurityError', 'NetworkError',
     'AbortError', 'URLMismatchError', 'QuotaExceededError', 'TimeoutError', 'InvalidNodeTypeError', 'DataCloneError'];
+  // `name`, `message` and `code` are on the prototype: only the stack is the error's own
   globalThis.DOMException = class DOMException extends Error {
-    constructor(message, name) { super(message); this.name = name || 'Error'; this.code = Math.max(0, codes.indexOf(this.name)); }
+    #name;
+    #message;
+    constructor(message = '', options = 'Error') {
+      super();
+      const { name = 'Error', ...rest } = options !== null && typeof options === 'object' ? options : { name: options };
+      this.#message = `${message}`;
+      this.#name = `${name}`;
+      if ('cause' in rest) Object.defineProperty(this, 'cause', { value: rest.cause, writable: true, enumerable: false, configurable: true });
+      Error.captureStackTrace(this, new.target);
+    }
+    get name() { return #name in this ? this.#name : 'Error'; }
+    get message() { return #name in this ? this.#message : ''; }
+    get code() { return Math.max(0, codes.indexOf(this.name)); }
   };
+  const legacy = ['INDEX_SIZE_ERR', 'DOMSTRING_SIZE_ERR', 'HIERARCHY_REQUEST_ERR', 'WRONG_DOCUMENT_ERR', 'INVALID_CHARACTER_ERR', 'NO_DATA_ALLOWED_ERR', 'NO_MODIFICATION_ALLOWED_ERR', 'NOT_FOUND_ERR',
+    'NOT_SUPPORTED_ERR', 'INUSE_ATTRIBUTE_ERR', 'INVALID_STATE_ERR', 'SYNTAX_ERR', 'INVALID_MODIFICATION_ERR', 'NAMESPACE_ERR', 'INVALID_ACCESS_ERR', 'VALIDATION_ERR', 'TYPE_MISMATCH_ERR', 'SECURITY_ERR',
+    'NETWORK_ERR', 'ABORT_ERR', 'URL_MISMATCH_ERR', 'QUOTA_EXCEEDED_ERR', 'TIMEOUT_ERR', 'INVALID_NODE_TYPE_ERR', 'DATA_CLONE_ERR'];
+  const { prototype } = globalThis.DOMException;
+  for (const name of ['name', 'message', 'code']) Object.defineProperty(prototype, name, { enumerable: true });
+  legacy.forEach((name, at) => { for (const target of [globalThis.DOMException, prototype]) Object.defineProperty(target, name, { value: at + 1, enumerable: true }); });
+  Object.defineProperty(prototype, Symbol.toStringTag, { value: 'DOMException', configurable: true });
+  Object.defineProperty(globalThis.DOMException, 'length', { value: 0, configurable: true });
 }
 globalThis.__STATUS_TEXT = globalThis.__STATUS_TEXT || {
   200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No Content', 301: 'Moved Permanently',
@@ -4140,6 +4160,12 @@ function __utf8Tail(b) {
   return 0;
 }
 const __sdEncodings = { utf8: 'utf8', 'utf-8': 'utf8', utf16le: 'utf16le', 'utf-16le': 'utf16le', ucs2: 'utf16le', 'ucs-2': 'utf16le', latin1: 'latin1', binary: 'latin1', ascii: 'ascii', hex: 'hex', base64: 'base64', base64url: 'base64url' };
+// the bytes that wait for the rest of their character: [how many are missing, how many it has]
+function __decoderState({ encoding, _rest: { length } }, first) {
+  if (length === 0) return [0, 0];
+  const total = { utf8: __utf8LeadNeed(first) + 1, utf16le: length > 1 ? 4 : 2 }[encoding] ?? 3;
+  return [total - length, total];
+}
 class __StringDecoder {
   constructor(encoding) {
     const enc = encoding == null ? 'utf8' : __sdEncodings[String(encoding).toLowerCase()];
@@ -4181,6 +4207,11 @@ class __StringDecoder {
     return __bufferStringDecoder(this.encoding)(b.subarray(0, n));
   }
   write(buf) { return this._decode(this._bytes(buf), false); }
+  // decodes `buf` from `offset` on, without what waited
+  text(buf, offset) { this._rest = new Uint8Array(0); return this.write(buf.slice(offset)); }
+  get lastChar() { const kept = Buffer.alloc(4); kept.set(this._rest); return kept; }
+  get lastNeed() { return __decoderState(this, this._rest[0])[0]; }
+  get lastTotal() { return __decoderState(this, this._rest[0])[1]; }
   end(buf) { const s = this._decode(this._bytes(buf === undefined ? new Uint8Array(0) : buf), true); this._rest = new Uint8Array(0); return s; }
 }
 // ---- assert / assert/strict ----

@@ -20,12 +20,6 @@ __addMissing(__http, {
 // the class requests and server responses extend, for `instanceof`
 __addMissing(__http, { OutgoingMessage: __HttpOutgoing });
 
-class __SocketAddress {
-  constructor({ address, port = 0, family = 'ipv4', flowlabel = 0 } = {}) {
-    const known = String(family).toLowerCase();
-    Object.assign(this, { address: address ?? (known === 'ipv6' ? '::' : '127.0.0.1'), port, family: known, flowlabel });
-  }
-}
 __addMissing(__net, { SocketAddress: __SocketAddress, Stream: __net.Socket });
 __addMissing(__childProcess, { ChildProcess: __AsyncChildProcess });
 __addMissing(__http2, { sensitiveHeaders: Symbol('nodejs.http2.sensitiveHeaders') });

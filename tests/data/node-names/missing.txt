@@ -41,14 +41,8 @@ node:sqlite: Session
 node:sqlite.DatabaseSync.prototype: createSession applyChangeset
 
 # Not done yet.
-node:buffer.Buffer.prototype: subarray Symbol(nodejs.util.inspect.custom)
-node:buffer.Blob.prototype: Symbol(nodejs.util.inspect.custom)
-node:buffer.File.prototype: Symbol(nodejs.util.inspect.custom)
 node:child_process.ChildProcess.prototype: spawn Symbol(Symbol.dispose)
 node:cluster: Worker setupPrimary setupMaster fork disconnect
-node:console: Symbol(Symbol.toStringTag)
-node:console.Console.prototype: dirxml
-node:console.Console: Symbol(Symbol.hasInstance)
 node:crypto: argon2 argon2Sync checkPrime checkPrimeSync createDiffieHellman createDiffieHellmanGroup createMac generatePrime generatePrimeSync getCipherInfo getDiffieHellman getMacs parsePKCS12 generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt randomUUIDv7 setEngine getFips setFips encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup Hash Hmac Sign Verify secureHeapUsed fips prng pseudoRandomBytes rng
 node:crypto.KeyObject.prototype: type
 node:crypto.constants: OPENSSL_VERSION_NUMBER SSL_OP_ALLOW_NO_DHE_KEX SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION SSL_OP_CIPHER_SERVER_PREFERENCE SSL_OP_CISCO_ANYCONNECT SSL_OP_COOKIE_EXCHANGE SSL_OP_CRYPTOPRO_TLSEXT_BUG SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS SSL_OP_LEGACY_SERVER_CONNECT SSL_OP_NO_COMPRESSION SSL_OP_NO_ENCRYPT_THEN_MAC SSL_OP_NO_QUERY_MTU SSL_OP_NO_RENEGOTIATION SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION SSL_OP_NO_SSLv2 SSL_OP_NO_SSLv3 SSL_OP_NO_TICKET SSL_OP_NO_TLSv1 SSL_OP_NO_TLSv1_1 SSL_OP_NO_TLSv1_2 SSL_OP_NO_TLSv1_3 SSL_OP_PRIORITIZE_CHACHA SSL_OP_TLS_ROLLBACK_BUG ENGINE_METHOD_RSA ENGINE_METHOD_DSA ENGINE_METHOD_DH ENGINE_METHOD_RAND ENGINE_METHOD_EC ENGINE_METHOD_CIPHERS ENGINE_METHOD_DIGESTS ENGINE_METHOD_PKEY_METHS ENGINE_METHOD_PKEY_ASN1_METHS ENGINE_METHOD_NONE DH_CHECK_P_NOT_PRIME DH_UNABLE_TO_CHECK_GENERATOR TLS1_VERSION TLS1_1_VERSION TLS1_2_VERSION TLS1_3_VERSION defaultCipherList
@@ -58,7 +52,6 @@ node:dns: lookupService resolveTlsa
 node:dns.Resolver.prototype: resolveTlsa
 node:dns.promises: lookupService resolveTlsa
 node:fs: Utf8Stream
-node:fs.exists: Symbol(nodejs.util.promisify.custom)
 node:fs.ReadStream.prototype: open
 node:fs.WriteStream.prototype: open destroySoon
 node:fs.Dir.prototype: processReadResult readSyncRecursive entries
@@ -78,50 +71,12 @@ node:https.Server.prototype: Symbol(Symbol.asyncDispose)
 node:inspector: Network NetworkResources DOMStorage
 node:inspector/promises: Network NetworkResources DOMStorage
 node:net: BoundSocket
-node:net.BlockList.prototype: addAddresses addCIDR addCIDRs removeAddress removeRange removeSubnet removeCIDR clear toJSON fromJSON size Symbol(nodejs.util.inspect.custom)
-node:net.BlockList: PRIVATE_RANGES
-node:net.SocketAddress.prototype: *
-node:net.SocketAddress: isSocketAddress parse
 node:net.Server.prototype: listening Symbol(Symbol.asyncDispose) Symbol(nodejs.rejection)
 node:net.Socket.prototype: setTypeOfService getTypeOfService pending bufferSize end pause resume read bytesRead remoteAddress remoteFamily remotePort localAddress localPort localFamily
-node:os.arch: Symbol(Symbol.toPrimitive)
-node:os.availableParallelism: Symbol(Symbol.toPrimitive)
-node:os.endianness: Symbol(Symbol.toPrimitive)
-node:os.freemem: Symbol(Symbol.toPrimitive)
-node:os.homedir: Symbol(Symbol.toPrimitive)
-node:os.hostname: Symbol(Symbol.toPrimitive)
-node:os.platform: Symbol(Symbol.toPrimitive)
-node:os.release: Symbol(Symbol.toPrimitive)
-node:os.tmpdir: Symbol(Symbol.toPrimitive)
-node:os.totalmem: Symbol(Symbol.toPrimitive)
-node:os.type: Symbol(Symbol.toPrimitive)
-node:os.uptime: Symbol(Symbol.toPrimitive)
-node:os.version: Symbol(Symbol.toPrimitive)
-node:os.machine: Symbol(Symbol.toPrimitive)
 node:os.constants: UV_UDP_REUSEADDR dlopen
-node:perf_hooks: createHistogram
-node:perf_hooks.Performance.prototype: clearMarks clearMeasures clearResourceTimings getEntries getEntriesByName getEntriesByType mark measure now setResourceTimingBufferSize timeOrigin markResourceTiming onresourcetimingbufferfull
-node:perf_hooks.PerformanceMark.prototype: Symbol(Symbol.toStringTag)
-node:perf_hooks.PerformanceMeasure.prototype: Symbol(Symbol.toStringTag)
-node:perf_hooks.PerformanceObserver.prototype: Symbol(nodejs.util.inspect.custom) Symbol(Symbol.toStringTag)
-node:perf_hooks.PerformanceObserverEntryList.prototype: Symbol(nodejs.util.inspect.custom) Symbol(Symbol.toStringTag)
-node:perf_hooks.PerformanceResourceTiming.prototype: name startTime duration finalResponseHeadersStart firstInterimResponseStart renderBlockingStatus contentType contentEncoding Symbol(Symbol.toStringTag)
 node:perf_hooks.constants: NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP NODE_PERFORMANCE_ENTRY_TYPE_GC NODE_PERFORMANCE_ENTRY_TYPE_HTTP NODE_PERFORMANCE_ENTRY_TYPE_HTTP2 NODE_PERFORMANCE_ENTRY_TYPE_NET NODE_PERFORMANCE_ENTRY_TYPE_DNS NODE_PERFORMANCE_ENTRY_TYPE_QUIC NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN NODE_PERFORMANCE_MILESTONE_ENVIRONMENT NODE_PERFORMANCE_MILESTONE_NODE_START NODE_PERFORMANCE_MILESTONE_V8_START NODE_PERFORMANCE_MILESTONE_LOOP_START NODE_PERFORMANCE_MILESTONE_LOOP_EXIT NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE
-node:stream: compose
-node:stream.Readable.prototype: wrap compose readable readableDidRead readableAborted readableBuffer errored closed destroyed readableEnded Symbol(nodejs.rejection) Symbol(Symbol.asyncDispose)
-node:stream.Readable: wrap
-node:stream.Writable.prototype: pipe closed destroyed writableFinished writableObjectMode writableBuffer writableEnded errored writableAborted Symbol(nodejs.rejection) Symbol(Symbol.asyncDispose)
-node:stream.Writable: Symbol(Symbol.hasInstance)
-node:stream.Duplex.prototype: destroy writableObjectMode writableBuffer writableFinished writableEnded destroyed
-node:stream.Duplex: from
-node:stream.Stream.prototype: eventNames
 node:stream/web.ReadableStream.prototype: Symbol(nodejs.stream.disturbed) Symbol(nodejs.stream.errored) Symbol(nodejs.stream.readable) Symbol(nodejs.webstream.controllerErrorFunction) Symbol(nodejs.webstream.isClosedPromise)
 node:stream/web.WritableStream.prototype: Symbol(nodejs.stream.errored) Symbol(nodejs.stream.writable) Symbol(nodejs.webstream.controllerErrorFunction) Symbol(nodejs.webstream.isClosedPromise)
-node:stream/web.TextEncoderStream.prototype: Symbol(nodejs.util.inspect.custom)
-node:stream/web.TextDecoderStream.prototype: Symbol(nodejs.util.inspect.custom)
-node:stream/web.CompressionStream.prototype: Symbol(nodejs.util.inspect.custom)
-node:stream/web.DecompressionStream.prototype: Symbol(nodejs.util.inspect.custom)
-node:string_decoder.StringDecoder.prototype: text lastChar lastNeed lastTotal
 node:tls: getCiphers getCertificateCompressionAlgorithms setDefaultCACertificates convertALPNProtocols SecureContext
 node:tls.TLSSocket.prototype: renegotiate exportKeyingMaterial setMaxSendFragment setServername setSession getCertificate getX509Certificate setKeyCert getSharedSigalgs getEphemeralKeyInfo getFinished getPeerFinished getTLSTicket enableTrace
 node:tls.Server.prototype: getTicketKeys setTicketKeys Symbol(nodejs.rejection)
@@ -130,8 +85,6 @@ node:url: URLPattern
 node:url.Url.prototype: parse parseHost
 node:util: setTraceSigInt
 node:util.inspect: defaultOptions styles
-node:util.TextDecoder.prototype: Symbol(nodejs.util.inspect.custom)
-node:util.TextEncoder.prototype: Symbol(nodejs.util.inspect.custom)
 node:v8: cachedDataVersionTag getHeapSnapshot getHeapCodeStatistics getCppHeapStatistics Serializer Deserializer DefaultSerializer DefaultDeserializer writeHeapSnapshot promiseHooks queryObjects setHeapSnapshotNearHeapLimit GCProfiler isStringOneByteRepresentation startCpuProfile
 node:vm: measureMemory
 node:vm.constants: DONT_CONTEXTIFY
@@ -139,12 +92,9 @@ node:wasi: WASI
 node:worker_threads: moveMessagePortToContext receiveMessageOnPort postMessageToThread BroadcastChannel locks
 node:zlib: ZLIB_VERNUM
 node:zlib.constants: ZLIB_VERNUM
-globalThis: BroadcastChannel URLPattern Crypto SubtleCrypto
-DOMException.prototype: *
-DOMException: INDEX_SIZE_ERR DOMSTRING_SIZE_ERR HIERARCHY_REQUEST_ERR WRONG_DOCUMENT_ERR INVALID_CHARACTER_ERR NO_DATA_ALLOWED_ERR NO_MODIFICATION_ALLOWED_ERR NOT_FOUND_ERR NOT_SUPPORTED_ERR INUSE_ATTRIBUTE_ERR INVALID_STATE_ERR SYNTAX_ERR INVALID_MODIFICATION_ERR NAMESPACE_ERR INVALID_ACCESS_ERR VALIDATION_ERR TYPE_MISMATCH_ERR SECURITY_ERR NETWORK_ERR ABORT_ERR URL_MISMATCH_ERR QUOTA_EXCEEDED_ERR TIMEOUT_ERR INVALID_NODE_TYPE_ERR DATA_CLONE_ERR
-FormData.prototype: Symbol(nodejs.util.inspect.custom)
-Headers.prototype: Symbol(nodejs.util.inspect.custom)
-Request.prototype: isReloadNavigation isHistoryNavigation attribute Symbol(nodejs.util.inspect.custom)
-Response.prototype: Symbol(nodejs.util.inspect.custom)
+globalThis: BroadcastChannel URLPattern
+Request.prototype: attribute
+SubtleCrypto.prototype: getPublicKey encapsulateBits encapsulateKey decapsulateBits decapsulateKey
+SubtleCrypto: supports
 WebAssembly: compileStreaming instantiateStreaming
 Navigator.prototype: locks

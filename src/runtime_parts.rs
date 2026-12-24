@@ -12,6 +12,7 @@ fn source_of(part: &str) -> Option<&'static str> {
         "module" => include_str!("node_module_more.js"),
         "process" => include_str!("node_process_more.js"),
         "readline" => include_str!("node_readline_more.js"),
+        "streams" => include_str!("node_stream_compose.js"),
         "util" => include_str!("node_util_more.js"),
         "util_pace" => include_str!("node_util_pace.js"),
         _ => return None,

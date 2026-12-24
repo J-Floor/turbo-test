@@ -127,4 +127,7 @@ matches_node! {
     the_names_of_util: "util.test.cjs", 7;
     the_names_of_assert_events_and_async_hooks: "assert.test.cjs", 5;
     the_names_of_process_readline_module_and_url: "process.test.cjs", 8;
+    the_state_of_streams_and_compose: "streams.test.cjs", 9;
+    the_entries_and_histograms_of_performance: "performance.test.cjs", 4;
+    the_web_classes_and_the_addresses_of_net: "web.test.cjs", 5;
 }

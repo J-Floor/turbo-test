@@ -14,7 +14,8 @@ const __perfBadType = (name, type, value) => __perfFail(TypeError, 'ERR_INVALID_
 const __inspectCustom = Symbol.for('nodejs.util.inspect.custom');
 // the entries, histogram and their kin are class expressions so no global binding is declared
 const __resourceTimingKeys = ['initiatorType', 'nextHopProtocol', 'workerStart', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
-  'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'deliveryType', 'responseStatus'];
+  'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'finalResponseHeadersStart', 'firstInterimResponseStart', 'responseStart', 'responseEnd',
+  'transferSize', 'encodedBodySize', 'decodedBodySize', 'deliveryType', 'responseStatus', 'renderBlockingStatus', 'contentType', 'contentEncoding'];
 // only a PerformanceMark is made with `new` by the caller
 const __perfToken = Symbol('performance entry');
 const __PerformanceEntry = class PerformanceEntry {
@@ -27,7 +28,6 @@ const __PerformanceEntry = class PerformanceEntry {
   get entryType() { return this.#fields.entryType; }
   get startTime() { return this.#fields.startTime; }
   get duration() { return this.#fields.duration; }
-  get [Symbol.toStringTag]() { return this.constructor.name; }
   toJSON() { return { ...this.#fields }; }
   [__inspectCustom](depth, options) { return `${this.constructor.name} ${__util.inspect(this.toJSON(), options)}`; }
 };
@@ -52,17 +52,25 @@ const __PerformanceMeasure = class PerformanceMeasure extends __PerformanceEntry
 const __PerformanceResourceTiming = class PerformanceResourceTiming extends __PerformanceEntry {
   #timing;
   constructor(token, name, startTime, duration, timing) { super(token, name, 'resource', startTime, duration); this.#timing = timing; }
+  get name() { return super.name; }
+  get startTime() { return super.startTime; }
+  get duration() { return super.duration; }
   toJSON() { return { ...super.toJSON(), ...this.#timing }; }
   static { for (const key of __resourceTimingKeys) Object.defineProperty(this.prototype, key, { get() { return this.#timing[key]; }, enumerable: true, configurable: true }); }
 };
-function __resourceTiming(info, initiatorType, cacheMode, responseStatus, deliveryType) {
+const __resourceKind = (info, bodyInfo) => ({
+  renderBlockingStatus: info.renderBlocking === true ? 'blocking' : 'non-blocking', contentType: bodyInfo?.contentType ?? '', contentEncoding: bodyInfo?.contentEncoding ?? '',
+});
+function __resourceTiming(info, initiatorType, cacheMode, bodyInfo, responseStatus, deliveryType) {
   const connection = info.finalConnectionTimingInfo || {};
   return {
     initiatorType, nextHopProtocol: connection.ALPNNegotiatedProtocol, workerStart: info.finalServiceWorkerStartTime,
     redirectStart: info.redirectStartTime, redirectEnd: info.redirectEndTime, fetchStart: info.postRedirectStartTime,
     domainLookupStart: connection.domainLookupStartTime, domainLookupEnd: connection.domainLookupEndTime,
     connectStart: connection.connectionStartTime, connectEnd: connection.connectionEndTime, secureConnectionStart: connection.secureConnectionStartTime,
-    requestStart: info.finalNetworkRequestStartTime, responseStart: info.finalNetworkResponseStartTime, responseEnd: info.endTime,
+    requestStart: info.finalNetworkRequestStartTime, finalResponseHeadersStart: info.finalNetworkResponseStartTime,
+    firstInterimResponseStart: info.firstInterimNetworkResponseStartTime ?? 0, responseStart: info.firstInterimNetworkResponseStartTime || info.finalNetworkResponseStartTime, responseEnd: info.endTime,
+    ...__resourceKind(info, bodyInfo),
     // the headers count as 300 bytes; a response of the cache sent nothing
     transferSize: cacheMode === 'local' ? 0 : info.encodedBodySize + 300,
     encodedBodySize: info.encodedBodySize, decodedBodySize: info.decodedBodySize, deliveryType, responseStatus,
@@ -70,14 +78,34 @@ function __resourceTiming(info, initiatorType, cacheMode, responseStatus, delive
 }
 function __perfMarkResource(info, url, initiatorType, global, cacheMode, bodyInfo, responseStatus, deliveryType = '') {
   if (cacheMode !== '' && cacheMode !== 'local') throw __perfFail(TypeError, 'ERR_INTERNAL_ASSERTION', 'cache must be an empty string or \'local\'');
-  return __perfRecord(new __PerformanceResourceTiming(__perfToken, url, info.startTime, info.endTime - info.startTime, __resourceTiming(info, initiatorType, cacheMode, responseStatus, deliveryType)));
+  return __perfRecord(new __PerformanceResourceTiming(__perfToken, url, info.startTime, info.endTime - info.startTime, __resourceTiming(info, initiatorType, cacheMode, bodyInfo, responseStatus, deliveryType)));
 }
 // ---- PerformanceObserver: each observer gets the entries of its types, batched per turn ----
 const __perfObservers = new Set();
 // a 'function' entry (timerify) goes to the observers only, not on the timeline
 const __perfObservable = ['function', 'mark', 'measure', 'resource'];
+// The timeline holds so many resources; the ones after them wait for a listener of
+// 'resourcetimingbufferfull' to make room, and are lost otherwise.
+const __resourceBuffer = { limit: 250, waiting: null };
+function __perfKeep(entry) {
+  const kept = __perfEntries[entry.entryType];
+  const full = entry.entryType === 'resource' && (__resourceBuffer.waiting !== null || kept.length >= __resourceBuffer.limit);
+  if (!full) { kept.push(entry); return; }
+  if (__resourceBuffer.waiting === null) { __resourceBuffer.waiting = []; __realTimers.setImmediate(__perfBufferFull); }
+  __resourceBuffer.waiting.push(entry);
+}
+function __perfBufferFull() {
+  const { waiting } = __resourceBuffer;
+  while (waiting.length > 0) {
+    globalThis.performance.dispatchEvent(new Event('resourcetimingbufferfull'));
+    const room = __resourceBuffer.limit - __perfEntries.resource.length;
+    if (room <= 0) break;
+    __perfEntries.resource.push(...waiting.splice(0, room));
+  }
+  __resourceBuffer.waiting = null;
+}
 function __perfRecord(entry) {
-  __perfEntries[entry.entryType].push(entry);
+  __perfKeep(entry);
   for (const observer of __perfObservers) observer.take(entry);
   return entry;
 }
@@ -87,6 +115,10 @@ const __PerformanceObserverEntryList = class PerformanceObserverEntryList {
   getEntries() { return [...this.#entries]; }
   getEntriesByType(type) { return this.#entries.filter((entry) => entry.entryType === type); }
   getEntriesByName(name, type) { return this.#entries.filter((entry) => entry.name === name && (type === undefined || entry.entryType === type)); }
+  [__inspectCustom](depth, options) {
+    if (depth < 0) return this;
+    return `PerformanceObserverEntryList ${__util.inspect(this.#entries, { ...options, depth: options.depth == null ? null : options.depth - 1 })}`;
+  }
 };
 function __perfObservedTypes({ entryTypes, type } = {}) {
   if (entryTypes === undefined && type === undefined) throw __perfFail(TypeError, 'ERR_MISSING_ARGS', 'The "options.entryTypes" or "options.type" argument must be specified');
@@ -124,6 +156,11 @@ const __PerformanceObserver = class PerformanceObserver {
   #replay(type) { for (const entry of __perfEntries[type] || []) this.#push(entry); }
   disconnect() { __perfObservers.delete(this.#state); this.#types.clear(); this.#buffer = []; this.#mode = undefined; }
   takeRecords() { return this.#buffer.splice(0); }
+  [__inspectCustom](depth, options) {
+    const { depth: given } = options, connected = __perfObservers.has(this.#state);
+    if (depth < 0) return this;
+    return `PerformanceObserver ${__util.inspect({ connected, pending: this.#due, entryTypes: [...this.#types], buffer: this.#buffer }, { ...options, depth: given == null ? null : given - 1 })}`;
+  }
 };
 const __perfDetail = (options) => (options != null && options.detail != null ? globalThis.structuredClone(options.detail) : null);
 // a mark's start time from the options: `startTime` or the clock
@@ -212,9 +249,12 @@ function __perfReset() {
   __perfEntries.resource = [];
   __perfObservers.clear();
   __perfMarkTimes.clear();
+  __resourceBuffer.limit = 250;
 }
 function __perfMethods(now) {
   return {
+    // ms on the real clock since timeOrigin (turbo-test#178)
+    now() { return __preciseNow(); },
     mark(...args) { if (!args.length) throw __perfMissing('name'); return __perfMark(now, args[0], args[1]); },
     measure(...args) { if (!args.length) throw __perfMissing('name'); return __perfMeasure(now, ...args); },
     getEntries() { return __perfSelect(); },
@@ -224,100 +264,135 @@ function __perfMethods(now) {
     },
     getEntriesByType(...args) { if (!args.length) throw __perfMissing('type'); return __perfSelect(undefined, `${args[0]}`); },
     clearMarks(name) { __perfClearMarks(name); },
-    markResourceTiming(...args) { return __perfMarkResource(...args); },
     clearResourceTimings(name) { __perfClear('resource', name === undefined ? undefined : `${name}`); },
-    setResourceTimingBufferSize() {},
+    setResourceTimingBufferSize(...args) { if (!args.length) throw __perfMissing('maxSize'); __resourceBuffer.limit = Math.max(0, Math.trunc(args[0]) || 0); },
     clearMeasures(name) { __perfClear('measure', name === undefined ? undefined : `${name}`); },
   };
 }
-// adds the timeline methods `perf` lacks
-function __perfInstall(perf) {
-  const methods = __perfMethods(() => perf.now());
-  for (const key of Object.keys(methods)) {
-    if (typeof perf[key] !== 'function') Object.defineProperty(perf, key, { value: methods[key], writable: true, enumerable: false, configurable: true });
-  }
-}
-
 // ---- perf_hooks.monitorEventLoopDelay ----
 // The delays are the gaps between consecutive ticks of a timer on the loop's clock, in
 // nanoseconds: the resolution plus whatever held the loop up. The timer is an internal one, as
-// Node's is unref'd: it is no pending Timeout and never keeps a run waiting. The statistics come from the
-// recorded values themselves, where Node's are an HDR histogram's (3 significant digits).
-const __histogramMax = 3.6e12;
+// Node's is unref'd: it is no pending Timeout and never keeps a run waiting.
 const __histogramInt64Max = 9223372036854775807n;
 const __histogramToken = Symbol('histogram');
 const __histogramRecord = Symbol('record');
 const __histogramClear = Symbol('clear');
-const __histogramGroups = (values) => {
-  const counts = new Map();
-  for (const value of values) counts.set(value, (counts.get(value) || 0) + 1);
-  return [...counts].sort((a, b) => a[0] - b[0]);
-};
+const __histogramAdd = Symbol('add');
+// What an HDR histogram counts together: the values that share their first `figures` digits. The
+// ranges are as wide as a power of two, `unit` at the least.
+class __HistogramCounts {
+  counts = new Map(); // first value of a range -> count
+  total = 0;
+  exceeds = 0;
+  least = Infinity;
+  most = 0;
+  constructor({ lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3 } = {}) {
+    this.digits = 2 ** Math.ceil(Math.log2(2 * 10 ** figures));
+    this.unit = 2 ** Math.floor(Math.log2(lowest));
+    let top = this.digits * this.unit;
+    while (top <= highest) top *= 2;
+    this.top = top;
+  }
+  // the first and the last value of the range that `value` is in
+  range(value) {
+    let width = this.unit;
+    while (value >= this.digits * width) width *= 2;
+    const first = Math.floor(value / width) * width;
+    return { first, middle: first + Math.floor(width / 2), last: first + width - 1 };
+  }
+  record(value, count = 1) {
+    value = Math.trunc(value);
+    if (value >= this.top) { this.exceeds += count; return; }
+    const { first } = this.range(value);
+    this.counts.set(first, (this.counts.get(first) ?? 0) + count);
+    this.total += count;
+    if (value !== 0) this.least = Math.min(this.least, value);
+    this.most = Math.max(this.most, value);
+  }
+  add(other) {
+    this.exceeds += other.exceeds;
+    for (const [value, count] of other.counts) this.record(value, count);
+    this.most = Math.max(this.most, other.most);
+  }
+  get groups() { return [...this.counts].sort((a, b) => a[0] - b[0]); }
+  get min() {
+    if (this.total === 0) return Number(__histogramInt64Max);
+    return this.counts.has(0) ? 0 : this.range(this.least).first;
+  }
+  get max() { return this.most === 0 ? 0 : this.range(this.most).last; }
+  // of the middles of the ranges
+  get mean() {
+    let sum = 0;
+    for (const [value, count] of this.groups) sum += this.range(value).middle * count;
+    return sum / this.total;
+  }
+  get stddev() {
+    const mean = this.mean;
+    let sum = 0;
+    for (const [value, count] of this.groups) sum += (this.range(value).middle - mean) ** 2 * count;
+    return Math.sqrt(sum / this.total);
+  }
+  // the end of the first range that reaches Math.max(1, round(p% of the count))
+  valueAt(percentile) {
+    const wanted = Math.max(1, Math.trunc((percentile / 100) * this.total + 0.5));
+    let seen = 0;
+    for (const [value, count] of this.groups) {
+      seen += count;
+      if (seen >= wanted) return this.range(value).last;
+    }
+    return 0;
+  }
+  // HDR's percentile iteration: a (percentile, value) pair per step, then 100 and the maximum
+  get ticks() {
+    const { groups, total } = this, ticks = [];
+    let seen = 0, target = 0;
+    for (const [value, count] of groups) {
+      seen += count;
+      const done = (seen / total) * 100;
+      if (seen === total && target <= done) { ticks.push([target, value]); break; }
+      for (; target <= done; target = __histogramNextTarget(target)) ticks.push([target, value]);
+    }
+    ticks.push([100, groups.at(-1)?.[0] ?? 0]);
+    return ticks;
+  }
+}
 // HDR's next percentile to report after `target`
 const __histogramNextTarget = (target) => target + 100 / 2 ** (Math.trunc(Math.log2(100 / (100 - target))) + 1);
-// HDR's percentile iteration: a (percentile, value) pair per step, then 100 and the maximum
-function __histogramTicks(values) {
-  const groups = __histogramGroups(values);
-  const ticks = [];
-  let seen = 0;
-  let target = 0;
-  for (const [value, count] of groups) {
-    seen += count;
-    const done = (seen / values.length) * 100;
-    if (seen === values.length && target <= done) { ticks.push([target, value]); break; }
-    for (; target <= done; target = __histogramNextTarget(target)) ticks.push([target, value]);
-  }
-  ticks.push([100, groups.length ? groups[groups.length - 1][0] : 0]);
-  return ticks;
-}
-// HDR's value at a percentile: the first value reaching Math.max(1, round(p% of the count))
-function __histogramValueAt(values, percentile) {
-  const wanted = Math.max(1, Math.trunc((percentile / 100) * values.length + 0.5));
-  let seen = 0;
-  for (const [value, count] of __histogramGroups(values)) {
-    seen += count;
-    if (seen >= wanted) return value;
-  }
-  return 0;
-}
 function __histogramCheckPercentile(percentile) {
   if (typeof percentile !== 'number') throw __perfBadType('percentile', 'number', percentile);
   if (Number.isNaN(percentile) || percentile <= 0 || percentile > 100) {
     throw __perfFail(RangeError, 'ERR_OUT_OF_RANGE', `The value of "percentile" is out of range. It must be > 0 && <= 100. Received ${percentile}`);
   }
 }
-const __histogramBig = (value) => BigInt(Math.round(value));
 const __Histogram = class Histogram {
-  #values = [];
-  #exceeds = 0;
-  constructor(token) {
+  #options;
+  #counts;
+  constructor(token, options) {
     if (token !== __histogramToken) throw __perfFail(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    this.#options = options;
+    this.#counts = new __HistogramCounts(options);
   }
-  [__histogramRecord](value) {
-    if (value > __histogramMax) this.#exceeds++;
-    else this.#values.push(value);
-  }
-  [__histogramClear]() { this.#values = []; this.#exceeds = 0; }
-  get count() { return this.#values.length; }
-  get countBigInt() { return BigInt(this.#values.length); }
-  get min() { return this.#values.length ? Math.min(...this.#values) : Number(__histogramInt64Max); }
-  get minBigInt() { return this.#values.length ? __histogramBig(this.min) : __histogramInt64Max; }
-  get max() { return this.#values.length ? Math.max(...this.#values) : 0; }
-  get maxBigInt() { return __histogramBig(this.max); }
-  get mean() { return this.#values.length ? this.#values.reduce((sum, value) => sum + value, 0) / this.#values.length : NaN; }
-  get stddev() {
-    const mean = this.mean;
-    return this.#values.length ? Math.sqrt(this.#values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / this.#values.length) : NaN;
-  }
-  get exceeds() { return this.#exceeds; }
-  get exceedsBigInt() { return BigInt(this.#exceeds); }
+  [__histogramRecord](value) { this.#counts.record(value); }
+  // the counts of another one, on these
+  [__histogramAdd](other) { this.#counts.add(other.#counts); }
+  [__histogramClear]() { this.#counts = new __HistogramCounts(this.#options); }
+  get count() { return this.#counts.total; }
+  get countBigInt() { return BigInt(this.count); }
+  get min() { return this.#counts.min; }
+  get minBigInt() { return this.count ? BigInt(this.min) : __histogramInt64Max; }
+  get max() { return this.#counts.max; }
+  get maxBigInt() { return BigInt(this.max); }
+  get mean() { return this.#counts.mean; }
+  get stddev() { return this.#counts.stddev; }
+  get exceeds() { return this.#counts.exceeds; }
+  get exceedsBigInt() { return BigInt(this.exceeds); }
   percentile(percentile) {
     __histogramCheckPercentile(percentile);
-    return __histogramValueAt(this.#values, percentile);
+    return this.#counts.valueAt(percentile);
   }
-  percentileBigInt(percentile) { return __histogramBig(this.percentile(percentile)); }
-  get percentiles() { return new Map(__histogramTicks(this.#values)); }
-  get percentilesBigInt() { return new Map(__histogramTicks(this.#values).map(([key, value]) => [key, __histogramBig(value)])); }
+  percentileBigInt(percentile) { return BigInt(this.percentile(percentile)); }
+  get percentiles() { return new Map(this.#counts.ticks); }
+  get percentilesBigInt() { return new Map(this.#counts.ticks.map(([key, value]) => [key, BigInt(value)])); }
   reset() { this[__histogramClear](); }
   toJSON() {
     const { count, min, max, mean, exceeds, stddev } = this;
@@ -333,7 +408,7 @@ const __ELDHistogram = class ELDHistogram extends __Histogram {
   #timer = null;
   #last = 0;
   #resolution;
-  constructor(token, resolution) { super(token); this.#resolution = resolution; }
+  constructor(token, resolution) { super(token, { highest: 3.6e12 }); this.#resolution = resolution; }
   #tick() {
     const now = __loop.elapsed();
     if (this.#last > 0) this[__histogramRecord]((now - this.#last) * 1e6);
@@ -368,12 +443,8 @@ function __monitorEventLoopDelay(options = {}) {
   if (options === null || Array.isArray(options) || typeof options !== 'object') throw __perfBadType('options', 'object', options);
   return new __ELDHistogram(__histogramToken, __eldResolution(options));
 }
-if (typeof globalThis.performance === 'undefined') {
-  // now(): ms on the real clock since timeOrigin, the runtime's start (turbo-test#178; it was a
-  // constant 0)
-  globalThis.performance = { now: () => __preciseNow(), timeOrigin: __perfOrigin };
-}
-__perfInstall(globalThis.performance);
+// its class and methods are in node_perf_more.js
+globalThis.performance = {};
 for (const type of [__PerformanceEntry, __PerformanceMark, __PerformanceMeasure, __PerformanceResourceTiming, __PerformanceObserver, __PerformanceObserverEntryList]) {
   if (!(type.name in globalThis)) Object.defineProperty(globalThis, type.name, { value: type, writable: true, configurable: true });
 }

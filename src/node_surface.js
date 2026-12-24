@@ -114,7 +114,6 @@ __addMissing(__stream, {
   _isUint8Array: (value) => value instanceof Uint8Array,
   _uint8ArrayToBuffer: (value) => Buffer.from(value.buffer, value.byteOffset, value.byteLength),
 });
-__addUnsupported(__stream, 'stream', 'compose');
 
 // util.types: brand checks where the engine offers one, else the object's tag
 const __tagOf = (value) => Object.prototype.toString.call(value).slice(8, -1);
@@ -346,7 +345,6 @@ __addUnsupported(__assert, 'assert', 'Assert CallTracker partialDeepStrictEqual'
 __addUnsupported(__assertStrict, 'assert', 'Assert CallTracker partialDeepStrictEqual');
 
 const __perfHooks = globalThis.__nodeBuiltins.perf_hooks;
-__addUnsupported(__perfHooks, 'perf_hooks', 'createHistogram');
 
 __addMissing(__worker_threads, { isInternalThread: false, threadName: '' });
 __addUnsupported(__worker_threads, 'worker_threads', 'BroadcastChannel moveMessagePortToContext postMessageToThread');

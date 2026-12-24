@@ -139,3 +139,94 @@ Object.defineProperties(process, {
   },
   [Symbol.toStringTag]: __hiddenTag('process'),
 });
+
+// streams
+__lazyCalls(__stream, 'streams', { compose: 0 });
+__Duplex.from = function from(body) { return __part('streams').from(body); };
+__Readable.wrap = function wrap(source, options) { return __part('streams').wrapped(source, options); };
+__lazyCalls(__Readable.prototype, 'streams', { wrap: 1 });
+__Readable.prototype.compose = function compose(stream, options) {
+  const { signal } = __operatorOptions(options);
+  const composed = __stream.compose(this, stream);
+  return signal ? __addAbortSignal(signal, composed) : composed;
+};
+// `await using`: what has not ended is aborted
+const __streamDisposer = (ended) => function () {
+  let stopped;
+  if (!this.destroyed) {
+    stopped = this[ended] ? null : __abortError();
+    this.destroy(stopped);
+  }
+  return new Promise((resolve, reject) => __finished(this, (error) => (error && error !== stopped ? reject(error) : resolve())));
+};
+for (const [{ prototype }, ended] of [[__Readable, 'readableEnded'], [__Writable, 'writableFinished']]) {
+  prototype[Symbol.asyncDispose] = __streamDisposer(ended);
+  prototype[Symbol.for('nodejs.rejection')] = function (error) { this.destroy(error); };
+}
+__Writable.prototype.pipe = function pipe() { __streamErrorOrDestroy(this, __streamError('ERR_STREAM_CANNOT_PIPE', 'Cannot pipe, not readable')); };
+__Stream.prototype.eventNames = function eventNames() { return __EventEmitter.prototype.eventNames.call(this); };
+
+// ---- how util.inspect shows the web classes ----
+// `shown` gives what is printed for the object; `alone`: without the name of the class. Those of
+// fetch show themselves at every depth, as undici has it.
+function __fetchShows(type, shown) {
+  Object.defineProperty(type.prototype, __inspectCustom, __hiddenValue(function (depth, options) {
+    return this === type.prototype ? this : `${this.constructor.name} ${__nodeInspect(shown(this), { ...options, depth: options.depth ?? depth })}`;
+  }));
+}
+function __webShows(type, shown, alone = false) {
+  Object.defineProperty(type.prototype, __inspectCustom, __hiddenValue(function (depth, options) {
+    const { name } = this.constructor;
+    if (this === type.prototype) return this;
+    if (depth < 0) return `[${name}]`;
+    return (alone ? '' : `${name} `) + __nodeInspect(shown(this), { ...options, depth: options.depth == null ? null : options.depth - 1 });
+  }));
+}
+const __webFields = (names) => (object) => Object.fromEntries(names.split(' ').map((name) => [name, object[name]]));
+function __formFields(form) {
+  const fields = Object.create(null);
+  for (const [name, value] of form) {
+    if (name in fields) fields[name] = [].concat(fields[name], value);
+    else fields[name] = value;
+  }
+  return Object.assign({}, fields);
+}
+__fetchShows(Headers, __headersShown);
+__fetchShows(FormData, __formFields);
+__fetchShows(Request, __webFields('method url headers destination referrer referrerPolicy mode credentials cache redirect integrity keepalive isReloadNavigation isHistoryNavigation signal'));
+__fetchShows(Response, __webFields('status statusText headers body bodyUsed ok redirected type url'));
+__webShows(Blob, __webFields('size type'));
+__webShows(File, __webFields('size type name lastModified'));
+__webShows(TextDecoder, __webFields('encoding fatal ignoreBOM'));
+__webShows(TextEncoder, __webFields('encoding'), true);
+__webShows(TextEncoderStream, __webFields('encoding readable writable'));
+__webShows(TextDecoderStream, __webFields('encoding fatal ignoreBOM readable writable'));
+for (const type of [CompressionStream, DecompressionStream]) __webShows(type, __webFields('readable writable'));
+for (const name of ['isReloadNavigation', 'isHistoryNavigation']) Object.defineProperty(Request.prototype, name, { get() { return false; }, enumerable: true, configurable: true });
+// a Buffer prints and slices with methods of its own class
+__hideOn(Buffer.prototype, { subarray(...range) { return Uint8Array.prototype.subarray.apply(this, range); }, [__inspectCustom]() { return __rawBuffer(this, this.constructor.name); } });
+function __hideOn(target, values) { for (const name of Reflect.ownKeys(values)) if (!Object.hasOwn(target, name)) Object.defineProperty(target, name, __enumerableValue(values[name])); }
+
+// ---- the classes of crypto.subtle and of the global crypto ----
+function __webClass(name, object, getters) {
+  const type = { [name]: class { constructor() { throw __codecError(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor'); } } }[name];
+  for (const key of Object.keys(object)) {
+    const value = object[key];
+    delete object[key];
+    Object.defineProperty(type.prototype, key, getters.includes(key) ? { get: () => value, enumerable: true, configurable: true } : __enumerableValue(value));
+  }
+  Object.defineProperty(type.prototype, Symbol.toStringTag, __hiddenTag(name));
+  Object.setPrototypeOf(object, type.prototype);
+  if (!(name in globalThis)) Object.defineProperty(globalThis, name, __hiddenValue(type));
+}
+__webClass('SubtleCrypto', globalThis.crypto.subtle, []);
+__webClass('Crypto', globalThis.crypto, ['subtle']);
+
+// ---- small ones ----
+for (const name of ['arch', 'availableParallelism', 'endianness', 'freemem', 'homedir', 'hostname', 'platform', 'release', 'tmpdir', 'totalmem', 'type', 'uptime', 'version', 'machine']) {
+  Object.defineProperty(__os[name], Symbol.toPrimitive, { value: () => __os[name](), enumerable: true });
+}
+Object.defineProperty(__fs.exists, __promisified, { value: (path) => new Promise((resolve) => __fs.exists(path, resolve)), enumerable: true });
+Object.defineProperty(__nodeConsole, Symbol.toStringTag, __hiddenTag('console'));
+Object.defineProperty(__NodeConsole, Symbol.hasInstance, { value: (object) => object === __nodeConsole || Function.prototype[Symbol.hasInstance].call(__NodeConsole, object) });
+__NodeConsole.prototype.dirxml = __NodeConsole.prototype.log;
