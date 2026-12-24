@@ -39,8 +39,9 @@ function __signNatively({ record, digest, der }) {
 }
 // how a key signs: by the RSA code of the part, or by the native operation `name`
 function __signPlan(input, record, algorithm) {
+  const encoding = __keyDsaEncoding(input, record);
   if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return { operation: (name) => name }; }
-  const pss = __signPss(input, record), digest = __signDigest(algorithm, `Invalid digest: ${algorithm}`), encoding = __keyDsaEncoding(input, record);
+  const pss = __signPss(input, record), digest = __signDigest(algorithm, `Invalid digest: ${algorithm}`);
   if (record.algorithm === 'rsa' && (pss || !__keyHashName(digest))) return { rsa: true, digest, pss };
   return { operation: (name) => __signNatively({ record, digest, der: name + encoding }) };
 }

@@ -2,7 +2,13 @@
 (() => {
   // What the Node that process.execPath names says about itself, asked once in a run.
   const facts = JSON.parse(globalThis.__ttNodeFacts?.() ?? '{}');
-  const { versions = {}, release = { name: 'node' }, config = {} } = facts;
+  const { versions: told, release, config } = { versions: {}, release: { name: 'node' }, config: {}, ...facts };
+  // Another Node than the one this process says it is has other parts: then those of Node 24.
+  const NODE_24 = 'acorn 8.18.0,ada 4.0.0,amaro 1.1.11,ares 1.34.8,brotli 1.2.0,cldr 48.0,icu 78.3,llhttp 9.4.3,merve 1.2.2,nbytes 0.1.4,ncrypto 0.0.1,nghttp2 1.70.0,nghttp3 ,ngtcp2 ,openssl 3.5.8,'
+    + 'simdjson 4.6.11,simdutf 6.4.0,sqlite 3.53.4,tz 2026c,undici 7.29.1,unicode 17.0,uv 1.52.1,uvwasi 0.0.23,zlib 1.3.2.1-motley-285e94b,zstd 1.5.7';
+  const major = ({ node = '' }) => node.split('.')[0];
+  const versionsBy = (own) => (own ? told : Object.fromEntries(NODE_24.split(',').map((entry) => entry.split(' '))));
+  const versions = versionsBy(major(told) === major(process.versions));
   const frozen = (value) => {
     if (value !== null && typeof value === 'object') Object.values(Object.freeze(value)).forEach(frozen);
     return value;

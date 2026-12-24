@@ -45,3 +45,17 @@ test('the styles and the defaults can be changed', () => {
   try { assert.strictEqual(format(inspect({ a: { b: 1 } })), '{ a: [Object] }'); } finally { inspect.defaultOptions = { depth: 2 }; }
   assert.throws(() => { inspect.defaultOptions = null; }, { code: 'ERR_INVALID_ARG_TYPE' });
 });
+
+test('causes, buffers and boxed values', () => {
+  const without = (error) => inspect(error).split('\n').filter((line) => !/^ +(at|\.\.\.) /.test(line));
+  assert.deepStrictEqual(without(new Error('a', { cause: 3 })).slice(1), ['  [cause]: 3', '}']);
+  assert.ok(without(new Error('a', { cause: new TypeError('b') })).includes('  [cause]: TypeError: b'));
+  const many = without(new AggregateError([1, 2], 'many'));
+  assert.deepStrictEqual(many.slice(1), ['  [errors]: [ 1, 2 ]', '}']);
+  const bare = Object.assign(new Error('q', { cause: 3 }), { stack: 'text' });
+  assert.strictEqual(inspect(bare), '[text] { [cause]: 3 }');
+  const { buffer } = new Uint8Array([1, 2, 3]);
+  assert.match(inspect(buffer, { maxArrayLength: 2 }), /^ArrayBuffer \{\s+\[Uint8Contents\]: <01 02 \.\.\. 1 more byte>,\s+\[?byteLength\]?: 3\s+\}$/);
+  assert.match(inspect(new DataView(buffer, 1, 2)), /^DataView \{\n {2}\[?byteLength\]?: 2,\n {2}\[?byteOffset\]?: 1,\n {2}\[?buffer\]?: ArrayBuffer \{/);
+  assert.deepStrictEqual([Object(5n), Object(Symbol('a')), Object('b')].map((value) => inspect(value)), ['[BigInt: 5n]', '[Symbol: Symbol(a)]', "[String: 'b']"]);
+});

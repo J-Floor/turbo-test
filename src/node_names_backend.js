@@ -74,8 +74,6 @@ Object.assign(__tls, {
     out.ALPNProtocols = Buffer.concat(names.flatMap((name) => [Buffer.of(name.length), name]));
   },
 });
-Object.assign(__zlib, { ZLIB_VERNUM: 0x1321 });
-__zlib.constants.ZLIB_VERNUM ??= __zlib.ZLIB_VERNUM;
 
 // There are no HTTP/2 sessions here (connect() and createServer() only load), but these need none.
 __lazyNames(__http2, 'http2', 'constants');
@@ -92,10 +90,12 @@ async function __wasmBytes(source) {
   if (response.bodyUsed) throw __codecError(TypeError, 'ERR_WEBASSEMBLY_RESPONSE', 'WebAssembly response body has already been used');
   return response.arrayBuffer();
 }
-// V8 ends a compilation in a task of the event loop, which would sleep until something else is due
+// V8 ends a compilation in a task of the event loop, which would sleep until something else is due.
+// Meanwhile a turn is a millisecond of real time: a clock that jumps would run into the test's timeout.
 function __wasmAwaited(name, length, run) {
   const awaited = { [name](...args) {
-    const turns = __realTimers.setInterval(__noop, 1), done = () => __realTimers.clearInterval(turns);
+    const turns = __realTimers.setInterval(__noop, 1), done = () => { __loop.compiling = Math.max(0, __loop.compiling - 1); __realTimers.clearInterval(turns); };
+    __loop.compiling++;
     const result = run(...args);
     result.then(done, done);
     return result;
@@ -135,7 +135,18 @@ __lazyNames(__worker_threads, 'locks', 'locks');
 Object.defineProperty(__NodeNavigator.prototype, 'locks', { get() { return __part('locks').locks; }, enumerable: true, configurable: true });
 // as in Node, which has it on macOS only
 if (process.platform !== 'darwin') __fs.promises.lchmod = async function lchmod(path, mode) { throw __codecError(Error, 'ERR_METHOD_NOT_IMPLEMENTED', 'The lchmod() method is not implemented'); };
-__nameModules({}, new Set([__async_hooks, __childProcess, __crypto, __dgram, __dns, __dns.promises, __http, __https, __net, __readline, __tls, __tty, __v8, __vm, __zlib]));
+// Its functions get their names when a module is first asked for: that costs more than all else here.
+const __namedLater = new Set([__async_hooks, __childProcess, __crypto, __dgram, __dns, __dns.promises, __http, __https, __net, __readline, __tls, __tty, __v8, __vm, __zlib]);
+function __nameLater(name, module) {
+  const settle = (value) => Object.defineProperty(__nodeBuiltins, name, __enumerableValue(value));
+  const get = () => {
+    settle(module);
+    if (module === __zlib && !module.constants) __zlibFillConstants();
+    __nameModules({}, new Set([module, module.promises ?? module]));
+    return module;
+  };
+  Object.defineProperty(__nodeBuiltins, name, { get, set: settle, enumerable: true, configurable: true });
+}
 // the certificate that this side shows, and what the handshake agreed on
 const __tlsGroups = { X25519: ['X25519', 253], secp256r1: ['prime256v1', 256], secp384r1: ['secp384r1', 384] };
 function __tlsCheckExport(length, label) {

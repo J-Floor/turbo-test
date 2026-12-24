@@ -59,6 +59,24 @@ test('WebAssembly from a response', async () => {
   for (let turn = 0; turn < 3; turn++) assert.ok(await WebAssembly.compile(wasm) instanceof WebAssembly.Module);
 });
 
+// a module of 60000 different functions: x plus twelve numbers
+const number = (value) => { const bytes = []; do { bytes.push((value & 127) | (value > 127 ? 128 : 0)); value >>>= 7; } while (value); return bytes; };
+const section = (id, bytes) => [id, ...number(bytes.length)].concat(bytes);
+const count = 60000, bodies = number(count);
+for (let index = 0; index < count; index++) {
+  const adds = Array.from({ length: 12 }, (_, step) => [0x20, 0, 0x41, (index + step) & 63, 0x6a, 0x21, 0]).flat();
+  bodies.push(adds.length + 4, 0, ...adds, 0x20, 0, 0x0b);
+}
+const large = new Uint8Array([...wasm].concat(section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]), section(3, [...number(count), ...Array(count).fill(0)]), section(10, bodies)));
+
+test('the clock does not run ahead while WebAssembly is compiled', async () => {
+  let late = false;
+  const timer = setTimeout(() => { late = true; }, 500);
+  assert.ok(await WebAssembly.compile(large) instanceof WebAssembly.Module);
+  clearTimeout(timer);
+  assert.strictEqual(late, false);
+});
+
 test('constants and small methods', async () => {
   assert.deepStrictEqual([constants.ZLIB_VERNUM, os.constants.UV_UDP_REUSEADDR], [ZLIB_VERNUM, 4]);
   const channel = diagnostics.channel('made-up');

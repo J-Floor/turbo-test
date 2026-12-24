@@ -505,8 +505,10 @@ globalThis.__ttPaced = () => {
 };
 // The next wait of a file that has met the real clock, in ms, for the drive loop to sleep; -1 when
 // the clock may jump, or already follows a handle this turn. A jumped clock runs ahead of the times
-// the system gives to files and processes, which the file could compare with its own.
-globalThis.__ttRealWait = () => (__loop.outside && !__loop.paced ? globalThis.__ttNextMacroDelay() : -1);
+// the system gives to files and processes, which the file could compare with its own. The threads of
+// V8 that compile WebAssembly (`compiling`) take real time too.
+__loop.compiling = 0;
+globalThis.__ttRealWait = () => ((__loop.outside || __loop.compiling) && !__loop.paced ? globalThis.__ttNextMacroDelay() : -1);
 function __followRealClock({ due, left }) {
   if (!__loop.paced) { __loop.pacedSince = null; return false; }
   __loop.paced = false;
@@ -2723,11 +2725,12 @@ function __hashBytes(data, encoding) {
 }
 function __hashOutput(bytes, encoding) {
   const enc = encoding && __hashEncoding(encoding);
-  if (!enc) return globalThis.Buffer.from(bytes);
+  bytes = globalThis.Buffer.from(bytes);
+  if (!enc) return bytes;
   if (enc === 'latin1') return Array.from(bytes, (b) => String.fromCharCode(b)).join('');
   if (enc === 'ascii') return Array.from(bytes, (b) => String.fromCharCode(b & 127)).join('');
   if (enc === 'utf16le') return __hashUtf16Output(bytes);
-  return globalThis.Buffer.from(bytes).toString(enc);
+  return bytes.toString(enc);
 }
 function __hashDigest(name, bytes) {
   if (name === 'sha1') return globalThis.__ttSha1(bytes);
@@ -3166,7 +3169,7 @@ const __inspectDefaults = Object.seal({ showHidden: false, depth: 2, colors: fal
 // inspect.styles names the colour of a type, inspect.colors its codes; both can be changed
 function __styleWithColor(str, type) {
   const style = __inspectStyles[type];
-  if (type === 'regexp' && style === 'red' && globalThis.__ttNodeFeatures >= 26) return __highlightRegExp(str);
+  if (type === 'regexp' && style === 'red') return __highlightRegExp(str);
   const codes = __util.inspect.colors[style];
   return codes === undefined ? str : `\x1b[${codes[0]}m${str}\x1b[${codes[1]}m`;
 }
@@ -3680,8 +3683,9 @@ function __rawTyped(ctx, value, keys, ctor, tag, prefix) {
     return out;
   }, '', 2);
 }
+const __boxedKinds = ['Number', 'String', 'Boolean'];
 function __rawBoxed(ctx, value, keys) {
-  const type = __isReal('Number', value) ? 'Number' : __isReal('String', value) ? 'String' : 'Boolean';
+  const type = __boxedKinds.find((name) => __isReal(name, value)) ?? (value instanceof BigInt ? 'BigInt' : 'Symbol');
   const base = `[${type}: ${__inspectPrimitive(value.valueOf(), ctx, true)}]`;
   if (__isReal('String', value)) keys = keys.filter((k) => !/^(0|[1-9][0-9]*)$/.test(k));
   if (keys.length === 0) return __sty(ctx, base, type.toLowerCase());
@@ -3727,11 +3731,36 @@ function __bracketStack(stack, message) {
   if (pos !== -1) pos += message.length;
   return stack.indexOf('\n    at', pos) === -1 ? `[${stack}]` : stack;
 }
+// a cause and the errors of an AggregateError are printed too, which no list of keys has
+function __errHidden(value, keys) {
+  const hidden = ['cause', 'errors'].filter((key) => Object.hasOwn(value, key) && !keys.includes(key));
+  return hidden.filter((key) => { try { return key === 'cause' || Array.isArray(value.errors); } catch { return false; } });
+}
+function __sameFrames(frames, others, from) {
+  const at = others.indexOf(frames[from]);
+  let length = 0;
+  while (at >= 0 && from + length < frames.length && frames[from + length] === others[at + length] && at + length < others.length) length++;
+  return length;
+}
+// The frames that the cause has as well are told once, with the cause.
+function __errFrames(value, stack) {
+  let cause;
+  try { ({ cause } = value); } catch { return stack; }
+  const others = cause instanceof Error ? __errStack(cause) : '', first = others.indexOf('\n    at');
+  if (first < 0) return stack;
+  const lines = stack.split('\n'), frames = others.slice(first + 1).split('\n');
+  for (let at = 1; at < lines.length - 3; at++) {
+    const same = __sameFrames(lines, frames, at);
+    if (same > 3) { lines.splice(at + 1, same - 2, `    ... ${same - 2} lines matching cause stack trace ...`); break; }
+  }
+  return lines.join('\n');
+}
 function __rawErr(ctx, value, keys, ctor) {
   const stack = __errStack(value);
   const name = value.name == null ? 'Error' : String(value.name);
   keys = keys.filter((k) => k !== 'stack' && (k !== 'message' && k !== 'name' || __errKeyShown(stack, value, k)));
-  const base = __bracketStack(__improveStack(stack, ctor, name), value.message).replaceAll('\n', `\n${' '.repeat(ctx.indentationLvl)}`);
+  keys.push(...__errHidden(value, keys));
+  const base = __errFrames(value, __bracketStack(__improveStack(stack, ctor, name), value.message)).replaceAll('\n', `\n${' '.repeat(ctx.indentationLvl)}`);
   return keys.length === 0 ? base : __rawSpec(keys, ['{', '}'], undefined, base);
 }
 // a function, regexp, date or error: its base text, alone when it has no keys to print
@@ -3745,7 +3774,20 @@ function __rawIsBased(value) {
   return typeof value === 'function' || __isReal('RegExp', value) || __isReal('Date', value) || value instanceof Error;
 }
 function __rawIsBoxed(value) {
-  return __isReal('Number', value) || __isReal('String', value) || __isReal('Boolean', value);
+  return __boxedKinds.some((name) => __isReal(name, value)) || value instanceof BigInt || value instanceof Symbol;
+}
+// what a buffer or a DataView has, though none of it is a key of its own
+const __rawFact = (ctx, value, name, rt) => __formatProperty(ctx, value, rt, name, 0, { value: value[name], enumerable: false });
+function __bytesText(ctx, value) {
+  let bytes;
+  try { bytes = new Uint8Array(value); } catch { return __sty(ctx, '(detached)', 'special'); }
+  const shown = Array.from(bytes.subarray(0, ctx.maxArrayLength), (byte) => byte.toString(16).padStart(2, '0')).join(' '), more = bytes.length - ctx.maxArrayLength;
+  return `${__sty(ctx, '[Uint8Contents]', 'special')}: <${shown}${more > 0 ? ` ... ${more} more byte${more > 1 ? 's' : ''}` : ''}>`;
+}
+const __isRawBuffer = (value) => value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
+function __rawBytes(ctx, value, keys, prefix) {
+  if (value instanceof DataView) return __rawSpec(keys, [`${prefix('DataView', '')}{`, '}'], (rt) => ['byteLength', 'byteOffset', 'buffer'].map((name) => __rawFact(ctx, value, name, rt)));
+  return __rawSpec(keys, [`${prefix('ArrayBuffer', '')}{`, '}'], (rt) => [__bytesText(ctx, value), __rawFact(ctx, value, 'byteLength', rt)]);
 }
 function __rawWeak(ctx, value, keys, prefix) {
   return __rawSpec(keys, [`${prefix(value instanceof WeakMap ? 'WeakMap' : 'WeakSet', '')}{`, '}'], () => [__sty(ctx, '<items unknown>', 'special')]);
@@ -3766,7 +3808,8 @@ function __rawPlain(keys, ctor, tag, prefix) {
 function __rawKind(ctx, value, recurseTimes, keys, ctor, tag, prefix) {
   if (Array.isArray(value)) return __rawArray(ctx, value, keys, ctor, tag, prefix);
   if (__isReal('Map', value) || __isReal('Set', value)) return __rawMapSet(ctx, value, keys, prefix);
-  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) return __rawTyped(ctx, value, keys, ctor, tag, prefix);
+  if (value instanceof DataView || __isRawBuffer(value)) return __rawBytes(ctx, value, keys, prefix);
+  if (ArrayBuffer.isView(value)) return __rawTyped(ctx, value, keys, ctor, tag, prefix);
   return __rawOther(ctx, value, recurseTimes, keys, ctor, tag, prefix);
 }
 function __rawPrefix(ctor, tag) {
@@ -12416,6 +12459,7 @@ globalThis.__ttResetForNextFile = () => {
   // broke ~40 async tests).
   __loop.gen++;
   __loop.outside = false;
+  __loop.compiling = 0;
   __loop.waited = 0;
   __resetProcessWarnings();
   __runtimeResetBackend();

@@ -1,5 +1,6 @@
 // Standard zlib metadata; the streams of node_zlib.js honour the flush flags.
 const __zlibStandardValues={
+  "ZLIB_VERNUM": 4897,
   "Z_NO_FLUSH": 0,
   "Z_PARTIAL_FLUSH": 1,
   "Z_SYNC_FLUSH": 2,
@@ -170,10 +171,13 @@ const __zlibStandardValues={
   "ZSTD_error_noForwardProgress_destFull": 80,
   "ZSTD_error_noForwardProgress_inputEmpty": 82
 };
-const __zlibConstants=Object.create(null);
-for(const [name,value]of Object.entries(__zlibStandardValues)){
- Object.defineProperty(__zlibConstants,name,{value,enumerable:true});
- // As Node, the legacy top-level aliases leave out the Brotli constants.
- if(!name.startsWith('BROTLI'))Object.defineProperty(__zlib,name,{value});
+// More than a hundred properties: they are made when the module is first asked for.
+function __zlibFillConstants(){
+ const constants=Object.create(null);
+ for(const [name,value]of Object.entries(__zlibStandardValues)){
+  Object.defineProperty(constants,name,{value,enumerable:true});
+  // As Node, the legacy top-level aliases leave out the Brotli constants.
+  if(!name.startsWith('BROTLI'))Object.defineProperty(__zlib,name,{value});
+ }
+ Object.defineProperty(__zlib,'constants',{value:constants,enumerable:true});
 }
-Object.defineProperty(__zlib,'constants',{value:__zlibConstants,enumerable:true});

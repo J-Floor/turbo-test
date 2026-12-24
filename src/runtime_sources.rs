@@ -14,6 +14,26 @@ fn expand(source: &str, fragments: &[(&str, &str)]) -> String {
         rest = &rest[end..];
     }
     output.push_str(rest);
+    ascii(output)
+}
+
+/// One character beyond Latin-1 makes V8 keep a whole source in two bytes per character, in
+/// every context. As an escape it means the same in every place where the sources have one:
+/// texts, templates, regular expressions and comments.
+fn ascii(source: String) -> String {
+    if source.is_ascii() {
+        return source;
+    }
+    let mut output = String::with_capacity(source.len());
+    for letter in source.chars() {
+        match letter.is_ascii() {
+            true => output.push(letter),
+            false => {
+                let units = letter.encode_utf16(&mut [0; 2]).to_vec();
+                output.extend(units.iter().map(|unit| format!("\\u{unit:04x}")));
+            }
+        }
+    }
     output
 }
 

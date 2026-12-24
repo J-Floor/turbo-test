@@ -36,7 +36,7 @@ function __cryptoComplete(callback, values) {
 }
 Object.assign(__crypto, __nodeKeys, __nodeX509, { pbkdf2Sync: __cryptoPbkdf2, pbkdf2: __cryptoPbkdf2Async, hkdfSync: __cryptoHkdfSync, hkdf: __cryptoHkdfAsync, scryptSync: __cryptoScryptSync, scrypt: __cryptoScryptAsync });
 __utilPromisifyArgs.set(__generateKeyPair, ['publicKey', 'privateKey']);
-// http/https/net/tls: enough surface that connection-agent libs (agent-base, https-proxy-agent —
+// http/https/net/tls: enough surface that connection-agent libs (agent-base, https-proxy-agent -
 // pulled in transitively by e.g. @playwright/test) load. agent-base does `class X extends
 // http.Agent`, so http.Agent MUST be a real (extendable) class. No real networking happens in
 // unit tests (request contexts are mocked); these just need to construct + be subclassed.
@@ -254,11 +254,12 @@ for (const name of ['sqlite', 'node:sqlite']) {
   Object.defineProperty(globalThis.__nodeBuiltins, name, { get: __sqliteLoad, enumerable: true, configurable: true });
 }
 // Prefix aliases must replace their DOM capability slots as well as the bare exports.
-for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(globalThis.__nodeBuiltins))) {
-  if (!name.startsWith('node:') && Object.hasOwn(descriptor, 'value')) {
-    const alias = Object.getOwnPropertyDescriptor(globalThis.__nodeBuiltins, 'node:' + name);
-    if (alias && alias.set) globalThis.__nodeBuiltins['node:' + name] = descriptor.value;
-  }
+const __backendSlot = (name, value) => { if (__namedLater.has(value)) __nameLater(name, value); else globalThis.__nodeBuiltins[name] = value; };
+const __backendSlots = Object.getOwnPropertyDescriptors(globalThis.__nodeBuiltins);
+for (const [name, { value }] of Object.entries(__backendSlots)) {
+  if (value === undefined) continue;
+  if (__namedLater.has(value)) __nameLater(name, value);
+  if (!name.startsWith('node:') && __backendSlots['node:' + name]?.set) __backendSlot('node:' + name, value);
 }
 __runtimeTaskCapture = __captureBackendAsyncContext;
 const __runtimePortResourceClass = __AsyncResource;

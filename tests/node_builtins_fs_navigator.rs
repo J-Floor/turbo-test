@@ -76,7 +76,9 @@ test('a Dir closes with using: Symbol.dispose and Symbol.asyncDispose', async ()
   await e[Symbol.asyncDispose]();
   expect(codeOf(() => e.readSync())).toBe('Error ERR_DIR_CLOSED');
   await expect(e[Symbol.asyncDispose]()).rejects.toMatchObject({ code: 'ERR_DIR_CLOSED' });
-  expect(fs.opendirSync(dir).entries).toBeUndefined();
+  const names = [];
+  for await (const entry of fs.opendirSync(dir).entries()) names.push(entry.name);
+  expect(names).toContain('a.txt');
 });
 
 test('opendir callback and fs.promises.opendir', async () => {

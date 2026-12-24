@@ -48,14 +48,8 @@ delete BroadcastChannel.receiver;
 for (const name of ['name', 'close', 'postMessage']) Object.defineProperty(BroadcastChannel.prototype, name, { enumerable: true });
 __defineEventHandler(BroadcastChannel.prototype, 'message');
 __defineEventHandler(BroadcastChannel.prototype, 'messageerror');
-const isPort = (port) => port instanceof __NodeMessagePort && __portWeakGet(__portHandles, port) !== undefined;
 // takes what waits, before any listener hears it
-function receiveMessageOnPort(port) {
-  const target = receiver(port);
-  if (!isPort(target)) throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "port" argument must be a MessagePort instance');
-  const record = globalThis.__ttPortDetached(target) ? undefined : __portEndpoint(target);
-  return record?.queue.length ? { message: record.queue.shift().data } : undefined;
-}
+function receiveMessageOnPort(port) { return __receiveMessageOnPort(receiver(port)); }
 // the channels of a test file end with it
 __runtimeBackendResets.push(() => open.clear());
 return { BroadcastChannel, receiveMessageOnPort };

@@ -91,6 +91,13 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   no function, a child that did not start has an `exitCode`, `spawnSync` keeps the whole read that
   exceeds `maxBuffer`, and a module that a
   package does not export fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- A second `await WebAssembly.compile()` ends; it could wait for ever. The clock follows real time while V8
+  compiles, so a large module no longer runs into the timeout of the test.
+- A test file takes about 2 MB less memory: V8 kept the source of the runtime in two bytes per character.
+- `crypto.hash` gives `latin1` and `utf16le` text, which was empty.
+- `util.inspect` and `console.log` print the cause of an error, the errors of an `AggregateError`, the bytes of an
+  `ArrayBuffer`, a `DataView` and boxed `BigInt` and `Symbol` values. They left them out.
+- `v8.deserialize` gives a `Buffer` back as a `Buffer`, and `v8.serialize` writes what Node writes.
 - `vi.mock` and `vi.doMock` with a factory stand for a package that is not installed, or a file that is not
   there, as in Vitest. The import failed with `Cannot find package`.
 - `node:net`, and with it `http`, `https`, `tls` and `WebSocket`, connects to and listens on any address

@@ -32,7 +32,7 @@ fn shared_payload_does_not_contain_backend_implementations() {
             "backend implementation leaked: {marker}"
         );
     }
-    assert!(shared.contains("function __cryptoCreateHmac"));
+    assert!(shared.contains("const __Hmac = function Hmac"));
     assert!(shared.contains("class __NodeMessageChannel"));
     assert!(!shared.contains("/* __TT_"));
     let backend = backend_runtime_source();
@@ -40,4 +40,15 @@ fn shared_payload_does_not_contain_backend_implementations() {
     assert!(backend.contains("function __cryptoPbkdf2"));
     assert!(backend.contains("__runtimeBackendInstalled = true"));
     assert!(!backend.contains("/* __TT_"));
+}
+
+#[test]
+fn sources_have_one_byte_per_character() {
+    assert!(shared_runtime_source().is_ascii());
+    // no work for the start of a process
+    assert!(include_str!("runtime_backend.js").is_ascii());
+    assert_eq!(
+        ascii("'\u{2026}' \u{1f600}".into()),
+        "'\\u2026' \\ud83d\\ude00"
+    );
 }

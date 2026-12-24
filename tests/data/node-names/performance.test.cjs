@@ -36,7 +36,7 @@ test('a full buffer of resources is told', async () => {
   const [first] = [add('a'), add('b')];
   assert.deepStrictEqual([first.contentType, first.renderBlockingStatus, first.duration], ['text/x', 'non-blocking', 2]);
   assert.strictEqual(performance.getEntriesByType('resource').length, 1);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let turn = 0; !told && turn < 200; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.strictEqual(told > 0, true);
   assert.deepStrictEqual(performance.getEntriesByType('resource').slice(0, 2).map(({ name }) => name), ['a', 'b']);
   performance.onresourcetimingbufferfull = null;
@@ -62,7 +62,7 @@ test('createHistogram counts as HDR histograms do', () => {
   histogram.recordDelta();
   histogram.recordDelta();
   assert.ok(histogram.count <= 1);
-  assert.deepStrictEqual([() => histogram.record(0), () => histogram.record('a'), () => histogram.add({}), () => createHistogram({ lowest: 5, highest: 9 }), () => createHistogram({ figures: 6 })].map(fails),
+  assert.deepStrictEqual([() => histogram.record(-1), () => histogram.record('a'), () => histogram.add({}), () => createHistogram({ lowest: 5, highest: 9 }), () => createHistogram({ figures: 6 })].map(fails),
     ['ERR_OUT_OF_RANGE', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_TYPE', 'ERR_OUT_OF_RANGE', 'ERR_OUT_OF_RANGE']);
   timerify(() => {}, { histogram })();
   assert.ok(histogram.count >= 1);
