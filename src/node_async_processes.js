@@ -26,11 +26,12 @@ function __asyncChildStopPoll() {
 function __asyncChildEnsurePoll() {
   if (!__asyncChildren.size) { __asyncChildStopPoll(); return false; }
   if (!__asyncChildHasRefed() && !__asyncChildOtherWork()) { __asyncChildStopPoll(); return false; }
-  if (__asyncChildTimer === null) __asyncChildTimer = __realTimers.setTimeout(__asyncChildPoll, 1);
+  if (__asyncChildTimer === null) __asyncChildTimer = __realTimers.setTimeout(__asyncChildPollStep, 1);
   return true;
 }
 globalThis.__ttAsyncProcessPreparePoll = __asyncChildEnsurePoll;
 __loop.pollers.push(() => __asyncChildTimer);
+const __asyncChildPollStep = __lookingAt(__asyncChildPoll);
 function __asyncChildDrainEvents() {
   const events = __asyncChildNative('poll');
   // taken before the first callback, which may poll again

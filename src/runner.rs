@@ -17867,6 +17867,7 @@ fn step_macrotask(
     }
     let tasks = pump_v8_platform(scope);
     if tasks == V8Tasks::All || crate::napi_host::run_native_task(scope) {
+        call_global_bool(scope, global, "__ttFinished");
         return true;
     }
     // no wait for a timer or a handle while V8 has tasks: only what is due now has its turn
@@ -17874,6 +17875,8 @@ fn step_macrotask(
         if poll_handles(scope, global, Some(0.0)) == Some(true) {
             drain_microtasks(scope, global);
         }
+        // what that has made ready comes before the next look
+        call_global_bool(scope, global, "__ttLooked");
         return true;
     }
     let progressed = pace_backend_io(scope, global);
@@ -17960,24 +17963,36 @@ fn poll_handles(
     let timeout = crate::io_wait::timeout(delay);
     crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
     // an open watcher keeps the loop alive too: its next event can come at any time
-    let mut progressed = sources.addon || sources.watchers || sources.threads;
-    if crate::fs_watch::has_events() {
-        progressed |= call_global_bool(scope, global, "__ttFsWatchPump");
-    }
-    if worker_thread::has_events() {
-        progressed |= call_global_bool(scope, global, "__ttThreadPump");
-        // it took a turn's share: the next turn does not wait for the rest
-        if worker_thread::has_messages() {
+    let open = sources.addon || sources.watchers || sources.threads;
+    Some(pump_one(scope, global, &sources) || open)
+}
+
+thread_local! {
+    /// The pump that has the first turn at the next look.
+    static FIRST_PUMP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hands over what one kind of handle has: whether there was any. What its callbacks have made ready
+/// runs before the next kind, whose events they may have caused. Each kind has the first turn in time,
+/// so a busy one does not hold up the others.
+fn pump_one(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, sources: &Sources) -> bool {
+    const KINDS: usize = 4;
+    let first = FIRST_PUMP.get();
+    for kind in (0..KINDS).map(|at| (first + at) % KINDS) {
+        let (due, pump) = match kind {
+            0 => (crate::fs_watch::has_events(), "__ttFsWatchPump"),
+            1 => (worker_thread::has_events(), "__ttThreadPump"),
+            2 => (sources.children, "__ttAsyncProcessPump"),
+            _ => (sources.sockets, "__ttTcpPump"),
+        };
+        if due && call_global_bool(scope, global, pump) {
+            FIRST_PUMP.set((kind + 1) % KINDS);
+            // the next turn does not wait: the other kinds, or the rest of this one, may have something
             crate::io_wait::stir();
+            return true;
         }
     }
-    if sources.children {
-        progressed |= call_global_bool(scope, global, "__ttAsyncProcessPump");
-    }
-    if sources.sockets {
-        progressed |= call_global_bool(scope, global, "__ttTcpPump");
-    }
-    Some(progressed)
+    false
 }
 
 /// A file that has started a process or read a file's times waits in real time also when nothing

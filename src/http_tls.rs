@@ -202,6 +202,16 @@ impl Socket {
         #[cfg(not(unix))]
         return false;
     }
+    /// Nothing that has come is left in here, so only the system knows of more.
+    #[cfg(unix)]
+    pub fn waits_for_peer(&self) -> bool {
+        match self {
+            Self::Plain(_) => true,
+            Self::Secure(tls) => tls.conn.wants_read(),
+            Self::Accepted(tls, _) => tls.conn.wants_read(),
+            Self::Stdio(_) | Self::Greeted(_) => false,
+        }
+    }
     pub fn is_secure(&self) -> bool {
         matches!(self, Self::Secure(_) | Self::Accepted(..))
     }

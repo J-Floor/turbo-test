@@ -362,9 +362,13 @@ function __httpResponseEnd() {
   }
   request._ended = true;
   if (request.shouldKeepAlive) { if (request.writableFinished && !this.aborted) __httpRelease(request); }
-  else __httpEndSocket(socket);
+  else __httpEndSocket(socket, request);
 }
-function __httpEndSocket(socket) { if (socket?.writable) __httpFinishSocket(socket); }
+// fetch has no use for the connection from here on, and closes it at once.
+function __httpEndSocket(socket, request) {
+  if (request.agent instanceof __FetchAgent && request.writableFinished) socket?.destroy();
+  else if (socket?.writable) __httpFinishSocket(socket);
+}
 function __httpRequestFinish() { if (this.shouldKeepAlive && this._ended && !this.destroyed) __httpRelease(this); }
 // Both messages are complete: the agent may hand the socket to the next request.
 function __httpRelease(request) {

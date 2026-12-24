@@ -78,6 +78,8 @@ struct Wire {
 struct WireEnd {
     wire: Arc<Wire>,
     side: usize,
+    /// Its port here knows that the wire is over.
+    told: Cell<bool>,
 }
 impl WireEnd {
     fn pair() -> [WireEnd; 2] {
@@ -85,6 +87,7 @@ impl WireEnd {
         [0, 1].map(|side| WireEnd {
             wire: wire.clone(),
             side,
+            told: Cell::new(false),
         })
     }
     fn inbox(&self) -> &Side {
@@ -99,6 +102,15 @@ impl WireEnd {
     /// The peer has closed, and all that it sent is taken. In this order: it sends nothing after.
     fn is_over(&self) -> bool {
         self.is_closed() && self.inbox().is_empty()
+    }
+    /// Closed, and its port here has yet to hear that. Told once: a port can go on for long after, with
+    /// messages that nobody reads.
+    fn has_news(&self) -> bool {
+        self.is_closed() && !self.told.get()
+    }
+    fn tell_over(&self) -> bool {
+        self.told.set(self.is_over());
+        self.told.get()
     }
     fn is_other_end_in(&self, content: &Content) -> bool {
         let Content::Value(_, _, ends) = content else {
@@ -275,7 +287,7 @@ pub(super) fn has_messages() -> bool {
         || WIRES.with(|wires| wires.borrow().values().any(|end| !end.inbox().is_empty()))
 }
 pub(super) fn has_events() -> bool {
-    has_messages() || WIRES.with(|wires| wires.borrow().values().any(WireEnd::is_closed))
+    has_messages() || WIRES.with(|wires| wires.borrow().values().any(WireEnd::has_news))
 }
 
 /// The end of a file, or of a worker: its own workers end too, and its ports close.
@@ -298,6 +310,7 @@ fn link_of(key: u32) -> Option<Arc<Link>> {
 }
 /// Keeps `end` on this thread. Its key.
 fn hold(end: WireEnd) -> u32 {
+    end.told.set(false);
     let key = next_key();
     end.inbox().received_here();
     WIRES.with(|wires| wires.borrow_mut().insert(key, end));
@@ -708,7 +721,7 @@ fn native_wire_closed(
     mut rv: v8::ReturnValue,
 ) {
     let key = key_of(scope, &args);
-    rv.set_bool(with_wire(key, WireEnd::is_over).unwrap_or(true));
+    rv.set_bool(with_wire(key, WireEnd::tell_over).unwrap_or(true));
 }
 
 fn native_wire_close(

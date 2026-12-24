@@ -38,7 +38,7 @@ function __stdinPoll(stream) {
   if (chunk === false) return;
   if (chunk === true) {
     __stdinHold(true);
-    stream._poll = __realTimers.setTimeout(() => { stream._poll = null; __stdinPoll(stream); }, 1);
+    stream._poll = __realTimers.setTimeout(__lookingAt(() => { stream._poll = null; __stdinPoll(stream); }), 1);
     return;
   }
   __stdinHold(false);

@@ -145,9 +145,11 @@ globalThis.__reportUncaught = __reportUncaught;
 // A test may spy on or replace any method of a prototype while its timers run, those of Map and
 // Array too, so this uses none: only objects, indexes and `length`.
 class __TimerHeap {
-  constructor(before) { this._before = before; this._items = []; this._ids = Object.create(null); }
+  constructor(before) { this._before = before; this._items = []; this._ids = Object.create(null); this._oldest = this._newest = undefined; }
   get size() { return this._items.length; }
   first() { return this._items[0]; }
+  // whatever timers come before it
+  firstImmediate() { return this._oldest; }
   // in no order
   each(visit) { for (let at = 0; at < this._items.length; at++) visit(this._items[at]); }
   some(test) {
@@ -157,6 +159,7 @@ class __TimerHeap {
   withId(id) { return this._ids[id]; }
   add(timer) {
     this._ids[timer.id] = timer;
+    if (timer.immediate) this._link(timer);
     this._place(timer, this._items.length);
     this._rise(timer);
   }
@@ -164,6 +167,7 @@ class __TimerHeap {
   remove(timer) {
     if (timer === undefined || this._items[timer.at] !== timer) return;
     if (this._ids[timer.id] === timer) delete this._ids[timer.id];
+    if (timer.immediate) this._unlink(timer);
     const last = this._items[this._items.length - 1];
     this._items.length--;
     if (last === timer) return;
@@ -173,10 +177,22 @@ class __TimerHeap {
   // `timer` is in the heap, and its time has changed
   moved(timer) { this._rise(timer); this._sink(timer); }
   keep(test) {
-    const items = this._items;
-    this._items = [];
-    this._ids = Object.create(null);
-    for (let at = 0; at < items.length; at++) if (test(items[at])) this.add(items[at]);
+    const gone = [];
+    this.each((timer) => { if (!test(timer)) gone[gone.length] = timer; });
+    for (let at = 0; at < gone.length; at++) this.remove(gone[at]);
+  }
+  // the immediates in the order in which they were set
+  _link(timer) {
+    timer.older = this._newest;
+    if (this._newest) this._newest.newer = timer;
+    else this._oldest = timer;
+    this._newest = timer;
+  }
+  _unlink({ older, newer }) {
+    if (older) older.newer = newer;
+    else this._oldest = newer;
+    if (newer) newer.older = older;
+    else this._newest = older;
   }
   // The first one that `skipped` does not name: those after a timer that is not skipped are later.
   firstBut(skipped, at = 0) {
@@ -230,6 +246,8 @@ const __loop = {
   handing: [],     // results that come in one turn, see __settleComputed
   handed: 0,       // how many of them have been
   phase: null,     // the timers phase that runs: {end, seq}, see __ttTimerPhase
+  ready: null,     // what was ready at the last look at the handles, see __readyNow
+  finished: false, // finished work has been told, see __takeFinished
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
   inImmediate: false,
@@ -485,6 +503,7 @@ __loop.ticks = 0;
 function __fireInternalTimer(it) {
   __loop.turn = __loop.now = Math.max(__loop.now, it.due);
   __loop.internal.remove(it);
+  __loop.finished = true;
   try { it.cb(); } catch (e) { __reportUncaught(e, it.cb); }
 }
 function __fireMacroTimer(m) {
@@ -515,7 +534,7 @@ globalThis.__ttPaced = () => {
 // V8 that compile WebAssembly (`compiling`) take real time too.
 __loop.compiling = 0;
 globalThis.__ttRealWait = () => ((__loop.outside || __loop.compiling) && !__loop.paced ? globalThis.__ttNextMacroDelay() : -1);
-function __followRealClock({ due, left }) {
+function __followRealClock() {
   if (!__loop.paced) { __loop.pacedSince = null; return false; }
   __loop.paced = false;
   // all the real time since the last turn, past the next timer too: with a 1 ms poll timer
@@ -523,7 +542,7 @@ function __followRealClock({ due, left }) {
   const real = __loop.realNow();
   __loop.now += Math.max(0, real - __loop.pacedSince);
   __loop.pacedSince = real;
-  return due > __loop.now || left() > 0;
+  return true;
 }
 // A timer is set: the work done since the last turn counts for the timers already set, not for this
 // one.
@@ -553,34 +572,97 @@ __loop.stepMacro = function () {
   const it = __loop.internal.first();
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
-  if (__followRealClock(pick)) return true;
+  const followed = __followRealClock();
   // The clock is the real time plus the waits it jumps over. The work since the last turn counts
   // first, so a chain of short timers cannot hold up the timers already due; only what is then
   // left of the wait is a jump.
   __loop.now += wallDelta;
-  if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
+  if (__stepReady()) return true;
+  const wait = Math.max(0, pick.due - __loop.now);
+  if (followed && wait + pick.left() > 0) return true;
+  __loop.waited += wait;
+  // (what is left once that has counted)
   __loop.waited += pick.left();
-  if (pick.useInternal) __fireInternalTimer(it);
-  else __fireInPhase(m);
+  __firePicked(pick, m, it);
   return true;
 };
+function __firePicked({ useInternal }, timer, work) {
+  if (useInternal) __fireInternalTimer(work);
+  else __fireInPhase(timer);
+}
 function __fireInPhase(m) {
   if (!m.immediate) __loop.phase ??= { end: __loop.now, seq: __loop.seq };
   __fireMacroTimer(m);
 }
 const __isOfPhase = (timer, { end, seq }) => !timer.immediate && timer.due <= end && timer.seq < seq && __notReadyFor(timer) === 0;
+// Timers due by `end` and set before `seq`, immediates set before `immediates`, work asked for before `work`.
+const __readyNow = () => ({ end: __loop.now, seq: __loop.seq, immediates: __loop.seq, work: __loop.seq });
+// What was ready at the last look at the handles: immediates, due timers and finished work. All of it
+// runs before the next look, so a reply that has come since does not overtake it. The runtime's own timers that look at the handles
+// are none of it.
+function __nextReady() {
+  const { ready } = __loop;
+  if (!ready) return null;
+  const timer = __readyTimer(ready), work = __readyWork(ready);
+  const pick = __stepMacroPick(timer, work);
+  if (!pick) __loop.ready = null;
+  return pick && { timer, work, pick };
+}
+const __isPoller = (id) => __loop.pollers.some((poller) => poller() === id);
+const __isHeldBack = (timer) => (timer.due <= __loop.ready.end && __notReadyFor(timer) > 0) || __isPoller(timer.id);
+function __readyTimer({ end, seq, immediates }) {
+  const timer = __loop.macro.firstBut(__isHeldBack);
+  if (timer && !timer.immediate && timer.due <= end && timer.seq < seq) return timer;
+  // (it can stand behind a timer that is not ready)
+  const immediate = __loop.macro.firstImmediate();
+  return immediate && immediate.seq < immediates ? immediate : undefined;
+}
+function __readyWork({ end, work }) {
+  const first = __loop.internal.first();
+  return first && first.due <= end && first.id < work ? first : undefined;
+}
+// Node tells finished work (a hash, a file) while it looks at its handles, so the immediates that its
+// callbacks and promises have set come before the next look. New work does not: a chain of it would
+// hold up the sockets. Nor does a timer of 0 ms that was set just now: Node's takes 1 ms.
+function __takeFinished() {
+  if (!__loop.finished) return;
+  __loop.finished = false;
+  if (__loop.ready) __loop.ready.immediates = __loop.seq;
+  else __loop.ready = { ...__readyNow(), end: __loop.now - 1, work: 0 };
+}
+globalThis.__ttFinished = () => { __loop.finished = true; };
+// A timer that looks at the handles: what their callbacks have made ready comes before the next look.
+const __lookingAt = (poll) => () => {
+  poll();
+  __ttLooked();
+};
+globalThis.__ttLooked = () => {
+  __catchUpClock();
+  __loop.ready = __readyNow();
+};
+function __stepReady() {
+  // (a turn that goes on with due timers has not asked for it yet)
+  if (__loop.ready) __takeFinished();
+  __loop.ready ??= __readyNow();
+  __loop.finished = false;
+  const next = __nextReady();
+  if (!next) return false;
+  __firePicked(next.pick, next.timer, next.work);
+  return true;
+}
 // Node runs all the timers that are due before it looks at its handles again. True while one is left of
 // those that were set and due when the first of them ran; one set since waits for the next round, and
 // so does one whose whole delay is not over yet: the loop then sleeps for it.
+// The same goes for the rest that was ready, see __nextReady.
 globalThis.__ttTimerPhase = () => {
   const { phase } = __loop;
   if (__loop.handing.length) return true;
-  if (!phase) return false;
   __dropStaleTimers();
-  const next = __loop.macro.first();
+  const next = phase && __loop.macro.first();
   if (next && __isOfPhase(next, phase)) return true;
   __loop.phase = null;
-  return false;
+  __takeFinished();
+  return __nextReady() !== null;
 };
 // Fake mode: advance the fake clock, firing the fake timers in order (synchronous).
 // sinon's tick: every timer due in the range runs, also when one throws; the first error is

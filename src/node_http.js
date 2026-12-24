@@ -442,7 +442,11 @@ class __FetchAgent extends __Agent {
   removeSocket(socket, options) {
     super.removeSocket(socket, options);
     if (!socket.destroyed || globalThis.__ttNodeFeatures >= 26) return;
-    const name = this.getName(options), rest = this.sockets[name] ?? [];
+    // (the close of a connection is told at the end of the turn, when the next request has begun)
+    __realTimers.setImmediate(() => this._giveUp(this.getName(options)));
+  }
+  _giveUp(name) {
+    const rest = this.sockets[name] ?? [];
     if (!this.freeSockets[name] && rest.every((other) => other.connecting)) for (const other of rest) other[__kFetchLast] = true;
   }
   keepSocketAlive(socket) { return !socket[__kFetchLast] && super.keepSocketAlive(socket); }

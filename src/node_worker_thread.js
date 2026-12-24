@@ -44,6 +44,7 @@ function __wireAttach(record, key) {
       globalThis.__ttWirePost(key, data, ports, keys);
     },
     hear: () => __wireHear(record, key),
+    deliver: () => __portDeliver(record.id),
     close() { __wires.delete(key); globalThis.__ttWireClose(key); },
   });
 }
@@ -154,7 +155,7 @@ const __threadEnds = { exit: true, memory: true, lost: true };
 globalThis.__ttThreadPump = () => {
   for (const [key, thread] of [...__threadWorkers]) __threadHear(key, thread);
   __workerInbox();
-  for (const { wire } of [...__wires.values()]) wire?.hear();
+  for (const { wire } of [...__wires.values()]) { wire?.hear(); wire?.deliver(); }
   return true;
 };
 let __workerInbox = __noop;

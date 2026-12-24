@@ -186,6 +186,8 @@ struct Connection {
     more: bool,
     /// The pieces read in this round.
     pieces: u8,
+    /// Nothing had come when this round began.
+    quiet: bool,
 }
 /// The size of libuv's read buffer, and how many it fills before the other connections' turn.
 const READ_PIECE: usize = 65536;
@@ -214,6 +216,7 @@ impl Connection {
             broken: None,
             more: false,
             pieces: 0,
+            quiet: false,
         })
     }
     /// The socket of the system, which a connection over a stream of the guest has not.
@@ -306,6 +309,11 @@ impl Connection {
         matches!(self.socket, tls::Socket::Plain(_))
             && !(self.connecting || self.finishing || self.ack || self.write_closed)
     }
+    /// All that it has not given yet is still in the system.
+    #[cfg(unix)]
+    fn reads_from_system(&self) -> bool {
+        self.broken.is_none() && !self.opening() && self.socket.waits_for_peer()
+    }
     fn owes(&self) -> bool {
         self.sent < self.output.len() || self.socket.unsent()
     }
@@ -345,7 +353,7 @@ impl Connection {
     }
     fn read(&mut self, id: u64, events: &mut Vec<Value>) -> Result<()> {
         self.more = false;
-        if self.paused || self.read_closed {
+        if self.paused || self.read_closed || self.quiet {
             return Ok(());
         }
         if let Some(error) = self.broken.take() {
@@ -393,6 +401,8 @@ impl Connection {
             Some(error) => Err(error),
             None => self.flush(id, events),
         };
+        // (a peer that is gone sends no more, so nothing of it is for a later round)
+        self.quiet &= flushed.is_ok();
         self.read(id, events)?;
         match flushed {
             // it comes after the last piece
@@ -491,6 +501,8 @@ struct Transport {
     lingering: Vec<Lingering>,
     /// The connections that the present round has not come to.
     round: std::collections::VecDeque<u64>,
+    /// The guest has had something of this round, and those left in it are marked, see `quiet`.
+    judged: bool,
     ready: crate::ready_order::ReadyOrder,
     datagrams: crate::udp_compat::Datagrams,
 }
@@ -765,8 +777,43 @@ impl Transport {
             };
             self.poll_connection(id, &mut events);
         }
+        if !std::mem::replace(&mut self.judged, true) {
+            self.leave_out_quiet();
+        }
         Ok(json!({"events":events,"more":true}))
     }
+    /// Before the guest does anything in this round: the connections for which nothing has come yet read
+    /// nothing in it. What a peer in this same process sends from now on is for the next one, after all else
+    /// that is ready by then.
+    #[cfg(unix)]
+    fn leave_out_quiet(&mut self) {
+        let waiting = |id: &u64| self.connections[id].reads_from_system();
+        let asked: Vec<u64> = self.round.iter().copied().filter(waiting).collect();
+        let descriptor = |id: &u64| {
+            let tcp = self.connections[id].socket.tcp()?;
+            Some(std::os::fd::AsRawFd::as_raw_fd(tcp))
+        };
+        let mut polled: Vec<_> = asked
+            .iter()
+            .map(|id| libc::pollfd {
+                fd: descriptor(id).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: the vector is valid for its length, and its descriptors are open.
+        let count = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 0) };
+        if count < 0 {
+            return;
+        }
+        for (id, _) in (asked.iter().zip(&polled)).filter(|(_, polled)| polled.revents == 0) {
+            if let Some(connection) = self.connections.get_mut(id) {
+                connection.quiet = true;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    fn leave_out_quiet(&mut self) {}
     fn begin_round(&mut self, events: &mut Vec<Value>) {
         // the order in which something came for them, then the rest in the order in which they were
         // opened, and none that this round accepts
@@ -779,7 +826,10 @@ impl Transport {
         self.round.extend(rest);
         for connection in self.connections.values_mut() {
             connection.pieces = 0;
+            // what comes right behind the start of a connection is for the next round too
+            connection.quiet = connection.connecting;
         }
+        self.judged = false;
         self.lingering.retain_mut(Lingering::drain);
         for server in self.listeners.keys().copied().collect::<BTreeSet<_>>() {
             accept_completed(server, self.accept(server, events), events);

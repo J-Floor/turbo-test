@@ -43,11 +43,12 @@ function __tcpStopPoll() {
 function __tcpPreparePoll() {
   if (!__tcpSockets.size && !__tcpServers.size) { __tcpStopPoll(); return false; }
   if (!__tcpReferenced() && !__tcpOtherWork()) { __tcpStopPoll(); return false; }
-  if (__tcpPollTimer === null) __tcpPollTimer = __realTimers.setTimeout(__tcpPoll, 1);
+  if (__tcpPollTimer === null) __tcpPollTimer = __realTimers.setTimeout(__tcpPollStep, 1);
   return true;
 }
 globalThis.__ttTcpPreparePoll = __tcpPreparePoll;
 __loop.pollers.push(() => __tcpPollTimer);
+const __tcpPollStep = __lookingAt(__tcpPoll);
 // Readiness is a poll phase, so recursively queued immediates cannot starve socket events.
 globalThis.__ttTcpPump = () => { __tcpStopPoll(); return __tcpPoll(); };
 function __tcpPoll() {
