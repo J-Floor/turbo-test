@@ -1,7 +1,10 @@
 // Vitest v5 shared APIs; Jest retains its own assertion and mock contract.
 function __v5AsyncAssertion(assertion, site, kind, owner, soft) {
   if (globalThis.__ttJestProject || !owner) return assertion;
-  const promise = soft ? assertion.then(__noop, owner.failWith) : assertion;
+  // Vitest's assertion settles after this many jobs: what the test goes on with comes after the
+  // jobs of the code under test that the same rejection started.
+  const recorded = assertion.finally(__noop);
+  const promise = soft ? recorded.then(__noop, owner.failWith) : recorded;
   let awaited = false;
   promise.catch(__noop);
   owner.promises.push({ promise, awaited: () => awaited });
