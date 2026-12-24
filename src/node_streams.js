@@ -1,6 +1,6 @@
 // In-memory Node stream lifecycle. Host sockets/processes supply their own I/O.
 // Legacy consumers call Stream.call(this); an ES class cannot provide that API.
-function __Stream() { this._ev = Object.create(null); }
+function __Stream() { __EventEmitter.call(this); }
 Object.setPrototypeOf(__Stream, __EventEmitter);
 Object.setPrototypeOf(__Stream.prototype, __EventEmitter.prototype);
 __Stream.prototype.pipe = function(destination, options) { return __legacyPipe(this, destination, options); };
@@ -256,7 +256,7 @@ function __readableCanPush(state) {
 }
 function __readableDecoderTail(state) {
   if (!state.decoder) return;
-  const tail = state.decoder.decode();
+  const tail = state.decoder.end();
   if (tail && tail.length) { state.buffer.push(tail); state.length += tail.length; }
 }
 function __readablePushEof(stream) {
@@ -279,7 +279,7 @@ function __readableIsEmptyValue(state, value) {
   return !state.objectMode && (value === undefined || value.length === 0);
 }
 function __readableDecodePush(state, value) {
-  return state.decoder && Buffer.isBuffer(value) ? state.decoder.decode(value, { stream: true }) : value;
+  return state.decoder && Buffer.isBuffer(value) ? state.decoder.write(value) : value;
 }
 function __readableIsEmptyDecoded(state, chunk) {
   return !state.objectMode && typeof chunk === 'string' && chunk.length === 0;
@@ -463,17 +463,16 @@ function __readableEndSchedule(stream) {
   state.endScheduled = true;
   __streamTick(() => { state.endScheduled = false; __readableEndNow(stream); });
 }
-// Node's setEncoding: install a StringDecoder (TextDecoder) and re-decode what is already
+// Node's setEncoding: install a StringDecoder and re-decode what is already
 // buffered so later fromList calls return strings.
 function __readableSetEncoding(stream, encoding) {
   const state = stream._rs;
-  state.encoding = encoding;
-  const name = /^utf-?8$/i.test(encoding) ? 'utf-8' : encoding;
-  state.decoder = new TextDecoder(name, { ignoreBOM: true });
+  state.decoder = new __StringDecoder(encoding);
+  state.encoding = state.decoder.encoding;
   const pending = state.buffer.splice(0);
   state.length = 0;
   let content = '';
-  for (const chunk of pending) content += Buffer.isBuffer(chunk) ? state.decoder.decode(chunk, { stream: true }) : chunk;
+  for (const chunk of pending) content += Buffer.isBuffer(chunk) ? state.decoder.write(chunk) : chunk;
   if (content) { state.buffer.push(content); state.length = content.length; }
   return stream;
 }
@@ -811,7 +810,7 @@ __Readable.from = __ReadableMethods.from;
 // Node's unshift(): push to the front of the buffer so a consumer can put back what read()
 // returned. Only used from user code; forwards to the buffer tail of push semantics.
 function __readableUnshiftStore(stream, state, value) {
-  const chunk = state.decoder && Buffer.isBuffer(value) ? state.decoder.decode(value, { stream: true }) : value;
+  const chunk = state.decoder && Buffer.isBuffer(value) ? state.decoder.write(value) : value;
   state.buffer.unshift(chunk);
   // Count the length of what's actually buffered (the decoded string under a decoder), so
   // state.length matches __readableBufferChunk / __readableSetEncoding and later read(n)

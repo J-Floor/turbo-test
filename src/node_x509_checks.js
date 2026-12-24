@@ -144,5 +144,5 @@ function __x509Verified(parts, key) {
   // both places that name the algorithm must agree
   if (algorithm !== __keyRecords.get(key).algorithm || !parts.inner.equals(parts.outer)) return false;
   if (digest === 'pss') return __x509VerifyPss(parts, __keyRecords.get(key));
-  return __verify(digest, parts.signed, key, parts.signature);
+  return __verifyOneShot(digest, parts.signed, key, parts.signature);
 }

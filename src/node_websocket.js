@@ -130,7 +130,7 @@ function __wsPayload(data) {
   return { opcode: binary ? 2 : 1, size: bytes.length, payload: () => bytes };
 }
 function __wsRefused(response, key, protocols) {
-  const accept = __createHash('sha1').update(key + __wsGuid).digest('base64');
+  const accept = __crypto.createHash('sha1').update(key + __wsGuid).digest('base64');
   if (String(response.headers.upgrade).toLowerCase() !== 'websocket') return 'Server did not set Upgrade header';
   if (response.headers['sec-websocket-accept'] !== accept) return 'Incorrect hash received in Sec-WebSocket-Accept header';
   const protocol = response.headers['sec-websocket-protocol'];

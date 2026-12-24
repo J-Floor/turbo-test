@@ -2688,7 +2688,7 @@ function __hashEncoding(enc) {
   return normalized;
 }
 function __hashHexBytes(data) {
-  if (data.length % 2) throw Object.assign(new TypeError('The hex encoding is invalid for data of odd length'), { code: 'ERR_INVALID_ARG_VALUE' });
+  if (data.length % 2) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid for data of length ${data.length}. Received 'hex'`);
   const bytes = [];
   for (let i = 0; i < data.length; i += 2) {
     const pair = data.slice(i, i + 2);
@@ -2718,7 +2718,7 @@ function __hashStringBytes(data, encoding) {
 }
 function __hashBytes(data, encoding) {
   if (typeof data === 'string') return __hashStringBytes(data, encoding);
-  if (!ArrayBuffer.isView(data)) throw Object.assign(new TypeError('The data argument must be a string, Buffer, TypedArray, or DataView'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (!ArrayBuffer.isView(data)) throw __usageTypeError('data', 'argument', 'string or an instance of Buffer, TypedArray, or DataView', data);
   return new Uint8Array(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
 }
 function __hashOutput(bytes, encoding) {
@@ -2729,32 +2729,10 @@ function __hashOutput(bytes, encoding) {
   if (enc === 'utf16le') return __hashUtf16Output(bytes);
   return globalThis.Buffer.from(bytes).toString(enc);
 }
-function __hashFinalized() { throw __hashError('Digest already called', 'ERR_CRYPTO_HASH_FINALIZED'); }
 function __hashDigest(name, bytes) {
   if (name === 'sha1') return globalThis.__ttSha1(bytes);
   if (name === 'sha256') return globalThis.__ttSha256(bytes);
   return globalThis.__ttCryptoHashes('hash-' + name, new Uint8Array(), bytes, 0, 0);
-}
-function __hashObject(name, chunks) {
-  let finalized = false;
-  const check = () => { if (finalized) __hashFinalized(); };
-  return {
-    update(data, encoding) { check(); chunks.push(__hashBytes(data, encoding)); return this; },
-    copy() { check(); return __hashObject(name, chunks.slice()); },
-    digest(encoding) {
-      check();
-      const output = new Uint8Array(__hashDigest(name, globalThis.Buffer.concat(chunks)));
-      finalized = true;
-      chunks.length = 0;
-      return __hashOutput(output, encoding);
-    },
-  };
-}
-function __createHash(algorithm) {
-  if (typeof algorithm !== 'string') throw Object.assign(new TypeError('The algorithm argument must be a string'), { code: 'ERR_INVALID_ARG_TYPE' });
-  const name = __cryptoHashFind(algorithm);
-  if (!name) throw new Error(`Digest method not supported: ${algorithm}`);
-  return __hashObject(name, []);
 }
 // WebCrypto SubtleCrypto uses the native keyed-hash, AES-GCM and entropy backends.
 const __subtleKeyMaterial = new WeakMap();
@@ -2948,8 +2926,6 @@ const __crypto = {
   randomFillSync: __randomFillSync,
   getRandomValues: __getRandomValues,
   randomInt: (min, max) => { if (max === undefined) { max = min; min = 0; } return min + (__pseudoRandomBytes(4).reduce((a, x) => a * 256 + x, 0) % (max - min)); },
-  createHash: __createHash,
-  createHmac: __cryptoCreateHmac,
   // Backend-only capabilities stay explicit errors in the lean DOM profile.
   createCipheriv: __runtimeBackendUnavailable('crypto.createCipheriv'),
   createDecipheriv: __runtimeBackendUnavailable('crypto.createDecipheriv'),
@@ -2959,7 +2935,7 @@ const __crypto = {
   scryptSync: __runtimeBackendUnavailable('crypto.scryptSync'),
   timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
 };
-Object.assign(__crypto, __nodeCryptoHashes);
+Object.assign(__crypto, __nodeCryptoHashes); // Hash and Hmac: src/node_crypto_classes.js
 for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'scrypt', 'createSecretKey', 'createECDH', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
   __crypto[name] = __runtimeBackendUnavailable('crypto.' + name);
 }

@@ -1,4 +1,4 @@
-// Real keyed hashes and key derivation over the native digest implementation.
+// The names of the digests, and what crypto lists.
 // The digests of src/crypto_compat.rs under the names OpenSSL knows them by (any case).
 const __cryptoHashAliases = new Map(Object.entries({
   md5: 'rsa-md5 md5withrsaencryption ssl3-md5',
@@ -28,39 +28,15 @@ function __cryptoHashAlgorithm(algorithm) {
   if (!name) throw Object.assign(new TypeError('Invalid digest: ' + algorithm), { code: 'ERR_CRYPTO_INVALID_DIGEST' });
   return name;
 }
-function __cryptoCreateHmac(algorithm, key, options) {
-  const name = __cryptoHashAlgorithm(algorithm);
-  const secret = __cryptoHashBytes(__cryptoKeyInput(key), options && options.encoding);
-  const chunks = [];
-  let finalized = false;
-  const api = {
-    update(data, encoding) {
-      if (finalized) throw Object.assign(new Error('Digest already called'), { code: 'ERR_CRYPTO_HASH_FINALIZED' });
-      chunks.push(__hashBytes(data, encoding)); return api;
-    },
-    digest(encoding) {
-      if (finalized) return __hashOutput(new Uint8Array(), encoding);
-      const bytes = globalThis.__ttCryptoHashes('hmac-' + name, secret, Buffer.concat(chunks), 0, 0);
-      finalized = true; chunks.length = 0; secret.fill(0);
-      return __hashOutput(new Uint8Array(bytes), encoding);
-    },
-  };
-  return api;
-}
-// crypto.hash(algorithm, data[, outputEncoding]), Node 21.7: createHash in one call.
+// The encoding that crypto.hash() writes, hex by default.
 function __cryptoOneShotEncoding(value) {
   if (value === undefined) return 'hex';
-  if (typeof value !== 'string') throw Object.assign(new TypeError('The "outputEncoding" argument must be of type string'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (typeof value !== 'string') throw __usageTypeError('outputEncoding', 'argument', 'string', value);
   if (value.toLowerCase() === 'buffer' || __hashEncoding(value)) return value;
   throw Object.assign(new TypeError("The argument 'outputEncoding' is invalid. Received '" + value + "'"), { code: 'ERR_INVALID_ARG_VALUE' });
 }
-function __cryptoHash(algorithm, data, outputEncoding) {
-  return __createHash(algorithm).update(data).digest(__cryptoOneShotEncoding(outputEncoding));
-}
-const __nodeCryptoHashes = { createHmac: __cryptoCreateHmac, hash: __cryptoHash };
-
-Object.assign(__nodeCryptoHashes, {
+const __nodeCryptoHashes = {
   getCiphers: () => ['cbc', 'ctr', 'ecb', 'gcm'].flatMap((mode) => ['128', '192', '256'].map((bits) => `aes-${bits}-${mode}`)).sort(),
   getHashes: __cryptoHashNames,
   getCurves: () => ['prime256v1', 'secp384r1', 'secp521r1'],
-});
+};

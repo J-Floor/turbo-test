@@ -7,6 +7,7 @@ use std::sync::Mutex;
 fn source_of(part: &str) -> Option<&'static str> {
     Some(match part {
         "assert" => include_str!("node_assert_more.js"),
+        "crypto" => include_str!("node_crypto_more.js"),
         "events" => include_str!("node_events_more.js"),
         "mime" => include_str!("node_mime.js"),
         "module" => include_str!("node_module_more.js"),

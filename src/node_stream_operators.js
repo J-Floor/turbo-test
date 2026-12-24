@@ -13,7 +13,13 @@ function __operatorOptions(options) {
   __validateAbortSignal(options.signal ?? undefined, 'options.signal');
   return options;
 }
-const __outOfRange = (name, wanted, value) => __codecError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${wanted}. Received ${value}`);
+// long whole numbers as Node writes them: 4_294_967_297
+function __rangeReceived(value) {
+  const whole = typeof value === 'bigint' || Number.isInteger(value);
+  if (!whole || (value <= 4294967296 && value >= -4294967296)) return __util.inspect(value);
+  return String(value).replace(/\B(?=(\d{3})+$)/g, '_') + (typeof value === 'bigint' ? 'n' : '');
+}
+const __outOfRange = (name, wanted, value) => __codecError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${wanted}. Received ${__rangeReceived(value)}`);
 function __integerWithin(name, value, min, max) {
   if (typeof value !== 'number') throw __usageTypeError(name, name.includes('.') ? 'property' : 'argument', 'number', value);
   const whole = Number.isInteger(value);

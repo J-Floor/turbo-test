@@ -182,6 +182,7 @@ pub(crate) fn shared_runtime_source() -> String {
                     include_str!("node_punycode.js"),
                     include_str!("node_perf_more.js"),
                     include_str!("node_small_names.js"),
+                    include_str!("node_crypto_classes.js"),
                     include_str!("node_names.js"),
                 ),
             ),
@@ -407,6 +408,7 @@ pub(crate) fn backend_runtime_source() -> String {
                 "/* __TT_NODE_SMALL_NAMES_BACKEND__ */",
                 concat!(
                     include_str!("node_small_names_backend.js"),
+                    include_str!("node_crypto_signers.js"),
                     include_str!("node_names_backend.js"),
                 ),
             ),

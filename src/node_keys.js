@@ -70,14 +70,19 @@ const __KeyObject = class KeyObject {
   constructor(token, type, der, algorithm) {
     if (token !== __keyToken) throw new TypeError('KeyObject cannot be constructed directly');
     __keyRecords.set(this, { type, der: Buffer.from(der), algorithm });
-    Object.defineProperties(this, {
-      type: { value: type, enumerable: true },
-      asymmetricKeyType: { value: algorithm, enumerable: type !== 'secret' },
-    });
   }
+  get type() { return __keyRecords.get(this).type; }
   get [Symbol.toStringTag]() { return 'KeyObject'; }
   static from(key) { return __keyFromCryptoKey(key); }
   toCryptoKey(algorithm, extractable, usages) { return __keyToCryptoKey(__keyRecords.get(this), algorithm, extractable, usages); }
+  equals(other) { return __keyEquals(this, other); }
+};
+class SecretKeyObject extends __KeyObject {
+  get symmetricKeySize() { return __keyRecords.get(this).der.length; }
+  export(options) { return __keyExportSecret(__keyRecords.get(this).der, options); }
+}
+class AsymmetricKeyObject extends __KeyObject {
+  get asymmetricKeyType() { return __keyRecords.get(this).algorithm; }
   get asymmetricKeyDetails() {
     const record = __keyRecords.get(this);
     if (__okpIs(record.algorithm)) return {};
@@ -85,22 +90,16 @@ const __KeyObject = class KeyObject {
     const [modulusLength, exponent] = globalThis.__ttRsa('details-' + record.type, record.der);
     return { modulusLength, publicExponent: BigInt(exponent) };
   }
-  equals(other) { return __keyEquals(this, other); }
-  export(options) {
-    const record = __keyRecords.get(this);
-    if (options && options.format === 'jwk') return __keyExportJwk(record, options);
-    const encryption = __keyExportOptions(record.type, options, record.algorithm);
-    const [der, label] = __keyExportBody(record, options, encryption);
-    return options.format === 'der' ? Buffer.from(der) : __keyPem(der, label);
-  }
-};
-class SecretKeyObject extends __KeyObject {
-  get asymmetricKeyDetails() { return undefined; }
-  get symmetricKeySize() { return __keyRecords.get(this).der.length; }
-  export(options) { return __keyExportSecret(__keyRecords.get(this).der, options); }
 }
-class PublicKeyObject extends __KeyObject {}
-class PrivateKeyObject extends __KeyObject {}
+function __keyExport(key, options) {
+  const record = __keyRecords.get(key);
+  if (options && options.format === 'jwk') return __keyExportJwk(record, options);
+  const encryption = __keyExportOptions(record.type, options, record.algorithm);
+  const [der, label] = __keyExportBody(record, options, encryption);
+  return options.format === 'der' ? Buffer.from(der) : __keyPem(der, label);
+}
+class PublicKeyObject extends AsymmetricKeyObject { export(options) { return __keyExport(this, options); } }
+class PrivateKeyObject extends AsymmetricKeyObject { export(options) { return __keyExport(this, options); } }
 const __keyClasses = { secret: SecretKeyObject, public: PublicKeyObject, private: PrivateKeyObject };
 function __keyObject(type, der, algorithm) { return new __keyClasses[type](__keyToken, type, der, algorithm); }
 function __keyExportSecret(bytes, options) {
@@ -257,11 +256,6 @@ function __keyHashName(algorithm) {
   const name = typeof algorithm === 'string' ? algorithm.toLowerCase().replace(/-/g, '').replace(/^(rsa|ecdsawith)/, '') : '';
   return ['sha1', 'sha224', 'sha256', 'sha384', 'sha512'].includes(name) ? name : undefined;
 }
-function __keyAlgorithm(algorithm) {
-  const name = __keyHashName(algorithm);
-  if (!name) __keyUnsupported('Signing digest ' + String(algorithm));
-  return name;
-}
 // the suffix of the native operation name for an ECDSA key's `dsaEncoding`: '' is DER
 function __keyDsaEncoding(input, record) {
   const encoding = input !== null && typeof input === 'object' ? input.dsaEncoding : undefined;
@@ -269,22 +263,10 @@ function __keyDsaEncoding(input, record) {
   if (encoding === 'ieee-p1363') return record.algorithm === 'ec' ? '-p1363' : '';
   throw __keyInvalidOption('dsaEncoding', encoding, 'is invalid');
 }
-// Node: an Ed25519 key signs without a digest; the others default to SHA-256. The SHA
-// digest is named before the native operation.
-function __keyDigestFor(record, algorithm) {
-  if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return ''; }
-  return (algorithm === null || algorithm === undefined ? 'sha256' : __keyAlgorithm(algorithm)) + ':';
-}
-// The padding counts for an RSA key only, as in Node: PKCS#1 v1.5 (1) is what is done here.
-function __keyCheckPadding(input, record) {
-  if (record.algorithm !== 'rsa' || __keyRecords.has(input) || input?.padding === undefined || input.padding === 1) return;
-  if (typeof input.padding !== 'number') throw __keyInvalidOption('padding', input.padding, 'is invalid');
-  __keyUnsupported('RSA signature padding ' + input.padding);
-}
 function __privateRecord(input) {
   if (__keyRecords.has(input)) {
     const record = __keyRecords.get(input);
-    if (record.type !== 'private') throw new TypeError('A private key is required');
+    if (record.type !== 'private') throw __codecError(TypeError, 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE', `Invalid key object type ${record.type}, expected private.`);
     return record;
   }
   if (input && __keyRecords.has(input.key)) return __privateRecord(input.key);
@@ -296,49 +278,8 @@ function __publicRecord(input) {
   return __keyRecords.get(__createPublicKey(input));
 }
 function __keyBufferSource(data) { return data instanceof ArrayBuffer ? new Uint8Array(data) : __hashBytes(data); }
-function __sign(algorithm, data, key, callback) {
-  if (callback !== undefined) __keyUnsupported('Asynchronous signing');
-  const record = __privateRecord(key);
-  __keyCheckPadding(key, record);
-  const operation = __keyDigestFor(record, algorithm) + 'sign' + __keyDsaEncoding(key, record);
-  return Buffer.from(__keyBackend(record.algorithm)(operation, __keyBufferSource(data), record.der));
-}
-function __verify(algorithm, data, key, signature, callback) {
-  if (callback !== undefined) __keyUnsupported('Asynchronous verification');
-  const record = __publicRecord(key);
-  __keyCheckPadding(key, record);
-  const operation = __keyDigestFor(record, algorithm) + 'verify' + __keyDsaEncoding(key, record);
-  return __keyBackend(record.algorithm)(operation, __keyBufferSource(data), record.der, __keyBufferSource(signature));
-}
-function __keyEnd(accumulator, data, encoding) {
-  if (typeof data === 'function' || typeof encoding === 'function') __keyUnsupported('Asynchronous signer completion');
-  if (data !== undefined && data !== null) accumulator.update(data, encoding);
-  return accumulator;
-}
-function __keyAccumulator(algorithm, verifying) {
-  __keyAlgorithm(algorithm);
-  const chunks = [];
-  let finalized = false;
-  const check = () => { if (finalized) throw new Error('Sign or verify already called'); };
-  const accumulator = {
-    update(data, encoding) { check(); chunks.push(__hashBytes(data, encoding)); return this; },
-    end(data, encoding) { return __keyEnd(this, data, encoding); },
-  };
-  const consume = () => { check(); finalized = true; const data = Buffer.concat(chunks); chunks.length = 0; return data; };
-  if (verifying) accumulator.verify = (key, signature, encoding) => {
-    __okpRejectAccumulated(__publicRecord(key));
-    return __verify(algorithm, consume(), key, __hashBytes(signature, encoding));
-  };
-  else accumulator.sign = (key, encoding) => {
-    __okpRejectAccumulated(__privateRecord(key));
-    return __hashOutput(__sign(algorithm, consume(), key), encoding);
-  };
-  return accumulator;
-}
 const __nodeKeys = {
   KeyObject: __KeyObject, createSecretKey: __createSecretKey, createECDH: __createECDH, ECDH, generateKeyPairSync: __generateKeyPairSync, generateKeyPair: __generateKeyPair,
   createPrivateKey: __createPrivateKey, createPublicKey: __createPublicKey,
-  sign: __sign, verify: __verify, diffieHellman: __diffieHellman,
-  createSign: (algorithm) => __keyAccumulator(algorithm, false),
-  createVerify: (algorithm) => __keyAccumulator(algorithm, true),
+  diffieHellman: __diffieHellman, // sign, verify and their classes: src/node_crypto_signers.js
 };
