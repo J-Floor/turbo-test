@@ -371,7 +371,7 @@ function __monitorEventLoopDelay(options = {}) {
 if (typeof globalThis.performance === 'undefined') {
   // now(): ms on the real clock since timeOrigin, the runtime's start (turbo-test#178; it was a
   // constant 0)
-  globalThis.performance = { now: () => __loop.elapsed() - __perfOrigin, timeOrigin: __perfOrigin };
+  globalThis.performance = { now: () => __preciseNow(), timeOrigin: __perfOrigin };
 }
 __perfInstall(globalThis.performance);
 for (const type of [__PerformanceEntry, __PerformanceMark, __PerformanceMeasure, __PerformanceResourceTiming, __PerformanceObserver, __PerformanceObserverEntryList]) {

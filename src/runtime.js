@@ -251,12 +251,21 @@ const __loop = {
 // evaluated into the cached framework snapshot, so the runner resets it at each run through
 // __ttRunStart (#448); a value captured here alone would be the snapshot's creation time.
 let __perfOrigin = __loop.realNow();
+let __uptimeAtOrigin = 0;
+// seconds since the origin: by Date until a run starts (the snapshot is made without natives), then
+// the native, kept because `document.open()` empties the window it is on
+let __uptime = () => (__loop.realNow() - __perfOrigin) / 1000;
 globalThis.__ttRunStart = (started) => {
   __loop.lastWall = __loop.realNow();
   __perfOrigin = started ?? __loop.lastWall;
+  __uptime = globalThis.__ttUptime;
+  __uptimeAtOrigin = started === undefined ? __uptime() * 1000 : 0;
   if (globalThis.performance && !__loop.fake) globalThis.performance.timeOrigin = __perfOrigin;
   __perfReset();
 };
+// The ms since the origin and their fraction, for performance.now() and process.hrtime(). Timers go
+// by whole ms, as Node's do.
+function __preciseNow() { return __uptime() * 1000 - __uptimeAtOrigin + __loop.waited; }
 // process.hrtime on the real clock (Node's [seconds, nanoseconds]; `prev` gives the difference)
 function __hrtimeOf(ms, prev) {
   const secs = Math.floor(ms / 1000);
@@ -270,7 +279,7 @@ function __hrtimeOf(ms, prev) {
   }
   return [secs, nanos];
 }
-function __realHrtime(prev) { return __hrtimeOf(__loop.elapsed() - __perfOrigin, prev); }
+function __realHrtime(prev) { return __hrtimeOf(__preciseNow(), prev); }
 __realHrtime.bigint = () => { const [s, n] = __realHrtime(); return BigInt(s) * 1000000000n + BigInt(n); };
 // One scheduled timer: where it runs (`fake` clock or real), its delay, interval and captured
 // callback. A Node-style handle (Timeout / Immediate, below) keeps it so refresh() can re-arm it.
@@ -288,9 +297,13 @@ function __arm(s) {
     const due = s.immediate ? turn : __loop.now + Math.max(0, s.delay | 0);
     // `ord`: where the timer runs. A zero-delay timer (`clamped`) is due now but runs where Node's
     // 1 ms timer does, after the immediates and messages queued alongside it (turbo-test#237)
-    __loop.macro.add({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, spec: s, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate });
+    __loop.macro.add({ id: s.id, seq: __loop.seq++, due, ord: s.clamped ? due + 1 : due, spec: s, cb: s.cb, interval: s.interval, gen: __loop.gen, immediate: s.immediate, ready: __readyAt(s.immediate ? 0 : s.delay | 0) });
   }
 }
+// `due` counts whole ms, which can be up to 1 ms more than the time that has passed. By `ready`, on
+// the precise clock, no timer runs before its whole delay is over.
+const __readyAt = (delay) => (delay > 0 ? __preciseNow() + delay : 0);
+const __notReadyFor = (m) => (m.ready > 0 ? Math.max(0, Math.ceil(m.ready - __preciseNow())) : 0);
 // The spec of the timer __schedule armed last: __newTimer reads it right after the call, so the
 // async-hooks wrapper that replaces __schedule (node_async_hooks.js) still sees every timer.
 let __lastSpec = null;
@@ -461,7 +474,7 @@ function __fireInternalTimer(it) {
 function __fireMacroTimer(m) {
   __loop.turn = __loop.now = Math.max(__loop.now, m.due);
   if (m.interval == null) { __clearTimer(m.id); __loop.macro.remove(m); }
-  else { m.ord = m.due = __loop.now + m.interval; __loop.macro.moved(m); }
+  else { m.ord = m.due = __loop.now + m.interval; m.ready = __readyAt(m.interval); __loop.macro.moved(m); }
   __loop.inImmediate = m.immediate;
   try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); } finally { __loop.inImmediate = false; }
 }
@@ -472,7 +485,7 @@ function __stepMacroPick(m, it) {
   // sets one after the other does not hold up its file operations.
   const inCallOrder = m && (m.immediate || m.ord > m.due);
   const useInternal = it && (!m || it.due < m.due || (inCallOrder && it.due === m.due && it.id < m.seq));
-  return { useInternal, due: useInternal ? it.due : m.due };
+  return { useInternal, due: useInternal ? it.due : m.due, left: () => (useInternal ? 0 : __notReadyFor(m)) };
 }
 // While the drive loop waits on a real handle (a socket, a child process) the clock follows real
 // time and never jumps: true while the next timer is not due yet.
@@ -484,7 +497,7 @@ globalThis.__ttPaced = () => {
 // the clock may jump, or already follows a handle this turn. A jumped clock runs ahead of the times
 // the system gives to files and processes, which the file could compare with its own.
 globalThis.__ttRealWait = () => (__loop.outside && !__loop.paced ? globalThis.__ttNextMacroDelay() : -1);
-function __followRealClock(due) {
+function __followRealClock({ due, left }) {
   if (!__loop.paced) { __loop.pacedSince = null; return false; }
   __loop.paced = false;
   // all the real time since the last turn, past the next timer too: with a 1 ms poll timer
@@ -492,7 +505,7 @@ function __followRealClock(due) {
   const real = __loop.realNow();
   __loop.now += Math.max(0, real - __loop.pacedSince);
   __loop.pacedSince = real;
-  return due > __loop.now;
+  return due > __loop.now || left() > 0;
 }
 // A timer is set: the work done since the last turn counts for the timers already set, not for this
 // one.
@@ -522,12 +535,13 @@ __loop.stepMacro = function () {
   const it = __loop.internal.first();
   const pick = __stepMacroPick(m, it);
   if (!pick) return false;
-  if (__followRealClock(pick.due)) return true;
+  if (__followRealClock(pick)) return true;
   // The clock is the real time plus the waits it jumps over. The work since the last turn counts
   // first, so a chain of short timers cannot hold up the timers already due; only what is then
   // left of the wait is a jump.
   __loop.now += wallDelta;
   if (pick.due > __loop.now) __loop.waited += pick.due - __loop.now;
+  __loop.waited += pick.left();
   if (pick.useInternal) __fireInternalTimer(it);
   else __fireInPhase(m);
   return true;
@@ -1186,10 +1200,13 @@ globalThis.__ttNextWait = () => {
   const ids = __loop.pollers.map((poller) => poller());
   return __nextMacroDelay((timer) => ids.includes(timer.id));
 };
+const __waitOfDue = (timer, due) => (timer?.due === due ? __notReadyFor(timer) : 0);
 function __nextMacroDelay(skipped) {
   __dropStaleTimers();
-  const due = Math.min(__loop.macro.firstBut(skipped)?.due ?? Infinity, __loop.internal.first()?.due ?? Infinity);
-  return due === Infinity ? -1 : Math.max(0, due - __loop.now);
+  const timer = __loop.macro.firstBut(skipped);
+  const due = Math.min(timer?.due ?? Infinity, __loop.internal.first()?.due ?? Infinity);
+  if (due === Infinity) return -1;
+  return due > __loop.now ? due - __loop.now : __waitOfDue(timer, due);
 }
 
 // ---- TextEncoder/TextDecoder (host globals; bare V8 has none) ----

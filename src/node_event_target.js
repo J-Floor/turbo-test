@@ -47,7 +47,7 @@ const __NodeEvent = class Event {
   #cancelable; #bubbles; #composed; #trusted;
   #defaultPrevented = false;
   #stopped = false;
-  #timeStamp = __loop.elapsed() - __perfOrigin;
+  #timeStamp = __preciseNow();
   constructor(type, options = undefined) {
     if (arguments.length === 0) throw __targetMissing('type');
     __checkEventOptions(options);
