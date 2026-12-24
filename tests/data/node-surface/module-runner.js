@@ -4,7 +4,8 @@
 // where the name is undefined.
 import { it, expect } from 'vitest';
 import process_, { argv0, execArgv, title } from 'node:process';
-import stream, { compose, duplexPair } from 'node:stream';
+import crypto, { argon2Sync } from 'node:crypto';
+import stream, { duplexPair } from 'node:stream';
 import { codes, crc32 } from 'node:zlib';
 import * as util from 'node:util';
 import { createRequire } from 'node:module';
@@ -20,7 +21,7 @@ it('reads the names the built-ins have', () => {
 });
 
 it('keeps an unsupported name undefined for require() and the default import', () => {
-  expect([stream.compose, require('node:stream').compose, require('node:util').MIMEType]).toEqual([undefined, undefined, undefined]);
-  expect('compose' in stream).toBe(false);
-  expect(typeof compose).toBe(process.env.TURBO_VITE_MODULES ? 'function' : 'undefined');
+  expect([crypto.argon2Sync, require('node:crypto').argon2Sync, require('node:assert').CallTracker]).toEqual([undefined, undefined, undefined]);
+  expect('argon2Sync' in crypto).toBe(false);
+  expect(typeof argon2Sync).toBe(process.env.TURBO_VITE_MODULES ? 'function' : 'undefined');
 });

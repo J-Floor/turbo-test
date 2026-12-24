@@ -156,7 +156,7 @@ function __setV8Flags(flags) {
     else if (/^--expose[-_]gc$/.test(flag)) __vmExposeGc(true);
   }
 }
-const __v8 = { serialize: (value) => Buffer.from(globalThis.__ttV8Serialize(value)), deserialize: (bytes) => { if (!ArrayBuffer.isView(bytes)) throw new TypeError('buffer must be a TypedArray or DataView'); return globalThis.__ttV8Deserialize(bytes); }, getHeapStatistics: __heapStatistics, setFlagsFromString: (flags) => __setV8Flags(flags) }; __v8.default = __v8;
+const __v8 = { getHeapStatistics: __heapStatistics, setFlagsFromString: (flags) => __setV8Flags(flags) }; __v8.default = __v8;
 /* __TT_NODE_DNS__ */
 /* __TT_NODE_TLS_CA__ */
 /* __TT_NODE_ASYNC_CONTEXT__ */

@@ -1,7 +1,6 @@
 // TLS on a connection that is there already: tls.connect({ socket }) and new tls.TLSSocket(stream),
 // as for a tunnel through a proxy. A socket of the system changes hands. Any other Duplex stays
 // what it is: rustls gets what it reads, and it writes what rustls has to say.
-const __TLS_ADDRESSES = ['localAddress', 'localPort', 'localFamily', 'remoteAddress', 'remotePort', 'remoteFamily'];
 const __tlsGone = (socket) => socket._tcpId === null || socket._tcpNativeClosed;
 const __tlsIsSystems = (raw) => raw instanceof __TcpSocket && !(raw instanceof __TlsSocket);
 // What the listeners of the raw socket had not read yet belongs to TLS.
@@ -18,8 +17,8 @@ function __tlsTakeOver(socket, raw) {
   try { __tcpNative('wrap', { id, tls: socket._tls.context }, unread); }
   catch (error) { socket.destroy(error); return; }
   raw._tcpId = null; raw._tcpNativeClosed = true; raw._tcpClearTimeout();
-  for (const name of __TLS_ADDRESSES) socket[name] = raw[name];
-  socket.connecting = false; socket.pending = false;
+  socket._tcpEnds = raw._tcpEnds;
+  socket.connecting = false;
   socket._tcpAttach(id);
 }
 // after what the raw socket still has to write
@@ -45,7 +44,7 @@ function __tlsStreamEnd(socket) {
   __tlsPump(socket);
 }
 function __tlsCarry(socket, raw) {
-  socket._tls.stream = raw; socket.connecting = false; socket.pending = false;
+  socket._tls.stream = raw; socket.connecting = false;
   socket._tcpId = __tcpNative('over', { tls: socket._tls.context }).id;
   __tcpOwnedSockets.add(socket);
   raw.on('data', (chunk) => __tlsStreamRead(socket, raw, chunk));

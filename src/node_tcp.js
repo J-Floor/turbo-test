@@ -160,7 +160,6 @@ function __tcpFromDescriptor(socket, { fd, readable = true, writable = true }) {
   let opened;
   try { opened = __tcpNative('open', request); }
   catch (error) { throw Object.assign(new TypeError(error.message), { code: error.code }); }
-  socket.pending = false;
   __tcpResource(socket, 'TCPWRAP');
   socket._tcpAttach(opened.id);
   if (request.readable) __tcpLater(() => { if (!socket.destroyed) socket.read(0); });
@@ -199,8 +198,8 @@ class __TcpSocket extends __Duplex {
     super(__tcpSocketOptions(options));
     this._tcpId = null; this._tcpRef = true; this._tcpWrite = null; this._tcpFinal = null;
     this._tcpNoDelay = options.noDelay === undefined ? null : Boolean(options.noDelay); this._tcpKeepAlive = null; this._tcpNativeClosed = false; this._tcpTimeout = 0; this._tcpTimeoutId = null; this._tcpTimeoutDue = null;
-    this.connecting = false; this.pending = true; this.allowHalfOpen = Boolean(options.allowHalfOpen);
-    this.bytesRead = 0; this._tcpSentBytes = 0; this._tcpPaused = false; this._tcpHeld = false; this._tcpLingers = false; this.timeout = 0;
+    this.connecting = false; this._tcpEnds = {}; this.allowHalfOpen = Boolean(options.allowHalfOpen);
+    this._tcpGotBytes = 0; this._tcpSentBytes = 0; this._tcpPaused = false; this._tcpHeld = false; this._tcpLingers = false; this.timeout = 0;
     this.on('close', () => { this._tcpClearTimeout(); __tcpOwnedSockets.delete(this); __tcpDestroyResource(this); });
     if (options.signal) __tcpFollow(this, options.signal);
     if (options.fd !== undefined) __tcpFromDescriptor(this, options);
@@ -268,12 +267,15 @@ class __TcpSocket extends __Duplex {
     __tcpNative('end', { id: this._tcpId }); __tcpPreparePoll();
   }
   _destroy(error, callback) {
-    this.connecting = false; this.pending = false; __tcpEndTrial(this);
+    this.connecting = false; __tcpEndTrial(this);
     if (this._tcpId !== null) { __tcpNative('close', { id: this._tcpId, linger: this._tcpLingers }); __tcpSockets.delete(this._tcpId); }
     this._tcpId = null; this._tcpNativeClosed = true;
     this._tcpHadError = Boolean(error);
     this._tcpClearTimeout(); __tcpPreparePoll(); __tcpCancelWrite(this); callback(error);
   }
+  get pending() { return this._tcpId === null || this.connecting; }
+  get bufferSize() { return this._tcpId === null && !this.connecting ? undefined : this.writableLength; }
+  get bytesRead() { return this._tcpGotBytes; }
   // Everything that was written, also what still waits to be sent.
   get bytesWritten() {
     const waiting = this._ws.buffered.reduce((size, { chunk }) => size + chunk.length, 0);
@@ -336,15 +338,25 @@ class __TcpSocket extends __Duplex {
   ref() { return __tcpReference(this, true); }
   unref() { return __tcpReference(this, false); }
 }
+// the two ends of the connection, once it is there
+for (const name of ['remoteAddress', 'remoteFamily', 'remotePort', 'localAddress', 'localPort', 'localFamily']) {
+  Object.defineProperty(__TcpSocket.prototype, name, { get() { return this._tcpEnds?.[name]; }, enumerable: true });
+}
+// Node's sockets have these as their own, for spies
+for (const name of ['end', 'pause', 'resume', 'read']) {
+  const inherited = __Duplex.prototype[name];
+  Object.defineProperty(__TcpSocket.prototype, name, { value: { [name](...args) { return inherited.apply(this, args); } }[name], writable: true, enumerable: true, configurable: true });
+}
+Object.defineProperties(__TcpSocket.prototype, { pending: { configurable: true }, bytesRead: { enumerable: true }, bytesWritten: { enumerable: true } });
 function __tcpConnected(socket, event) {
   __tcpEndTrial(socket);
-  Object.assign(socket, event.address); socket.connecting = false; socket.pending = false;
+  socket._tcpEnds = event.address ?? {}; socket.connecting = false;
   socket._tcpActivity(); socket.emit('connect'); socket.emit('ready');
   socket._tcpSend(); if (socket._tcpFinal) socket._tcpFinish();
 }
 function __tcpSecured(socket, event) { socket._tlsSecured(event.tls); }
 function __tcpData(socket, event) {
-  const bytes = Buffer.from(event.data, 'base64'); socket.bytesRead += bytes.length; socket._tcpActivity();
+  const bytes = Buffer.from(event.data, 'base64'); socket._tcpGotBytes += bytes.length; socket._tcpActivity();
   if (!socket.push(bytes)) socket._tcpPause(true);
 }
 function __tcpEnd(socket) {
@@ -432,9 +444,9 @@ class __TcpServer extends __EventEmitter {
     __tcpValidateOptions(options); this._tcpOptions = options;
     this._tcpId = null; this._tcpRef = true; this._tcpAddress = null; this._tcpConnections = new Set(); this._tcpClosing = false;
     this._tcpRound = 0; // of listen() and close(): one that waits for a name ends with the next one
-    this.listening = false;
     if (listener) this.on('connection', listener);
   }
+  get listening() { return this._tcpId !== null; }
   listen(...args) {
     const held = __tcpHeldServer(args);
     const { options, callback } = __tcpArguments(args);
@@ -453,7 +465,7 @@ class __TcpServer extends __EventEmitter {
   }
   _tcpListen(options, held) {
     const result = held ? { id: held._tcpId, address: held._tcpAddress } : __tcpListenAt(this, options);
-    this._tcpId = result.id; this._tcpAddress = result.address; this.listening = true; this._tcpClosing = false;
+    this._tcpId = result.id; this._tcpAddress = result.address; this._tcpClosing = false;
     __tcpServers.set(result.id, this); __tcpReference(this, this._tcpRef);
     if (held) this._tlsRenew?.();
     __tcpLater(() => { if (this.listening) this.emit('listening'); });
@@ -464,7 +476,7 @@ class __TcpServer extends __EventEmitter {
     if (event.kind === 'serverError') { this.emit('error', __tcpFailure(event.error)); return; }
     if (this._tcpConnections.size >= (this.maxConnections ?? Infinity)) { __tcpNative('close', { id: event.id }); this.emit('drop', event.address); return; }
     const socket = this._tcpAccepted(); __tcpResource(socket, 'TCPWRAP'); socket._tcpAttach(event.id);
-    Object.assign(socket, event.address, { server: this, _server: this }); socket.pending = false; this._tcpConnections.add(socket);
+    socket._tcpEnds = event.address ?? {}; Object.assign(socket, { server: this, _server: this }); this._tcpConnections.add(socket);
     socket.once('close', () => { this._tcpConnections.delete(socket); this._tcpCheckClosed(); });
     this.emit('connection', socket);
   }
@@ -475,7 +487,7 @@ class __TcpServer extends __EventEmitter {
     this._tcpRound++;
     if (callback) this.once('close', () => callback(error));
     if (__tcpServers.delete(this._tcpId)) __tcpNative('close', { id: this._tcpId });
-    this._tcpId = null; this._tcpAddress = null; this.listening = false; this._tcpClosing = true;
+    this._tcpId = null; this._tcpAddress = null; this._tcpClosing = true;
     __tcpPreparePoll(); this._tcpCheckClosed(); return this;
   }
   _tcpCheckClosed() {
@@ -499,7 +511,7 @@ function __tcpEvent(event) {
 }
 function __tcpReset() {
   __tcpStopPoll();
-  for (const socket of __tcpOwnedSockets) { socket._tcpClearTimeout(); socket.destroyed = true; socket.closed = true; socket._tcpId = null; socket._tcpNativeClosed = true; }
+  for (const socket of __tcpOwnedSockets) { socket._tcpClearTimeout(); Object.assign(socket._life, { destroyed: true, closed: true }); socket._tcpId = null; socket._tcpNativeClosed = true; }
   if (__tcpUsed) __tcpNative('reset');
   __tcpSockets.clear(); __tcpOwnedSockets.clear(); __tcpServers.clear(); __tcpUsed = false;
   __tcpAutoSelectFamily = true; __tcpAutoSelectFamilyTimeout = 250;

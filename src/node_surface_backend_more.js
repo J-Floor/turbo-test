@@ -5,16 +5,16 @@ for (const name of ['WebSocket', 'CloseEvent', 'MessageEvent']) {
   const own = name === 'CloseEvent' ? __CloseEvent : undefined;
   if (!(name in __http)) Object.defineProperty(__http, name, { get: () => globalThis[name] ?? own, enumerable: true, configurable: true });
 }
-__addUnsupported(__http, 'http', 'WebSocket CloseEvent MessageEvent');
+__addUnsupported(__http, 'http', 'WebSocket CloseEvent MessageEvent setGlobalProxyFromEnv');
 __addUnsupported(__http, 'http', '_connectionListener');
 __addMissing(__cluster, { _maxListeners: undefined });
-__addUnsupported(__net, 'net', '_createServerHandle _normalizeArgs _setSimultaneousAccepts');
+__addUnsupported(__net, 'net', '_createServerHandle _normalizeArgs _setSimultaneousAccepts BoundSocket');
 __addUnsupported(__childProcess, 'child_process', '_forkChild');
 __addUnsupported(__dgram, 'dgram', '_createSocketHandle');
 
 // node:crypto's names no implementation here has: Node 22 has Cipher and Decipher as undefined
 __addMissing(__crypto, { Cipher: undefined, Decipher: undefined });
-__addUnsupported(__crypto, 'crypto', 'Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH Hash Hmac Sign Verify checkPrime checkPrimeSync createDiffieHellman createDiffieHellmanGroup createECDH generateKey generateKeySync generatePrime generatePrimeSync getCipherInfo getDiffieHellman getFips privateDecrypt privateEncrypt publicDecrypt publicEncrypt secureHeapUsed setEngine setFips');
+__addUnsupported(__crypto, 'crypto', 'argon2 argon2Sync createMac getMacs');
 
 // zlib.codes (both ways) and zlib.crc32 (Node 22.2)
 const __zlibCodes = {};

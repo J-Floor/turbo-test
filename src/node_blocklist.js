@@ -124,8 +124,8 @@ class __NodeBlockList {
   check(address, family = 'ipv4') {
     let wanted;
     try { wanted = __blockedAddress('address', address, family); } catch (error) {
-      if (error.code === 'ERR_INVALID_ADDRESS') return false;
-      throw error;
+      if (error.code === 'ERR_INVALID_ARG_TYPE') throw error;
+      return false; // neither an address nor a family
     }
     return __blockListNative({ kind: 'check', address: wanted.address, family: wanted.family, rules: __blockListRules.get(this) });
   }

@@ -16,6 +16,8 @@ it('reads every record type', async () => {
   expect(await resolver.resolveSrv('host.test')).toEqual([{ name: 'svc.host.test', port: 80, priority: 1, weight: 2 }]);
   expect(await resolver.resolveCname('host.test')).toEqual(['alias.host.test']);
   expect(await resolver.resolveNs('host.test')).toEqual(['ns.host.test']);
+  const [{ data, ...tlsa }] = await resolver.resolveTlsa('host.test');
+  expect([tlsa, Buffer.from(data).toString('hex')]).toEqual([{ certUsage: 3, selector: 1, match: 1 }, 'abcd']);
   expect(await resolver.resolveCaa('host.test')).toEqual([{ critical: 0, issue: 'ca.test' }]);
   expect(await resolver.resolvePtr('host.test')).toEqual(['ptr.host.test']);
   expect(await resolver.resolveSoa('host.test')).toEqual({ nsname: 'ns.host.test', hostmaster: 'admin.host.test', serial: 1, refresh: 2, retry: 3, expire: 4, minttl: 5 });

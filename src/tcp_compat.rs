@@ -638,6 +638,17 @@ impl Transport {
         self.connection(args)?.held = false;
         Ok(Value::Null)
     }
+    /// `exportKeyingMaterial`: null where there is no session.
+    fn export(&mut self, args: &Value) -> Result<Value> {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let length = usize::try_from(number(args, "length")?).map_err(|_| invalid())?;
+        let label = args["label"].as_str().ok_or_else(invalid)?;
+        let context = args["context"].as_str().map(|text| engine.decode(text));
+        let context = context.transpose().map_err(|_| invalid())?;
+        let socket = &self.connection(args)?.socket;
+        let made = socket.keying_material(length, label, context.as_deref());
+        Ok(made.map(|bytes| engine.encode(bytes)).into())
+    }
     /// `addContext` / `setSecureContext` on a listening `tls.Server`.
     fn secure(&mut self, args: &Value) -> Result<Value> {
         let settings = tls::server_config(&args["tls"]).map_err(tls_error)?;
@@ -939,6 +950,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("open", Transport::open),
     ("send", Transport::send),
     ("proceed", Transport::proceed),
+    ("export", Transport::export),
     ("spent", Transport::spent),
     ("over", Transport::over),
     ("feedEnd", Transport::feed_end),

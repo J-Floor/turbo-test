@@ -114,22 +114,37 @@ fn the_names_node_24_has_are_there_or_in_the_list() {
 }
 
 macro_rules! matches_node {
-    ($($test:ident: $file:literal, $tests:literal;)*) => {$(
+    ($($test:ident: $source:expr, $tests:literal;)*) => {$(
         #[test]
         fn $test() {
-            let source = include_str!(concat!("data/node-names/", $file));
-            modes::matches_node("node-names", &[($file, source)], $tests);
+            modes::matches_node("node-names", &[("names.test.cjs", $source)], $tests);
         }
     )*};
 }
 
 matches_node! {
-    the_names_of_util: "util.test.cjs", 7;
-    the_names_of_assert_events_and_async_hooks: "assert.test.cjs", 5;
-    the_names_of_process_readline_module_and_url: "process.test.cjs", 8;
-    the_state_of_streams_and_compose: "streams.test.cjs", 9;
-    the_entries_and_histograms_of_performance: "performance.test.cjs", 4;
-    the_parts_of_crypto: "crypto.test.cjs", 8;
-    the_web_classes_and_the_addresses_of_net: "web.test.cjs", 5;
-    the_options_of_inspect: "inspect.test.cjs", 4;
+    the_names_of_util: include_str!("data/node-names/util.test.cjs"), 7;
+    the_names_of_assert_events_and_async_hooks: include_str!("data/node-names/assert.test.cjs"), 5;
+    the_names_of_process_readline_module_and_url: include_str!("data/node-names/process.test.cjs"), 8;
+    the_state_of_streams_and_compose: include_str!("data/node-names/streams.test.cjs"), 9;
+    the_entries_and_histograms_of_performance: include_str!("data/node-names/performance.test.cjs"), 4;
+    the_parts_of_crypto: include_str!("data/node-names/crypto.test.cjs"), 8;
+    the_web_classes_and_the_addresses_of_net: include_str!("data/node-names/web.test.cjs"), 5;
+    the_options_of_inspect: include_str!("data/node-names/inspect.test.cjs"), 4;
+    url_patterns: include_str!("data/node-names/url-pattern.test.cjs"), 5;
+    broadcast_channels_http2_and_web_assembly: include_str!("data/node-names/channels.test.cjs"), 5;
+    the_serializers_and_the_heap_of_v8: include_str!("data/node-names/v8.test.cjs"), 5;
+    locks_datagrams_and_names_of_addresses: include_str!("data/node-names/locks.test.cjs"), 4;
+}
+
+#[test]
+fn sockets_servers_and_what_listeners_reject() {
+    let files = [
+        ("net.test.cjs", include_str!("data/node-names/net.test.cjs")),
+        (
+            "certificate.json",
+            include_str!("data/node-small-names/certificate.json"),
+        ),
+    ];
+    modes::matches_node("node-names", &files, 7);
 }

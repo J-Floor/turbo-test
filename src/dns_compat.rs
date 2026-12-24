@@ -177,13 +177,32 @@ fn send(args: &Value) -> Value {
             return Value::Null;
         }
     }
+    json!(answer_later(move || exchange(&query)))
+}
+
+/// Runs `work` on a thread of its own; `poll` has its reply under the id that is returned.
+fn answer_later(work: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static) -> u64 {
     let id = NEXT_ID.with(|next| {
         next.set(next.get() + 1);
         next.get()
     });
     let sender = REPLIES.with(|replies| replies.borrow().0.clone());
-    std::thread::spawn(move || sender.send((id, exchange(&query))));
-    json!(id)
+    std::thread::spawn(move || sender.send((id, work())));
+    id
+}
+
+/// The names of an address and a port for `dns.lookupService`, as JSON in the reply.
+fn service(args: &Value) -> Value {
+    let Some(address) = parse_server(args) else {
+        return Value::Null;
+    };
+    json!(answer_later(move || {
+        let names = match crate::host_lookup::names_of(address) {
+            Ok((hostname, service)) => json!({"hostname":hostname,"service":service}),
+            Err((errno, code)) => json!({"errno":errno,"code":code}),
+        };
+        Ok(names.to_string().into_bytes())
+    }))
 }
 
 fn reply_value((id, reply): Reply) -> Value {
@@ -210,6 +229,7 @@ fn poll(args: &Value) -> Value {
 fn operation(name: &str, args: &Value) -> Value {
     match name {
         "send" => send(args),
+        "service" => service(args),
         "poll" => poll(args),
         _ => {
             reset();

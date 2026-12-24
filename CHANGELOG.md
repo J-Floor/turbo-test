@@ -50,9 +50,28 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   is stopped; that time counts for its test.
 - More of `node:sqlite` in Node 24: `aggregate()` with window functions, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
   `loadExtension()`, `backup()` and all constants. Sessions and changesets are still missing.
+- Most names of Node 24 that the built-in modules lacked; a test compares them with Node, and
+  `tests/data/node-names/missing.txt` lists what is still missing and why.
+  - `util`: `MIMEType`, `diff`, `getCallSites` and the `getSystemError` functions. `assert`: `Assert` and
+    `partialDeepStrictEqual`. `events`: `EventEmitterAsyncResource`. `readline`: `emitKeypressEvents`.
+    `module`: `SourceMap` and `findPackageJSON`. `stream`: `compose` and `Duplex.from`.
+    `perf_hooks`: `createHistogram`.
+  - `crypto`: `publicEncrypt` and the other RSA functions, PSS, `createDiffieHellman`, primes,
+    `generateKey`, `getCipherInfo`, `encapsulate`, `Certificate`, PKCS#12, and the classes `Hash`, `Hmac`, `Sign`,
+    `Verify`, `Cipheriv` and `Decipheriv`, which are streams as in Node.
+  - `v8`: `Serializer`, `Deserializer`, `writeHeapSnapshot`, `getHeapSnapshot`, `getHeapCodeStatistics`,
+    `getHeapSpaceStatistics` (it gave an empty list).
+    `navigator.locks`. `dns`: `lookupService`, `resolveTlsa`. `dgram`: `bindSync`, `connectSync`. `tls`:
+    `setDefaultCACertificates`, `exportKeyingMaterial`, `getEphemeralKeyInfo`.
+  - The state of streams, sockets, performance entries, keys and web classes is on their prototypes, where a spy
+    finds it.
 - The options of `util.inspect` that did nothing: `sorted`, `getters`, `numericSeparator`, `maxStringLength`,
   `maxArrayLength: 0`, `stylize` and the older arguments; `inspect.styles` and `inspect.defaultOptions`.
 - `captureRejections` of `EventEmitter`, streams and servers.
+- `URLPattern`, `BroadcastChannel` within one test file, `receiveMessageOnPort`, `WebAssembly.compileStreaming`
+  and `instantiateStreaming`, the constants and packed settings of `node:http2`, `tls.getCiphers`,
+  `tls.SecureContext`, `TLSSocket.getX509Certificate`, `Symbol.asyncDispose` of servers and
+  `Symbol.dispose` of child processes.
 
 ### Fixed
 

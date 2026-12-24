@@ -28,6 +28,7 @@ fn address_data(kind: u16) -> Option<Vec<u8>> {
                 .to_vec(),
         ),
         16 => Some(b"\x02ab\x02cd".to_vec()),
+        52 => Some(b"\x03\x01\x01\xab\xcd".to_vec()),
         257 => Some(b"\x00\x05issueca.test".to_vec()),
         _ => None,
     }

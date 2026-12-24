@@ -27,12 +27,23 @@ function __wsProtocols(protocols) {
 const __wsPage = typeof document === 'undefined' ? null : { EventTarget, Event, MessageEvent };
 const __WsTarget = __wsPage?.EventTarget ?? __NodeEventTarget, __WsEvent = __wsPage?.Event ?? __NodeEvent, __WsMessageEvent = __wsPage?.MessageEvent ?? __NodeMessageEvent;
 class __CloseEvent extends __WsEvent {
+  #parts;
   constructor(type, init = {}) {
+    if (arguments.length === 0) throw new TypeError('CloseEvent constructor: 1 argument required, but 0 found.');
     super(type, init);
-    this.code = init.code ?? 0; this.reason = init.reason ?? ''; this.wasClean = !!init.wasClean;
+    const { wasClean, code = 0, reason = '' } = init ?? {};
+    this.#parts = { wasClean: Boolean(wasClean), code: (Math.trunc(code) || 0) % 65536, reason: `${reason}` };
+  }
+  static partOf(event, name) {
+    if (!(#parts in event)) throw __codecError(TypeError, 'ERR_INVALID_THIS', 'Illegal invocation');
+    return event.#parts[name];
   }
 }
+const __closePart = __CloseEvent.partOf;
+delete __CloseEvent.partOf;
+for (const name of ['wasClean', 'code', 'reason']) Object.defineProperty(__CloseEvent.prototype, name, { get() { return __closePart(this, name); }, enumerable: true, configurable: true });
 Object.defineProperty(__CloseEvent, 'name', { value: 'CloseEvent' });
+Object.defineProperty(__CloseEvent.prototype, Symbol.toStringTag, { value: 'CloseEvent', configurable: true });
 const __WsCloseEvent = (__wsPage && globalThis.CloseEvent) || __CloseEvent;
 // Node 23 made CloseEvent a global and newer versions report a dropped connection as an error
 // too; both follow --node-features.

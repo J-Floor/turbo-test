@@ -9,13 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// holds one thread and the others go on; libuv gives name lookups half of its pool.
 const WORKERS: usize = 4;
 
-/// The addresses in the system's order, or libuv's number and Node's name of what went wrong.
-type Found = std::result::Result<Vec<IpAddr>, (i32, &'static str)>;
+/// libuv's number and Node's name of what went wrong.
+pub(crate) type Failure = (i32, &'static str);
+/// The addresses in the system's order, or why there are none.
+type Found = std::result::Result<Vec<IpAddr>, Failure>;
 type Resolve = fn(&str, u64, i32) -> Found;
 /// The caller's id of a lookup, and what was found for the family it asked for (0 for any).
 pub(crate) type Answer = (String, Found);
 
-const NOT_FOUND: (i32, &str) = (-3008, "ENOTFOUND");
+const NOT_FOUND: Failure = (-3008, "ENOTFOUND");
 
 struct Job {
     id: String,
@@ -51,12 +53,14 @@ impl Drop for Lookups {
 }
 
 #[cfg(unix)]
+pub(crate) use system::names_of;
+#[cfg(unix)]
 use system::resolve;
 #[cfg(unix)]
 mod system {
-    use super::{Found, NOT_FOUND};
+    use super::{Failure, Found, NOT_FOUND};
     use std::ffi::CString;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     /// The addresses that getaddrinfo gave, which are freed with it.
     struct List(*mut libc::addrinfo);
@@ -120,12 +124,43 @@ mod system {
         (libc::EAI_SERVICE, -3010, "EAI_SERVICE"),
         (libc::EAI_SOCKTYPE, -3011, "EAI_SOCKTYPE"),
     ];
-    fn failure(number: i32) -> (i32, &'static str) {
+    fn failure(number: i32) -> Failure {
         if number == libc::EAI_SYSTEM {
             return crate::udp_options::errno(&std::io::Error::last_os_error());
         }
         let known = FAILURES.iter().find(|(system, ..)| *system == number);
         known.map_or(NOT_FOUND, |(_, errno, name)| (*errno, name))
+    }
+
+    /// The name of an address, and of the service that has the port. Fails for an address without
+    /// a name.
+    pub(crate) fn names_of(address: SocketAddr) -> Result<(String, String), Failure> {
+        const HOST: usize = 1025; // NI_MAXHOST
+        const SERVICE: usize = 32; // NI_MAXSERV
+        let (mut host, mut service) = ([0 as libc::c_char; HOST], [0 as libc::c_char; SERVICE]);
+        let number = crate::tcp_compat::with_raw_address(address, |raw, length| {
+            // SAFETY: the address and both places live through the call, which gets their sizes.
+            unsafe {
+                libc::getnameinfo(
+                    raw,
+                    length,
+                    host.as_mut_ptr(),
+                    HOST as libc::socklen_t,
+                    service.as_mut_ptr(),
+                    SERVICE as libc::socklen_t,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        });
+        match number {
+            0 => Ok((text(&host), text(&service))),
+            number => Err(failure(number)),
+        }
+    }
+    fn text(place: &[libc::c_char]) -> String {
+        let text = place.iter().take_while(|&&letter| letter != 0);
+        let text: Vec<u8> = text.map(|&letter| letter as u8).collect();
+        String::from_utf8_lossy(&text).into_owned()
     }
 
     pub(super) fn resolve(host: &str, family: u64, hints: i32) -> Found {
@@ -148,6 +183,10 @@ mod system {
             number => Err(failure(number)),
         }
     }
+}
+#[cfg(not(unix))]
+pub(crate) fn names_of(_: std::net::SocketAddr) -> std::result::Result<(String, String), Failure> {
+    Err(NOT_FOUND)
 }
 #[cfg(not(unix))]
 fn resolve(host: &str, family: u64, _hints: i32) -> Found {
@@ -268,6 +307,15 @@ mod tests {
         // The threads have ended; a later name gets one again.
         lookups.ask("later", "10.0.0.2", 4, 0).unwrap();
         assert_eq!(all(&mut lookups).len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_loopback_address_has_a_name() {
+        let (host, service) = names_of(([127, 0, 0, 1], 22).into()).unwrap();
+        assert!(!host.is_empty() && !service.is_empty());
+        // reserved for documentation
+        assert!(names_of(([192, 0, 2, 1], 22).into()).is_err());
     }
 
     #[test]

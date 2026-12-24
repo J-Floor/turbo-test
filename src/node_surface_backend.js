@@ -23,19 +23,14 @@ __addMissing(__http, { OutgoingMessage: __HttpOutgoing });
 __addMissing(__net, { SocketAddress: __SocketAddress, Stream: __net.Socket });
 __addMissing(__childProcess, { ChildProcess: __AsyncChildProcess });
 __addMissing(__http2, { sensitiveHeaders: Symbol('nodejs.http2.sensitiveHeaders') });
-__addUnsupported(__http2, 'http2', 'getPackedSettings getUnpackedSettings performServerHandshake');
-__addUnsupported(__v8, 'v8', 'DefaultDeserializer DefaultSerializer Deserializer GCProfiler Serializer cachedDataVersionTag getCppHeapStatistics getHeapCodeStatistics getHeapSnapshot isStringOneByteRepresentation queryObjects setHeapSnapshotNearHeapLimit writeHeapSnapshot');
-// no coverage is being written, and the heap's spaces are not measured
-__addMissing(__v8, { takeCoverage: () => {}, stopCoverage: () => {}, getHeapSpaceStatistics: () => [] });
+__addUnsupported(__http2, 'http2', 'performServerHandshake');
+__addUnsupported(__v8, 'v8', 'GCProfiler getCppHeapStatistics queryObjects setHeapSnapshotNearHeapLimit startCpuProfile');
+// no coverage is being written
+__addMissing(__v8, { takeCoverage: () => {}, stopCoverage: () => {} });
 __addMissing(__vm, { createScript: (code, options) => new __VmScript(code, options) });
 __addUnsupported(__vm, 'vm', 'measureMemory');
 
-__addUnsupported(__readlinePromises, 'readline/promises', 'Readline');
-__addUnsupported(__readline, 'readline', 'emitKeypressEvents');
-
-// dns and tls names no implementation has
-for (const [target, module] of [[__dns, 'dns'], [__dns.promises, 'dns/promises']]) __addUnsupported(target, module, 'lookupService resolveTlsa');
-__addUnsupported(__tls, 'tls', 'SecureContext convertALPNProtocols createSecurePair getCiphers setDefaultCACertificates');
+__addUnsupported(__tls, 'tls', 'createSecurePair');
 
 // node:cluster as the primary process of a cluster without workers
 const __cluster = Object.assign(new __EventEmitter(), {

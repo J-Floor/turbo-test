@@ -1,6 +1,6 @@
 // ---- node:dns's Resolver (Node 8.3; promises.Resolver 10.6) and resolve* ----
 // The queries are real DNS over the Resolver's servers. `lookup` is not touched.
-const __dnsTypes = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, NAPTR: 35, ANY: 255, CAA: 257 };
+const __dnsTypes = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, NAPTR: 35, TLSA: 52, ANY: 255, CAA: 257 };
 const __dnsCodes = Object.fromEntries('NODATA FORMERR SERVFAIL NOTFOUND NOTIMP REFUSED BADQUERY BADNAME BADFAMILY BADRESP CONNREFUSED TIMEOUT EOF FILE NOMEM DESTRUCTION BADSTR BADFLAGS NONAME BADHINTS NOTINITIALIZED LOADIPHLPAPI ADDRGETNETWORKPARAMS CANCELLED'.split(' ').map((name) => [name, 'E' + name]));
 const __dnsReplyCodes = { 1: 'EFORMERR', 2: 'ESERVFAIL', 3: 'ENOTFOUND', 4: 'ENOTIMP', 5: 'EREFUSED' };
 const __dnsError = (code, syscall, hostname) => Object.assign(new Error(syscall + ' ' + code + ' ' + hostname), { errno: undefined, code, syscall, hostname });
@@ -87,6 +87,11 @@ function __dnsCaa(packet, offset, end) {
   const tagEnd = offset + 2 + packet[offset + 1];
   return { critical: packet[offset], [packet.toString('latin1', offset + 2, tagEnd)]: packet.toString('utf8', tagEnd, end) };
 }
+// the certificate's bytes come as an ArrayBuffer of their own
+function __dnsTlsa(packet, offset, end) {
+  const [certUsage, selector, match] = packet.subarray(offset, offset + 3);
+  return { certUsage, selector, match, data: Uint8Array.from(packet.subarray(offset + 3, end)).buffer };
+}
 const __dnsNameAt = (packet, offset) => __dnsName(packet, offset).name;
 const __dnsRecords = {
   1: (packet, offset) => packet.subarray(offset, offset + 4).join('.'),
@@ -99,6 +104,7 @@ const __dnsRecords = {
   16: (packet, offset, end) => __dnsStrings(packet, offset, end).strings,
   33: (packet, offset) => ({ name: __dnsNameAt(packet, offset + 6), port: packet.readUInt16BE(offset + 4), priority: packet.readUInt16BE(offset), weight: packet.readUInt16BE(offset + 2) }),
   35: __dnsNaptr,
+  52: __dnsTlsa,
   257: __dnsCaa,
 };
 const __dnsAddressLengths = { 1: 4, 28: 16 };
@@ -259,11 +265,12 @@ const __dnsMethods = {
   resolvePtr: (core, name) => core._values(name, 'PTR', 'queryPtr'),
   resolveSoa: async (core, name) => (await core._values(name, 'SOA', 'querySoa'))[0],
   resolveSrv: (core, name) => core._values(name, 'SRV', 'querySrv'),
+  resolveTlsa: (core, name) => core._values(name, 'TLSA', 'queryTlsa'),
   resolveTxt: (core, name) => core._values(name, 'TXT', 'queryTxt'),
   resolveAny: (core, name) => core._any(name),
   reverse: (core, address) => core._reverse(address),
 };
-const __dnsByType = { A: 'resolve4', AAAA: 'resolve6', ANY: 'resolveAny', CAA: 'resolveCaa', CNAME: 'resolveCname', MX: 'resolveMx', NAPTR: 'resolveNaptr', NS: 'resolveNs', PTR: 'resolvePtr', SOA: 'resolveSoa', SRV: 'resolveSrv', TXT: 'resolveTxt' };
+const __dnsByType = { A: 'resolve4', AAAA: 'resolve6', ANY: 'resolveAny', CAA: 'resolveCaa', CNAME: 'resolveCname', MX: 'resolveMx', NAPTR: 'resolveNaptr', NS: 'resolveNs', PTR: 'resolvePtr', SOA: 'resolveSoa', SRV: 'resolveSrv', TLSA: 'resolveTlsa', TXT: 'resolveTxt' };
 function __dnsCheckName(method, name) {
   if (typeof name !== 'string') throw __dnsArgument('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.' + __usageReceived(name));
   if (method === 'reverse' && !globalThis.__ttIsIP(name)) throw Object.assign(__dnsError('EINVAL', 'getHostByAddr', name), { errno: -22 });
@@ -292,9 +299,10 @@ class __DnsPromisesResolver extends __DnsCore {
   async resolve(name, rrtype) { return __dnsRun(this, __dnsMethodFor(rrtype), name); }
 }
 for (const method of Object.keys(__dnsMethods)) {
-  __DnsResolver.prototype[method] = function (name, options, callback) {
-    if (typeof options === 'function') { callback = options; options = undefined; }
-    __dnsAnswerCallback(__dnsRun(this, method, name, options), callback);
+  // (name, callback) or (name, options, callback)
+  __DnsResolver.prototype[method] = function (name, callback) {
+    const options = typeof callback === 'function' ? undefined : callback;
+    __dnsAnswerCallback(__dnsRun(this, method, name, options), options === undefined ? callback : arguments[2]);
   };
   __DnsPromisesResolver.prototype[method] = async function (name, options) { return __dnsRun(this, method, name, options); };
 }

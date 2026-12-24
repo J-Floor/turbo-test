@@ -15,7 +15,7 @@ test('shared startup source physically excludes backend payload markers and rese
 test('backend payload owns native capabilities while frontend HMAC remains shared',()=>{
  const backend=read('runtime_backend.js');
  for(const token of ['__TT_NODE_KEYS__','__TT_NODE_AES__','__TT_NODE_HTTP__','__TT_NODE_TCP__','__TT_NODE_VM__','__TT_NODE_ASYNC_PROCESSES__'])assert.equal(backend.includes(token),true,token);
- assert.equal(read('node_crypto_hashes.js').includes('function __cryptoCreateHmac'),true);
+ assert.equal(read('node_crypto_classes.js').includes('createHmac'),true);
  assert.equal(read('node_crypto_hashes.js').includes('function __cryptoPbkdf2'),false);
 });
 

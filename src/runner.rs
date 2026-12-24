@@ -14149,6 +14149,24 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttHeapFacts",
+        crate::heap_compat::native_heap_facts,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttSerializer",
+        crate::node_serdes::native_serializer,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttDeserializer",
+        crate::node_serdes::native_deserializer,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttV8Deserialize",
         crate::node_compat::native_deserialize,
     );
@@ -14277,6 +14295,7 @@ fn reset_backend_transports() {
     crate::async_process::reset();
     crate::tcp_compat::reset();
     crate::node_sqlite::reset();
+    crate::node_serdes::reset();
     crate::dns_compat::reset();
 }
 

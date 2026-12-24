@@ -197,7 +197,7 @@ __addMissing(__util, {
   isSymbol: (value) => typeof value === 'symbol',
   isUndefined: (value) => value === undefined,
 });
-__addUnsupported(__util, 'util', 'MIMEParams MIMEType diff getCallSite getCallSites getSystemErrorMap getSystemErrorMessage getSystemErrorName setTraceSigInt');
+__addUnsupported(__util, 'util', 'getCallSite setTraceSigInt');
 
 __addMissing(__events, {
   usingDomains: false,
@@ -230,7 +230,7 @@ __module.builtinModules.push(...Object.keys(globalThis.__nodeBuiltins).filter((n
 // Callers run these without asking first. `register` takes the ESM hooks of instrumentation
 // libraries and runs none of them; there is no source map to find and nothing to sync.
 __addMissing(__module, { register: () => {}, findSourceMap: () => undefined, syncBuiltinESMExports: () => { globalThis.__ttSyncBuiltins(); } });
-__addUnsupported(__module, 'module', 'SourceMap findPackageJSON runMain');
+__addUnsupported(__module, 'module', 'runMain');
 
 const __urlModule = globalThis.__nodeBuiltins.url;
 const __urlHostname = (domain) => {
@@ -290,7 +290,6 @@ __addMissing(__buffer, {
   isUtf8: __isUtf8Bytes,
   transcode: __transcode,
 });
-__addUnsupported(__buffer, 'buffer', 'resolveObjectURL');
 
 // the console's other methods, in the manner of its `group` and `count`. This is the global
 // console, so none of them may throw: code calls console.createTask where it finds it.
@@ -347,11 +346,10 @@ function __globCallback(pattern, options, callback) {
 async function* __globIterator(pattern, options) { yield* __fs.globSync(pattern, options); }
 __addMissing(__fs, { writevSync: __writevSync, readvSync: __readvSync, writev: __vectorCallback(__writevSync), readv: __vectorCallback(__readvSync), glob: __globCallback });
 __addMissing(__fs.promises, { glob: __globIterator });
-__addUnsupported(__fs.promises, 'fs/promises', 'lchmod');
-__addUnsupported(__assert, 'assert', 'Assert CallTracker partialDeepStrictEqual');
-__addUnsupported(__assertStrict, 'assert', 'Assert CallTracker partialDeepStrictEqual');
+__addUnsupported(__assert, 'assert', 'CallTracker');
+__addUnsupported(__assertStrict, 'assert', 'CallTracker');
 
 const __perfHooks = globalThis.__nodeBuiltins.perf_hooks;
 
 __addMissing(__worker_threads, { isInternalThread: false, threadName: '' });
-__addUnsupported(__worker_threads, 'worker_threads', 'BroadcastChannel moveMessagePortToContext postMessageToThread');
+__addUnsupported(__worker_threads, 'worker_threads', 'moveMessagePortToContext postMessageToThread');

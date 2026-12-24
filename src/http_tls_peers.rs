@@ -110,9 +110,11 @@ pub(super) fn terms(session: &CommonState) -> Value {
         _ => "TLSv1.3",
     };
     let suite = session.negotiated_cipher_suite();
+    let group = session.negotiated_key_exchange_group();
     serde_json::json!({
         "alpnProtocol": session.alpn_protocol().map(latin1),
         "protocol": protocol,
+        "group": group.map(|group| format!("{:?}", group.name())),
         "cipher": suite.map(|suite| format!("{:?}", suite.suite())),
         "peerCertificates": encoded(session.peer_certificates().unwrap_or_default()),
     })

@@ -202,6 +202,7 @@ __webShows(TextEncoder, __webFields('encoding'), true);
 __webShows(TextEncoderStream, __webFields('encoding readable writable'));
 __webShows(TextDecoderStream, __webFields('encoding fatal ignoreBOM readable writable'));
 for (const type of [CompressionStream, DecompressionStream]) __webShows(type, __webFields('readable writable'));
+Object.defineProperty(Request.prototype, 'attribute', { value: undefined, enumerable: true }); // a name that undici lists and does not have
 for (const name of ['isReloadNavigation', 'isHistoryNavigation']) Object.defineProperty(Request.prototype, name, { get() { return false; }, enumerable: true, configurable: true });
 // a Buffer prints and slices with methods of its own class
 __hideOn(Buffer.prototype, { subarray(...range) { return Uint8Array.prototype.subarray.apply(this, range); }, [__inspectCustom]() { return __rawBuffer(this, this.constructor.name); } });
@@ -230,3 +231,59 @@ Object.defineProperty(__fs.exists, __promisified, { value: (path) => new Promise
 Object.defineProperty(__nodeConsole, Symbol.toStringTag, __hiddenTag('console'));
 Object.defineProperty(__NodeConsole, Symbol.hasInstance, { value: (object) => object === __nodeConsole || Function.prototype[Symbol.hasInstance].call(__NodeConsole, object) });
 __NodeConsole.prototype.dirxml = __NodeConsole.prototype.log;
+
+// ---- messages between contexts ----
+Object.defineProperty(__NodeMessageEvent.prototype, 'initMessageEvent', __enumerableValue(function initMessageEvent(type, ...rest) {
+  if (!(this instanceof __NodeMessageEvent)) throw new TypeError('Illegal invocation');
+  if (arguments.length === 0) throw new TypeError('MessageEvent.initMessageEvent: 1 argument required, but 0 found.');
+  const names = ['bubbles', 'cancelable', 'data', 'origin', 'lastEventId', 'source', 'ports'];
+  return new __NodeMessageEvent(type, Object.fromEntries(names.map((name, at) => [name, rest[at]]).filter(([, value]) => value !== undefined)));
+}));
+__lazyNames(__worker_threads, 'channel', 'BroadcastChannel');
+__lazyCalls(__worker_threads, 'channel', { receiveMessageOnPort: 1 });
+// a global that loads when it is read, and is not listed
+function __lazyGlobal(name, read) {
+  if (name in globalThis) return;
+  const set = (value) => Object.defineProperty(globalThis, name, __hiddenValue(value));
+  Object.defineProperty(globalThis, name, { get() { const value = read(); set(value); return value; }, set, enumerable: false, configurable: true });
+}
+__lazyGlobal('BroadcastChannel', () => __worker_threads.BroadcastChannel);
+
+// ---- URLPattern ----
+__lazyNames(__urlModule, 'urlpattern', 'URLPattern');
+__lazyGlobal('URLPattern', () => __urlModule.URLPattern);
+Url.prototype.parse = function parse(url, parseQueryString, slashesDenoteHost) { return Object.assign(this, __urlModule.parse(url, parseQueryString, slashesDenoteHost)); };
+Url.prototype.parseHost = function parseHost() {
+  const [port] = /:[0-9]*$/.exec(this.host) ?? [''];
+  if (port.length > 1) this.port = port.slice(1);
+  const host = this.host.slice(0, this.host.length - port.length);
+  if (host) this.hostname = host;
+};
+
+// ---- constants ----
+const __perfConstants = ['ENTRY_TYPE_GC ENTRY_TYPE_HTTP ENTRY_TYPE_HTTP2 ENTRY_TYPE_NET ENTRY_TYPE_DNS ENTRY_TYPE_QUIC',
+  'MILESTONE_TIME_ORIGIN_TIMESTAMP MILESTONE_TIME_ORIGIN MILESTONE_ENVIRONMENT MILESTONE_NODE_START MILESTONE_V8_START MILESTONE_LOOP_START MILESTONE_LOOP_EXIT MILESTONE_BOOTSTRAP_COMPLETE'];
+for (const names of __perfConstants) names.split(' ').forEach((name, value) => Object.defineProperty(__perfHooks.constants, 'NODE_PERFORMANCE_' + name, { value }));
+Object.assign(__fs.constants, { UV_FS_O_TEMPORARY: 0, UV_FS_O_SHORT_LIVED: 0, UV_FS_O_SEQUENTIAL: 0, UV_FS_O_RANDOM: 0 });
+__os.constants.UV_UDP_REUSEADDR = 4;
+__os.constants.dlopen = Object.freeze(Object.assign(Object.create(null), globalThis.__ttPlatform === 'linux'
+  ? { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 256, RTLD_LOCAL: 0, RTLD_DEEPBIND: 8 }
+  : { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 8, RTLD_LOCAL: 4 }));
+
+// ---- the rest of fs and diagnostics_channel ----
+Dir.prototype.entries = Dir.prototype[Symbol.asyncIterator];
+__fs.WriteStream.prototype.destroySoon = __fs.WriteStream.prototype.end;
+Object.defineProperty(__dc.Channel, Symbol.hasInstance, { value: (channel) => Object.getPrototypeOf(channel) === __dc.Channel.prototype, configurable: true });
+
+// A function is called by its name in the module, also where it has another one in this source.
+function __nameMembers(target) {
+  for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(target))) {
+    if (typeof value === 'function' && value !== __noop && /^(__|$)/.test(value.name) && Object.getOwnPropertyDescriptor(value, 'name')?.configurable !== false) Object.defineProperty(value, 'name', { value: name, configurable: true });
+  }
+}
+// the modules that are there by now: one of the backend is a getter until it is loaded
+function __nameModules(modules, named = new Set()) {
+  for (const { value } of Object.values(Object.getOwnPropertyDescriptors(modules))) if (value !== undefined) named.add(value);
+  for (const module of named) __nameMembers(module);
+}
+__nameModules(globalThis.__nodeBuiltins, new Set([__fs.promises]));

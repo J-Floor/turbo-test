@@ -93,7 +93,7 @@ class __TlsSocketState extends __TcpSocket {
   _tlsJudged(code) { return code ? __tlsVerdict(code) : this._tls.identity(this._tls.host, this.getPeerCertificate(true)); }
   _tlsTerms(terms) {
     this.alpnProtocol = terms.alpnProtocol ?? false;
-    Object.assign(this._tls, { protocol: terms.protocol, cipher: terms.cipher, sent: terms.peerCertificates, issuers: terms.issuers });
+    Object.assign(this._tls, { protocol: terms.protocol, cipher: terms.cipher, group: terms.group, sent: terms.peerCertificates, issuers: terms.issuers });
   }
   getProtocol() { return this._tls.protocol; }
   getCipher() { return this._tls.cipher && __tlsCipher(this._tls.cipher); }

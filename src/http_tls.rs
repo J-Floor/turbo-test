@@ -205,6 +205,22 @@ impl Socket {
     pub fn is_secure(&self) -> bool {
         matches!(self, Self::Secure(_) | Self::Accepted(..))
     }
+    /// `length` bytes that both ends derive from the session (RFC 5705), once it is agreed.
+    pub fn keying_material(
+        &self,
+        length: usize,
+        label: &str,
+        context: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        let place = vec![0; length];
+        let label = label.as_bytes();
+        let made = match self {
+            Self::Secure(tls) => tls.conn.export_keying_material(place, label, context),
+            Self::Accepted(tls, _) => tls.conn.export_keying_material(place, label, context),
+            _ => return None,
+        };
+        made.ok()
+    }
     /// TLS records still waiting for the peer to read: written here, not yet sent.
     pub fn unsent(&self) -> bool {
         match self {

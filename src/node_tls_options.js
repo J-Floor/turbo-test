@@ -37,13 +37,14 @@ class __SecureContext {
     __tlsRefuse(options, __TLS_CONTEXT_REFUSED);
     __tlsRefuse(options, ['ecdhCurve', 'dhparam'].filter((name) => options[name] !== 'auto'));
     const record = { ...__httpsTlsOptions(options), allowPartialTrustChain: Boolean(options.allowPartialTrustChain) };
+    if (__tlsOwnRoots && !record.ca) record.ca = __tlsOwnRoots;
     __tcpNative('context', record);
     __tlsRecords.set(this, record);
     this.context = {};
   }
 }
 Object.defineProperty(__SecureContext, 'name', { value: 'SecureContext' });
-function __tlsCreateSecureContext(options) { return new __SecureContext(__tlsObject(options)); }
+function __tlsCreateSecureContext(options) { return new __SecureContext(__tlsObject(options || {})); }
 // the certificates and versions of `options`, or of the secureContext in it
 function __tlsRecord(options) {
   const context = options instanceof __SecureContext ? options : options.secureContext || new __SecureContext(options);

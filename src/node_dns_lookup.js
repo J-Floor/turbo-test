@@ -122,3 +122,37 @@ __dns.promises.lookup = function lookup(hostname, options) {
     __dnsFind(hostname, question, (error, found) => (error ? reject(error) : resolve(question.all ? found : __dnsFirst(found, question))));
   });
 };
+
+// -- lookupService: the names of an address and a port --
+function __dnsCheckService(address, port) {
+  if (typeof address !== 'string') throw __usageTypeError('address', 'argument', 'string', address);
+  if (!globalThis.__ttIsIP(address)) throw __dnsOptionError(`The argument 'address' is invalid. Received ${__util.inspect(address)}`);
+  __tcpPort(port, 'Port');
+}
+async function __dnsService(address, port) {
+  const id = __dnsNative('service', { ip: address, port: Number(port) });
+  const reply = id === null ? { errno: -22, code: 'EINVAL' } : await new Promise((resolve) => {
+    __dnsPending.set(id, ({ data }) => resolve(JSON.parse(Buffer.from(data, 'base64').toString())));
+    __dnsSchedule();
+  });
+  if (reply.code) throw Object.assign(new Error('getnameinfo ' + reply.code), { errno: reply.errno, code: reply.code, syscall: 'getnameinfo' });
+  return reply;
+}
+const __dnsMissing = (names) => __codecError(TypeError, 'ERR_MISSING_ARGS', `The ${names} arguments must be specified`);
+__dns.lookupService = function lookupService(address, port, callback) {
+  if (arguments.length !== 3) throw __dnsMissing('"address", "port", and "callback"');
+  __dnsCheckService(address, port);
+  if (typeof callback !== 'function') throw __argTypeError('callback', 'of type function', callback);
+  __dnsService(address, port).then(
+    ({ hostname, service }) => __realJobs.nextTick(() => callback(null, hostname, service)),
+    // as in Node, only this form says which address it was
+    (error) => __realJobs.nextTick(() => callback(Object.assign(error, { message: `${error.message} ${address}`, hostname: address }))),
+  );
+  return {};
+};
+__utilPromisifyArgs.set(__dns.lookupService, ['hostname', 'service']);
+__dns.promises.lookupService = function lookupService(address, port) {
+  if (arguments.length !== 2) throw __dnsMissing('"address" and "port"');
+  __dnsCheckService(address, port);
+  return __dnsService(address, port);
+};

@@ -162,14 +162,28 @@ function __udpBindFailed(socket, error) {
   state.queue = null; state.onListening = null;
   socket.emit('error', error);
 }
+const __udpAny = { 4: '0.0.0.0', 6: '::' };
+// binds, or returns the error
+function __udpBindNow(state, port, ip) {
+  const { family, reuseAddr, reusePort, ipv6Only } = state;
+  const { failed } = state.handle.bind({ family, address: ip, port: (Number(port) || 0) & 65535, reuseAddr, reusePort, ipv6Only });
+  if (failed) return __udpSystemError(failed, 'bind', ip, port);
+  state.bind = 'bound';
+  return null;
+}
+function __udpOptions(value) { if (value === null || typeof value !== 'object' || Array.isArray(value)) throw __argTypeError('options', 'of type object', value); }
+function __udpNumeric(address, name, method) {
+  const kind = name.includes('.') ? 'property' : 'argument';
+  if (typeof address !== 'string') throw __usageTypeError(name, kind, 'string', address);
+  if (!globalThis.__ttIsIP(address)) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The ${kind} '${name}' must be a numeric IP address; ${method} does not perform DNS resolution. Received ${__util.inspect(address)}`);
+  return address;
+}
 function __udpBindTo(socket, port, error, ip) {
   const state = socket[__udpState];
   if (!state.handle) return;
   if (error) { __udpBindFailed(socket, error); return; }
-  const { family, reuseAddr, reusePort, ipv6Only } = state;
-  const { failed } = state.handle.bind({ family, address: ip, port: (Number(port) || 0) & 65535, reuseAddr, reusePort, ipv6Only });
-  if (failed) { __udpBindFailed(socket, __udpSystemError(failed, 'bind', ip, port)); return; }
-  state.bind = 'bound';
+  const failure = __udpBindNow(state, port, ip);
+  if (failure) { __udpBindFailed(socket, failure); return; }
   __udpSetBufferSizes(socket);
   socket.emit('listening');
 }
@@ -323,9 +337,36 @@ const __UdpSocket = class Socket extends __EventEmitter {
       state.onListening = () => callback.call(this);
       this.once('listening', state.onListening);
     }
-    const address = target.address || (state.family === 4 ? '0.0.0.0' : '::');
+    const address = target.address || __udpAny[state.family];
     state.lookup(address, state.family, (error, ip) => __udpBindTo(this, target.port, error, ip));
     return this;
+  }
+  // Without a lookup, so the address must be a number. What is wrong is thrown, and leaves the socket as it was.
+  bindSync(options = {}) {
+    __udpHandle(this);
+    __udpOptions(options);
+    const state = this[__udpState];
+    if (state.bind !== 'unbound') throw __udpError('ERR_SOCKET_ALREADY_BOUND');
+    const port = __tcpPort(options.port ?? 0, 'options.port');
+    const address = options.address ? __udpNumeric(options.address, 'options.address', 'bindSync') : __udpAny[state.family];
+    const error = __udpBindNow(state, port, address);
+    if (error) throw error;
+    __udpSetBufferSizes(this);
+    __streamTick(() => { if (state.handle) this.emit('listening'); });
+    return this.address();
+  }
+  connectSync(port, address) {
+    __udpHandle(this);
+    port = __udpPort(port);
+    const state = this[__udpState];
+    if (state.connect !== 'disconnected') throw __udpError('ERR_SOCKET_DGRAM_IS_CONNECTED');
+    address = address == null || address === '' ? __udpLoopback[state.family] : __udpNumeric(address, 'address', 'connectSync');
+    if (state.bind === 'unbound') this.bindSync();
+    else if (state.bind !== 'bound') throw __udpError('ERR_SOCKET_ALREADY_BOUND');
+    const error = __udpConnectError(state, { port, address, ip: address });
+    if (error) throw error;
+    state.connect = 'connected';
+    __streamTick(() => { if (state.handle) this.emit('connect'); });
   }
   connect(port, address = '', callback) {
     port = __udpPort(port);
