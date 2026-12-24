@@ -24,7 +24,7 @@ class __StdioWriteStream extends __Writable {
   // As Node's dummyDestroy: the end and the close are told, and the stream takes writes again.
   _destroy(error, callback) {
     callback(error);
-    Object.assign(this, { destroyed: false, closed: false, errored: null, _errorEmitted: false });
+    Object.assign(this, { _life: { destroyed: false, closed: false, errored: null }, _errorEmitted: false });
     __writableInit(this, __stdioWritable);
   }
   destroySoon() { this.destroy(); }

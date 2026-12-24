@@ -2961,9 +2961,31 @@ const __eventListeners = (emitter, event) => (emitter._ev && emitter._ev[event])
 // A function constructor, as Node's: legacy subclasses (readable-stream's Stream, turbo-test#404)
 // initialise through EventEmitter.call(this). Like Node's init, a receiver whose listener state
 // is missing or only inherited gets its own.
-function __EventEmitter() {
+function __EventEmitter(options) {
   'use strict'; // a call without a receiver throws, as Node's
   if (this._ev === undefined || this._ev === Object.getPrototypeOf(this)._ev) this._ev = Object.create(null);
+  if (options?.captureRejections !== undefined) __eventCaptures(this, options.captureRejections);
+  else if (__EventEmitter.prototype[__kCapture]) __eventCaptures(this, true); // stays when the default changes
+}
+const __kCapture = Symbol('kCapture');
+function __eventCaptures(emitter, on) {
+  if (typeof on !== 'boolean') throw __usageTypeError('options.captureRejections', 'property', 'boolean', on);
+  Object.defineProperty(emitter, __kCapture, { value: on, writable: true, configurable: true });
+}
+// With `captureRejections` the rejection of a listener goes to the emitter: to its method of that
+// name, or as an 'error' that is not captured again.
+function __eventRejected(emitter, error, event, args) {
+  const own = emitter[Symbol.for('nodejs.rejection')];
+  if (typeof own === 'function') { own.call(emitter, error, event, ...args); return; }
+  const before = emitter[__kCapture];
+  __eventCaptures(emitter, false);
+  try { emitter.emit('error', error); } finally { __eventCaptures(emitter, before); }
+}
+function __eventCaptured(emitter, event, args, result) {
+  try {
+    const then = result === null || typeof result !== 'object' ? undefined : result.then;
+    if (typeof then === 'function') then.call(result, undefined, (error) => __realJobs.nextTick(() => __eventRejected(emitter, error, event, args)));
+  } catch (error) { emitter.emit('error', error); }
 }
 // 'newListener' and 'removeListener' name the function that was given, not its once() wrapper
 function __eventTold(emitter, state, told, name, listener) {
@@ -3007,7 +3029,8 @@ class __EventEmitterMethods {
   emit(e, ...a) {
     const listeners = __eventListeners(this, e).slice();
     if (e === 'error' && listeners.length === 0) __unhandledEventError(a[0]);
-    listeners.forEach((f) => f.apply(this, a));
+    if (this[__kCapture]) for (const listener of listeners) __eventCaptured(this, e, a, listener.apply(this, a));
+    else listeners.forEach((f) => f.apply(this, a));
     return listeners.length > 0;
   }
   listeners(e) { return __eventListeners(this, e).map((f) => f.listener || f); }
@@ -3034,6 +3057,7 @@ for (const name of Object.getOwnPropertyNames(__EventEmitterMethods.prototype).f
 // v4's removeListener / off, turbo-test#404).
 __EventEmitter.prototype.addListener = __EventEmitter.prototype.on;
 __EventEmitter.prototype.off = __EventEmitter.prototype.removeListener;
+Object.defineProperty(__EventEmitter.prototype, __kCapture, { value: false, writable: true, configurable: true });
 /* __TT_NODE_FS_WATCH__ */
 /* __TT_NODE_WARNINGS__ */
 /* __TT_NODE_PROCESS_USAGE__ */
@@ -3135,12 +3159,20 @@ const __events = Object.assign(__EventEmitter, { EventEmitter: __EventEmitter, d
 // depth 2, breakLength 80, compact 3, maxArrayLength 100; console.log formats through it.
 // `colors` (vitest's console under its coloured reporters, turbo-test#94) stylizes as Node's
 // stylizeWithColor with inspect.styles, RegExps through Node's highlightRegExp.
-const __inspectStyles = { special: [36, 39], number: [33, 39], bigint: [33, 39], boolean: [33, 39], undefined: [90, 39], null: [1, 22], string: [32, 39], symbol: [32, 39], date: [35, 39], module: [4, 24] };
+const __inspectStyles = Object.assign(Object.create(null), { special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow', undefined: 'grey', null: 'bold', string: 'green', symbol: 'green',
+  date: 'magenta', regexp: 'red', module: 'underline' });
+const __inspectDefaults = Object.seal({ showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false,
+  getters: false, numericSeparator: false });
+// inspect.styles names the colour of a type, inspect.colors its codes; both can be changed
+function __styleWithColor(str, type) {
+  const style = __inspectStyles[type];
+  if (type === 'regexp' && style === 'red' && globalThis.__ttNodeFeatures >= 26) return __highlightRegExp(str);
+  const codes = __util.inspect.colors[style];
+  return codes === undefined ? str : `\x1b[${codes[0]}m${str}\x1b[${codes[1]}m`;
+}
 function __sty(ctx, str, type) {
-  if (!ctx.colors) return str;
-  if (type === 'regexp') return __highlightRegExp(str);
-  const c = __inspectStyles[type];
-  return c ? `\x1b[${c[0]}m${str}\x1b[${c[1]}m` : str;
+  if (ctx.stylize) return ctx.stylize(str, type);
+  return ctx.colors ? __styleWithColor(str, type) : str;
 }
 const __stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
 // Node's highlightRegExp: the pattern's parts in the depth palette green, red, yellow, cyan,
@@ -3360,17 +3392,27 @@ function __fnBase(fn, ctor) {
 // A long string that spans newlines is rendered as a joined per-line sequence with the indent
 // of the surrounding value; anything else stays as a single escaped literal.
 function __inspectStrLines(v, ctx, sty) {
-  if (v.length > 16 && v.length > 80 - ctx.indentationLvl - 4) {
+  const more = v.length - ctx.maxStringLength;
+  if (more > 0) return __inspectStrLines(v.slice(0, ctx.maxStringLength), ctx, sty) + `... ${more} more character${more > 1 ? 's' : ''}`;
+  if (ctx.compact !== true && v.length > 16 && v.length > ctx.breakLength - ctx.indentationLvl - 4) {
     const parts = v.split(/(?<=\n)/);
     if (parts.length > 1) return parts.map((l) => sty(__strEscape(l), 'string')).join(` +\n${' '.repeat(ctx.indentationLvl + 2)}`);
   }
   return sty(__strEscape(v), 'string');
 }
+// `numericSeparator`: 1_234_567.123_4
+const __digitGroups = (digits) => digits.replace(/\B(?=(\d{3})+$)/g, '_');
+function __inspectDigits(v, ctx) {
+  const text = Object.is(v, -0) ? '-0' : String(v);
+  const [, sign, whole, rest] = (ctx.numericSeparator && /^(-?)(\d+)(?:\.(\d+))?$/.exec(text)) || [];
+  if (whole === undefined) return text;
+  return sign + __digitGroups(whole) + (rest === undefined ? '' : '.' + rest.replace(/(\d{3})(?=\d)/g, '$1_'));
+}
 // formatPrimitive; `plain` is Node's stylizeNoColor (boxed primitives)
-function __inspectPrimitiveSimple(v, sty) {
+function __inspectPrimitiveSimple(v, sty, ctx) {
   switch (typeof v) {
-    case 'number': return sty(Object.is(v, -0) ? '-0' : String(v), 'number');
-    case 'bigint': return sty(`${v}n`, 'bigint');
+    case 'number': return sty(__inspectDigits(v, ctx), 'number');
+    case 'bigint': return sty(`${__inspectDigits(v, ctx)}n`, 'bigint');
     case 'boolean': return sty(String(v), 'boolean');
     case 'undefined': return sty('undefined', 'undefined');
     case 'symbol': return sty(v.toString(), 'symbol');
@@ -3380,7 +3422,7 @@ function __inspectPrimitiveSimple(v, sty) {
 function __inspectPrimitive(v, ctx, plain) {
   const sty = (str, type) => (plain ? str : __sty(ctx, str, type));
   if (typeof v === 'string') return __inspectStrLines(v, ctx, sty);
-  const simple = __inspectPrimitiveSimple(v, sty);
+  const simple = __inspectPrimitiveSimple(v, sty, ctx);
   return simple !== null ? simple : String(v);
 }
 const __customInspectOf = (ctx, value) => (ctx.customInspect === false ? undefined : value[Symbol.for('nodejs.util.inspect.custom')]);
@@ -3389,10 +3431,16 @@ function __formatCustomInspect(ctx, value, recurseTimes) {
   if (typeof custom !== 'function' || custom === __util.inspect) return null;
   // the first argument is the depth left here, the option the depth the whole call was given
   const all = ctx.depth === Infinity;
-  const r = custom.call(value, all ? null : ctx.depth - recurseTimes, { depth: all ? null : ctx.depth, breakLength: ctx.breakLength, compact: ctx.compact, colors: ctx.colors }, __util.inspect);
+  const r = custom.call(value, all ? null : ctx.depth - recurseTimes, { ...__inspectOptionsOf(ctx), depth: all ? null : ctx.depth }, __util.inspect);
   if (r === value) return null;
   // a multi-line result is indented to where it is printed, as Node does
   return typeof r === 'string' ? r.replace(/\n/g, `\n${' '.repeat(ctx.indentationLvl)}`) : __formatValue(ctx, r, recurseTimes);
+}
+// what a [util.inspect.custom] method gets: every option, and how a text is coloured
+function __inspectOptionsOf(ctx) {
+  const options = { stylize: (str, type) => __sty(ctx, `${str}`, type) };
+  for (const name in __inspectDefaults) options[name] = ctx[name];
+  return Object.assign(options, ctx.given);
 }
 function __formatValue(ctx, value, recurseTimes, typedArray) {
   if (typeof value !== 'object' && typeof value !== 'function') return __inspectPrimitive(value, ctx);
@@ -3410,16 +3458,33 @@ function __trackCircular(ctx, value) {
   if (index === undefined) { index = ctx.circular.size + 1; ctx.circular.set(value, index); }
   return index;
 }
+// `getters`: true for all of them, 'get' for those without a setter, 'set' for those with one
+const __inspectReads = ({ getters }, { set }) => getters === true || getters === (set === undefined ? 'get' : 'set');
+function __formatGetter(ctx, value, recurseTimes, desc, label) {
+  const special = (text) => __sty(ctx, text, 'special');
+  if (!__inspectReads(ctx, desc)) return special(`[${label}]`);
+  const inside = (result) => {
+    ctx.indentationLvl += 2;
+    try { return __formatValue(ctx, result, recurseTimes); } finally { ctx.indentationLvl -= 2; }
+  };
+  try {
+    const result = desc.get.call(value), text = inside(result);
+    return result !== null && typeof result === 'object' ? `${special(`[${label}]`)} ${text}` : `${special(`[${label}:`)} ${text}${special(']')}`;
+  } catch (error) { return `${special(`[${label}:`)} <Inspection threw (${inside(error)})>${special(']')}`; }
+}
+function __formatOwnValue(ctx, value, recurseTimes, dense) {
+  const diff = dense ? 3 : 2;
+  ctx.indentationLvl += diff;
+  const str = __formatValue(ctx, value, recurseTimes);
+  // one that is too long for its line starts on the next
+  const below = dense && ctx.breakLength < (ctx.colors ? __stripAnsi(str) : str).length ? `\n${' '.repeat(ctx.indentationLvl)}` : '';
+  ctx.indentationLvl -= diff;
+  return below + str;
+}
 // The styled value side of __formatProperty: the data / accessor shape of desc.
 function __formatPropertyValue(ctx, value, recurseTimes, type, desc) {
-  if (desc.value !== undefined) {
-    const diff = ctx.compact !== true || type !== 0 ? 2 : 3;
-    ctx.indentationLvl += diff;
-    const str = __formatValue(ctx, desc.value, recurseTimes);
-    ctx.indentationLvl -= diff;
-    return str;
-  }
-  if (desc.get !== undefined) return __sty(ctx, desc.set !== undefined ? '[Getter/Setter]' : '[Getter]', 'special');
+  if (desc.value !== undefined) return __formatOwnValue(ctx, desc.value, recurseTimes, ctx.compact === true && type === 0);
+  if (desc.get !== undefined) return __formatGetter(ctx, value, recurseTimes, desc, desc.set !== undefined ? 'Getter/Setter' : 'Getter');
   if (desc.set !== undefined) return __sty(ctx, '[Setter]', 'special');
   return __sty(ctx, 'undefined', 'undefined');
 }
@@ -3427,13 +3492,13 @@ function __formatPropertyValue(ctx, value, recurseTimes, type, desc) {
 function __formatPropertyKey(ctx, key, desc) {
   if (typeof key === 'symbol') return desc.enumerable === false ? `[${__sty(ctx, key.toString(), 'symbol')}]` : __sty(ctx, key.toString(), 'symbol');
   if (desc.enumerable === false) return `[${key}]`;
-  return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? key : __sty(ctx, __strEscape(key), 'string');
+  return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? __sty(ctx, key, 'name') : __sty(ctx, __strEscape(key), 'string');
 }
 function __formatProperty(ctx, value, recurseTimes, key, type, desc) {
   desc = desc || Object.getOwnPropertyDescriptor(value, key) || { value: value[key], enumerable: true };
   const str = __formatPropertyValue(ctx, value, recurseTimes, type, desc);
   if (type === 1) return str; // an array element (2: an array's extra key)
-  return `${__formatPropertyKey(ctx, key, desc)}: ${str}`;
+  return `${__formatPropertyKey(ctx, key, desc)}:${str[0] === '\n' ? '' : ' '}${str}`;
 }
 // groupArrayElements: each column's width (the widest entry in it, plus the separator)
 function __groupColumnWidths(output, dataLen, columns, separatorSpace) {
@@ -3585,10 +3650,12 @@ function __rawMapSet(ctx, value, keys, prefix) {
   const braces = [`${prefix(isMap ? 'Map' : 'Set', `(${value.size})`)}{`, '}'];
   if (value.size === 0 && keys.length === 0) return `${braces[0]}}`;
   return __rawSpec(keys, braces, (rt) => {
-    const out = [];
+    const out = [], shown = (item) => (isMap ? `${__formatValue(ctx, item[0], rt)} => ${__formatValue(ctx, item[1], rt)}` : __formatValue(ctx, item, rt));
     ctx.indentationLvl += 2;
-    if (isMap) for (const [k, v] of value) out.push(`${__formatValue(ctx, k, rt)} => ${__formatValue(ctx, v, rt)}`);
-    else for (const v of value) out.push(__formatValue(ctx, v, rt));
+    for (const item of value) {
+      if (out.length >= ctx.maxArrayLength) { out.push(__moreItems(value.size - out.length)); break; }
+      out.push(shown(item));
+    }
     ctx.indentationLvl -= 2;
     return out;
   });
@@ -3660,11 +3727,11 @@ function __bracketStack(stack, message) {
   if (pos !== -1) pos += message.length;
   return stack.indexOf('\n    at', pos) === -1 ? `[${stack}]` : stack;
 }
-function __rawErr(value, keys, ctor) {
+function __rawErr(ctx, value, keys, ctor) {
   const stack = __errStack(value);
   const name = value.name == null ? 'Error' : String(value.name);
   keys = keys.filter((k) => k !== 'stack' && (k !== 'message' && k !== 'name' || __errKeyShown(stack, value, k)));
-  const base = __bracketStack(__improveStack(stack, ctor, name), value.message);
+  const base = __bracketStack(__improveStack(stack, ctor, name), value.message).replaceAll('\n', `\n${' '.repeat(ctx.indentationLvl)}`);
   return keys.length === 0 ? base : __rawSpec(keys, ['{', '}'], undefined, base);
 }
 // a function, regexp, date or error: its base text, alone when it has no keys to print
@@ -3672,7 +3739,7 @@ function __rawBased(ctx, value, recurseTimes, keys, ctor) {
   if (typeof value === 'function') return __rawFn(ctx, value, keys, ctor);
   if (__isReal('RegExp', value)) return __rawRegExp(ctx, value, keys, recurseTimes);
   if (__isReal('Date', value)) return __rawDate(ctx, value, keys);
-  return __rawErr(value, keys, ctor);
+  return __rawErr(ctx, value, keys, ctor);
 }
 function __rawIsBased(value) {
   return typeof value === 'function' || __isReal('RegExp', value) || __isReal('Date', value) || value instanceof Error;
@@ -3719,6 +3786,10 @@ function __rawCircularPrefix(ctx, value, res) {
   if (index === undefined) return res;
   return `${__sty(ctx, `<ref *${index}>`, 'special')} ${res}`;
 }
+// `sorted`: the entries by their text, an array's own only its extra keys
+function __inspectSort(sorted, output, { extrasType, keys }) {
+  if (sorted) output.push(...output.splice(extrasType === 0 ? 0 : output.length - keys.length).sort(sorted === true ? undefined : sorted));
+}
 function __formatRaw(ctx, value, recurseTimes, typedArray) {
   void typedArray;
   const ctor = __ctorName(value);
@@ -3736,6 +3807,7 @@ function __formatRaw(ctx, value, recurseTimes, typedArray) {
   // the entries are formatted one level down
   const output = sp.formatter(recurseTimes);
   for (const k of sp.keys) output.push(__formatProperty(ctx, value, recurseTimes, k, sp.extrasType));
+  __inspectSort(ctx.sorted, output, sp);
   ctx.seen.pop();
   const res = __reduceToSingleString(ctx, output, sp.base, sp.braces, sp.extrasType, recurseTimes, value);
   return __rawCircularPrefix(ctx, value, res);
@@ -3756,17 +3828,16 @@ function __nodeInspectDepth(opts) {
   if (typeof opts.depth === 'number') return opts.depth;
   return undefined;
 }
+// `given` are the options that are no defaults of inspect, for the custom methods
 function __nodeInspectCtx(opts) {
-  const ctx = { seen: [], indentationLvl: 0, currentDepth: 0, depth: 2, breakLength: 80, compact: 3, maxArrayLength: 100, circular: undefined, colors: false };
-  if (!opts) return ctx;
-  const d = __nodeInspectDepth(opts);
-  if (d !== undefined) ctx.depth = d;
-  if (typeof opts.breakLength === 'number') ctx.breakLength = opts.breakLength;
-  if (opts.compact !== undefined) ctx.compact = opts.compact;
-  if (opts.colors) ctx.colors = true;
-  if (opts.showHidden) ctx.showHidden = true;
-  ctx.customInspect = opts.customInspect;
+  const ctx = { seen: [], indentationLvl: 0, currentDepth: 0, circular: undefined, given: undefined, ...__inspectDefaults };
+  if (opts) for (const name of Object.keys(opts)) __inspectTake(ctx, name, opts[name]);
+  for (const name of ['depth', 'maxArrayLength', 'maxStringLength']) ctx[name] ??= Infinity;
   return ctx;
+}
+function __inspectTake(ctx, name, value) {
+  if (name === 'stylize' || Object.hasOwn(__inspectDefaults, name)) ctx[name] = value;
+  else (ctx.given ??= {})[name] = value;
 }
 function __nodeInspect(value, opts) {
   return __formatValue(__nodeInspectCtx(opts), value, 0);
@@ -3779,56 +3850,58 @@ function __nodeFormat(...args) {
 // util.format's %s: strings as they are, objects inspected one level deep; a plain-tag object
 // with its own (non-Object.prototype) toString is rendered via String(value) as Node does
 // (jest-each #449; preserves Node behaviour for Error / Date / RegExp, which keep inspect).
-function __formatSpecSObject(a) {
+function __formatSpecSObject(a, options) {
   const tag = Object.prototype.toString.call(a);
   if (tag === '[object Object]' && typeof a.toString === 'function' && a.toString !== Object.prototype.toString) return String(a);
-  return __nodeInspect(a, { depth: 0 });
+  return __nodeInspect(a, { ...options, depth: 0, colors: false, compact: 3 });
 }
-function __formatSpecS(a) {
+function __formatSpecS(a, options) {
   if (typeof a === 'string') return a;
-  if (typeof a === 'bigint') return `${a}n`;
   if (typeof a === 'symbol') return String(a);
-  if (typeof a === 'object' && a !== null) return __formatSpecSObject(a);
-  return Object.is(a, -0) ? '-0' : String(a);
+  if (typeof a === 'object' && a !== null) return __formatSpecSObject(a, options);
+  return __formatSpecDigits(a, options);
+}
+// a number or bigint as inspect writes it, anything else as a string
+function __formatSpecDigits(a, options) {
+  if (typeof a !== 'number' && typeof a !== 'bigint') return String(a);
+  return __inspectDigits(a, options ?? __inspectDefaults) + (typeof a === 'bigint' ? 'n' : '');
 }
 // util.format's numeric specifiers %d, %i, %f
-function __formatSpecNum(c, a) {
+function __formatSpecNum(c, a, options) {
   if (typeof a === 'symbol') return 'NaN';
-  if (c === 'f') return String(parseFloat(a));
-  if (typeof a === 'bigint') return `${a}n`;
-  if (c === 'i') return String(parseInt(a));
-  return Object.is(Number(a), -0) ? '-0' : String(Number(a));
+  if (c === 'f') return __formatSpecDigits(parseFloat(a), options);
+  if (typeof a === 'bigint') return __formatSpecDigits(a, options);
+  return __formatSpecDigits(c === 'i' ? parseInt(a) : Number(a), options);
 }
 function __formatSpecJ(a) { try { return JSON.stringify(a); } catch (e) { return '[Circular]'; } }
 const __NUM_SPECS = new Set(['d', 'i', 'f']);
 // one util.format specifier (sdifjoOc) applied to its argument
-function __formatSpec(c, a, colors) {
-  if (c === 's') return __formatSpecS(a);
-  if (__NUM_SPECS.has(c)) return __formatSpecNum(c, a);
+function __formatSpec(c, a, options) {
+  if (c === 's') return __formatSpecS(a, options);
+  if (__NUM_SPECS.has(c)) return __formatSpecNum(c, a, options);
   if (c === 'j') return __formatSpecJ(a);
-  if (c === 'o') return __nodeInspect(a, { depth: 4, colors, showHidden: true });
-  if (c === 'O') return __nodeInspect(a, { colors });
+  if (c === 'o') return __nodeInspect(a, { ...options, depth: 4, showHidden: true });
+  if (c === 'O') return __nodeInspect(a, options);
   return '';
 }
 // Returns { out, lastAdvance, consumed: true|false } for the %-handling at position p.
-function __nodeFormatStep(first, p, args, i, colors, last) {
+function __nodeFormatStep(first, p, args, i, options, last) {
   const c = first[p + 1];
   if (c === '%') return { chunk: first.slice(last, p) + '%', nextLast: p + 2, iDelta: 0 };
   if (i >= args.length || !'sdifjoOc'.includes(c)) return null;
-  const s = __formatSpec(c, args[i], colors);
+  const s = __formatSpec(c, args[i], options);
   return { chunk: first.slice(last, p) + s, nextLast: p + 2, iDelta: 1 };
 }
 function __nodeFormatWith(o, ...args) {
-  const colors = !!(o && o.colors);
   const first = args[0];
-  const insp = (v) => (typeof v === 'string' ? v : __nodeInspect(v, { colors }));
+  const insp = (v) => (typeof v === 'string' ? v : __nodeInspect(v, o));
   if (typeof first !== 'string') return args.map(insp).join(' ');
   let i = 1;
   let out = '';
   let last = 0;
   for (let p = 0; p < first.length - 1; p++) {
     if (first[p] !== '%') continue;
-    const step = __nodeFormatStep(first, p, args, i, colors, last);
+    const step = __nodeFormatStep(first, p, args, i, o, last);
     if (!step) continue;
     out += step.chunk; last = step.nextLast; i += step.iDelta; p++;
   }
@@ -3899,7 +3972,13 @@ const __util = {
   inherits(ctor, superCtor) { if (ctor && ctor.prototype && superCtor && superCtor.prototype) { ctor.super_ = superCtor; Object.setPrototypeOf(ctor.prototype, superCtor.prototype); } },
   promisify: (f) => f[Symbol.for('nodejs.util.promisify.custom')] || __utilPromisify(f),
   callbackify: (f) => (...args) => { const cb = args.pop(); Promise.resolve(f(...args)).then((v) => cb(null, v), (e) => cb(e)); },
-  inspect: (x, opts) => __nodeInspect(x, opts),
+  // inspect(value, showHidden, depth, colors) is the older form
+  inspect: function inspect(value, opts) {
+    if (arguments.length < 2) return __nodeInspect(value);
+    if (typeof opts !== 'boolean') return __nodeInspect(value, opts);
+    const [, showHidden, depth, colors] = arguments;
+    return __nodeInspect(value, { showHidden, depth, colors });
+  },
   format: (...a) => __nodeFormat(...a),
   formatWithOptions: (o, ...a) => __nodeFormatWith(o, ...a),
   deprecate: (fn, _msg) => fn,
@@ -3912,6 +3991,14 @@ const __util = {
 };
 __util.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
 __util.inspect.colors = __styleTextColors;
+__util.inspect.styles = __inspectStyles;
+Object.defineProperty(__util.inspect, 'defaultOptions', {
+  get: () => __inspectDefaults,
+  set(options) {
+    if (options === null || typeof options !== 'object') throw __usageTypeError('options', 'argument', 'object', options);
+    Object.assign(__inspectDefaults, options);
+  },
+});
 __util.promisify.custom = Symbol.for('nodejs.util.promisify.custom');
 // ---- querystring (Node's legacy API, per its docs; verified against Node's results) ----
 function __qsUnescapeBytes(s) {

@@ -200,11 +200,18 @@ __addMissing(__util, {
 __addUnsupported(__util, 'util', 'MIMEParams MIMEType diff getCallSite getCallSites getSystemErrorMap getSystemErrorMessage getSystemErrorName setTraceSigInt');
 
 __addMissing(__events, {
-  captureRejections: false,
   usingDomains: false,
   getMaxListeners: (target) => target[__kMaxListeners] ?? target._maxListeners ?? __events.defaultMaxListeners ?? 10,
 });
-__addUnsupported(__events, 'events', 'EventEmitterAsyncResource');
+Object.defineProperty(__events, 'captureRejections', {
+  get: () => __EventEmitter.prototype[__kCapture],
+  set(value) {
+    if (typeof value !== 'boolean') throw __usageTypeError('EventEmitter.captureRejections', 'property', 'boolean', value);
+    __EventEmitter.prototype[__kCapture] = value;
+  },
+  enumerable: true,
+  configurable: true,
+});
 
 // Module's own names; builtinModules is what `isBuiltin` accepts, without the `node:` prefix
 const __isBuiltinModule = (id) => {

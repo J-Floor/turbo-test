@@ -1,6 +1,6 @@
 // In-memory Node stream lifecycle. Host sockets/processes supply their own I/O.
 // Legacy consumers call Stream.call(this); an ES class cannot provide that API.
-function __Stream() { __EventEmitter.call(this); }
+function __Stream(options) { __EventEmitter.call(this, options); }
 Object.setPrototypeOf(__Stream, __EventEmitter);
 Object.setPrototypeOf(__Stream.prototype, __EventEmitter.prototype);
 __Stream.prototype.pipe = function(destination, options) { return __legacyPipe(this, destination, options); };
@@ -800,7 +800,7 @@ class __ReadableMethods extends __Stream {
 // Keep class method home objects for super, with Node's callable public constructor.
 function __Readable(options = {}) {
   if (!(this instanceof __Readable)) return new __Readable(options);
-  __Stream.call(this); __streamInit(this, options); __readableInit(this, options);
+  __Stream.call(this, options); __streamInit(this, options); __readableInit(this, options);
 }
 Object.setPrototypeOf(__Readable, __Stream);
 __Readable.prototype = __ReadableMethods.prototype;
@@ -1118,7 +1118,7 @@ class __WritableMethods extends __Stream {
 }
 function __Writable(options = {}) {
   if (!(this instanceof __Writable)) return new __Writable(options);
-  __Stream.call(this); __streamInit(this, options); __writableInit(this, options);
+  __Stream.call(this, options); __streamInit(this, options); __writableInit(this, options);
 }
 Object.setPrototypeOf(__Writable, __Stream);
 __Writable.prototype = __WritableMethods.prototype;
@@ -1163,7 +1163,7 @@ function __transformComplete(stream, before, callback, error, value) {
 }
 function __Transform(options = {}) {
   if (!(this instanceof __Transform)) return new __Transform(options);
-  __Stream.call(this);
+  __Stream.call(this, options);
   __streamInit(this, options);
   __readableInit(this, options);
   __writableInit(this, options);

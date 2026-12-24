@@ -48,6 +48,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   when the file ends. Before, everything came at the end of the run.
   A child process that inherits stdout waits, as any program does, while the reader of a full pipe
   is stopped; that time counts for its test.
+- More of `node:sqlite` in Node 24: `aggregate()` with window functions, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
+  `loadExtension()`, `backup()` and all constants. Sessions and changesets are still missing.
+- The options of `util.inspect` that did nothing: `sorted`, `getters`, `numericSeparator`, `maxStringLength`,
+  `maxArrayLength: 0`, `stylize` and the older arguments; `inspect.styles` and `inspect.defaultOptions`.
+- `captureRejections` of `EventEmitter`, streams and servers.
 
 ### Fixed
 

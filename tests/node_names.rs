@@ -131,4 +131,5 @@ matches_node! {
     the_entries_and_histograms_of_performance: "performance.test.cjs", 4;
     the_parts_of_crypto: "crypto.test.cjs", 8;
     the_web_classes_and_the_addresses_of_net: "web.test.cjs", 5;
+    the_options_of_inspect: "inspect.test.cjs", 4;
 }
