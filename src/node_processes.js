@@ -5,11 +5,16 @@ function __processString(value, label) {
   if (value.includes('\0')) throw Object.assign(new TypeError(label + ' must not contain null bytes'), { code: 'ERR_INVALID_ARG_VALUE' });
   return value;
 }
-function __processLimit(value, fallback, label) {
-  if (value === undefined) return fallback;
-  if (typeof value !== 'number') throw __processType(label + ' must be a number');
-  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) throw Object.assign(new RangeError(label + ' must be a non-negative integer'), { code: 'ERR_OUT_OF_RANGE' });
+const __processRange = (name, rule, value) => __codecError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${rule}. Received ${__util.inspect(value)}`);
+function __processTimeout(value) {
+  if (value == null) return 0;
+  if (!Number.isInteger(value) || value < 0) throw __processRange('timeout', 'an unsigned integer', value);
   return value;
+}
+function __processMaxBuffer(value) {
+  if (value == null) return 1048576;
+  if (typeof value !== 'number' || !(value >= 0)) throw __processRange('options.maxBuffer', 'a positive number', value);
+  return Math.min(value, Number.MAX_SAFE_INTEGER);
 }
 function __processEncoding(value) {
   if (value == null || value === 'buffer') return undefined;
@@ -127,10 +132,9 @@ function __processName(argv0) {
 }
 function __processRequest(file, args, options) {
   const command = __processShell(file, args, options.shell);
-  const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : options.maxBuffer;
   return { ...command, argv0: __processName(options.argv0), cwd: __processCwd(options.cwd),
-    env: __processEnvironment(options.env === undefined ? process.env : options.env), timeout: __processLimit(options.timeout, 0, 'timeout'),
-    maxBuffer: __processLimit(maximum, 1048576, 'maxBuffer'), killSignal: __processSignal(options.killSignal), stdio: __processStdio(options.stdio) };
+    env: __processEnvironment(options.env === undefined ? process.env : options.env), timeout: __processTimeout(options.timeout),
+    maxBuffer: Math.floor(__processMaxBuffer(options.maxBuffer)), killSignal: __processSignal(options.killSignal ?? undefined), stdio: __processStdio(options.stdio) };
 }
 function __processDecode(bytes, encoding) {
   if (bytes === null) return null;

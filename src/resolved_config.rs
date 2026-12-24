@@ -33,6 +33,8 @@ pub struct Project {
 pub struct Resolved {
     pub root: PathBuf,
     pub projects: Vec<Project>,
+    /// Whether a project, or the root project, has a `globalSetup`.
+    pub global_setup: bool,
     by_file: HashMap<PathBuf, usize>,
     env_cache: RwLock<HashMap<PathBuf, String>>,
 }
@@ -125,6 +127,7 @@ pub fn parse(text: &str) -> Result<Resolved, String> {
     Ok(Resolved {
         root: PathBuf::from(json["root"].as_str().ok_or("resolved config has no root")?),
         projects,
+        global_setup: json["globalSetup"] == true,
         by_file,
         env_cache: RwLock::new(HashMap::new()),
     })

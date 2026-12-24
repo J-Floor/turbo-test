@@ -242,7 +242,7 @@ fn a_require_of_a_module_that_imports_a_running_one_throws_the_cycle_error() {
     let test =
         "import { test, expect } from 'vitest';\nimport { code, message, other } from 'pkg-esm';\n\
         test('require in a cycle', async () => {\n\
-          expect(other).toContain('failed to instantiate ESM ./bad.js');\n\
+          expect(other).toContain(\"does not provide an export named 'nope'\");\n\
           await expect(import('pkg-esm/bad.js')).rejects.toThrow(/nope/);\n\
           expect(code).toBe('ERR_REQUIRE_CYCLE_MODULE');\n\
           expect(message).toMatch(/'\\.\\/index\\.js' imported from .*b\\.js is .*index\\.js/);\n\

@@ -111,6 +111,55 @@ const RELATIVE_FILES: [(&str, &str); 14] = [
     ("node_modules/pack/no-name.mjs", "import { none } from './own.mjs'; export { none };"),
 ];
 
+/// Packages whose ES module leads back to the CommonJS module that requires it: `ring` at a call,
+/// `early` while it runs, `inner` to a module that is not the entry, `lazy` to one the host runs
+/// from the bundle, `fails` after a run that threw.
+const RINGS: [(&str, &str); 22] = [
+    (
+        "a.test.js",
+        "import { createRequire } from 'node:module';
+import { expect, it } from 'vitest';
+const require = createRequire(import.meta.url);
+it.for(['ring', 'early', 'inner', 'lazy'])('%s runs its module once', (name) => {
+  expect([require(name).same(), globalThis[name]]).toEqual([true, 1]);
+});
+it('runs a module that failed again', () => {
+  expect(() => require('fails')).toThrow('first run');
+  expect([require('fails').done, require('fails/back.cjs')().done, globalThis.fails]).toEqual([true, true, 2]);
+});
+it('gives a ring the second run of a module', () => {
+  expect(() => require('again')).toThrow('first run');
+  const second = require('again');
+  expect([second.back.index() === second, globalThis.again]).toEqual([true, 2]);
+});
+it('takes a package without a manifest as CommonJS', () => {
+  expect(require('bare').kind).toBe('object');
+});
+",
+    ),
+    ("node_modules/ring/index.js", "globalThis.ring = (globalThis.ring ?? 0) + 1; module.exports = { state: {} }; const own = require('./own.mjs'); exports = module.exports; exports.same = () => own.back.index().state === exports.state;"),
+    ("node_modules/ring/own.mjs", "import back from './back.cjs'; export { back };"),
+    ("node_modules/ring/back.cjs", "exports.index = () => require('./index.js');"),
+    ("node_modules/early/index.js", "globalThis.early = (globalThis.early ?? 0) + 1; exports.state = {}; const own = require('./own.mjs'); exports.same = () => own.back.index.state === exports.state;"),
+    ("node_modules/early/own.mjs", "import back from './back.cjs'; export { back };"),
+    ("node_modules/early/back.cjs", "exports.index = require('./index.js');"),
+    ("node_modules/inner/index.js", "module.exports = require('./part.cjs');"),
+    ("node_modules/inner/part.cjs", "globalThis.inner = (globalThis.inner ?? 0) + 1; exports.state = {}; const own = require('./own.mjs'); exports.same = () => own.back.part.state === exports.state;"),
+    ("node_modules/inner/own.mjs", "import back from './back.cjs'; export { back };"),
+    ("node_modules/inner/back.cjs", "exports.part = require('./part.cjs');"),
+    ("node_modules/lazy/index.js", "exports.part = () => require('./part.cjs'); exports.same = () => require('lazy/part.cjs').same();"),
+    ("node_modules/lazy/part.cjs", "globalThis.lazy = (globalThis.lazy ?? 0) + 1; exports.state = {}; const own = require('./own.mjs'); exports.same = () => own.back.part.state === exports.state;"),
+    ("node_modules/lazy/own.mjs", "import back from './back.cjs'; export { back };"),
+    ("node_modules/lazy/back.cjs", "exports.part = require('./part.cjs');"),
+    ("node_modules/fails/index.js", "globalThis.fails = (globalThis.fails ?? 0) + 1; require('./back.cjs'); if (globalThis.fails === 1) throw new Error('first run'); exports.done = true;"),
+    ("node_modules/fails/back.cjs", "module.exports = () => require('./index.js');"),
+    ("node_modules/again/index.js", "globalThis.again = (globalThis.again ?? 0) + 1; exports.back = require('./own.mjs').back; if (globalThis.again === 1) throw new Error('first run');"),
+    ("node_modules/again/own.mjs", "import back from './back.cjs'; export { back };"),
+    ("node_modules/again/back.cjs", "exports.index = () => require('./index.js');"),
+    ("node_modules/bare/index.js", "exports.kind = typeof module;"),
+    ("package.json", r#"{"type":"module"}"#),
+];
+
 const NAMES: [(&str, &str); 4] = [
     (
         "a.test.js",
@@ -143,6 +192,12 @@ fn an_es_module_is_one_for_import_and_require() {
 fn a_relative_require_gives_the_same_one() {
     let project = modes::project("es-relative", &RELATIVE_FILES);
     modes::passes_in(&project, modes::MODES[2], 4);
+}
+
+#[test]
+fn a_module_that_an_es_module_leads_back_to_runs_once() {
+    let project = modes::project("es-rings", &RINGS);
+    modes::passes_in(&project, modes::MODES[2], 7);
 }
 
 #[test]

@@ -603,6 +603,10 @@ fn is_esm_module_uncached(abs: &Path) -> bool {
         _ => {
             let mut d = abs.parent();
             while let Some(dir) = d {
+                // (as in Node, a package without a manifest is not part of the project around it)
+                if dir.ends_with("node_modules") {
+                    return false;
+                }
                 if let Ok(s) = std::fs::read_to_string(dir.join("package.json")) {
                     return s.contains("\"type\": \"module\"") || s.contains("\"type\":\"module\"");
                 }
@@ -632,14 +636,19 @@ fn export_conditions(
         // environment conditions; native import()/require() only handles externalized Node
         // packages and must use Node.js's export conditions (matching Vitest's worker), in every
         // environment.
-        return match (esm, require_fallback) {
-            (true, true) => (
-                &["node", "import", "default", "require"],
-                &["main", "module"],
-            ),
-            (true, false) => (&["node", "import", "default"], &["main", "module"]),
-            (false, _) => (&["node", "require", "default"], &["main", "module"]),
+        let conditions: &[&str] = match (esm, require_fallback) {
+            (true, true) => &[
+                "node",
+                "import",
+                "module-sync",
+                "node-addons",
+                "default",
+                "require",
+            ],
+            (true, false) => &["node", "import", "module-sync", "node-addons", "default"],
+            (false, _) => &["node", "require", "module-sync", "node-addons", "default"],
         };
+        return (conditions, &["main", "module"]);
     }
     if NODE_ENV_RESOLUTION.with(|c| c.get()) {
         return node_env_conditions(esm, require_fallback);
@@ -985,6 +994,10 @@ fn nearest_pkg_type(path: &Path) -> Option<&'static str> {
 fn nearest_pkg_type_uncached(path: &Path) -> Option<&'static str> {
     let mut dir = path.parent();
     while let Some(d) = dir {
+        // (as in Node, a package without a manifest is not part of the project around it)
+        if d.ends_with("node_modules") {
+            return None;
+        }
         let pj = d.join("package.json");
         if pj.is_file() {
             let s = std::fs::read_to_string(&pj).unwrap_or_default();
@@ -2500,7 +2513,11 @@ fn resolved_runtime_config_literal(project: &crate::resolved_config::Project) ->
         format!("name:{}", json_string(&project.name)),
         format!("root:{}", json_string(&project.root.to_string_lossy())),
     ];
-    for key in ["fakeTimers", "expect", "provide"] {
+    let resolved = || raw["provided"].as_str().map(String::from);
+    if let Some(provided) = crate::vite_host::provided(&project.name).or_else(resolved) {
+        parts.push(format!("provided: {}", json_string(&provided)));
+    }
+    for key in ["fakeTimers", "expect"] {
         if let Some(value) = raw.get(key).filter(|v| v.is_object()) {
             parts.push(format!("{key}: {value}"));
         }
@@ -5146,7 +5163,8 @@ fn native_dep_cjs(file: &Path) -> Option<String> {
     // v14: such a module names itself in its requests
     // v15: an `import()` is the host's (`__ttImportFrom`)
     // v16: in Vite mode a relative require of an ES module is the host's
-    "native-dep-v16-bundle".hash(&mut h);
+    // v18: the entry runs in the host's module object, and again by the host when it failed
+    "native-dep-v18-bundle".hash(&mut h);
     crate::vite_modules::enabled().hash(&mut h);
     // the bundle inlines the package's whole relative graph, not just this file: two installs
     // with the same entry file (user-event 14.6.1 / 14.6.8) differ inside, so the key names this
@@ -8254,6 +8272,12 @@ fn run_cjs_body_scope<'s>(
     );
     REGISTRY.with(|r| r.borrow_mut().loading.remove(abs));
     REQUIRE_STACK.with(|st| st.borrow_mut().pop());
+    if !out.0 {
+        if let Some(mark) = failed_mark(scope) {
+            let yes = v8::Boolean::new(scope, true);
+            module_obj.set_private(scope, mark, yes.into());
+        }
+    }
     out
 }
 
@@ -13664,11 +13688,71 @@ fn native_reg_bundled(
                 .build(scope)
                 .map(Into::into)
         }
-        None => Some(shared_lazy_init(scope, abs, init).unwrap_or(init)),
+        None => running_exports(scope, &abs, init)
+            .or_else(|| Some(shared_lazy_init(scope, abs, init).unwrap_or(init))),
     };
     if let Some(v) = returned {
         rv.set(v);
     }
+}
+
+/// A function that gives the exports of `abs`, which runs now, as they are at the call: the module
+/// can still replace them. If it fails, the next call runs `init`.
+fn running_exports<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    abs: &Path,
+    init: v8::Local<v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let module = REGISTRY.with(|r| r.borrow().loading.get(abs).cloned())?;
+    let module = v8::Local::new(scope, &module);
+    let path = v8::String::new(scope, &abs.to_string_lossy())?;
+    let data = v8::Array::new_with_elements(scope, &[module.into(), path.into(), init]);
+    let function = v8::Function::builder(native_running_exports).data(data.into());
+    function.build(scope).map(Into::into)
+}
+
+fn native_running_exports(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    if let Some(exports) = exports_of_run(scope, args.data()) {
+        rv.set(exports);
+    }
+}
+
+fn exports_of_run<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: v8::Local<v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let data = v8::Local::<v8::Array>::try_from(data).ok()?;
+    let module = data.get_index(scope, 0)?.to_object(scope)?;
+    let failed = failed_mark(scope)?;
+    if !module.has_private(scope, failed)? {
+        let key = v8::String::new(scope, "exports")?;
+        return module.get(scope, key.into());
+    }
+    let path = PathBuf::from(data.get_index(scope, 1)?.to_rust_string_lossy(scope));
+    // (since then the host can have run it again, or runs it now)
+    if let Some(exports) = REGISTRY.with(|r| real_loaded_exports(&r.borrow(), &path)) {
+        return Some(v8::Local::new(scope, &exports));
+    }
+    if let Some(module) = REGISTRY.with(|r| r.borrow().loading.get(&path).cloned()) {
+        let key = v8::String::new(scope, "exports")?;
+        return v8::Local::new(scope, &module).get(scope, key.into());
+    }
+    let own = data.get_index(scope, 2)?;
+    let init = shared_lazy_init(scope, path, own).unwrap_or(own);
+    let undefined = v8::undefined(scope).into();
+    v8::Local::<v8::Function>::try_from(init)
+        .ok()?
+        .call(scope, undefined, &[])
+}
+
+/// Marks the module object of a run that threw.
+fn failed_mark<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Private>> {
+    let name = v8::String::new(scope, "turbo-test.failed")?;
+    Some(v8::Private::for_api(scope, Some(name)))
 }
 
 /// The init a bundle uses for a sub-module not loaded yet: the one another bundle of the package
@@ -13718,7 +13802,15 @@ fn load_lazy_bundled(scope: &mut v8::PinScope, abs: &Path) -> Option<Option<()>>
     let pending = REGISTRY.with(|r| r.borrow_mut().cjs_lazy.remove(abs))?;
     let factory = v8::Local::new(scope, &pending);
     let undefined = v8::undefined(scope).into();
+    // who asks for it while it runs gets its exports so far: the init gives them when called again
+    let running = v8::Object::new(scope);
+    let key = v8::String::new(scope, "exports")?;
+    let exports = v8::PropertyDescriptor::new_from_get_set(factory.into(), undefined);
+    running.define_property(scope, key.into(), &exports)?;
+    let running = v8::Global::new(scope, running);
+    REGISTRY.with(|r| r.borrow_mut().loading.insert(abs.to_path_buf(), running));
     let exports = factory.call(scope, undefined, &[]);
+    REGISTRY.with(|r| r.borrow_mut().loading.remove(abs));
     if exports.is_none() {
         // it threw: not cached (Node drops a failed module), the next require runs it again
         REGISTRY.with(|r| r.borrow_mut().cjs_lazy.insert(abs.to_path_buf(), pending));

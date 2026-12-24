@@ -568,15 +568,17 @@ function __fireInPhase(m) {
   if (!m.immediate) __loop.phase ??= { end: __loop.now, seq: __loop.seq };
   __fireMacroTimer(m);
 }
+const __isOfPhase = (timer, { end, seq }) => !timer.immediate && timer.due <= end && timer.seq < seq && __notReadyFor(timer) === 0;
 // Node runs all the timers that are due before it looks at its handles again. True while one is left of
-// those that were set and due when the first of them ran; one set since waits for the next round.
+// those that were set and due when the first of them ran; one set since waits for the next round, and
+// so does one whose whole delay is not over yet: the loop then sleeps for it.
 globalThis.__ttTimerPhase = () => {
   const { phase } = __loop;
   if (__loop.handing.length) return true;
   if (!phase) return false;
   __dropStaleTimers();
   const next = __loop.macro.first();
-  if (next && !next.immediate && next.due <= phase.end && next.seq < phase.seq) return true;
+  if (next && __isOfPhase(next, phase)) return true;
   __loop.phase = null;
   return false;
 };
@@ -850,7 +852,7 @@ function __fakePerformance(real) {
 }
 // vitest's default `toFake`: every timer @sinonjs/fake-timers knows but nextTick and
 // queueMicrotask (requestAnimationFrame & co. and Intl are not faked here)
-const __TO_FAKE = ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'Date', 'hrtime', 'performance', 'Temporal'];
+const __TO_FAKE = ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'Date', 'hrtime', 'performance', 'Intl', 'Temporal'];
 const __epochOf = (t) => (t == null ? 0 : typeof t === 'number' ? t : t instanceof __loop.RealDate || (t && typeof t.getTime === 'function') ? t.getTime() : Number(t) || 0);
 // vitest's runtime config, as far as the runtime reads it (vi.setConfig / vi.resetConfig):
 // `fakeTimers` is vitest's default (`loopLimit: 10_000`, `shouldClearNativeTimers`) under the
@@ -955,6 +957,7 @@ function __installFake(cfg) {
   __swapFakeTimers();
   __installFakeFrames();
   __installFakeJobs();
+  __installFakeIntl();
   __installFakeClocks();
   // shouldAdvanceTime: a real-clock interval ticks the fake clock by advanceTimeDelta (20ms)
   if (c.shouldAdvanceTime === true) __setTickMode('interval', c.advanceTimeDelta);
@@ -999,6 +1002,33 @@ function __restoreFakeFrames() {
   __loop.realFrames = null;
 }
 // the faked performance / process.hrtime of __installFake
+// sinon's Intl, of the real one whatever a test has put in its place: a DateTimeFormat that is given
+// no date formats the fake time.
+const __realIntl = Object.defineProperties({}, Object.getOwnPropertyDescriptors(globalThis.Intl)); // (a spy of a test goes into the global one)
+function __fakeIntl() {
+  const real = __realIntl;
+  const fake = {};
+  for (const name of Object.getOwnPropertyNames(real)) fake[name] = real[name];
+  fake.DateTimeFormat = function (...args) {
+    const formatter = new real.DateTimeFormat(...args);
+    const own = {};
+    for (const name of ['formatRange', 'formatRangeToParts', 'resolvedOptions']) own[name] = formatter[name].bind(formatter);
+    for (const name of ['format', 'formatToParts']) own[name] = (date) => formatter[name](date || (__loop.systemTime + __loop.fnow));
+    return own;
+  };
+  fake.DateTimeFormat.prototype = Object.create(real.DateTimeFormat.prototype);
+  fake.DateTimeFormat.supportedLocalesOf = real.DateTimeFormat.supportedLocalesOf;
+  return fake;
+}
+function __installFakeIntl() {
+  if (!__loop.faked.has('Intl')) return;
+  __loop.realIntl = Object.getOwnPropertyDescriptor(globalThis, 'Intl');
+  globalThis.Intl = __fakeIntl();
+}
+function __restoreFakeIntl() {
+  if (__loop.realIntl) Object.defineProperty(globalThis, 'Intl', __loop.realIntl);
+  __loop.realIntl = null;
+}
 function __installFakeClocks() {
   if (__loop.faked.has('performance') && globalThis.performance) {
     __loop.realPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
@@ -1044,6 +1074,7 @@ function __uninstallFake() {
   __restoreFakeFrames();
   __restoreDate();
   if (wasFake) __restoreSavedTimers();
+  __restoreFakeIntl();
   if (__loop.realPerf) { Object.defineProperty(globalThis, 'performance', __loop.realPerf); __loop.realPerf = null; }
   if (__loop.realHrtime) { globalThis.process.hrtime = __loop.realHrtime; __loop.realHrtime = null; }
   __setTickMode('manual');
@@ -2401,7 +2432,8 @@ const __readdirIsDir = (full, type) => {
 };
 const __readdirJoin = (dir, name) => (dir.endsWith('/') ? dir + name : dir + '/' + name);
 // the entries [name, type, folder] under `base`
-const __readdirEntries = (base, recursive) => {
+// (readdir goes into a link to a folder, opendir does not)
+const __readdirEntries = (base, recursive, links = true) => {
   if (!recursive) return globalThis.__fs_readdir(base).map(([name, type]) => [name, type, base]);
   const out = [], queue = [base];
   for (let i = 0; i < queue.length; i++) {
@@ -2409,7 +2441,7 @@ const __readdirEntries = (base, recursive) => {
     for (const [name, type] of globalThis.__fs_readdir(dir)) {
       out.push([name, type, dir]);
       const full = __readdirJoin(dir, name);
-      if (__readdirIsDir(full, type)) queue.push(full);
+      if (links ? __readdirIsDir(full, type) : type === 0o040000) queue.push(full);
     }
   }
   return out;
@@ -3452,7 +3484,8 @@ function __formatValue(ctx, value, recurseTimes, ofView) {
 // The traps of a proxy never run: its target is printed, or with `showProxy` both of its objects.
 function __formatBehindProxy(ctx, shown, recurseTimes) {
   let value = shown, kind = 'Proxy';
-  while (kind === 'Proxy') {
+  // (the runner's stand-in for a module is the module)
+  while (kind === 'Proxy' && !__standIns.has(value)) {
     const proxy = globalThis.__ttInspectParts(value);
     if (proxy === undefined) return __sty(ctx, '<Revoked Proxy>', 'special');
     if (ctx.showProxy) return __formatProxy(ctx, proxy, recurseTimes);
@@ -6649,6 +6682,8 @@ function __automockFn(mod, depth, spy, graph) {
   const jestMode = __automockJestConstructor(spy);
   const m = jestMode ? __jestCreateMock() : __trackSpy(makeSpy(undefined, { original: spy ? mod : undefined }));
   graph.set(mod,m);
+  // (spied in place, an object of the module holds the spy, which its other names then read)
+  if (spy) graph.set(m,m);
   // vitest's automocker keeps the function's own name (`Comp.name`, not the spy's) (turbo-test#136)
   try { Object.defineProperty(m, 'name', { value: __automockFunctionName(mod.name, jestMode), configurable: true }); } catch (e) {}
   m[__mockConfigKey].jestConstructor = jestMode;
@@ -6950,28 +6985,31 @@ function __ttNodeNames(m) {
   };
 }
 const __ttNodeViews = new WeakMap();
+const __ttNodeNamespaces = new WeakSet();
+const __ttNamespaceBase = () => Object.defineProperty(Object.create(null), Symbol.toStringTag, { value: 'Module' });
 function __ttNodeNs(m) {
   let v = __ttNodeViews.get(m);
   if (!v) {
     const keys = () => {
       const ks = new Set(['default', 'module.exports']);
       for (const k of __ttCjsNames.get(m) || Object.keys(m)) ks.add(k);
-      return [...ks].sort();
+      return [...[...ks].sort(), Symbol.toStringTag];
     };
     const isName = __ttNodeNames(m);
     // (no `then` but one that is an export: the namespace of a promise is no promise)
     const read = (k) => (k === 'default' || k === 'module.exports' ? m : k !== 'then' || isName(k) ? m[k] : undefined);
-    v = new Proxy(Object.create(null), {
-      get: (t, k) => read(k),
-      has: (t, k) => k === 'default' || k === 'module.exports' || k in m,
+    v = new Proxy(__ttNamespaceBase(), {
+      get: (t, k) => (k === Symbol.toStringTag ? 'Module' : read(k)),
+      has: (t, k) => k === 'default' || k === 'module.exports' || k === Symbol.toStringTag || k in m,
       ownKeys: () => keys(),
       getOwnPropertyDescriptor: (t, k) => (isName(k)
         ? { value: read(k), writable: true, enumerable: true, configurable: true }
-        : undefined),
+        : Reflect.getOwnPropertyDescriptor(t, k)),
       defineProperty: (t, k, d) => Reflect.defineProperty(m, k, d),
       set: (t, k, val) => Reflect.set(m, k, val),
       deleteProperty: (t, k) => Reflect.deleteProperty(m, k),
     });
+    __ttNodeNamespaces.add(v);
     __ttNodeViews.set(m, __standIn(v));
   }
   return v;
@@ -8259,7 +8297,7 @@ function __jestApplyConfig(ft) {
   if (__jestTimerDefaults.enableGlobally === true) __jestInstallFake();
 }
 function __jestFakeSkip(legacy, c) {
-  if (legacy) return new Set(['Date', 'performance', 'hrtime']);
+  if (legacy) return new Set(['Date', 'performance', 'hrtime', 'Intl']);
   return new Set(Array.isArray(c.doNotFake) ? c.doNotFake : []);
 }
 function __jestInstallFake(cfg) {

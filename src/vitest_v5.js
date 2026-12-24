@@ -188,9 +188,11 @@ const __v5Provided = Object.create(null);
 const __v5GlobalTeardowns = [];
 let __v5ProvidedWire;
 globalThis.__ttInject = key => {
-  const wire=process.env.TURBO_VITEST_PROVIDED;
+  const wire=__ttConfig.provided ?? process.env.TURBO_VITEST_PROVIDED;
   if (wire && wire!==__v5ProvidedWire) {
-    Object.assign(__v5Provided,globalThis.__ttV8Deserialize(Buffer.from(wire,'base64')));
+    // (a reused isolate: the last file's project can have given others)
+    for (const name of Object.keys(__v5Provided)) delete __v5Provided[name];
+    Object.assign(__v5Provided,__getBuiltinModule('node:v8').deserialize(Buffer.from(wire,'base64')));
     __v5ProvidedWire=wire;
   }
   return Object.hasOwn(__v5Provided,key) ? __v5Provided[key] : __ttConfig.provide?.[key];

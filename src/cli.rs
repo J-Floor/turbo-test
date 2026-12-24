@@ -2367,7 +2367,7 @@ fn write_stdout(text: &str) {
     }
 }
 
-fn write_stderr(text: &str) {
+pub(crate) fn write_stderr(text: &str) {
     if !text.is_empty() {
         write_stdio_all(std::io::stderr().lock(), text.as_bytes());
     }
@@ -2507,7 +2507,10 @@ fn run_prepared(opts: Options) -> i32 {
         let result = execute_project(&opts, &files, &names, &order, jobs, reports, &history_root);
         let (mut results, failed) = match result {
             Ok(result) => result,
-            Err(code) => return code,
+            Err(code) => {
+                crate::vite_host::shutdown();
+                return code;
+            }
         };
         results
             .iter_mut()
@@ -2572,6 +2575,11 @@ fn execute_project(
     if let Some(code) = run_jest_global_script(&mut globals, "globalSetup") {
         return Err(code);
     }
+    if let Err(error) = crate::vite_host::global_setup(files) {
+        write_stderr(&format!("turbo-test: {error}\n"));
+        let _ = crate::vite_host::global_teardown();
+        return Err(1);
+    }
     let mut global_dependencies = crate::run_history::finish();
     let vite_start = std::time::SystemTime::now();
     let mut res = run_files_reporting(&Engine::v8(), files, names, order, jobs, opts.bail, reports);
@@ -2579,7 +2587,11 @@ fn execute_project(
         collect_vite_inputs(history_root, files, &res, vite_start);
     merge_vite_inputs(files, &mut res, &vite_dependencies);
     crate::run_history::begin(Path::new(""));
-    let teardown_failed = run_jest_global_script(&mut globals, "globalTeardown").is_some();
+    let mut teardown_failed = run_jest_global_script(&mut globals, "globalTeardown").is_some();
+    if let Err(error) = crate::vite_host::global_teardown() {
+        write_stderr(&format!("turbo-test: {error}\n"));
+        teardown_failed = true;
+    }
     merge_run_inputs(&mut global_dependencies, crate::run_history::finish());
     record_run_dependencies(
         history_root,

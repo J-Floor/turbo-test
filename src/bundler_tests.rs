@@ -120,7 +120,10 @@ fn bundles_a_cyclic_esm_graph_with_assets_ts_and_cjs() {
     );
     let out = bundle(&dir.join("index.mjs")).expect("bundle");
     assert!(out.starts_with(esm_cjs::PREAMBLE), "{out}");
-    assert!(out.contains("module.exports = require_m0();\n"), "{out}");
+    assert!(
+        out.contains("module.exports = require_m0(module);\n"),
+        "{out}"
+    );
     // turbo-test#316: every sub-module's init is registered (the entry's is not)
     assert!(
         out.contains("var require_m1 = __ttRegBundled(\"")

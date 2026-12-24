@@ -10,14 +10,15 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const HOST: &str = include_str!("../scripts/vite-config-host.mjs");
+const GLOBAL_SETUP: &str = include_str!("../scripts/vite-global-setup.mjs");
 /// Imported by the host, from the folder it is in.
 const MODULE_FETCH: &str = include_str!("../scripts/vite-module-fetch.mjs");
 const MODULE_CACHE: &str = include_str!("../scripts/vite-module-cache.mjs");
@@ -39,6 +40,7 @@ fn write_host(out_dir: &Path) -> Result<PathBuf, String> {
     for (name, source) in [
         ("vite-module-cache.mjs", MODULE_CACHE),
         ("vite-module-fetch.mjs", MODULE_FETCH),
+        ("vite-global-setup.mjs", GLOBAL_SETUP),
         ("vite-config-host.mjs", HOST),
     ] {
         let script = out_dir.join(name);
@@ -107,27 +109,18 @@ fn clear_failure(stdout: &str) -> Option<String> {
 /// does: a config may clean up in `process.on('exit')` what its tests use.
 static HELD: Mutex<Option<Service>> = Mutex::new(None);
 
-/// Start the host with `--hold`; its stderr is reported when it fails.
+/// Start the host with `--hold`; what the config and `globalSetup` print to stderr is shown.
 fn hold_host(root: &Path, given: Given, script: &Path) -> Result<(Service, String), String> {
     let mut command = host_command(root, given, script, "--hold");
-    let mut service = start_host(command.stderr(Stdio::piped()))?;
-    let mut stderr = service._child.stderr.take().ok_or("no host stderr")?;
-    let errors = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
-        text
-    });
-    if let Ok(config) = read_protocol_line(&mut service.stdout) {
+    let mut service = start_host(&mut command)?;
+    if let Ok(config) = read_protocol_line(&mut service.replies) {
         return Ok((service, config));
     }
     let status = service
         ._child
         .wait()
         .map_err(|e| format!("cannot wait for the Vite config host: {e}"))?;
-    Err(format!(
-        "the Vite config host failed ({status}):\n{}",
-        String::from_utf8_lossy(&errors.join().unwrap_or_default())
-    ))
+    Err(format!("the Vite config host failed ({status})"))
 }
 
 fn host_command(root: &Path, given: Given, script: &Path, task: &str) -> Command {
@@ -142,29 +135,69 @@ fn host_command(root: &Path, given: Given, script: &Path, task: &str) -> Command
     command
 }
 
+/// The host with a pipe for the requests and one for the replies. What it prints is shown.
 fn start_host(command: &mut Command) -> Result<Service, String> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start the Vite host ({}): {e}", node()))?;
-    let stdin = child.stdin.take().ok_or("no host stdin")?;
-    let stdout = BufReader::new(child.stdout.take().ok_or("no host stdout")?);
+    let failed = |e| format!("cannot start the Vite host ({}): {e}", node());
+    command.stderr(Stdio::inherit());
+    let (_child, requests, replies) = spawn_with_pipes(command).map_err(failed)?;
     Ok(Service {
-        _child: child,
-        stdin,
-        stdout,
+        _child,
+        requests,
+        replies: BufReader::new(replies),
     })
 }
 
-/// End hosts by the end of their stdin, so that their close hooks and exit handlers run; one that
-/// does not end in time is killed. What those print goes to stderr, as during the run.
+type Requests = Box<dyn Write + Send>;
+type Replies = Box<dyn Read + Send>;
+
+/// The two pipes are not stdin and stdout, and the host is told their numbers: a setup or a process of
+/// its own can read stdin and print to stdout, also a part of a line, and needs no reader there.
+#[cfg(unix)]
+fn spawn_with_pipes(command: &mut Command) -> std::io::Result<(Child, Requests, Replies)> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::process::CommandExt;
+    let (theirs, requests) = std::io::pipe()?;
+    let (replies, writer) = std::io::pipe()?;
+    let pipes = [theirs.as_raw_fd(), writer.as_raw_fd()];
+    command.stdin(Stdio::null());
+    command.stdout(std::io::stderr().as_fd().try_clone_to_owned()?);
+    command
+        .arg("--pipes")
+        .arg(format!("{},{}", pipes[0], pipes[1]));
+    // SAFETY: fcntl is async-signal-safe, and both ends are open until the child has started.
+    unsafe {
+        command.pre_exec(move || {
+            pipes
+                .iter()
+                .try_for_each(|fd| match libc::fcntl(*fd, libc::F_SETFD, 0) {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                })
+        });
+    }
+    Ok((command.spawn()?, Box::new(requests), Box::new(replies)))
+}
+
+#[cfg(not(unix))]
+fn spawn_with_pipes(command: &mut Command) -> std::io::Result<(Child, Requests, Replies)> {
+    let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn()?;
+    let missing = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    let stdin = child.stdin.take().ok_or_else(missing)?;
+    let stdout = child.stdout.take().ok_or_else(missing)?;
+    Ok((child, Box::new(stdin), Box::new(stdout)))
+}
+
+/// End hosts by the end of the requests, so that their close hooks and exit handlers run; one that
+/// does not end in time is killed.
 fn end_hosts(services: Vec<Service>) {
     let end = |service: Service| {
         let Service {
-            _child, mut stdout, ..
+            _child,
+            mut replies,
+            ..
         } = service;
-        std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::stderr()));
+        std::thread::spawn(move || while read_protocol_line(&mut replies).is_ok() {});
         _child
     };
     let children: Vec<Child> = services.into_iter().map(end).collect();
@@ -175,6 +208,67 @@ fn end_hosts(services: Vec<Service>) {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// What the `globalSetup` of each project gave to `inject`.
+static PROVIDED: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+pub fn provided(project: &str) -> Option<String> {
+    PROVIDED.read().ok()?.as_ref()?.get(project).cloned()
+}
+
+/// Run the `globalSetup` of the projects that have one of `files`, in the host that holds Vitest.
+/// The variables it sets are those of the tests. The host has shown why one fails.
+pub fn global_setup(files: &[PathBuf]) -> Result<(), String> {
+    let Some(resolved) = crate::resolved_config::active().filter(|r| r.global_setup) else {
+        return Ok(());
+    };
+    let mut names: Vec<&str> = files
+        .iter()
+        .filter_map(|file| Some(resolved.project_of(file)?.name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let reply = ask_main_host(&json!({"op": "globalSetup", "projects": names}))?;
+    if reply["failed"] == true {
+        return Err("globalSetup failed".into());
+    }
+    for (name, value) in reply["env"].as_object().into_iter().flatten() {
+        match value.as_str() {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+    let given = serde_json::from_value(reply["provided"].clone());
+    *PROVIDED.write().unwrap_or_else(|e| e.into_inner()) = given.ok();
+    Ok(())
+}
+
+/// Run the teardowns, for as long as they take. An error too when something that a setup left
+/// running has failed.
+pub fn global_teardown() -> Result<(), String> {
+    if !crate::resolved_config::active().is_some_and(|r| r.global_setup) {
+        return Ok(());
+    }
+    let reply = ask_main_host(&json!({"op": "globalTeardown"}))?;
+    if reply["failed"] == true {
+        return Err("globalSetup or its teardown failed".into());
+    }
+    Ok(())
+}
+
+/// A request to the host that resolved the configuration.
+fn ask_main_host(message: &Value) -> Result<Value, String> {
+    let gone = "the Vite host is not running";
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut serving = pool()[0].lock().unwrap_or_else(|e| e.into_inner());
+    let service = held.as_mut().or(serving.as_mut()).ok_or(gone)?;
+    let reply = send_locked(service, &message.to_string())?;
+    let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("host reply: {e}"))?;
+    match reply["error"]["message"].as_str() {
+        Some(error) => Err(error.into()),
+        None => Ok(reply),
     }
 }
 
@@ -193,8 +287,8 @@ pub fn process_env(resolved: &Path) -> Option<Vec<(String, Option<String>)>> {
 
 struct Service {
     _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    requests: Requests,
+    replies: BufReader<Replies>,
 }
 
 #[derive(Clone)]
@@ -322,8 +416,8 @@ fn spawn_host_child(
     if worker_only {
         command.arg("--worker");
     }
-    let mut service = start_host(command.stderr(Stdio::inherit()))?;
-    let first = read_protocol_line(&mut service.stdout)
+    let mut service = start_host(&mut command)?;
+    let first = read_protocol_line(&mut service.replies)
         .map_err(|e| format!("the Vite host did not resolve the configuration: {e}"))?;
     if let Some(reason) = unsupported(&first) {
         end_hosts(vec![service]);
@@ -437,31 +531,37 @@ pub fn warm_pool(jobs: usize, file_count: usize) {
 /// One request line to the transform service and its reply line.
 const PROTOCOL: &str = "\u{1}jos ";
 
-/// The next protocol line from the host; other stdout lines go to stderr.
-fn read_protocol_line(stdout: &mut impl BufRead) -> Result<String, String> {
+/// The next protocol line from the host. Where the replies share its stdout, what comes before the
+/// prefix is something else's, and is shown.
+fn read_protocol_line(replies: &mut impl BufRead) -> Result<String, String> {
     loop {
-        let mut line = String::new();
-        let read = stdout
-            .read_line(&mut line)
+        let mut line = Vec::new();
+        let read = replies
+            .read_until(b'\n', &mut line)
             .map_err(|e| format!("read: {e}"))?;
         if read == 0 {
             return Err("the Vite host exited".into());
         }
-        match line.strip_prefix(PROTOCOL) {
-            Some(reply) => return Ok(reply.to_string()),
-            None => eprint!("{line}"),
+        let line = String::from_utf8_lossy(&line);
+        let (printed, reply) = match line.split_once(PROTOCOL) {
+            Some((printed, reply)) => (printed, Some(reply.to_string())),
+            None => (&*line, None),
+        };
+        crate::cli::write_stderr(printed);
+        if let Some(reply) = reply {
+            return Ok(reply);
         }
     }
 }
 
 fn send_locked(service: &mut Service, message: &str) -> Result<String, String> {
     service
-        .stdin
+        .requests
         .write_all(message.as_bytes())
-        .and_then(|()| service.stdin.write_all(b"\n"))
-        .and_then(|()| service.stdin.flush())
+        .and_then(|()| service.requests.write_all(b"\n"))
+        .and_then(|()| service.requests.flush())
         .map_err(|e| format!("write: {e}"))?;
-    read_protocol_line(&mut service.stdout)
+    read_protocol_line(&mut service.replies)
 }
 
 fn checkout_ready_slot() -> Result<CheckedOutSlot, String> {
@@ -497,8 +597,8 @@ pub fn request(message: &str) -> Result<String, String> {
     if reply.is_err() {
         slot_ready()[slot.idx].store(false, Ordering::Release);
         if let Some(mut dead) = guard.take() {
-            drop(dead.stdin);
-            drop(dead.stdout);
+            drop(dead.requests);
+            drop(dead.replies);
             let _ = dead._child.kill();
             let _ = dead._child.wait();
         }
@@ -1137,7 +1237,7 @@ pub fn profile_summary() -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n  "))
 }
 
-/// Close all transform service stdins and reap all child processes cleanly.
+/// End the requests of all transform services and reap all child processes cleanly.
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
     idle_queue().1.notify_all();

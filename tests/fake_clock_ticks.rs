@@ -62,3 +62,54 @@ fn the_legacy_timers_of_jest_have_no_step() {
     let r = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(json_report(&r)["numPassedTests"], 2, "{}", r.all());
 }
+
+/// A formatter that is given no date formats the time of the fake clock.
+#[test]
+fn intl_formats_the_fake_time() {
+    let test = r##"import { afterEach, expect, it, vi } from 'vitest';
+const real = Intl;
+const year = (...date) => new Intl.DateTimeFormat('en', { timeZone: 'UTC', year: 'numeric' }).format(...date);
+const day = () => new Intl.DateTimeFormat('en', { timeZone: 'UTC', day: 'numeric' }).formatToParts()[0].value;
+afterEach(() => { vi.useRealTimers(); });
+it('formats the fake time', () => {
+  vi.useFakeTimers({ now: Date.UTC(1999, 4, 6) });
+  expect([year(), day(), year(Date.UTC(2005, 0))]).toEqual(['1999', '6', '2005']);
+  vi.advanceTimersByTime(864e5);
+  expect(day()).toBe('7');
+  vi.setSystemTime(Date.UTC(2010, 1, 3));
+  expect([year(), day()]).toEqual(['2010', '3']);
+  expect(new Intl.NumberFormat('en').format(1234)).toBe('1,234');
+  expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(real.DateTimeFormat().resolvedOptions().timeZone);
+});
+it('gives the real one back', () => {
+  vi.useFakeTimers({ now: 0 });
+  vi.useFakeTimers({ now: 0 });
+  vi.useRealTimers();
+  expect(Intl).toBe(real);
+});
+it('takes the real one where a test has put another', () => {
+  for (const stub of [undefined, { NumberFormat: real.NumberFormat }]) {
+    vi.stubGlobal('Intl', stub);
+    vi.useFakeTimers({ now: Date.UTC(1999, 4, 6) });
+    expect(year()).toBe('1999');
+    vi.useRealTimers();
+    expect(Intl).toBe(stub);
+    vi.unstubAllGlobals();
+  }
+  expect(Intl).toBe(real);
+});
+it('leaves it when it is not to be faked', () => {
+  vi.useFakeTimers({ now: 0, toFake: ['Date'] });
+  expect(Intl).toBe(real);
+  vi.useFakeTimers({ now: 0, toNotFake: ['Intl'] });
+  expect(Intl).toBe(real);
+});
+"##;
+    for mode in modes::MODES {
+        modes::passes_in(
+            &modes::project("fake-intl", &[("a.test.js", test)]),
+            mode,
+            4,
+        );
+    }
+}

@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import * as common from 'common';
 import * as packed from 'packed';
 it('prints modules', async () => {
-  for (const module of [own, path, common, packed, await import('./own.mjs')]) {
+  for (const module of [own, common, packed, await import('./own.mjs')]) {
     expect(util.inspect(module)).toContain('[Module');
     expect(util.format('%o', module)).not.toMatch(/turbo-test/);
   }
@@ -41,4 +41,13 @@ fn an_imported_module_prints_as_one() {
     for mode in modes::MODES {
         modes::passes_in(&modes::project("module-inspect", &files), mode, 2);
     }
+    // (the other modes give the built-in module itself)
+    let test = TEST.replace("[own, ", "[own, path, ").replace(
+        "for (const",
+        "expect(util.inspect(common)).toMatch(/^\\[Module: null prototype\\] \\{/);\n  for (const",
+    );
+    let mut files = files;
+    files[0].1 = &test;
+    let project = modes::project("module-inspect-builtin", &files);
+    modes::passes_in(&project, modes::MODES[2], 2);
 }

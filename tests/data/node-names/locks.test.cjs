@@ -47,7 +47,8 @@ test('datagrams without waiting', async () => {
   for (const socket of [server, client, other]) socket.close();
 });
 
-test('the names of an address and a port', async () => {
+// (the name server can take long to say that it has no name)
+test('the names of an address and a port', { timeout: 60000 }, async () => {
   const { hostname, service } = await dns.promises.lookupService('127.0.0.1', 80);
   assert.ok(hostname.length > 0 && service.length > 0);
   const [error, ...names] = await new Promise((resolve) => dns.lookupService('127.0.0.1', 80, (...answer) => resolve(answer)));

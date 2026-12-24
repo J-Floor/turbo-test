@@ -1480,7 +1480,8 @@ pub(crate) const STAR_HELPER: &str = star_helper!();
 /// Runtime helper preamble (shared by app emit + the bundler — emitted ONCE per output). `__esm`
 /// and `__commonJS` are the lazy module-init wrappers the bundler uses so circular dependencies +
 /// init ordering work (each module's body runs once, on first require, with its exports object
-/// already live).
+/// already live). The entry runs in the module object of the host, which also runs it again when it
+/// failed.
 pub(crate) const PREAMBLE: &str = concat!(
     r#"var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -1493,7 +1494,7 @@ var __reExport = (target, mod, secondTarget) => (mod = __toESMStar(mod), __copyP
     to_esm_helper!(),
     star_helper!(),
     r#"var __toCommonJS = (mod) => __copyProps(__defProp(__defProp({}, "__esModule", { value: true, configurable: true }), Symbol.for("turbo-test.esm"), { value: true }), mod);
-var __commonJS = (cb, file, dir, id) => { var mod; return () => { if (!mod) { mod = { exports: {} }; var own = dir === __dirname && !id ? require : globalThis.__ttRequireFrom(require, dir, file, id); try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, own, own, file, dir); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
+var __commonJS = (cb, file, dir, id) => { var mod, entry; return (host) => { entry ||= !!host; if (!mod) { if (entry && !host) return require(id || file); mod = host ?? { exports: {} }; var own = dir === __dirname && !id ? require : globalThis.__ttRequireFrom(require, dir, file, id); try { cb(mod.exports, mod, __export, __toCommonJS, __toESM, __reExport, own, own, file, dir); } catch (e) { mod = undefined; throw e; } } return mod.exports; }; };
 var __esm = (fn) => { var done, res; return () => (done || (done = 1, res = fn()), res); };
 "#
 );

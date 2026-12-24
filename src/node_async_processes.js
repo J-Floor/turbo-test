@@ -315,26 +315,45 @@ function __forkAsync(module, args, options) {
 __childProcess.spawn = __spawnAsync;
 __childProcess.fork = __forkAsync;
 // Buffers a child's output and reports it through callback(error, stdout, stderr) once it closes.
-function __execCapture(child, command, options, callback) {
-  const encoding = __processEncoding(options.encoding === undefined ? 'utf8' : options.encoding);
-  const maximum = options.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : __processLimit(options.maxBuffer, 1048576, 'maxBuffer');
-  const state = { stdout: [], stderr: [], stdoutLength: 0, stderrLength: 0, error: null };
+function __execCapture(start, command, options, callback) {
+  const encoding = options.encoding === undefined ? 'utf8' : options.encoding;
+  const maximum = __processMaxBuffer(options.maxBuffer), timeout = __processTimeout(options.timeout);
+  const child = start();
+  const state = { stdout: [], stderr: [], stdoutLength: 0, stderrLength: 0, error: null, killed: false, signal: options.killSignal };
+  // (`buffer` and what names no encoding give Buffers)
+  if (Buffer.isEncoding(encoding)) { child.stdout.setEncoding(encoding); child.stderr.setEncoding(encoding); }
   for (const name of ['stdout', 'stderr']) child[name].on('data', (chunk) => __execCollect(child, state, name, chunk, maximum));
-  child.on('error', (error) => { state.error = error; });
-  child.on('close', (code, signal) => {
-    const stdout = __execOutput(state.stdout, encoding);
-    const stderr = __execOutput(state.stderr, encoding);
-    const error = __execError(state.error, command, code, signal, child, stdout, stderr);
+  const timer = timeout > 0 ? __globalTimers.setTimeout(() => __execKill(child, state), timeout) : undefined;
+  let done = false;
+  const finish = (code, signal) => {
+    if (done) return;
+    done = true;
+    __globalTimers.clearTimeout(timer);
+    const stdout = __execOutput(state.stdout, child.stdout);
+    const stderr = __execOutput(state.stderr, child.stderr);
+    const error = __execError(state, command, code, signal, child, stdout, stderr);
     if (typeof callback === 'function') callback(error, stdout, stderr);
-  });
+  };
+  child.on('error', (error) => { state.error = error; __execLetGo(child); finish(); });
+  child.on('close', finish);
   return child;
+}
+// (a process that the child started can hold its pipes open: their end is not waited for)
+function __execLetGo(child) {
+  child.stdout.destroy();
+  child.stderr.destroy();
+}
+function __execKill(child, state) {
+  __execLetGo(child);
+  state.killed = true;
+  child.kill(state.signal);
 }
 function __execAsync(command, options, callback) {
   __processString(command, 'command');
   if (typeof options === 'function') { callback = options; options = {}; }
   options = __processOptions(options || {});
-  const child = __spawnAsync(command, [], { ...options, shell: options.shell || true, stdio: 'pipe' });
-  return __execCapture(child, command, options, callback);
+  const start = () => __spawnAsync(command, [], { ...options, shell: options.shell || true, stdio: 'pipe', timeout: undefined });
+  return __execCapture(start, command, options, callback);
 }
 // execFile(file[, args][, options][, callback]): arguments may be omitted from the right of file.
 function __execFileShift(args, options, callback) {
@@ -350,25 +369,26 @@ function __execFileArguments(...input) {
 function __execFileAsync(file, ...rest) {
   const request = __execFileArguments(...rest);
   const options = __processOptions(request.options);
-  const child = __spawnAsync(file, request.args, { ...options, stdio: 'pipe' });
-  return __execCapture(child, [file, ...request.args].join(' '), options, request.callback);
+  const start = () => __spawnAsync(file, request.args, { ...options, stdio: 'pipe', timeout: undefined });
+  return __execCapture(start, [file, ...request.args].join(' '), options, request.callback);
 }
 function __execCollect(child, state, name, chunk, maximum) {
   const key = name + 'Length';
+  // (Node counts the bytes of a text, and cuts it by characters)
   const remaining = Math.max(0, maximum - state[key]);
-  state[name].push(chunk.subarray(0, remaining)); state[key] += chunk.length;
-  if (state[key] > maximum && !state.error) {
+  state[key] += Buffer.byteLength(chunk, child[name].readableEncoding || undefined);
+  if (state[key] <= maximum) { state[name].push(chunk); return; }
+  state[name].push(chunk.slice(0, remaining));
+  if (!state.error) {
     state.error = Object.assign(new RangeError(name + ' maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
-    child.kill();
+    __execKill(child, state);
   }
 }
-function __execOutput(chunks, encoding) {
-  const buffer = Buffer.concat(chunks);
-  return encoding ? __hashOutput(buffer, encoding) : buffer;
-}
-function __execError(error, command, code, signal, child, stdout, stderr) {
-  if (!error && code === 0 && !signal) return null;
-  error ||= Object.assign(new Error(`Command failed: ${command}\n${stderr}`), { code, killed: child.killed, signal });
+// (the caller can have given the stream an encoding)
+const __execOutput = (chunks, stream) => (stream.readableEncoding ? chunks.join('') : Buffer.concat(chunks));
+function __execError(state, command, code, signal, child, stdout, stderr) {
+  if (!state.error && code === 0 && !signal) return null;
+  const error = state.error || Object.assign(new Error(`Command failed: ${command}\n${stderr}`), { code, killed: child.killed || state.killed, signal });
   return Object.assign(error, { cmd: command });
 }
 function __execPromisified(execute) {

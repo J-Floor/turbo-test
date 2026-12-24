@@ -278,7 +278,9 @@ fn assemble_bundle(
         ));
     }
     // the entry is the first module walked, so its id is always 0.
-    out.push_str("module.exports = require_m0();\n");
+    // It runs in the module object the host made for it, so that whoever asks for the file while
+    // it runs sees its exports.
+    out.push_str("module.exports = require_m0(module);\n");
     Some(out)
 }
 

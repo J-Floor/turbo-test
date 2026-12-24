@@ -33,6 +33,20 @@ test('opendirSync hands out Dirents one by one, then null', () => {
   d.closeSync();
 });
 
+test('a Dir has what the folder holds at the first read', () => {
+  const [one, gone] = [fs.opendirSync(dir), path.join(dir, 'sub')];
+  fs.writeFileSync(path.join(dir, 'new.txt'), '');
+  const names = [];
+  for (let e = one.readSync(); e; e = one.readSync()) names.push(e.name);
+  expect(names).toContain('new.txt');
+  one.closeSync();
+  const two = fs.opendirSync(gone);
+  fs.renameSync(gone, gone + '2');
+  expect(two.readSync().name).toBe('c.txt');
+  two.closeSync();
+  expect(codeOf(() => fs.opendirSync(gone))).toBe('Error ENOENT');
+});
+
 test('a closed Dir throws ERR_DIR_CLOSED, sync and async', async () => {
   const d = fs.opendirSync(dir);
   d.closeSync();
@@ -250,7 +264,7 @@ fn fs_dir_link_truncate_match_node() {
         &[("fs.test.js", FS_CASES)],
         &[],
         &[],
-        10,
+        11,
     );
 }
 

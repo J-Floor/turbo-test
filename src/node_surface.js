@@ -144,7 +144,7 @@ const __typeChecks = {
   isGeneratorFunction: (value) => typeof value === 'function' && __tagOf(value).endsWith('GeneratorFunction'),
   isGeneratorObject: (value) => typeof value === 'object' && /^(Async)?Generator$/.test(__tagOf(value)),
   isArgumentsObject: (value) => __tagOf(value) === 'Arguments',
-  isModuleNamespaceObject: (value) => __tagOf(value) === 'Module',
+  isModuleNamespaceObject: (value) => __tagOf(value) === 'Module' && !__ttNodeNamespaces.has(value),
   isNumberObject: (value) => __isBoxedAs('Number', value),
   isStringObject: (value) => __isBoxedAs('String', value),
   isBooleanObject: (value) => __isBoxedAs('Boolean', value),

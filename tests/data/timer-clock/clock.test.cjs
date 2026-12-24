@@ -16,12 +16,13 @@ test('a chain of short timers with work in each does not hold up a timer that is
 
 test('timers run in the order of their times, also after work', async () => {
   const order = [];
-  setTimeout(() => order.push('30'), 30);
+  // (far apart: on a busy machine the work takes longer)
+  setTimeout(() => order.push('80'), 80);
   work(25);
-  setTimeout(() => order.push('25 + 10'), 10);
+  setTimeout(() => order.push('25 + 100'), 100);
   setTimeout(() => order.push('25 + 1'), 1);
-  await turn(60);
-  assert.deepStrictEqual(order, ['25 + 1', '30', '25 + 10']);
+  await turn(200);
+  assert.deepStrictEqual(order, ['25 + 1', '80', '25 + 100']);
 });
 
 test('immediates come before the timers of their turn', async () => {

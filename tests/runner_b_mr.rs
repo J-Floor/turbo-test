@@ -505,7 +505,7 @@ test('cjs requiring esm', () => {
   expect(ns.m).toBe('esm-val'); expect(ns.default).toBe('d');
   expect(bridge.load('./x.mjs')).toBe(ns);
   expect(() => bridge.load('./broken.mjs')).toThrow('failed to load ESM ./broken.mjs');
-  expect(() => bridge.load('./badlink.mjs')).toThrow('failed to instantiate ESM ./badlink.mjs');
+  expect(() => bridge.load('./badlink.mjs')).toThrow("does not provide an export named 'nope'");
   PKG
 });
 "#;

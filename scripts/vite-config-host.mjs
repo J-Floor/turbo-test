@@ -5,9 +5,12 @@
 //
 // Usage: node vite-config-host.mjs <root> [--config <file>] [--mode <name>] [vitest CLI filters...]
 import { createRequire } from "node:module";
+import { writeSync } from "node:fs";
+import { Socket } from "node:net";
 import { pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { cacheKeyListener, clearModuleCache, hasOwnPlugins } from "./vite-module-cache.mjs";
+import { endGlobalSetup, globalHandlers, hasGlobalSetup, provided } from "./vite-global-setup.mjs";
 import { missingApi, moduleFetcher, transformMap, withoutStub } from "./vite-module-fetch.mjs";
 
 const [root, ...rest] = process.argv.slice(2);
@@ -19,12 +22,25 @@ const vitestNode = await import(pathToFileURL(require.resolve("vitest/node")).hr
 
 const serve = rest.includes("--serve");
 const workerOnly = rest.includes("--worker");
-// Resolve the configuration, then stay until stdin ends: Vitest's own process loads the config and
+// Resolve the configuration, then stay until the requests end: Vitest's own process loads the config and
 // lives as long as the run, so what a config undoes in process.on('exit') is still there for tests.
 const hold = rest.includes("--hold");
-// In serve and hold mode every protocol line carries this prefix; anything else Vite or Vitest prints on
-// stdout is passed through by the runner to stderr.
+// Every line for the runner carries this prefix. The requests and the replies have pipes of their own
+// where the runner made them (`--pipes`): what the config, a setup or a process of theirs reads or
+// prints has nothing to do with them.
 const PROTOCOL = "\u0001jos ";
+const pipesAt = rest.indexOf("--pipes");
+const [requestPipe, replyPipe] = pipesAt < 0 ? [] : rest.splice(pipesAt, 2)[1].split(",").map(Number);
+const requests = requestPipe === undefined ? process.stdin : new Socket({ fd: requestPipe, readable: true, writable: false });
+function tell(reply) {
+  const line = Buffer.from(PROTOCOL + JSON.stringify(reply) + "\n");
+  if (replyPipe === undefined) return process.stdout.write(line);
+  try {
+    for (let at = 0; at < line.length;) at += writeSync(replyPipe, line, at);
+  } catch (error) {
+    if (error.code !== "EPIPE") throw error; // (the runner is gone, and the requests end)
+  }
+}
 // Remove the caches of transformed modules, Vitest's and turbo-test's, and run nothing.
 const clear = rest.includes("--clear");
 const args = rest.filter((arg) => !["--serve", "--worker", "--hold", "--clear"].includes(arg));
@@ -100,7 +116,7 @@ function serialiseProject(project, files) {
     mockReset: test.mockReset,
     fakeTimers: test.fakeTimers,
     expect: { poll: test.expect?.poll, requireAssertions: test.expect?.requireAssertions },
-    provide: test.provide ?? {},
+    provided: provided(project),
     sequence: { shuffle: test.sequence?.shuffle, concurrent: test.sequence?.concurrent, hooks: test.sequence?.hooks, setupFiles: test.sequence?.setupFiles },
     maxConcurrency: test.maxConcurrency,
     retry: test.retry,
@@ -159,11 +175,11 @@ const versions = () => {
 const unsupported = serve ? missingApi(vitest.projects, versions) : undefined;
 try {
   if (unsupported) {
-    process.stdout.write(PROTOCOL + JSON.stringify({ unsupported }) + "\n");
+    tell({ unsupported });
   } else if (clear) {
     await clearCaches();
   } else if (workerOnly) {
-    process.stdout.write(PROTOCOL + JSON.stringify({ ready: true }) + "\n");
+    tell({ ready: true });
     await serveTransforms(vitest);
   } else {
     const specs = await vitest.globTestSpecifications(filters.length ? filters : undefined);
@@ -178,15 +194,16 @@ try {
     for (const key of new Set([...Object.keys(envBefore), ...Object.keys(process.env)])) {
       if (envBefore[key] !== process.env[key]) processEnv[key] = process.env[key] ?? null;
     }
-    const config = { schema: "jos-vitest-config/2", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, projects };
+    const config = { schema: "jos-vitest-config/2", vitest: vitestNode.version ?? null, vite: vitestNode.viteVersion, root: cwd, processEnv, globalSetup: hasGlobalSetup(vitest), projects };
     if (!serve && !hold) process.stdout.write(JSON.stringify(config, null, 1));
-    else process.stdout.write(PROTOCOL + JSON.stringify(config) + "\n");
+    else tell(config);
     if (serve) await serveTransforms(vitest);
-    if (hold) for await (const _ of process.stdin);
+    if (hold) await answer(globalHandlers(vitest, requests));
   }
 } finally {
-  // as Vitest: after the tests, and not for longer than teardownTimeout
+  // as Vitest: after the tests, and what closes itself not for longer than teardownTimeout
   const limit = vitest.config?.teardownTimeout ?? 10000;
+  await endGlobalSetup(requests);
   await Promise.race([vitest.close(), new Promise((done) => setTimeout(done, limit).unref())]);
 }
 // A folder that cannot be written is no fault of this program: its caller says so in one line.
@@ -195,20 +212,23 @@ async function clearCaches() {
     await (vitest.clearCache ?? vitest.experimental_clearCache)?.call(vitest);
     clearModuleCache(vitest.projects);
   } catch (error) {
-    process.stdout.write(PROTOCOL + JSON.stringify({ failed: error.message }) + "\n");
+    tell({ failed: error.message });
     process.exitCode = 1;
   }
 }
 
 // A handle the config left open does not keep the process, and exit handlers run.
-if (serve || hold || clear) process.exit();
+if (serve || hold || clear) {
+  const printed = [process.stdout, process.stderr].map((stream) => new Promise((done) => stream.write("", done)));
+  await Promise.race([Promise.all(printed), new Promise((done) => setTimeout(done, 5000))]);
+  process.exit();
+}
 
-// Transform service for the native module runner: one JSON request per stdin line, one JSON reply
+// Transform service for the native module runner: one JSON request per line, one JSON reply
 // per stdout line, in order. `fetch` gives what a Vitest worker gets for a module, with the source
 // map of Vite's transform where coverage reads one; `resolve` is the mocker's id resolution (the
 // environment's plugin container).
 async function serveTransforms(vitest) {
-  const { createInterface } = await import("node:readline");
   const byName = new Map(vitest.projects.map((project) => [project.name, project]));
   const fetchers = new Map(vitest.projects.map((project) => [project, moduleFetcher(project, vitestFolder)]));
   const environmentOf = (message) => {
@@ -224,6 +244,7 @@ async function serveTransforms(vitest) {
   const sentModules = new Set();
   const nowMs = () => performance.now();
   const handlers = {
+    ...globalHandlers(vitest, requests),
     async profile() {
       return prof;
     },
@@ -302,7 +323,13 @@ async function serveTransforms(vitest) {
       return { id: withoutStub(resolved?.id) ?? null, external: resolved?.external ?? null };
     },
   };
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  await answer(handlers, (ms) => { prof.stringifyMs += ms; });
+}
+
+// One request per line, one reply for each, in order, until the requests end.
+async function answer(handlers, took = () => {}) {
+  const { createInterface } = await import("node:readline");
+  const lines = createInterface({ input: requests, crlfDelay: Infinity });
   for await (const line of lines) {
     if (!line) continue;
     let reply;
@@ -314,9 +341,8 @@ async function serveTransforms(vitest) {
     } catch (error) {
       reply = { error: { name: error?.name, message: String(error?.message ?? error), stack: error?.stack, code: error?.code, frame: error?.frame } };
     }
-    const ts0 = nowMs();
-    const out = PROTOCOL + JSON.stringify(reply) + "\n";
-    prof.stringifyMs += nowMs() - ts0;
-    process.stdout.write(out);
+    const start = performance.now();
+    tell(reply);
+    took(performance.now() - start);
   }
 }

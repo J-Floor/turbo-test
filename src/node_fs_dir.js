@@ -1,6 +1,6 @@
 // ---- fs.opendir (Node 12.12) ----
-// fs.opendirSync / fs.opendir / fs.promises.opendir and fs.Dir: a directory read once, when it is
-// opened, then handed out entry by entry as Dirents (in readdir's order). Dir has readSync /
+// fs.opendirSync / fs.opendir / fs.promises.opendir and fs.Dir: a directory read once, at the
+// first entry asked for, then handed out entry by entry as Dirents (in readdir's order). Dir has readSync /
 // read([cb]) / closeSync / close([cb]) / path / [Symbol.asyncIterator] / [Symbol.dispose] /
 // [Symbol.asyncDispose]; a closed Dir throws ERR_DIR_CLOSED. (dir.entries() is newer than Node 22.)
 const __dirClosed = () => Object.assign(new Error('Directory handle was closed'), { code: 'ERR_DIR_CLOSED' });
@@ -11,13 +11,15 @@ const __dirCall = (operation, callback, shape) => {
 };
 class Dir {
   #path;
+  #list;
   #entries;
   #next = 0;
   #closed = false;
-  constructor(path, entries) { this.#path = path; this.#entries = entries; }
+  constructor(path, list) { this.#path = path; this.#list = list; }
   get path() { return this.#path; }
   readSync() {
     if (this.#closed) throw __dirClosed();
+    this.#entries ??= this.#list();
     return this.#next < this.#entries.length ? this.#entries[this.#next++] : null;
   }
   read(callback) { return __dirCall(() => this.readSync(), callback, __cbValue); }
@@ -42,9 +44,17 @@ const __dirBufferSize = (size) => {
   if (typeof size !== 'number') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "options.bufferSize" property must be of type number.' + __usageReceived(size));
   if (!Number.isInteger(size) || size < 1 || size > 4294967295) throw __fsArgumentError('ERR_OUT_OF_RANGE', `The value of "options.bufferSize" is out of range. It must be >= 1 && <= 4294967295. Received ${size}`, RangeError);
 };
-const __dirEntries = (path, given, { recursive, encoding }) => {
-  const names = globalThis.__fs_readdir(path, 'opendir');
-  const entries = recursive === true ? __readdirEntries(path, true) : names.map(([name, type]) => [name, type, path]);
+// The folder as it is at the first read, as Node's handle has it. Of one that is not there any more, or
+// is another one by then, what it held at the opening.
+const __dirIdentity = (path) => { const { dev, ino } = __fs.statSync(path, { bigint: true }); return `${dev}:${ino}`; };
+function __dirReader(path) {
+  const names = globalThis.__fs_readdir(path, 'opendir'), identity = __dirIdentity(path);
+  return () => {
+    try { return __dirIdentity(path) === identity ? globalThis.__fs_readdir(path, 'opendir') : names; } catch { return names; }
+  };
+}
+const __dirEntries = (names, path, given, { recursive, encoding }) => {
+  const entries = recursive === true && names.length ? __readdirEntries(path, true, false) : names.map(([name, type]) => [name, type, path]);
   return __readdirDirents(entries, path, given, encoding);
 };
 const __opendirSync = (p, options) => {
@@ -52,7 +62,8 @@ const __opendirSync = (p, options) => {
   const opts = typeof options === 'object' && options !== null ? options : { encoding: options };
   __dirBufferSize(opts.bufferSize);
   const given = __fsIsBytes(p) ? p : path;
-  return new Dir(given, __dirEntries(path, given, opts));
+  const names = __dirReader(path);
+  return new Dir(given, () => __dirEntries(names(), path, given, opts));
 };
 Object.assign(__fs, { Dir, opendirSync: __opendirSync });
 __fs.promises.opendir = __promised(__opendirSync);

@@ -48,8 +48,6 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   when the file ends. Before, everything came at the end of the run.
   A child process that inherits stdout waits, as any program does, while the reader of a full pipe
   is stopped; that time counts for its test.
-- More of `node:sqlite` in Node 24: `aggregate()` with window functions, `serialize()`, `deserialize()`, `setAuthorizer()`, `createTagStore()`, `limits`,
-  `loadExtension()`, `backup()` and all constants. Sessions and changesets are still missing.
 - Most names of Node 24 that the built-in modules lacked; a test compares them with Node, and
   `tests/data/node-names/missing.txt` lists what is still missing and why.
   - `util`: `MIMEType`, `diff`, `getCallSites` and the `getSystemError` functions. `assert`: `Assert` and
@@ -79,6 +77,16 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- `vi.mock(name, { spy: true })` of a CommonJS package keeps the package's functions. They were `undefined`.
+- A package without a `package.json` is CommonJS also in a project whose `type` is `module`.
+- In Vite mode, what Node resolves (a `require()`, an import inside a package, `import.meta.resolve`) takes the
+  `module-sync` and `node-addons` builds of a package, as in Node.
+- `fs.opendir` lists what the folder holds at the first read, not at the opening.
+- `exec` and `execFile` call back at `maxBuffer` or `timeout` when the shell's own child still holds the output
+  open (`exec('yes')`). They waited for that child to end.
+- In Vite mode the files of `globalSetup` run, in the process that loads the config, as in Vitest. They were
+  ignored: no setup, no teardown, nothing for `inject`.
+- Fake timers fake `Intl` too: a `DateTimeFormat` that is given no date formats the fake time.
 - In Vite mode, reading an import of a CommonJS package with thousands of exports (`ts.isIdentifier`) took
   0.1 ms or more for each read. It takes no longer than for a small package now.
 - The module of an `import()` starts after the code that called `import()`, as in Node and Vitest, and

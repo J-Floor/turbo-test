@@ -91,6 +91,7 @@ function __rawTag(ctx, value) {
 }
 function __plainPrefix(value, { ctor, tag }) {
   if (ctor !== null) return __rawPrefix(ctor, tag);
+  if (__ttNodeNamespaces.has(value)) return __rawPrefix(ctor, tag, 'Module');
   const name = globalThis.__ttInspectParts(value, true);
   return __rawPrefix(ctor, tag, name === tag ? 'Object' : name);
 }
