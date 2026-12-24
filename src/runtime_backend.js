@@ -137,7 +137,8 @@ const __dns = { promises: {} }; __dns.default = __dns;
 // Distinct classes: http/1 messages are EventEmitters too, and must not pass `instanceof Http2Server*`.
 class __Http2ServerRequest extends __Readable {}
 class __Http2ServerResponse extends __EventEmitter {}
-const __http2 = { connect: () => new __EventEmitter(), createServer: __mkServer, createSecureServer: __mkServer, constants: {}, getDefaultSettings: () => ({}), Http2ServerRequest: __Http2ServerRequest, Http2ServerResponse: __Http2ServerResponse }; __http2.default = __http2;
+const __http2DefaultSettings = () => Object.assign(Object.create(null), { headerTableSize: 4096, enablePush: true, initialWindowSize: 65535, maxFrameSize: 16384, maxConcurrentStreams: 4294967295, maxHeaderSize: 65535, maxHeaderListSize: 65535, enableConnectProtocol: false });
+const __http2 = { connect: () => new __EventEmitter(), createServer: __mkServer, createSecureServer: __mkServer, constants: {}, getDefaultSettings: __http2DefaultSettings, Http2ServerRequest: __Http2ServerRequest, Http2ServerResponse: __Http2ServerResponse }; __http2.default = __http2;
 /* __TT_NODE_DGRAM__ */
 const __readline = {}; __readline.default = __readline;
 /* __TT_NODE_READLINE__ */

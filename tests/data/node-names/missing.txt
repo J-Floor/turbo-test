@@ -28,17 +28,13 @@ Error: prepareStackTrace
 node:process.report: writeReport directory filename compact excludeNetwork signal reportOnFatalError reportOnSignal reportOnUncaughtException excludeEnv
 
 # The milestones of a Node process (bootstrap, loop start) have no counterpart here.
-node:perf_hooks.Performance.prototype: toJSON nodeTiming Symbol(nodejs.util.inspect.custom)
+node:perf_hooks.Performance.prototype: nodeTiming Symbol(nodejs.util.inspect.custom)
 
 # Statistics of histograms that Node added late; what `createHistogram()` returns lacks them too.
 node:perf_hooks: createSlidingWindowHistogram importHistogram
 
 # The fields of a CryptoKey are its own here, so that a structured clone keeps them.
 CryptoKey.prototype: type extractable algorithm usages Symbol(nodejs.util.inspect.custom)
-
-# Sessions of node:sqlite are not there yet.
-node:sqlite: Session
-node:sqlite.DatabaseSync.prototype: createSession applyChangeset
 
 # Argon2 needs an implementation of BLAKE2b and Argon2, which none of the crates here has.
 node:crypto: argon2 argon2Sync
@@ -109,5 +105,6 @@ node:v8: getCppHeapStatistics promiseHooks queryObjects setHeapSnapshotNearHeapL
 node:vm: measureMemory
 node:vm.constants: DONT_CONTEXTIFY
 
-# Between threads: a worker is a Node process of its own here.
+# Between threads: a worker is a Node process of its own here. For the same reason a BroadcastChannel
+# and navigator.locks, which are there, do not reach a worker.
 node:worker_threads: moveMessagePortToContext postMessageToThread

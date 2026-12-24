@@ -15,6 +15,8 @@ test('the methods of performance are on its class', () => {
     assert.strictEqual(performance.now(), 7);
   } finally { Performance.prototype.now = now; }
   assert.ok(Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 5000);
+  const { timeOrigin, eventLoopUtilization } = JSON.parse(JSON.stringify(performance));
+  assert.deepStrictEqual([timeOrigin, Object.keys(eventLoopUtilization)], [performance.timeOrigin, ['idle', 'active', 'utilization']]);
 });
 
 test('entries and observers have tags', () => {

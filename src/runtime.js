@@ -2933,6 +2933,17 @@ function __randomFillSync(target, offset = 0, size) {
   __viewRange(view, offset * unit, length).set(__secureRandomBytes(length));
   return target;
 }
+function __timingSafeBytes(name, value) {
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) return new Uint8Array(value);
+  throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "${name}" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.`);
+}
+function __timingSafeEqual(a, b) {
+  if (a.length !== b.length) throw __codecError(RangeError, 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH', 'Input buffers must have the same byte length');
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
+  return difference === 0;
+}
 const __crypto = {
   randomUUID: () => {
     const b = __secureRandomBytes(16);
@@ -2951,7 +2962,7 @@ const __crypto = {
   createVerify: __runtimeBackendUnavailable('crypto.createVerify'),
   pbkdf2Sync: __runtimeBackendUnavailable('crypto.pbkdf2Sync'),
   scryptSync: __runtimeBackendUnavailable('crypto.scryptSync'),
-  timingSafeEqual: (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a[i] ^ b[i]; return r === 0; },
+  timingSafeEqual: (buf1, buf2) => __timingSafeEqual(__timingSafeBytes('buf1', buf1), __timingSafeBytes('buf2', buf2)),
 };
 Object.assign(__crypto, __nodeCryptoHashes); // Hash and Hmac: src/node_crypto_classes.js
 for (const name of ['generateKeyPairSync', 'generateKeyPair', 'pbkdf2', 'hkdfSync', 'hkdf', 'scrypt', 'createSecretKey', 'createECDH', 'createPrivateKey', 'createPublicKey', 'X509Certificate']) {
@@ -12320,12 +12331,19 @@ function __installPageAddress(w) {
 // no-ops returning undefined); postMessage queues a `message` event. Own, non-enumerable
 // members of the window, as Chrome's [Global] Window operations are; a member the DOM already
 // has is kept.
+// The window's URL keeps no Blob. As in Vitest, whose window has Node's URL, node:buffer finds the ones it names.
+function __keepBlobUrls(URL) {
+  if (typeof URL?.createObjectURL !== 'function') return;
+  const { createObjectURL, revokeObjectURL } = __nodeURL;
+  Object.assign(URL, { createObjectURL, revokeObjectURL });
+}
 globalThis.__ttInstallWindowMembers = () => {
   const w = globalThis.window;
   if (!w || typeof w !== 'object' && typeof w !== 'function') return;
   __catchWindowErrors(w);
   __reportObserverErrors(w);
   __installPageAddress(w);
+  __keepBlobUrls(w.URL);
   const def = (name, fn) => {
     if (typeof w[name] === 'function') return;
     Object.defineProperty(fn, 'name', { value: name });

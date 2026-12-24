@@ -89,6 +89,11 @@ function indexOf(view, refuse) {
   return index;
 }
 const viewOf = (index, buffer, offset, length) => (index === 10 ? Buffer.from(buffer, offset, length) : new views[index](buffer, offset, length / (views[index].BYTES_PER_ELEMENT || 1)));
+function viewAt(data, index, length, start) {
+  const { buffer, byteOffset } = data, offset = byteOffset + start;
+  if (offset % (views[index].BYTES_PER_ELEMENT || 1) === 0) return viewOf(index, buffer, offset, length);
+  return viewOf(index, buffer.slice(offset, offset + length), 0, length); // aligned
+}
 // A view goes as its own bytes: the rest of a Buffer's pool may hold what is not to be sent.
 class DefaultSerializer extends Serializer {
   constructor() {
@@ -104,23 +109,37 @@ class DefaultSerializer extends Serializer {
 class DefaultDeserializer extends Deserializer {
   _readHostObject() {
     const index = this.readUint32(), length = this.readUint32();
-    const { buffer, byteOffset } = this.buffer, offset = byteOffset + this._readRawBytes(length);
-    if (offset % (views[index].BYTES_PER_ELEMENT || 1) === 0) return viewOf(index, buffer, offset, length);
-    return viewOf(index, buffer.slice(offset, offset + length), 0, length); // aligned
+    return viewAt(this.buffer, index, length, this._readRawBytes(length));
   }
 }
 
 const isPlain = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-function serialize(value) {
-  const writer = new DefaultSerializer();
-  writer.writeHeader();
-  writer.writeValue(value);
-  return writer.releaseBuffer();
+// serialize() and deserialize() are one native call, which comes back only for views: with id 0, the
+// call that is running
+const put = (operation, value) => globalThis.__ttSerializer(operation, 0, value);
+const viewWriter = {
+  _getDataCloneError: Error,
+  _writeHostObject(view) {
+    put('uint32', indexOf(view, Error));
+    put('uint32', view.byteLength);
+    put('raw', new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+  },
+};
+function taken(operation, name, value) {
+  const result = globalThis.__ttDeserializer(operation, 0, value);
+  if (result === undefined) throw failed(name);
+  return result;
 }
+const viewReader = (data) => ({
+  _readHostObject() {
+    const index = taken('uint32', 'ReadUint32'), length = taken('uint32', 'ReadUint32');
+    return viewAt(data, index, length, taken('raw', 'ReadRawBytes', length));
+  },
+});
+function serialize(value) { return Buffer.from(globalThis.__ttSerializer('whole', 0, value, undefined, viewWriter).buffer); }
 function deserialize(buffer) {
-  const reader = new DefaultDeserializer(buffer);
-  reader.readHeader();
-  return reader.readValue();
+  checkView(buffer, 'buffer', 'a ');
+  return globalThis.__ttDeserializer('whole', 0, buffer, undefined, viewReader(buffer));
 }
 
 function checkOptions(options = {}) {

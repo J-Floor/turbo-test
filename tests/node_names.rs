@@ -128,13 +128,33 @@ matches_node! {
     the_names_of_process_readline_module_and_url: include_str!("data/node-names/process.test.cjs"), 8;
     the_state_of_streams_and_compose: include_str!("data/node-names/streams.test.cjs"), 9;
     the_entries_and_histograms_of_performance: include_str!("data/node-names/performance.test.cjs"), 4;
-    the_parts_of_crypto: include_str!("data/node-names/crypto.test.cjs"), 8;
+    the_parts_of_crypto: include_str!("data/node-names/crypto.test.cjs"), 12;
     the_web_classes_and_the_addresses_of_net: include_str!("data/node-names/web.test.cjs"), 6;
     the_options_of_inspect: include_str!("data/node-names/inspect.test.cjs"), 10;
     url_patterns: include_str!("data/node-names/url-pattern.test.cjs"), 5;
     broadcast_channels_http2_and_web_assembly: include_str!("data/node-names/channels.test.cjs"), 6;
     the_serializers_and_the_heap_of_v8: include_str!("data/node-names/v8.test.cjs"), 5;
     locks_datagrams_and_names_of_addresses: include_str!("data/node-names/locks.test.cjs"), 4;
+}
+
+/// The window has a URL of its own.
+#[test]
+fn a_blob_url_of_a_dom_environment_is_found() {
+    let p = Project::new("node-names-blob-url");
+    p.file("package.json", r#"{"type":"module"}"#);
+    let source = "// @vitest-environment jsdom\n\
+        import { expect, test } from 'vitest';\n\
+        import { resolveObjectURL } from 'node:buffer';\n\
+        test('a blob', async () => {\n\
+          const url = URL.createObjectURL(new Blob(['made up'], { type: 'text/plain' }));\n\
+          expect(url).toMatch(/^blob:/);\n\
+          expect(await resolveObjectURL(url).text()).toBe('made up');\n\
+          URL.revokeObjectURL(url);\n\
+          expect(resolveObjectURL(url)).toBe(undefined);\n\
+        });\n";
+    p.file("blob.test.js", source);
+    let run = turbo_test(&p.dir, &[], &[]);
+    assert_eq!(run.code, Some(0), "{}", run.all());
 }
 
 #[test]

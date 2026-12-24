@@ -8,8 +8,13 @@ function toBytes(number, length) {
   const hex = number.toString(16);
   return Buffer.from(hex.padStart(length === undefined ? hex.length + hex.length % 2 : length * 2, '0'), 'hex');
 }
-// base ** exponent % modulus, four bits of the exponent at a time
+// base ** exponent % modulus; the native one is quicker, and takes odd moduli
 function power(base, exponent, modulus) {
+  if (modulus < 1n << 128n || modulus % 2n === 0n) return slowPower(base, exponent, modulus);
+  return toNumber(globalThis.__ttRsa('power', toBytes(base % modulus), toBytes(exponent), toBytes(modulus)));
+}
+// four bits of the exponent at a time
+function slowPower(base, exponent, modulus) {
   const table = [1n % modulus];
   for (let index = 1; index < 16; index++) table.push(table[index - 1] * base % modulus);
   let result = table[0];
@@ -33,11 +38,11 @@ function sieve() {
   for (let number = 3; smallPrimes.length < 2000; number += 2) if (smallPrimes.every((prime) => number % prime)) smallPrimes.push(number);
   return smallPrimes;
 }
-// whether a small prime divides it, by the remainders of a product of many
+// whether a small prime divides it, by the remainder of a product of three, which a Number still holds exactly
 function dividesSmall(number) {
   const primes = smallPrimes.length ? smallPrimes : sieve();
-  for (let start = 0; start < primes.length; start += 4) {
-    const some = primes.slice(start, start + 4), rest = Number(number % BigInt(some.reduce((all, prime) => all * prime)));
+  for (let start = 0; start < primes.length; start += 3) {
+    const some = primes.slice(start, start + 3), rest = Number(number % BigInt(some.reduce((all, prime) => all * prime)));
     for (const prime of some) if (rest % prime === 0) return number !== BigInt(prime);
   }
   return false;
@@ -55,8 +60,9 @@ function witnessed(number, odd, twos, base) {
 function isPrime(number, rounds = 0) {
   if (number < 4n) return number > 1n;
   if (number % 2n === 0n || dividesSmall(number)) return false;
-  return survives(number, Math.max(rounds, bitsOf(number) > 1024 ? 16 : 32));
+  return survives(number, Math.max(rounds, enoughRounds(number)));
 }
+const enoughRounds = (number) => (bitsOf(number) > 1024 ? 16 : 32);
 // the first round finds nearly every number that is no prime
 function survives(number, rounds) {
   let odd = number - 1n, twos = 0;
@@ -64,12 +70,45 @@ function survives(number, rounds) {
   for (let round = 0; round < rounds; round++) if (witnessed(number, odd, twos, 2n + randomBelow(number - 3n))) return false;
   return true;
 }
-const isWanted = (number, safe) => (!safe || !dividesSmall(number >> 1n)) && !dividesSmall(number) && (!safe || isPrime(number >> 1n)) && isPrime(number);
+const isWanted = (number, safe) => (!safe || isPrime(number >> 1n)) && isPrime(number);
+// One round for each of both numbers first: most that pass it for the half fail it for the whole.
+// (the sieve has done the small divisors)
+function isSievedPrime(number, safe) {
+  const both = safe ? [number >> 1n, number] : [number];
+  return both.every((one) => survives(one, 1)) && both.every((one) => survives(one, enoughRounds(one)));
+}
+// the number that times `value` leaves 1 on division by the prime
+function inverseOf(value, prime) {
+  let [rest, next, factor, following] = [prime, value, 0, 1];
+  while (next !== 0) {
+    const times = Math.floor(rest / next);
+    [rest, next, factor, following] = [next, rest - times * next, following, factor - times * following];
+  }
+  return (factor + prime) % prime;
+}
+const tried = 4096;
+// Marks which of `number + n * step` a small prime divides, or with `safe` divides the half of. Far
+// quicker than a division for each of them.
+function sieveSteps(number, step, safe) {
+  const marks = new Uint8Array(tried);
+  for (const prime of smallPrimes.length ? smallPrimes : sieve()) {
+    const start = Number(number % BigInt(prime)), stride = Number(step % BigInt(prime));
+    for (const unwanted of safe ? [0, 1] : [0]) markSteps(marks, prime, (unwanted - start + prime) % prime, stride);
+  }
+  return marks;
+}
+// the steps after which the remainder has grown by `distance`
+function markSteps(marks, prime, distance, stride) {
+  if (stride === 0) { if (distance === 0) marks.fill(1); return; }
+  for (let at = distance * inverseOf(stride, prime) % prime; at < tried; at += prime) marks[at] = 1;
+}
 // a random number of `bits` bits, the two highest set, from which every `step`-th is tried
 function primeFrom(bits, step, rest, safe, top) {
   let number = randomBits(bits) | top;
   number += (rest - number % step + step) % step;
-  for (let tries = 0; tries < 4096 && bitsOf(number) <= bits; tries++, number += step) if (isWanted(number, safe)) return number;
+  // (a small number can be one of the primes of the sieve)
+  const [marks, fits] = bits > 64 ? [sieveSteps(number, step, safe), isSievedPrime] : [[], isWanted];
+  for (let tries = 0; tries < tried && bitsOf(number) <= bits; tries++, number += step) if (!marks[tries] && fits(number, safe)) return number;
   return undefined;
 }
 function findPrime(bits, { safe, add, rem }) {
@@ -133,7 +172,7 @@ function checkPrime(candidate, options, callback) {
   if (typeof options === 'function') [options, callback] = [{}, options];
   checkFunction(callback);
   const checks = checksOf(options ?? {});
-  __cryptoResult(callback, () => isPrime(number, checks));
+  __cryptoResult((error, prime) => (error ? callback(error) : callback(undefined, prime)), () => isPrime(number, checks));
 }
 
 // ---- RSA ----
@@ -278,7 +317,9 @@ function publicEncrypt(key, buffer) {
 }
 function privateDecrypt(key, buffer) {
   const { numbers, padding, oaep, bytes } = rsaCall(key, buffer, privateOf(key)), kind = cipherPaddings(padding, 4);
-  if (bytes.length > numbers.size) throw rsaError('0200006C', 'data greater than mod len', openError);
+  const refused = kind === 4 ? [openError] : [];
+  if (bytes.length === 0) throw rsaError('0200006F', 'data too small', ...refused);
+  if (bytes.length > numbers.size) throw rsaError('0200006C', 'data greater than mod len', ...refused);
   return Buffer.from(decryptPaddings[kind](rsaRaw(numbers, privatePower, bytes, openError), numbers, bytes, oaep));
 }
 function privateEncrypt(key, buffer) {
@@ -304,12 +345,13 @@ function digestInfo(name, hash) {
   if (!digestIds[name]) return Buffer.from(hash); // MD5 and SHA-1 together have no name of their own
   return tagged(0x30, tagged(0x30, tagged(6, Buffer.from(digestIds[name], 'hex')), Buffer.of(5, 0)), tagged(4, Buffer.from(hash)));
 }
-// the length of the salt: as it is given, or -1 the digest's, -2 and -3 the longest
+// the length of the salt: as it is given, or -1 the digest's, -2 and -3 the longest, -4 the shorter of both
 function pssSalt(given, width, room) {
-  const length = given === -1 ? width : given < 0 ? room - width - 2 : given;
-  if (given < -4 || length < 0 || length + width + 2 > room) throw tooLarge(signError, libraryError, 'error:0200006E:rsa routines::data too large for key size', libraryError);
+  const longest = room - width - 2, length = { '-1': width, '-2': longest, '-3': longest, '-4': Math.min(width, longest) }[given] ?? given;
+  if (length < 0 || length + width + 2 > room) throw tooLarge(signError, libraryError, 'error:0200006E:rsa routines::data too large for key size', libraryError);
   return length;
 }
+function checkSaltLength(length) { if (length < -4) throw __osslError('error:1C800070:Provider routines::invalid salt length'); }
 const pssHash = (name, hash, salt) => Buffer.from(digest(name, Buffer.alloc(8), hash, salt));
 function pssBlock(name, hash, bits, { saltLength }) {
   const room = Math.ceil(bits / 8), salt = __secureRandomBytes(pssSalt(saltLength, hash.length, room)), seal = pssHash(name, hash, salt);
@@ -328,11 +370,13 @@ function pssMatches(name, hash, bits, { saltLength }, block) {
   return open[start] === 1 && pssLengthFits(saltLength, width, salt.length, room) && pssHash(name, hash, salt).equals(seal);
 }
 function rsaSign(record, name, data, pss) {
+  checkSaltLength(pss?.saltLength);
   const numbers = numbersOf(record), hash = digest(name, data);
   const block = pss ? pssBlock(name, hash, bitsOf(numbers.n) - 1, pss) : signedBlock(digestInfo(name, hash), numbers.size, signError, libraryError);
   return rsaRaw(numbers, privatePower, block);
 }
 function rsaVerify(record, name, data, signature, pss) {
+  checkSaltLength(pss?.saltLength);
   const numbers = numbersOf(record), hash = digest(name, data), message = toNumber(signature);
   if (signature.length !== numbers.size || message >= numbers.n) return false;
   const opened = publicPower(numbers, message), bits = bitsOf(numbers.n) - 1;
@@ -380,6 +424,7 @@ function generatorOf(generator) {
   return number;
 }
 const missingKey = (kind) => __codecError(Error, 'ERR_CRYPTO_INVALID_STATE', `No ${kind} key - did you forget to generate one?`);
+const operationFailed = (message) => __codecError(Error, 'ERR_CRYPTO_OPERATION_FAILED', message);
 const keyLength = (size) => __codecError(RangeError, 'ERR_CRYPTO_INVALID_KEYLEN', `Supplied key is too ${size}`);
 class DiffieHellmanHandle {
   #prime;
@@ -388,7 +433,10 @@ class DiffieHellmanHandle {
   #public;
   constructor(prime, generator) { this.#prime = prime; this.#generator = generator; }
   get verifyError() { return groupFaults(this.#prime, this.#generator); }
-  getPrime() { return toBytes(this.#prime); }
+  getPrime() {
+    if (this.#prime === 0n) throw __codecError(Error, 'ERR_CRYPTO_INVALID_STATE', 'p is null');
+    return toBytes(this.#prime);
+  }
   getGenerator() { return toBytes(this.#generator); }
   getPublicKey() { return this.#key(this.#public, 'public'); }
   getPrivateKey() { return this.#key(this.#private, 'private'); }
@@ -398,11 +446,14 @@ class DiffieHellmanHandle {
     if (key === undefined) throw missingKey(kind);
     return toBytes(key);
   }
+  // OpenSSL refuses to make a key or a secret on such a prime
+  get #isTiny() { return bitsOf(this.#prime) < 512; }
   #makePrivate() {
     const bits = groups[groupOf(this.#prime)]?.[2];
     return bits ? randomBits(bits) | 1n << BigInt(bits - 1) : 1n + randomBelow(this.#prime - 2n);
   }
   generateKeys() {
+    if ((this.#private === undefined && this.#isTiny) || this.#prime % 2n === 0n || this.#generator % this.#prime === 0n) throw operationFailed('Key generation failed');
     this.#private ??= this.#makePrivate();
     this.#public = power(this.#generator, this.#private, this.#prime);
     return this.getPublicKey();
@@ -411,7 +462,7 @@ class DiffieHellmanHandle {
     const theirs = toNumber(bytes);
     if (theirs < 2n) throw keyLength('small');
     if (theirs >= this.#prime - 1n) throw keyLength('large');
-    if (this.#private === undefined) throw missingKey('private');
+    if (this.#private === undefined || this.#isTiny) throw operationFailed('Failed to compute shared secret');
     return toBytes(power(theirs, this.#private, this.#prime), Math.ceil(bitsOf(this.#prime) / 8));
   }
 }
@@ -439,6 +490,7 @@ function DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) {
 function groupNumbers(sizeOrKey, encoding, generator, generatorEncoding) {
   const size = sizeOrBytes('sizeOrKey', sizeOrKey, encoding), base = sizeOrBytes('generator', generator || 2, generatorEncoding);
   if (typeof size !== 'number') return [toNumber(size), generatorOf(base)];
+  if (typeof base !== 'number') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', 'Second argument must be an int32');
   if (size < 2) throw dhError('0280007E', 'modulus too small');
   const number = generatorOf(base);
   return [safePrime(size, number), number];
@@ -648,7 +700,11 @@ function bundlePassphrase({ passphrase }) {
 function openBundle(bytes, passphrase) {
   try { elements(element(bytes, 0).content)[1].content.at(0); } catch { throw __codecError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'Input is not a valid PKCS#12 structure'); }
   checkBundle(bytes, passphrase);
-  return __tlsPfx(bytes, passphrase);
+  // (the passphrase is the bundle's, or the bundle has no MAC that says so)
+  try { return __tlsPfx(bytes, passphrase); } catch (error) {
+    if (error.code !== 'ERR_CRYPTO_UNSUPPORTED_OPERATION') throw __tlsBadDecrypt();
+    throw __codecError(Error, error.code, 'PKCS#12 bundle uses an unsupported algorithm; it may require the OpenSSL legacy provider');
+  }
 }
 function parsePKCS12(bundle, options = {}) {
   if (!isBytes(bundle)) throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "bundle" argument must be an instance of ArrayBuffer, TypedArray, DataView, or Buffer.${__usageReceived(bundle)}`);

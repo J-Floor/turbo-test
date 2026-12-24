@@ -96,7 +96,7 @@ test('Diffie-Hellman groups', () => {
   assert.throws(() => mine.computeSecret(Buffer.from([1])), { code: 'ERR_CRYPTO_INVALID_KEYLEN' });
 });
 test('primes', async () => {
-  assert.deepStrictEqual([1n, 2n, 561n, 7919n, 7919n * 7927n, 2n ** 127n - 1n].map((number) => crypto.checkPrimeSync(number)), [false, true, false, true, false, true]);
+  assert.deepStrictEqual([1n, 2n, 561n, 7919n, 7919n * 7927n, 2n ** 127n - 1n, 64357924304917804285568380697n].map((number) => crypto.checkPrimeSync(number)), [false, true, false, true, false, true, true]);
   const prime = crypto.generatePrimeSync(128, { bigint: true, add: 30n, rem: 7n });
   assert.deepStrictEqual([prime % 30n, crypto.checkPrimeSync(prime)], [7n, true]);
   const safe = crypto.generatePrimeSync(64, { safe: true, bigint: true });
@@ -134,4 +134,44 @@ test('getCipherInfo, secret keys and certificates', async () => {
   assert.strictEqual(crypto.Certificate.exportChallenge(made.spkac).toString(), 'made-up');
   assert.match(crypto.Certificate().exportPublicKey(made.spkac).toString(), /^-----BEGIN PUBLIC KEY-----\nMIGfMA0G/);
   assert.match(crypto.randomUUIDv7(), /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+});
+
+// a bundle as OpenSSL 1 made them, with triple DES and RC2, and a key for PSS alone
+const olderBundle = Buffer.from('MIIDegIBAzCCA0AGCSqGSIb3DQEHAaCCAzEEggMtMIIDKTCCAh8GCSqGSIb3DQEHBqCCAhAwggIMAgEAMIICBQYJKoZIhvcNAQcBMBwGCiqGSIb3DQEMAQYwDgQIhQdkmOUEO3MCAggAgIIB2M/HnKwtRO1JIHxtXD2MEarUcwAIeITvCt6t'
+  + 'uMfWc8lQgSypyKQm2oHL7Wwjah7XrdvXULBZij2OG6nibUoGuqNr4H1rEnEB5v29bemG515QiD0ZYLE7BRP7ztHxuwqsVHmerHx24G0QSSzeoelPaWTFSONgBcI1IG7AHPy7JkW/jdFkgCt2Vvj41/Foh6HET82TXSjHYK7gvJp7EdYjsMmS'
+  + 'gBzg+lccmyghaYDxmcGZPxK/dOrAUbYL1Z+w4GX33mu1JKYAvTpamjc8veNJxbQFczn/fU9g5CfA8oEECazwgco+DAxu1KuOLw2CIC9DzZzuiSEgaoIhtRHXLVRwuACm6J1p5jNi8tzljPPqq+EZf0HnGUQG+2wPZhGWqQk3hIdhJ6yINwBb'
+  + 'OeiJy2iB7zk3qGYwvaS+trSoVhgTI25sJx9pKosv6b1330RZFX2AsRTqxDxQHqvJUq5qQToKt/kQBj6541D6nFX6Y3tPdElVPoKx8kRC/pcislocSZOBVeuOAelUfj3TyROFHjcneA91F07QZkHi39ylUHTPg3VdzJzOh0LpJR/FFIUGgNxh'
+  + 'WQTrWJFI/oHrWGjJvW1fT4acdYXy1rllDde9zaVuZKxdGGA8NU9ARbQwggECBgkqhkiG9w0BBwGggfQEgfEwge4wgesGCyqGSIb3DQEMCgECoIG0MIGxMBwGCiqGSIb3DQEMAQMwDgQILo2740wB+sQCAggABIGQYbLf1ynCf1DFcTqlFtkX'
+  + '6kqCi40zqS+rExKBajytGeXuW3zIwOVvsX0zVVhKKvxdFBXku1pDrqCnVjMgmfavmEQTuL6KnviDKKr6lnSmQBmaAGisH5OJg6APSgE8lmciMZzDU3NBfkr6RWqq4Lprz+zu2pJxostpW3hr9T9va++C1KvYyUtBMTIFWH1LfojUMSUwIwYJ'
+  + 'KoZIhvcNAQkVMRYEFP9zj2Sb047Q2b3otYl2/K8vhY9VMDEwITAJBgUrDgMCGgUABBRNvX6svcDqPVNNX8YoYLPDzLyNkAQITS6ZPw4z6m8CAggA', 'base64');
+const pssKey = Buffer.from('MFowCwYJKoZIhvcNAQEKA0sAMEgCQQCmhdic4PZHEd9C+H8WrxW4akS29efuznHGsGa3OhKHOqeQOjcsggQ1fNtKtA2JxwRornyiNzVVhruBZqboJTHBAgMBAAE=', 'base64');
+test('what cannot be opened says why', () => {
+  assert.throws(() => crypto.parsePKCS12(olderBundle, { passphrase: 'sesame' }), { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION', message: /unsupported algorithm/ });
+  const type = () => crypto.createPublicKey({ key: pssKey, format: 'der', type: 'spki' }).asymmetricKeyType;
+  try { assert.strictEqual(type(), 'rsa-pss'); } catch (error) { assert.match(error.message, /rsa-pss keys are not supported/); } // (Node reads it)
+});
+test('timingSafeEqual', () => {
+  assert.deepStrictEqual([crypto.timingSafeEqual(Buffer.from('ab'), Buffer.from('ab')), crypto.timingSafeEqual(Buffer.from('ab'), Buffer.from('ac')), crypto.timingSafeEqual(new Uint16Array([1]), new Uint8Array(new Uint16Array([1]).buffer))], [true, false, true]);
+  assert.throws(() => crypto.timingSafeEqual(Buffer.from('a'), Buffer.from('ab')), { name: 'RangeError', code: 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH' });
+  assert.throws(() => crypto.timingSafeEqual('a', Buffer.from('a')), { code: 'ERR_INVALID_ARG_TYPE' });
+});
+test('the limits of RSA and Diffie-Hellman', () => {
+  for (const padding of [crypto.constants.RSA_PKCS1_PADDING, crypto.constants.RSA_NO_PADDING, crypto.constants.RSA_PKCS1_OAEP_PADDING]) {
+    assert.throws(() => crypto.privateDecrypt({ key: rsaKey, padding }, Buffer.alloc(0)), { code: 'ERR_OSSL_RSA_DATA_TOO_SMALL' });
+  }
+  const pss = (saltLength) => ({ key: rsaKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength }), signed = crypto.sign('sha256', message, pss(-4));
+  assert.deepStrictEqual([32, 94, -4].map((length) => crypto.verify('sha256', message, pss(length), signed)), [true, false, true]);
+  assert.throws(() => crypto.sign('sha256', message, pss(-5)), { code: 'ERR_OSSL_INVALID_SALT_LENGTH' });
+  assert.throws(() => crypto.verify('sha256', message, pss(-5), signed), { code: 'ERR_OSSL_INVALID_SALT_LENGTH' });
+  const tiny = crypto.createDiffieHellman(Buffer.of(23), 5);
+  tiny.setPrivateKey(Buffer.of(6));
+  assert.strictEqual(tiny.generateKeys('hex'), '08');
+  assert.throws(() => tiny.computeSecret(Buffer.of(4)), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
+  assert.throws(() => crypto.createDiffieHellman(Buffer.of(23), 5).generateKeys(), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
+  assert.throws(() => crypto.createDiffieHellman(Buffer.alloc(0)).getPrime(), { code: 'ERR_CRYPTO_INVALID_STATE' });
+});
+test('a power of a large modulus', () => {
+  const group = crypto.createDiffieHellman(crypto.getDiffieHellman('modp2').getPrime(), 2);
+  group.setPrivateKey(Buffer.from('0123456789abcdef', 'hex'));
+  assert.strictEqual(sha256(group.generateKeys()), 'fae96d584ef1d60474c4ff61a55bcc78ecb35b954b23b7c585d3bda666e454ca');
 });

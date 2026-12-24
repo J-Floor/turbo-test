@@ -30,6 +30,8 @@ struct Registry {
     next: u32,
     writers: HashMap<u32, Rc<Writer>>,
     readers: HashMap<u32, Rc<Reader>>,
+    /// The ones that a `whole` call opened, the last one innermost: what a script means by id 0.
+    whole: Vec<u32>,
 }
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::default();
@@ -38,6 +40,27 @@ thread_local! {
 /// Frees what a test file left open, while its isolate is alive.
 pub(crate) fn reset() {
     let _open = REGISTRY.with(RefCell::take);
+}
+
+fn id_of(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> u32 {
+    let id = args.get(1).uint32_value(scope).unwrap_or(0);
+    let innermost = || REGISTRY.with(|registry| registry.borrow().whole.last().copied());
+    if id == 0 {
+        innermost().unwrap_or(0)
+    } else {
+        id
+    }
+}
+/// Runs `work` while `id` is the innermost one, and closes it.
+fn within<T>(id: u32, work: impl FnOnce() -> T) -> T {
+    REGISTRY.with(|registry| registry.borrow_mut().whole.push(id));
+    let result = work();
+    let _closed = REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        registry.whole.pop();
+        (registry.writers.remove(&id), registry.readers.remove(&id))
+    });
+    result
 }
 
 struct Delegate(Owner);
@@ -193,6 +216,31 @@ fn open_reader(scope: &mut v8::PinScope, data: Vec<u8>) -> u32 {
     })
 }
 
+/// `v8.serialize` in one call, which is all that most callers want.
+fn write_whole<'s>(scope: &mut v8::PinScope<'s, '_>, call: &Call<'s>, rv: &mut v8::ReturnValue) {
+    let id = open_writer(scope);
+    let writer = REGISTRY.with(|registry| registry.borrow().writers[&id].clone());
+    within(id, || {
+        writer.v8.write_raw_bytes(&HEADER);
+        writer.v8.set_treat_array_buffer_views_as_host_objects(true);
+        let written = call.owned(scope, &writer.owner, |_, context| {
+            writer.v8.write_value(context, call.values[0])
+        });
+        if let Some(Some(_)) = written {
+            return_bytes(scope, rv, writer.v8.release());
+        }
+    });
+}
+/// `v8.deserialize` in one call.
+fn read_whole<'s>(scope: &mut v8::PinScope<'s, '_>, call: &Call<'s>) -> Option<Value<'s>> {
+    let id = open_reader(scope, bytes(call.values[0]).unwrap_or_default());
+    let reader = REGISTRY.with(|registry| registry.borrow().readers[&id].clone());
+    within(id, || {
+        read_value(scope, &reader, "header", call)?;
+        read_value(scope, &reader, "value", call)
+    })
+}
+
 /// `__ttSerializer(operation, id, a, b, this)`; `open` returns the id.
 pub(crate) fn native_serializer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -200,19 +248,21 @@ pub(crate) fn native_serializer<'s>(
     mut rv: v8::ReturnValue,
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
-    let id = args.get(1).uint32_value(scope).unwrap_or(0);
-    if name == "open" {
-        return rv.set_uint32(open_writer(scope));
+    let values = [args.get(2), args.get(3)];
+    let owner = args.get(4);
+    let call = Call { values, owner };
+    match name.as_str() {
+        "open" => return rv.set_uint32(open_writer(scope)),
+        "whole" => return write_whole(scope, &call, &mut rv),
+        _ => {}
     }
+    let id = id_of(scope, &args);
     if name == "close" {
         let _closed = REGISTRY.with(|registry| registry.borrow_mut().writers.remove(&id));
         return;
     }
     let writer = REGISTRY.with(|registry| registry.borrow().writers.get(&id).cloned());
     let Some(writer) = writer else { return };
-    let values = [args.get(2), args.get(3)];
-    let owner = args.get(4);
-    let call = Call { values, owner };
     match name.as_str() {
         "value" => write_value(scope, &writer, &call, &mut rv),
         "release" => return_bytes(scope, &mut rv, writer.v8.release()),
@@ -271,16 +321,22 @@ pub(crate) fn native_deserializer<'s>(
         let data = bytes(args.get(2)).unwrap_or_default();
         return rv.set_uint32(open_reader(scope, data));
     }
-    let id = args.get(1).uint32_value(scope).unwrap_or(0);
+    let id = id_of(scope, &args);
     if name == "close" {
         let _closed = REGISTRY.with(|registry| registry.borrow_mut().readers.remove(&id));
         return;
     }
-    let reader = REGISTRY.with(|registry| registry.borrow().readers.get(&id).cloned());
-    let Some(reader) = reader else { return };
     let values = [args.get(2), args.get(3)];
     let owner = args.get(4);
     let call = Call { values, owner };
+    if name == "whole" {
+        if let Some(value) = read_whole(scope, &call) {
+            rv.set(value);
+        }
+        return;
+    }
+    let reader = REGISTRY.with(|registry| registry.borrow().readers.get(&id).cloned());
+    let Some(reader) = reader else { return };
     let result = match name.as_str() {
         "value" | "header" => read_value(scope, &reader, &name, &call),
         "transfer" => transfer(scope, &reader.v8, &call),

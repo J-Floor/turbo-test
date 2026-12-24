@@ -24,9 +24,13 @@ function __tlsIdentity(options) {
   for (const one of pfx ? [pfx].flat() : []) __tlsTakePfx(result, one, passphrase);
   return result;
 }
+// what an encrypted key says it is encrypted with
+function __tlsCipherOf(der) {
+  try { return __tlsOid(__tlsDer(__tlsDer(__tlsDer(der).content).content)); } catch { return __TLS_PBES2; }
+}
 function __tlsDecrypt(der, passphrase, failure) {
   try { return Buffer.from(globalThis.__ttDecryptPkcs8(der, __hashBytes(passphrase))); }
-  catch { throw failure(); }
+  catch { throw failure(__tlsCipherOf(der)); }
 }
 
 // ---- PKCS#12 ----
@@ -52,7 +56,9 @@ const __tlsDerMake = (tag, ...parts) => { const content = Buffer.concat(parts); 
 const __tlsInner = (element) => __tlsDer(element.content).content;
 const __tlsOid = (element) => element.content.toString('hex');
 const __TLS_PKCS7_ENCRYPTED = '2a864886f70d010706', __TLS_BAGS = { '2a864886f70d010c0a0101': 'key', '2a864886f70d010c0a0102': 'encryptedKey', '2a864886f70d010c0a0103': 'certificate' };
-const __tlsWrongPassphrase = () => new Error('mac verify failure');
+// PBES2; the ciphers of older bundles (RC2, triple DES) are not here, as in Node
+const __TLS_PBES2 = '2a864886f70d01050d';
+const __tlsWrongPassphrase = (cipher) => (cipher === __TLS_PBES2 ? new Error('mac verify failure') : __codecError(Error, 'ERR_CRYPTO_UNSUPPORTED_OPERATION', 'Unsupported PKCS12 PFX data'));
 // The bags of one part of the bundle, which can be encrypted as a whole.
 function __tlsPfxPart(part, passphrase) {
   const [type, body] = __tlsDerList(part.content);

@@ -86,6 +86,8 @@ for (const [name, value] of Object.entries(__perfMethods(() => globalThis.perfor
 }
 Object.defineProperty(__Performance.prototype, 'timeOrigin', { get: () => __perfOrigin, enumerable: true, configurable: true });
 __defineEventHandler(__Performance.prototype, 'resourcetimingbufferfull');
+// (the milestones of a Node process, its `nodeTiming`, are not there)
+Object.defineProperty(__Performance.prototype, 'toJSON', { value: function toJSON() { return { timeOrigin: this.timeOrigin, eventLoopUtilization: this.eventLoopUtilization() }; }, writable: true, enumerable: true, configurable: true });
 for (const [name, value] of Object.entries({ eventLoopUtilization: __eventLoopUtilization, timerify: __timerify, markResourceTiming: __perfMarkResource })) {
   Object.defineProperty(value, 'name', { value: name });
   Object.defineProperty(__Performance.prototype, name, { value, writable: true, enumerable: false, configurable: true });

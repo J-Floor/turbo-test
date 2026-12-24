@@ -66,9 +66,13 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   - The state of streams, sockets, performance entries, keys and web classes is on their prototypes, where a spy
     finds it.
 - The options of `util.inspect` that did nothing: `sorted`, `getters`, `numericSeparator`, `maxStringLength`,
-  `maxArrayLength: 0`, `stylize` and the older arguments; `inspect.styles` and `inspect.defaultOptions`.
+  `maxArrayLength: 0`, `stylize`, `showProxy` and the older arguments; `inspect.styles` and `inspect.defaultOptions`.
+  `showHidden` also prints the stack and message of an error, the getters of a class, the facts of a typed array and
+  the entries of a `WeakMap` or `WeakSet`.
 - `captureRejections` of `EventEmitter`, streams and servers.
-- `URLPattern`, `BroadcastChannel` within one test file, `receiveMessageOnPort`, `WebAssembly.compileStreaming`
+- `BroadcastChannel` and `navigator.locks` within one test file. They do not reach a `Worker`, which is a Node
+  process of its own here: a message to its channel is lost, and its locks are separate.
+- `URLPattern`, `receiveMessageOnPort`, `WebAssembly.compileStreaming`
   and `instantiateStreaming`, the constants and packed settings of `node:http2`, `tls.getCiphers`,
   `tls.SecureContext`, `TLSSocket.getX509Certificate`, `Symbol.asyncDispose` of servers and
   `Symbol.dispose` of child processes.
@@ -96,7 +100,14 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 - A test file takes about 2 MB less memory: V8 kept the source of the runtime in two bytes per character.
 - `crypto.hash` gives `latin1` and `utf16le` text, which was empty.
 - `util.inspect` and `console.log` print the cause of an error, the errors of an `AggregateError`, the bytes of an
-  `ArrayBuffer`, a `DataView` and boxed `BigInt` and `Symbol` values. They left them out.
+  `ArrayBuffer`, a `DataView` and boxed `BigInt` and `Symbol` values. They left them out. The value of a settled
+  promise and the entries of an iterator are printed, the traps of a proxy no longer run, and an object of another
+  `node:vm` context prints as what it is. `%s` uses the `toString()` that a class has, and `%j` throws the error of
+  a value that has no JSON, unless it contains itself.
+- `structuredClone` and `postMessage` make a `DOMException`, `KeyObject` or `CryptoKey` of one, also inside another
+  object.
+- `crypto.timingSafeEqual` throws for buffers of different lengths. It returned `false`.
+- `http2.getDefaultSettings()` gives the settings, and `performance.toJSON()` exists.
 - `v8.deserialize` gives a `Buffer` back as a `Buffer`, and `v8.serialize` writes what Node writes.
 - `vi.mock` and `vi.doMock` with a factory stand for a package that is not installed, or a file that is not
   there, as in Vitest. The import failed with `Cannot find package`.

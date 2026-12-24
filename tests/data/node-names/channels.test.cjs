@@ -49,6 +49,8 @@ test('the settings and constants of http2', () => {
   const settings = http2.getUnpackedSettings(Buffer.from('000100000005000200000000000600000007', 'hex'));
   assert.deepStrictEqual([settings.headerTableSize, settings.enablePush, settings.maxHeaderListSize], [5, false, 7]);
   assert.deepStrictEqual([code(() => http2.getPackedSettings({ maxFrameSize: 3 })), code(() => http2.getUnpackedSettings(Buffer.alloc(5)))], ['ERR_HTTP2_INVALID_SETTING_VALUE', 'ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH']);
+  const { headerTableSize, enablePush, initialWindowSize, maxFrameSize, enableConnectProtocol } = http2.getDefaultSettings();
+  assert.deepStrictEqual([headerTableSize, enablePush, initialWindowSize, maxFrameSize, enableConnectProtocol], [4096, true, 65535, 16384, false]);
 });
 
 test('WebAssembly from a response', async () => {

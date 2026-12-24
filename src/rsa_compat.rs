@@ -8,6 +8,7 @@ use rsa::pkcs1;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::spki::SubjectPublicKeyInfoRef;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+use rsa::pkcs8::{ObjectIdentifier, PrivateKeyInfo};
 use rsa::rand_core::SeedableRng;
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
@@ -47,6 +48,9 @@ fn public_der(key: &RsaPublicKey) -> Result<Vec<u8>, String> {
 }
 /// The `rsa` crate's largest public modulus.
 const TOO_LARGE: &str = "turbo-test: RSA keys over 4096 bits are not supported";
+/// The algorithm of a key that is for PSS alone. (The crate's own error names the one that it wants.)
+const PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const PSS_KEY: &str = "turbo-test: rsa-pss keys are not supported";
 /// The modulus bytes of an RSA SPKI.
 fn modulus_length(spki: &[u8]) -> Option<usize> {
     let info = SubjectPublicKeyInfoRef::try_from(spki).ok()?;
@@ -55,12 +59,18 @@ fn modulus_length(spki: &[u8]) -> Option<usize> {
 }
 /// Why a public key was refused: its size, if that is past the limit.
 fn refusal(spki: &[u8], error: impl std::fmt::Display) -> String {
+    if SubjectPublicKeyInfoRef::try_from(spki).is_ok_and(|info| info.algorithm.oid == PSS) {
+        return PSS_KEY.into();
+    }
     if modulus_length(spki).is_some_and(|length| length > 512) {
         return TOO_LARGE.into();
     }
     error.to_string()
 }
 pub(crate) fn private(bytes: &[u8]) -> Result<RsaPrivateKey, String> {
+    if PrivateKeyInfo::try_from(bytes).is_ok_and(|info| info.algorithm.oid == PSS) {
+        return Err(PSS_KEY.into());
+    }
     let key = RsaPrivateKey::from_pkcs8_der(bytes).map_err(|error| error.to_string())?;
     key.validate().map_err(|error| error.to_string())?;
     Ok(key)
@@ -247,6 +257,11 @@ fn key_operation(name: &str, bytes: &[u8]) -> Result<Output, String> {
         _ => key_details(name, bytes),
     }
 }
+/// `base ^ exponent mod modulus`, for the arithmetic of node_crypto_more.js; the modulus is not zero.
+fn power(inputs: &[Vec<u8>; 3]) -> Vec<u8> {
+    let [base, exponent, modulus] = inputs.each_ref().map(|bytes| BigUint::from_bytes_be(bytes));
+    base.modpow(&exponent, &modulus).to_bytes_be()
+}
 /// `name` is an operation, after `<digest>:` for a signature over another digest than SHA-256.
 fn operation(
     name: &str,
@@ -257,6 +272,7 @@ fn operation(
     let (hash, name) = name.split_once(':').unwrap_or(("sha256", name));
     match name {
         "generate" => generate(bits, exponent),
+        "power" => Ok(Output::Bytes(power(inputs))),
         "sign" => sign(hash, &inputs[0], &inputs[1]),
         "verify" => verify(hash, &inputs[0], &inputs[1], &inputs[2]),
         "export-jwk-public" => export_jwk_public(&inputs[0]),
