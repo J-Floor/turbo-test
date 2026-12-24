@@ -10,6 +10,7 @@ use std::io::{Error, Result};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::net::UnixStream;
 
 /// The descriptors of the child by number, and where each comes from.
 type Moves = Vec<(i32, OwnedFd)>;
@@ -70,20 +71,16 @@ fn null() -> Result<OwnedFd> {
     Ok(options.read(true).write(true).open("/dev/null")?.into())
 }
 
-/// The child's end; the parent's goes to `child`.
+/// The child's end; the parent's goes to `child`. As in Node, it is a pair of sockets.
 fn pipe(fd: usize, child: &mut Spawned) -> Result<OwnedFd> {
-    let (reader, writer) = std::io::pipe()?;
-    if fd == 0 {
-        child.stdin = Some(OwnedFd::from(writer).into());
-        return Ok(reader.into());
+    let (parent, end) = UnixStream::pair()?;
+    let parent = OwnedFd::from(parent);
+    match fd {
+        0 => child.stdin = Some(parent.into()),
+        1 => child.stdout = Some(parent.into()),
+        _ => child.stderr = Some(parent.into()),
     }
-    let reader = OwnedFd::from(reader);
-    if fd == 1 {
-        child.stdout = Some(reader.into());
-    } else {
-        child.stderr = Some(reader.into());
-    }
-    Ok(writer.into())
+    Ok(end.into())
 }
 
 type Variables = Vec<(Vec<u8>, Vec<u8>)>;

@@ -100,7 +100,7 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
     }
     let child = start(&shell("sleep 60"));
     let pid = child.id();
-    let writer = std::thread::spawn(|| Ok(()));
+    let writer: Writer<()> = std::thread::spawn(|| (Ok(()), None));
     let error = finish_child(
         ChildGuard(child),
         pid,
@@ -116,7 +116,8 @@ fn finish_child_reaps_on_wait_failure_and_reports_writer_failure() {
     let mut child = start(&shell("exit 0"));
     let pid = child.id();
     let status = child.wait().unwrap();
-    let writer = std::thread::spawn(|| Err(std::io::Error::from_raw_os_error(libc::EPIPE)));
+    let failed = || Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+    let writer: Writer<()> = std::thread::spawn(move || (failed(), None));
     let result = finish_child(
         ChildGuard(child),
         pid,
@@ -203,7 +204,7 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
         Ok((status, None)),
         reader(),
         reader(),
-        std::thread::spawn(|| Ok(())),
+        std::thread::spawn(|| (Ok(()), None::<()>)),
         Arc::new(Overflow {
             seen: AtomicBool::new(true),
             ..Overflow::default()
@@ -214,7 +215,7 @@ fn finish_child_reports_late_overflow_and_writer_panic() {
     let mut child = start(&shell("exit 0"));
     let status = child.wait().unwrap();
     let pid = child.id();
-    let result = finish_child(
+    let result = finish_child::<()>(
         ChildGuard(child),
         pid,
         Ok((status, None)),

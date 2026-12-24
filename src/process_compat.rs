@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use crate::child_spawn::Spawned as Child;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as Handle;
+#[cfg(not(unix))]
+use std::os::windows::io::AsRawHandle as Handle;
 #[cfg(not(unix))]
 use std::process::Child;
 
@@ -87,17 +91,6 @@ fn read_optional_pipe<T: Read + Send + 'static>(
     }
 }
 
-fn write_optional_input<T: Write + Send + 'static>(
-    pipe: Option<T>,
-    input: Vec<u8>,
-    finished: Arc<AtomicUsize>,
-) -> JoinHandle<std::io::Result<()>> {
-    match pipe {
-        Some(pipe) => write_input(pipe, input, finished),
-        None => write_input(std::io::sink(), Vec::new(), finished),
-    }
-}
-
 fn drain_pipe(
     pipe: &mut impl Read,
     maximum: usize,
@@ -120,16 +113,35 @@ fn drain_pipe(
     }
 }
 
-fn write_input(
-    mut pipe: impl Write + Send + 'static,
+/// The result of the writing, and the parent's end of the child's stdin. That stays open until the
+/// child has ended, as in Node: one that writes to its stdin has somebody at the other end.
+type Writer<T> = JoinHandle<(std::io::Result<()>, Option<T>)>;
+
+fn write_input<T: Write + Handle + Send + 'static>(
+    pipe: Option<T>,
     input: Vec<u8>,
     finished: Arc<AtomicUsize>,
-) -> JoinHandle<std::io::Result<()>> {
+) -> Writer<T> {
     std::thread::spawn(move || {
-        let result = pipe.write_all(&input);
+        let (result, open) = match pipe {
+            Some(mut pipe) => (pipe.write_all(&input), end_input(pipe)),
+            None => (Ok(()), None),
+        };
         finished.fetch_add(1, Ordering::Release);
-        result
+        (result, open)
     })
+}
+
+/// The child has all of its input. A pipe says so only by its end.
+#[cfg(unix)]
+fn end_input<T: Handle>(pipe: T) -> Option<T> {
+    // SAFETY: the descriptor is open; the call refuses one that is no socket.
+    let ended = unsafe { libc::shutdown(pipe.as_raw_fd(), libc::SHUT_WR) } == 0;
+    ended.then_some(pipe)
+}
+#[cfg(not(unix))]
+fn end_input<T: Handle>(_pipe: T) -> Option<T> {
+    None
 }
 
 /// Whether a child has written more than `maxBuffer`. The thread that reads it ends the child at once,
@@ -334,7 +346,7 @@ fn spawn_with_cancel(
         overflow.clone(),
         finished.clone(),
     );
-    let writer = write_optional_input(child.0.stdin.take(), input, finished.clone());
+    let writer = write_input(child.0.stdin.take(), input, finished.clone());
     let streams = 3 + pipes.len();
     let extras = pipes
         .into_iter()
@@ -362,13 +374,13 @@ fn spawn_with_cancel(
     Ok(output)
 }
 
-fn finish_child(
+fn finish_child<T>(
     mut child: ChildGuard,
     pid: u32,
     result: std::io::Result<(ExitStatus, Option<&'static str>)>,
     stdout: Reader,
     stderr: Reader,
-    writer: JoinHandle<std::io::Result<()>>,
+    writer: Writer<T>,
     overflow: Arc<Overflow>,
 ) -> std::io::Result<Value> {
     if result.is_err() {
@@ -377,9 +389,10 @@ fn finish_child(
     }
     let stdout = join_reader(stdout);
     let stderr = join_reader(stderr);
-    let write_result = writer
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("child input writer panicked")));
+    let (write_result, _open) = writer.join().unwrap_or_else(|_| {
+        let error = std::io::Error::other("child input writer panicked");
+        (Err(error), None)
+    });
     let stdout = stdout?;
     let stderr = stderr?;
     let (status, mut reason) = result?;

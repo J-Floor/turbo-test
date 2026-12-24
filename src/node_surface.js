@@ -223,7 +223,7 @@ __addMissing(__module, {
 __module.builtinModules.push(...Object.keys(globalThis.__nodeBuiltins).filter((name) => !name.startsWith('node:')).sort());
 // Callers run these without asking first. `register` takes the ESM hooks of instrumentation
 // libraries and runs none of them; there is no source map to find and nothing to sync.
-__addMissing(__module, { register: () => {}, findSourceMap: () => undefined, syncBuiltinESMExports: () => {} });
+__addMissing(__module, { register: () => {}, findSourceMap: () => undefined, syncBuiltinESMExports: () => { globalThis.__ttSyncBuiltins(); } });
 __addUnsupported(__module, 'module', 'SourceMap findPackageJSON runMain');
 
 const __urlModule = globalThis.__nodeBuiltins.url;

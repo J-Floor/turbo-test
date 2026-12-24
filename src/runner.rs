@@ -13736,6 +13736,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(scope, global, "__ttRequireResolve", native_require_resolve);
     bind_fn(scope, global, "__ttRequireStack", native_require_stack);
     bind_fn(scope, global, "__ttPackageRefusal", native_package_refusal);
+    bind_fn(scope, global, "__ttSyncBuiltins", native_sync_builtins);
     bind_fn(scope, global, "__ttCache", native_require_cache);
     bind_fn(scope, global, "__ttRunMicrotasks", run_microtasks);
     crate::fs_path::bind(scope, global);
@@ -15278,6 +15279,57 @@ fn ensure_node_builtin<'s>(scope: &mut v8::PinScope<'s, '_>, spec: &str) -> Opti
         reg.cjs_synth_by_path.insert(key.clone(), synth_global);
         reg.path_by_hash.insert(hash, key);
     });
+    Some(())
+}
+
+/// `module.syncBuiltinESMExports()`: the named exports of the built-in modules get the values that
+/// their default export has now. (One that is not evaluated yet reads them then.)
+fn native_sync_builtins(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let builtins = REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        let modules = registry.cjs_synth_by_path.iter();
+        modules
+            .filter(|(key, _)| key.to_string_lossy().starts_with("<node:"))
+            .filter_map(|(key, module)| {
+                let names = registry.cjs_export_names.get(key)?.clone();
+                Some((
+                    module.clone(),
+                    registry.cjs_exports.get(key)?.clone(),
+                    names,
+                ))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (module, exports, names) in builtins {
+        let module = v8::Local::new(scope, &module);
+        if module.get_status() == v8::ModuleStatus::Evaluated {
+            let exports = v8::Local::new(scope, &exports);
+            // (a getter that throws ends it, with its error)
+            let set = esm_exports_of(scope, exports)
+                .and_then(|source| set_builtin_exports(scope, module, source, &names));
+            if set.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+fn set_builtin_exports<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Module>,
+    exports: v8::Local<'s, v8::Value>,
+    names: &[String],
+) -> Option<()> {
+    let exports = v8::Local::<v8::Object>::try_from(exports).ok()?;
+    for name in names.iter().filter(|name| *name != "default") {
+        let name = v8::String::new(scope, name)?;
+        let value = exports.get(scope, name.into())?;
+        module.set_synthetic_module_export(scope, name, value)?;
+    }
     Some(())
 }
 

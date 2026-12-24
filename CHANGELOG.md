@@ -45,6 +45,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   0.1 ms or more for each read. It takes no longer than for a small package now.
 - The module of an `import()` starts after the code that called `import()`, as in Node and Vitest, and
   not within the call.
+- `module.syncBuiltinESMExports()` updates the named imports of built-in modules, and on Linux a child
+  gets sockets for `stdio: 'pipe'`, as in Node.
 - In Vite mode, a mock stays the same module after `vi.resetModules()`, a factory that failed runs again,
   and a mock with a factory replaces a file that does not parse.
 - As in Node: a timer cleared with the function of the other kind stays, timers and jobs refuse what is

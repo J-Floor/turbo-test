@@ -26,5 +26,5 @@ fn details_match_node() {
         ),
         ("node_modules/wrong/index.js", ""),
     ];
-    modes::matches_node("node-details", &files, 6);
+    modes::matches_node("node-details", &files, 8);
 }

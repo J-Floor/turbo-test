@@ -34,6 +34,27 @@ test('a child that did not start has the error as its exit code', async () => {
   const [error] = await once(child, 'error');
   assert.deepEqual([error.code, child.exitCode, child.signalCode], ['ENOENT', error.errno, null]);
 });
+test('a child has sockets where its stdio is piped', { skip: process.platform !== 'linux' }, async () => {
+  for (const fd of [0, 1, 2]) {
+    const link = spawnSync('readlink', [`/proc/self/fd/${fd}`], { encoding: 'utf8' }).stdout;
+    const later = spawn('sh', ['-c', `readlink /proc/self/fd/${fd} >&3`], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+    assert.match(link, /^socket:/);
+    assert.match(String((await once(later.stdio[3], 'data'))[0]), /^socket:/);
+  }
+});
+test('a child can write to its stdin', { skip: process.platform !== 'linux' }, async () => {
+  const { status, signal, stdout } = spawnSync('sh', ['-c', 'sleep 0.2; echo x >&0; echo $?; cat; echo $?'], { input: 'data\n', encoding: 'utf8' });
+  assert.deepEqual([status, signal, stdout], [0, null, '0\ndata\n0\n']);
+  // and the loop waits all the same for the child to read
+  const child = spawn('sh', ['-c', 'echo x >&0; sleep 1']);
+  child.stdin.on('error', () => {});
+  child.stdin.write(Buffer.alloc(8 << 20));
+  await later(100);
+  const before = process.cpuUsage();
+  await once(child, 'close');
+  const { user, system } = process.cpuUsage(before);
+  assert.ok(user + system < 400_000, `${user + system}`);
+});
 test('spawnSync keeps the read that is more than maxBuffer', () => {
   const child = spawnSync(process.execPath, ['-e', 'process.stdout.write("x".repeat(5000)); setTimeout(() => {}, 5000)'], { maxBuffer: 100 });
   assert.deepEqual([child.status, child.signal, child.stdout.length, child.error.code], [null, 'SIGTERM', 5000, 'ENOBUFS']);

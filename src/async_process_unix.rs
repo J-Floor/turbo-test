@@ -776,7 +776,10 @@ impl Process {
             .collect();
         if !self.writes.is_empty() {
             if let Some(input) = &self.input {
-                result.push(descriptor(input.as_raw_fd(), true));
+                // (nobody reads what a child writes to its stdin: it would end each wait at once)
+                let mut writable = descriptor(input.as_raw_fd(), true);
+                writable.events = libc::POLLOUT;
+                result.push(writable);
             }
         }
         let writing = self.extras.iter().filter(|extra| !extra.writes.is_empty());
