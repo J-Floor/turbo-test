@@ -76,6 +76,7 @@ it('is required by a relative path as by its name', () => {
 it('fails each time with its own error', async () => {
   const [first, second] = twice(() => require('pack/lacks.mjs'));
   expect(first[1]).toBe('ERR_MODULE_NOT_FOUND');
+  expect(first[2]).toMatch(/^Cannot find module '\\/.*pack\\/none.js' imported from \\/.*pack\\/lacks.mjs$/);
   expect(second).toEqual(first);
   await expect(import('pack/lacks.mjs')).rejects.toMatchObject({ code: 'ERR_MODULE_NOT_FOUND' });
   const above = twice(() => require('pack/above.mjs'));

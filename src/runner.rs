@@ -12389,11 +12389,16 @@ fn import_not_found_id(
     root: &Path,
     as_written: bool,
 ) -> Option<String> {
-    if spec.starts_with('/') || (as_written && (spec.starts_with("./") || spec.starts_with("../")))
-    {
+    let relative = spec.starts_with("./") || spec.starts_with("../");
+    if relative && module_ids::external(Path::new(importer)) {
+        // Node loads that one, and names the file
+        let id = resolve_not_found_id(spec, importer, Path::new(""));
+        return Some(format!("/{id}"));
+    }
+    if spec.starts_with('/') || (as_written && relative) {
         return Some(spec.to_string());
     }
-    if spec.starts_with("./") || spec.starts_with("../") {
+    if relative {
         return Some(format!("/{}", resolve_not_found_id(spec, importer, root)));
     }
     None
