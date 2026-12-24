@@ -12,5 +12,5 @@ fn output_arrives_whole_and_in_large_parts() {
 #[test]
 fn the_pipes_are_read_in_the_order_of_the_writes() {
     let source = include_str!("data/child-output/order.test.cjs");
-    modes::matches_node("child-output-order", &[("order.test.cjs", source)], 6);
+    modes::matches_node("child-output-order", &[("order.test.cjs", source)], 7);
 }

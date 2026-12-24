@@ -43,3 +43,15 @@ test('a child may have many pipes', async () => {
   await new Promise((resolve) => child.on('close', resolve));
   assert.strictEqual(ends, 300);
 });
+
+test('everything that the child wrote is there when it exits', async () => {
+  for (let run = 0; run < 30; run += 1) {
+    const child = spawn('head', ['-c', '150000', '/dev/zero'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let size = 0;
+    let atExit;
+    child.stdout.on('data', (part) => { size += part.length; });
+    child.on('exit', () => { atExit = size; });
+    await new Promise((resolve) => child.on('close', resolve));
+    assert.strictEqual(atExit, 150000);
+  }
+});

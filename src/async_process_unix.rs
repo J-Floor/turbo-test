@@ -436,11 +436,11 @@ impl Process {
     }
     /// Read the pipes in the order in which the child wrote to them. One that it writes to only
     /// now waits for the next poll: another pipe, already passed over here, may hold older bytes.
-    fn read_outputs(&mut self, events: &mut Vec<Value>) {
+    fn read_outputs(&mut self, ended: bool, events: &mut Vec<Value>) {
         self.watch_outputs();
         let id = self.id;
         let ready = self.ready.readable();
-        let read = if ready.len() > 1 {
+        let read = if ended || ready.len() > 1 {
             drain_output
         } else {
             read_output
@@ -458,10 +458,15 @@ impl Process {
         self.write_input(events);
         let id = self.id;
         self.extras.retain_mut(|extra| extra.write(id, events));
-        self.read_outputs(events);
+        // Looked at before the reads: the pipes then hold all that the child wrote, and `exit`
+        // comes after it. An end that comes only now is for the next poll.
+        let ended = self.has_ended();
+        self.read_outputs(ended, events);
         self.write_ipc(events);
         self.read_ipc(events);
-        self.check_exit(events);
+        if ended {
+            self.check_exit(events);
+        }
         if self.outputs.is_empty() && self.channel.is_none() {
             if let Some(status) = self.status.as_ref() {
                 events.push(event(self.id, "close", status_value(status)));
@@ -706,6 +711,9 @@ impl Process {
         }
         self.ipc_bytes.clear();
         self.disconnect(events);
+    }
+    fn has_ended(&self) -> bool {
+        self.status.is_some() || !matches!(exited_unreaped(self.child.id()), Ok(None))
     }
     fn check_exit(&mut self, events: &mut Vec<Value>) {
         if self.status.is_some() {

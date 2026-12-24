@@ -78,7 +78,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 ### Fixed
 
 - The output of a child process arrives in the order in which it was written: stderr before stdout, if the
-  child wrote there first.
+  child wrote there first. All of it is there when `exit` is emitted. A child can have more than 255 pipes.
 - `vi.mock(name, { spy: true })` of a CommonJS package keeps the package's functions. They were `undefined`.
 - A package without a `package.json` is CommonJS also in a project whose `type` is `module`.
 - In Vite mode, what Node resolves (a `require()`, an import inside a package, `import.meta.resolve`) takes the
