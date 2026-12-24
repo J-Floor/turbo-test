@@ -28,7 +28,8 @@ test('long numbers, strings and lists', () => {
 });
 
 test('the older arguments, own colours and own formatters', () => {
-  assert.deepStrictEqual([inspect({ a: { b: { c: {} } } }, false, 0), inspect([1], true)], ['{ a: [Object] }', '[ 1, [length]: 1 ]']);
+  assert.deepStrictEqual([inspect({ a: { b: { c: {} } } }, false, 0), inspect([1], true), inspect({ a: { b: { c: { d: 1 } } } }, false), inspect({ a: 1 }, false, undefined, true)],
+    ['{ a: [Object] }', '[ 1, [length]: 1 ]', '{ a: { b: { c: [Object] } } }', '{ a: \u001b[33m1\u001b[39m }']);
   assert.strictEqual(inspect({ a: 1, s: 'q' }, { stylize: (text, style) => `<${style}:${text}>` }), "{ <name:a>: <number:1>, <name:s>: <string:'q'> }");
   const own = { [inspect.custom]: (depth, options, print) => [depth, print === inspect, options.foo, options.stylize('x', 'special')] };
   assert.strictEqual(inspect(own, { foo: 7, depth: 5 }), "[ 5, true, 7, 'x' ]");
@@ -58,4 +59,65 @@ test('causes, buffers and boxed values', () => {
   assert.match(inspect(buffer, { maxArrayLength: 2 }), /^ArrayBuffer \{\s+\[Uint8Contents\]: <01 02 \.\.\. 1 more byte>,\s+\[?byteLength\]?: 3\s+\}$/);
   assert.match(inspect(new DataView(buffer, 1, 2)), /^DataView \{\n {2}\[?byteLength\]?: 2,\n {2}\[?byteOffset\]?: 1,\n {2}\[?buffer\]?: ArrayBuffer \{/);
   assert.deepStrictEqual([Object(5n), Object(Symbol('a')), Object('b')].map((value) => inspect(value)), ['[BigInt: 5n]', '[Symbol: Symbol(a)]', "[String: 'b']"]);
+});
+
+test('objects that only inherit from a class of the language', () => {
+  class Window extends DataView { get size() { return 1; } }
+  const made = [Symbol, BigInt, DataView, ArrayBuffer, Map, Date, RegExp, Promise, Window].map(({ prototype }) => Object.create(prototype));
+  const names = ['Symbol', 'BigInt', 'DataView', 'ArrayBuffer', 'Map', 'Date', 'RegExp', 'Promise', 'Window'];
+  // some have a tag, which is printed where it is not the name
+  made.forEach((value, at) => assert.match(inspect(value), new RegExp(`^${names[at]} (\\[\\w+\\] )?\\{\\}$`)));
+  assert.strictEqual(format('%s %O', made[1], [made[0]]), 'BigInt {} [ Symbol {} ]');
+  assert.strictEqual(inspect(new Window(new ArrayBuffer(1))).split(' ')[0], 'Window');
+  assert.deepStrictEqual([inspect(Object.setPrototypeOf(new Map([[1, 2]]), null)), inspect(Object.setPrototypeOf([1], null))], ['[Map(1): null prototype] { 1 => 2 }', '[Array(1): null prototype] [ 1 ]']);
+});
+
+test('proxies, whose traps do not run', () => {
+  const traps = new Proxy({}, { get() { throw new Error('a trap ran'); } });
+  const proxy = new Proxy({ a: 1 }, traps), { proxy: revoked, revoke } = Proxy.revocable({}, {});
+  revoke();
+  // (Node 26 says that it is a proxy)
+  assert.match(inspect(proxy), /^(Proxy\()?\{ a: 1 \}\)?$/);
+  assert.ok(format('%s', proxy).includes('{ a: 1 }'));
+  assert.deepStrictEqual([inspect(new Proxy({ a: 1 }, { b: 2 }), { showProxy: true }), inspect(new Proxy(proxy, {}), { showProxy: 1, depth: 0 }), inspect(revoked)], ['Proxy [ { a: 1 }, { b: 2 } ]', 'Proxy [ Proxy [Array], {} ]', '<Revoked Proxy>']);
+  assert.strictEqual(inspect(new Proxy(function f() {}, {}), { showProxy: true }), 'Proxy [ [Function: f], {} ]');
+});
+
+test('what showHidden adds', () => {
+  class Shape { constructor() { this.a = 1; } get area() { return 2; } move() {} }
+  assert.strictEqual(inspect(new Shape(), { showHidden: true }), 'Shape { a: 1, [area]: [Getter] }');
+  assert.strictEqual(inspect(new Shape(), { showHidden: true, getters: true }), 'Shape { a: 1, [area]: [Getter: 2] }');
+  const error = inspect(Object.assign(new Error('m'), { stack: 'Error: m\n    at x' }), { showHidden: true });
+  assert.match(error, /\[stack\]: /);
+  assert.match(error, /\[message\]: 'm'/);
+  const bytes = inspect(new Uint8Array([7]), { showHidden: true });
+  for (const name of ['BYTES_PER_ELEMENT', 'length', 'byteLength', 'byteOffset', 'buffer']) assert.match(bytes, new RegExp(`\\[${name}\\]: `));
+  const key = { k: 1 };
+  assert.strictEqual(inspect(new WeakSet([key]), { showHidden: true }), 'WeakSet { { k: 1 } }');
+  assert.strictEqual(inspect(new WeakMap([[key, 2]]), { showHidden: true }), 'WeakMap { { k: 1 } => 2 }');
+});
+
+test('promises, iterators, arguments and tags', async () => {
+  const failed = Promise.reject(5);
+  failed.catch(() => {});
+  // (Node's own symbols are on a promise while node:test runs)
+  const texts = [Promise.resolve(4), failed, new Promise(() => {})].map((value) => inspect(value));
+  [/^Promise \{\s+4\b/, /^Promise \{\s+<rejected> 5\b/, /^Promise \{\s+<pending>/].forEach((wanted, at) => assert.match(texts[at], wanted));
+  assert.deepStrictEqual([new Map([[1, 2]]).entries(), new Map([[1, 2]]).keys(), new Set([3]).values()].map((value) => inspect(value)), ['[Map Entries] { [ 1, 2 ] }', '[Map Iterator] { 1 }', '[Set Iterator] { 3 }']);
+  assert.match(inspect((function () { return arguments; })(1)), /^\[Arguments\] [[{] ('0': )?1 [\]}]$/);
+  assert.match(inspect({ [Symbol.toStringTag]: 'Tag', a: 1 }), /^\{ a: 1, \[?Symbol\(Symbol.toStringTag\)\]?: 'Tag' \}$/);
+  assert.strictEqual(inspect([1, , , 4]), '[ 1, <2 empty items>, 4 ]');
+  assert.strictEqual(inspect(new Array(3), { maxArrayLength: 2 }), '[ <3 empty items> ]');
+  assert.strictEqual(inspect(Object.assign(Buffer.from('a'), { x: 1 })), '<Buffer 61, x: 1>');
+  assert.deepStrictEqual([inspect('\ud800'), inspect(new TextEncoder(), { depth: 0 }).includes('utf-8'), inspect([1, 2], { breakLength: undefined })], ["'\\ud800'", true, '[ 1, 2 ]']);
+});
+
+test('what %s and %j make of an object', () => {
+  assert.strictEqual(format('%s %s %s', Buffer.from('hello'), new Uint8Array(2), new URL('http://a.example/b')), 'hello 0,0 http://a.example/b');
+  class Own { toString() { return 'own'; } }
+  assert.strictEqual(format('%s %s', new Own(), { a: { b: 1 } }), 'own { a: [Object] }');
+  const circle = {};
+  circle.circle = circle;
+  assert.strictEqual(format('%j', circle), '[Circular]');
+  assert.throws(() => format('%j', { a: 1n }), TypeError);
 });

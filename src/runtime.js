@@ -4,6 +4,12 @@
 // at M3 (compatible-by-construction). This M1 version exists only to run the
 // non-timer/non-DOM logic subset of the gauntlet end-to-end and report pass/fail.
 
+// the classes of the language itself, before the runtime adds its own
+const __builtInNames = new Set(Object.getOwnPropertyNames(globalThis).filter((name) => /^[A-Z][a-zA-Z0-9]+$/.test(name) && name !== 'SharedArrayBuffer')); // (nor does Node count that one)
+// proxies of the runtime that stand for another object: what they show is that object, not their target
+const __standIns = new WeakSet();
+const __standIn = (proxy) => { __standIns.add(proxy); return proxy; };
+
 // ---- console shim (V8 contexts have none; Node/browser provide it) ----
 // `--silent` (host → globalThis.__TT_SILENT): suppress test console output entirely. Checked at
 // call time, not eval time — the host injects __TT_SILENT AFTER this module is snapshot-evaluated.
@@ -1144,7 +1150,7 @@ function __ttLazyFactoryMock(run, vitest) {
     defineProperty: (_, k, d) => Reflect.defineProperty(target(), k, d),
     deleteProperty: (_, k) => Reflect.deleteProperty(target(), k),
   });
-  __ttLazyMocks.set(lazy, resolve);
+  __ttLazyMocks.set(__standIn(lazy), resolve);
   return lazy;
 }
 globalThis.__ttMockFactoryError = (m) => {
@@ -1699,17 +1705,14 @@ if (typeof globalThis.URL === 'undefined') {
     // `URL { href: …, origin: …, …, searchParams: URLSearchParams {…}, hash: … }`.
     [Symbol.for('nodejs.util.inspect.custom')]: {
       value(depth, opts) {
-        if (!isUrl(this)) return this; // the prototype
+        if (!isUrl(this) || (typeof depth === 'number' && depth < 0)) return this; // (not a URL: the prototype)
         const name = (this.constructor && this.constructor.name) || 'URL';
-        if (typeof depth === 'number' && depth < 0) return `${name} {}`;
         const obj = {
           href: this.href, origin: this.origin, protocol: this.protocol, username: this.username, password: this.password,
           host: this.host, hostname: this.hostname, port: this.port, pathname: this.pathname, search: this.search,
           searchParams: this.searchParams, hash: this.hash,
         };
-        const o = __inspectCustomOpts(opts);
-        delete o.depth;
-        return `${name} ${__nodeInspect(obj, o)}`;
+        return `${name} ${__nodeInspect(obj, opts)}`;
       },
       writable: true, configurable: true,
     },
@@ -2108,7 +2111,7 @@ globalThis.__dirnameOf = (p) => {
 // __ttFillImportMeta. vitest's import.meta.env: process.env, read and written live, DEV / PROD /
 // SSR as booleans (vitest module-evaluator createImportMetaEnvProxy).
 const __ttMetaBool = ['DEV', 'PROD', 'SSR'];
-globalThis.__ttImportMetaEnv = new Proxy({}, {
+globalThis.__ttImportMetaEnv = __standIn(new Proxy({}, {
   get: (_, k) => (typeof k !== 'string' ? undefined : __ttMetaBool.includes(k) ? !!globalThis.process.env[k] : globalThis.process.env[k]),
   set: (_, k, v) => {
     if (typeof k === 'string') globalThis.process.env[k] = __ttMetaBool.includes(k) ? (v ? '1' : '') : v;
@@ -2121,7 +2124,7 @@ globalThis.__ttImportMetaEnv = new Proxy({}, {
     if (!Object.prototype.hasOwnProperty.call(globalThis.process.env, k)) return undefined;
     return { value: globalThis.__ttImportMetaEnv[k], writable: true, enumerable: true, configurable: true };
   },
-});
+}));
 // vitest 4.1.12's members (vite createNodeImportMeta, turbo-test#130), in its order: filename,
 // dirname, url, env, resolve (Node's import.meta.resolve from the module), glob (vite replaces a
 // full-name call at transform time, src/import_glob.rs; any other call throws), main (false), and
@@ -3347,7 +3350,7 @@ function __strEscapeChar(ch, c, quote) {
   if (ch === quote || ch === '\\') return '\\' + ch;
   if (c < 0x20) return __inspectMeta[c];
   if (c === 0x7f) return '\\x7F';
-  return ch;
+  return ch.isWellFormed() ? ch : `\\u${c.toString(16)}`;
 }
 function __strEscape(str) {
   const quote = __strEscapeQuote(str);
@@ -3358,39 +3361,6 @@ function __strEscape(str) {
 function __inspectKey(key) {
   if (typeof key === 'symbol') return key.toString();
   return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? key : __strEscape(key);
-}
-function __isInstance(obj, fn) {
-  try { return Function.prototype[Symbol.hasInstance].call(fn, obj); } catch { return false; }
-}
-function __ctorName(obj) {
-  let o = obj;
-  while (o !== null && o !== undefined) {
-    const d = Object.getOwnPropertyDescriptor(o, 'constructor');
-    // as Node's getConstructorName: only a constructor `obj` is an instance of (`foo.prototype` is `{}`)
-    if (d && typeof d.value === 'function' && d.value.name !== '' && __isInstance(obj, d.value)) return d.value.name;
-    o = Object.getPrototypeOf(o);
-  }
-  return null;
-}
-// `[class Name extends Super]` tag for a class. (The class/non-class branch of __fnBase.)
-function __fnBaseClass(fn) {
-  let base = `[class ${fn.name || '(anonymous)'}`;
-  const sup = Object.getPrototypeOf(fn);
-  if (sup && sup.name) base += ` extends ${sup.name}`;
-  return base + ']';
-}
-const __FN_TYPE_TAGS = new Set(['AsyncFunction', 'GeneratorFunction', 'AsyncGeneratorFunction']);
-function __fnBaseType(fn) {
-  const tag = fn[Symbol.toStringTag];
-  return __FN_TYPE_TAGS.has(tag) ? tag : 'Function';
-}
-function __fnBase(fn, ctor) {
-  const src = Function.prototype.toString.call(fn);
-  if (src.startsWith('class') && /^class\s*[\s{A-Za-z_$]/.test(src)) return __fnBaseClass(fn);
-  let base = `[${__fnBaseType(fn)}`;
-  base += fn.name ? `: ${fn.name}]` : ' (anonymous)]';
-  if (ctor === null) base += ' (null prototype)';
-  return base;
 }
 // A long string that spans newlines is rendered as a joined per-line sequence with the indent
 // of the surrounding value; anything else stays as a single escaped literal.
@@ -3429,13 +3399,15 @@ function __inspectPrimitive(v, ctx, plain) {
   return simple !== null ? simple : String(v);
 }
 const __customInspectOf = (ctx, value) => (ctx.customInspect === false ? undefined : value[Symbol.for('nodejs.util.inspect.custom')]);
-function __formatCustomInspect(ctx, value, recurseTimes) {
+// (a class puts the method on its prototype, which is no instance)
+const __isPrototypeObject = (value) => Object.getOwnPropertyDescriptor(value, 'constructor')?.value?.prototype === value;
+// `shown`: the proxy in place of `value`, or `value` itself
+function __formatCustomInspect(ctx, value, shown, recurseTimes) {
   const custom = __customInspectOf(ctx, value);
-  if (typeof custom !== 'function' || custom === __util.inspect) return null;
+  if (typeof custom !== 'function' || custom === __util.inspect || __isPrototypeObject(value)) return null;
   // the first argument is the depth left here, the option the depth the whole call was given
-  const all = ctx.depth === Infinity;
-  const r = custom.call(value, all ? null : ctx.depth - recurseTimes, { ...__inspectOptionsOf(ctx), depth: all ? null : ctx.depth }, __util.inspect);
-  if (r === value) return null;
+  const r = custom.call(shown, ctx.depth === null ? null : ctx.depth - recurseTimes, __inspectOptionsOf(ctx), __util.inspect);
+  if (r === shown) return null;
   // a multi-line result is indented to where it is printed, as Node does
   return typeof r === 'string' ? r.replace(/\n/g, `\n${' '.repeat(ctx.indentationLvl)}`) : __formatValue(ctx, r, recurseTimes);
 }
@@ -3445,14 +3417,15 @@ function __inspectOptionsOf(ctx) {
   for (const name in __inspectDefaults) options[name] = ctx[name];
   return Object.assign(options, ctx.given);
 }
-function __formatValue(ctx, value, recurseTimes, typedArray) {
+// `ofView`: `value` is the buffer of a view that is printed
+function __formatValue(ctx, value, recurseTimes, ofView) {
   if (typeof value !== 'object' && typeof value !== 'function') return __inspectPrimitive(value, ctx);
   if (value === null) return __sty(ctx, 'null', 'null');
   // a [util.inspect.custom](depth, options, inspect) method formats its own value
-  const custom = __formatCustomInspect(ctx, value, recurseTimes);
+  const custom = __formatCustomInspect(ctx, value, shown, recurseTimes);
   if (custom !== null) return custom;
   if (ctx.seen.includes(value)) return __sty(ctx, `[Circular *${__trackCircular(ctx, value)}]`, 'special');
-  return __formatRaw(ctx, value, recurseTimes, typedArray);
+  return __formatRaw(ctx, value, recurseTimes, kind, ofView);
 }
 // On the first circular hit for `value`, assign it a fresh 1-based index; later hits reuse it.
 function __trackCircular(ctx, value) {
@@ -3466,13 +3439,27 @@ const __inspectReads = ({ getters }, { set }) => getters === true || getters ===
 function __formatGetter(ctx, value, recurseTimes, desc, label) {
   const special = (text) => __sty(ctx, text, 'special');
   if (!__inspectReads(ctx, desc)) return special(`[${label}]`);
-  const inside = (result) => {
-    ctx.indentationLvl += 2;
-    try { return __formatValue(ctx, result, recurseTimes); } finally { ctx.indentationLvl -= 2; }
-  };
+  const inside = (result) => __inspectIndented(ctx, () => __formatValue(ctx, result, recurseTimes));
   try {
+  const kind = __inspectKinds[globalThis.__ttInspectKind(value)];
+  if (kind !== 'Proxy' || __standIns.has(value)) return __formatObject(ctx, value, value, recurseTimes, kind, ofView);
+  return __formatBehindProxy(ctx, value, recurseTimes);
+}
+// The traps of a proxy never run: its target is printed, or with `showProxy` both of its objects.
+function __formatBehindProxy(ctx, shown, recurseTimes) {
+  let value = shown, kind = 'Proxy';
+  while (kind === 'Proxy') {
+    const proxy = globalThis.__ttInspectParts(value);
+    if (proxy === undefined) return __sty(ctx, '<Revoked Proxy>', 'special');
+    if (ctx.showProxy) return __formatProxy(ctx, proxy, recurseTimes);
+    [value] = proxy;
+    kind = __inspectKinds[globalThis.__ttInspectKind(value)];
+  }
+  return __formatObject(ctx, value, shown, recurseTimes, kind);
+}
+function __formatObject(ctx, value, shown, recurseTimes, kind, ofView) {
     const result = desc.get.call(value), text = inside(result);
-    return result !== null && typeof result === 'object' ? `${special(`[${label}]`)} ${text}` : `${special(`[${label}:`)} ${text}${special(']')}`;
+    return (result !== null && typeof result === 'object') || typeof result === 'function' ? `${special(`[${label}]`)} ${text}` : `${special(`[${label}:`)} ${text}${special(']')}`;
   } catch (error) { return `${special(`[${label}:`)} <Inspection threw (${inside(error)})>${special(']')}`; }
 }
 function __formatOwnValue(ctx, value, recurseTimes, dense) {
@@ -3492,9 +3479,13 @@ function __formatPropertyValue(ctx, value, recurseTimes, type, desc) {
   return __sty(ctx, 'undefined', 'undefined');
 }
 // The styled key side of __formatProperty (never called for array entries).
-function __formatPropertyKey(ctx, key, desc) {
-  if (typeof key === 'symbol') return desc.enumerable === false ? `[${__sty(ctx, key.toString(), 'symbol')}]` : __sty(ctx, key.toString(), 'symbol');
-  if (desc.enumerable === false) return `[${key}]`;
+function __formatPropertyKey(ctx, key, { enumerable }) {
+  const name = __formatKeyName(ctx, key);
+  return enumerable === false ? `[${name}]` : name;
+}
+function __formatKeyName(ctx, key) {
+  if (typeof key === 'symbol') return __sty(ctx, key.toString(), 'symbol');
+  if (key === '__proto__') return "['__proto__']";
   return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? __sty(ctx, key, 'name') : __sty(ctx, __strEscape(key), 'string');
 }
 function __formatProperty(ctx, value, recurseTimes, key, type, desc) {
@@ -3572,7 +3563,7 @@ function __groupArrayElements(ctx, output, value) {
   const separatorSpace = 2;
   const { totalLength, maxLength, dataLen } = __groupMeasure(ctx, output, outputLength, separatorSpace);
   const actualMax = maxLength + separatorSpace;
-  if (actualMax * 3 + ctx.indentationLvl >= ctx.breakLength) return output;
+  if (!(actualMax * 3 + ctx.indentationLvl < ctx.breakLength)) return output; // also without a length
   if (!(totalLength / actualMax > 5 || maxLength <= 6)) return output;
   const columns = __groupColumns(ctx, totalLength, output.length, actualMax);
   if (columns <= 1) return output;
@@ -3622,260 +3613,15 @@ function __reduceToSingleString(ctx, output, base, braces, extrasType, recurseTi
   const ln = base === '' && braces[0].length === 1 ? ' ' : `${base ? ` ${base}` : ''}\n${indentation}  `;
   return `${braces[0]}${ln}${output.join(`,\n${indentation}  `)} ${braces[1]}`;
 }
-// formatRaw's per-kind result: the keys still to print, the braces, the entries' formatter (given
-// the entries' recurseTimes), the
-// base (a function's, regexp's, date's ... text) and the extras type (2: array-like)
-const __rawSpec = (keys, braces, formatter = () => [], base = '', extrasType = 0) => ({ keys, braces, formatter, base, extrasType });
-const __moreItems = (n) => `... ${n} more item${n > 1 ? 's' : ''}`;
-const __emptyItems = (ctx, holes) => __sty(ctx, `<${holes} empty item${holes > 1 ? 's' : ''}>`, 'undefined');
-function __rawArrayItems(ctx, value, recurseTimes) {
-  const out = [];
-  const len = Math.min(ctx.maxArrayLength, value.length);
-  let holes = 0;
-  for (let i = 0; i < len; i++) {
-    if (!Object.prototype.hasOwnProperty.call(value, i)) { holes++; continue; }
-    if (holes) { out.push(__emptyItems(ctx, holes)); holes = 0; }
-    out.push(__formatProperty(ctx, value, recurseTimes, i, 1));
-  }
-  if (holes) out.push(__emptyItems(ctx, holes));
-  if (value.length > len) out.push(__moreItems(value.length - len));
-  return out;
-}
-function __rawArray(ctx, value, keys, ctor, tag, prefix) {
-  const p = ctor !== 'Array' || (typeof tag === 'string' && tag !== '') ? prefix('Array', `(${value.length})`) : '';
-  keys = keys.filter((k) => typeof k === 'symbol' || !(/^(0|[1-9][0-9]*)$/.test(k) && Number(k) < value.length));
-  const braces = [`${p}[`, ']'];
-  if (value.length === 0 && keys.length === 0) return `${braces[0]}]`;
-  return __rawSpec(keys, braces, (rt) => __rawArrayItems(ctx, value, rt), '', 2);
-}
-function __rawMapSet(ctx, value, keys, prefix) {
-  const isMap = __isReal('Map', value);
-  const braces = [`${prefix(isMap ? 'Map' : 'Set', `(${value.size})`)}{`, '}'];
-  if (value.size === 0 && keys.length === 0) return `${braces[0]}}`;
-  return __rawSpec(keys, braces, (rt) => {
-    const out = [], shown = (item) => (isMap ? `${__formatValue(ctx, item[0], rt)} => ${__formatValue(ctx, item[1], rt)}` : __formatValue(ctx, item, rt));
-    ctx.indentationLvl += 2;
-    for (const item of value) {
-      if (out.length >= ctx.maxArrayLength) { out.push(__moreItems(value.size - out.length)); break; }
-      out.push(shown(item));
-    }
-    ctx.indentationLvl -= 2;
-    return out;
-  });
-}
-// Node's Buffer inspect: `<Buffer deadbeef ... N more bytes>`; the first 50 bytes in hex,
-// with an ellipsis for anything past that. (Buffer branch of __rawTyped.)
-function __rawBuffer(value, ctor) {
-  const bytes = Array.from(value.subarray(0, 50), (b) => b.toString(16).padStart(2, '0')).join(' ');
-  const more = value.length > 50 ? ` ... ${value.length - 50} more byte${value.length - 50 > 1 ? 's' : ''}` : '';
-  return `<${ctor || 'Buffer'} ${bytes}${more}>`;
-}
-function __rawTyped(ctx, value, keys, ctor, tag, prefix) {
-  if (globalThis.Buffer && globalThis.Buffer.isBuffer && globalThis.Buffer.isBuffer(value)) return __rawBuffer(value, ctor);
-  keys = keys.filter((k) => !/^(0|[1-9][0-9]*)$/.test(k));
-  const braces = [`${prefix(tag || 'TypedArray', `(${value.length})`)}[`, ']'];
-  if (value.length === 0 && keys.length === 0) return `${braces[0]}]`;
-  return __rawSpec(keys, braces, () => {
-    const out = [];
-    const len = Math.min(ctx.maxArrayLength, value.length);
-    for (let i = 0; i < len; i++) out.push(__inspectPrimitive(value[i], ctx));
-    if (value.length > len) out.push(__moreItems(value.length - len));
-    return out;
-  }, '', 2);
-}
-const __boxedKinds = ['Number', 'String', 'Boolean'];
-function __rawBoxed(ctx, value, keys) {
-  const type = __boxedKinds.find((name) => __isReal(name, value)) ?? (value instanceof BigInt ? 'BigInt' : 'Symbol');
-  const base = `[${type}: ${__inspectPrimitive(value.valueOf(), ctx, true)}]`;
-  if (__isReal('String', value)) keys = keys.filter((k) => !/^(0|[1-9][0-9]*)$/.test(k));
-  if (keys.length === 0) return __sty(ctx, base, type.toLowerCase());
-  return __rawSpec(keys, ['{', '}'], undefined, base);
-}
-function __rawFn(ctx, value, keys, ctor) {
-  const base = __fnBase(value, ctor);
-  return keys.length === 0 ? __sty(ctx, base, 'special') : __rawSpec(keys, ['{', '}'], undefined, base);
-}
-function __rawRegExp(ctx, value, keys, recurseTimes) {
-  const base = __sty(ctx, RegExp.prototype.toString.call(value), 'regexp');
-  return keys.length === 0 || recurseTimes > ctx.depth ? base : __rawSpec(keys, ['{', '}'], undefined, base);
-}
-function __rawDate(ctx, value, keys) {
-  const base = Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
-  return keys.length === 0 ? __sty(ctx, base, 'date') : __rawSpec(keys, ['{', '}'], undefined, base);
-}
-// Node's formatError (#437): the stack (read lazily, so a later name shows in its header),
-// improveStack's `Ctor [name]` for a stack-header name ending in "Error" that differs from the
-// constructor, brackets for an error without frames, and name / message keys hidden only when
-// the stack already shows them.
-function __errStack(value) {
-  let stack;
-  try { stack = value.stack; } catch { stack = undefined; }
-  return stack ? String(stack) : Error.prototype.toString.call(value);
-}
-function __errKeyShown(stack, value, key) {
-  let v;
-  try { v = value[key]; } catch { return true; }
-  return typeof v === 'string' && !stack.includes(v);
-}
-function __errHeaderName(stack, name) {
-  const len = name.length;
-  return name.endsWith('Error') && stack.startsWith(name) && (stack.length === len || stack[len] === ':' || stack[len] === '\n');
-}
-function __improveStack(stack, ctor, name) {
-  if (ctor === null || name === ctor || !__errHeaderName(stack, name)) return stack;
-  if (!ctor.includes(name)) return `${ctor} [${name}]${stack.slice(name.length)}`;
-  return name.length === 0 ? `${ctor}: ${stack}` : ctor + stack.slice(name.length);
-}
-function __bracketStack(stack, message) {
-  let pos = (message && stack.indexOf(message)) || -1;
-  if (pos !== -1) pos += message.length;
-  return stack.indexOf('\n    at', pos) === -1 ? `[${stack}]` : stack;
-}
-// a cause and the errors of an AggregateError are printed too, which no list of keys has
-function __errHidden(value, keys) {
-  const hidden = ['cause', 'errors'].filter((key) => Object.hasOwn(value, key) && !keys.includes(key));
-  return hidden.filter((key) => { try { return key === 'cause' || Array.isArray(value.errors); } catch { return false; } });
-}
-function __sameFrames(frames, others, from) {
-  const at = others.indexOf(frames[from]);
-  let length = 0;
-  while (at >= 0 && from + length < frames.length && frames[from + length] === others[at + length] && at + length < others.length) length++;
-  return length;
-}
-// The frames that the cause has as well are told once, with the cause.
-function __errFrames(value, stack) {
-  let cause;
-  try { ({ cause } = value); } catch { return stack; }
-  const others = cause instanceof Error ? __errStack(cause) : '', first = others.indexOf('\n    at');
-  if (first < 0) return stack;
-  const lines = stack.split('\n'), frames = others.slice(first + 1).split('\n');
-  for (let at = 1; at < lines.length - 3; at++) {
-    const same = __sameFrames(lines, frames, at);
-    if (same > 3) { lines.splice(at + 1, same - 2, `    ... ${same - 2} lines matching cause stack trace ...`); break; }
-  }
-  return lines.join('\n');
-}
-function __rawErr(ctx, value, keys, ctor) {
-  const stack = __errStack(value);
-  const name = value.name == null ? 'Error' : String(value.name);
-  keys = keys.filter((k) => k !== 'stack' && (k !== 'message' && k !== 'name' || __errKeyShown(stack, value, k)));
-  keys.push(...__errHidden(value, keys));
-  const base = __errFrames(value, __bracketStack(__improveStack(stack, ctor, name), value.message)).replaceAll('\n', `\n${' '.repeat(ctx.indentationLvl)}`);
-  return keys.length === 0 ? base : __rawSpec(keys, ['{', '}'], undefined, base);
-}
-// a function, regexp, date or error: its base text, alone when it has no keys to print
-function __rawBased(ctx, value, recurseTimes, keys, ctor) {
-  if (typeof value === 'function') return __rawFn(ctx, value, keys, ctor);
-  if (__isReal('RegExp', value)) return __rawRegExp(ctx, value, keys, recurseTimes);
-  if (__isReal('Date', value)) return __rawDate(ctx, value, keys);
-  return __rawErr(ctx, value, keys, ctor);
-}
-function __rawIsBased(value) {
-  return typeof value === 'function' || __isReal('RegExp', value) || __isReal('Date', value) || value instanceof Error;
-}
-function __rawIsBoxed(value) {
-  return __boxedKinds.some((name) => __isReal(name, value)) || value instanceof BigInt || value instanceof Symbol;
-}
-// what a buffer or a DataView has, though none of it is a key of its own
-const __rawFact = (ctx, value, name, rt) => __formatProperty(ctx, value, rt, name, 0, { value: value[name], enumerable: false });
-function __bytesText(ctx, value) {
-  let bytes;
-  try { bytes = new Uint8Array(value); } catch { return __sty(ctx, '(detached)', 'special'); }
-  const shown = Array.from(bytes.subarray(0, ctx.maxArrayLength), (byte) => byte.toString(16).padStart(2, '0')).join(' '), more = bytes.length - ctx.maxArrayLength;
-  return `${__sty(ctx, '[Uint8Contents]', 'special')}: <${shown}${more > 0 ? ` ... ${more} more byte${more > 1 ? 's' : ''}` : ''}>`;
-}
-const __isRawBuffer = (value) => value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
-function __rawBytes(ctx, value, keys, prefix) {
-  if (value instanceof DataView) return __rawSpec(keys, [`${prefix('DataView', '')}{`, '}'], (rt) => ['byteLength', 'byteOffset', 'buffer'].map((name) => __rawFact(ctx, value, name, rt)));
-  return __rawSpec(keys, [`${prefix('ArrayBuffer', '')}{`, '}'], (rt) => [__bytesText(ctx, value), __rawFact(ctx, value, 'byteLength', rt)]);
-}
-function __rawWeak(ctx, value, keys, prefix) {
-  return __rawSpec(keys, [`${prefix(value instanceof WeakMap ? 'WeakMap' : 'WeakSet', '')}{`, '}'], () => [__sty(ctx, '<items unknown>', 'special')]);
-}
-function __rawOther(ctx, value, recurseTimes, keys, ctor, tag, prefix) {
-  if (__rawIsBased(value)) return __rawBased(ctx, value, recurseTimes, keys, ctor);
-  if (__rawIsBoxed(value)) return __rawBoxed(ctx, value, keys);
-  if (value instanceof Promise) return __rawSpec(keys, [`${prefix('Promise', '')}{`, '}'], () => [__sty(ctx, '<pending>', 'special')]);
-  if (value instanceof WeakMap || value instanceof WeakSet) return __rawWeak(ctx, value, keys, prefix);
-  return __rawPlain(keys, ctor, tag, prefix);
-}
-function __rawPlain(keys, ctor, tag, prefix) {
-  const p = ctor === 'Object' && !(typeof tag === 'string' && tag !== '') ? '' : prefix('Object', '');
-  if (keys.length === 0) return `${p}{}`;
-  return __rawSpec(keys, [`${p}{`, '}']);
-}
-// formatRaw's kind of value: a string when that alone is the result
-function __rawKind(ctx, value, recurseTimes, keys, ctor, tag, prefix) {
-  if (Array.isArray(value)) return __rawArray(ctx, value, keys, ctor, tag, prefix);
-  if (__isReal('Map', value) || __isReal('Set', value)) return __rawMapSet(ctx, value, keys, prefix);
-  if (value instanceof DataView || __isRawBuffer(value)) return __rawBytes(ctx, value, keys, prefix);
-  if (ArrayBuffer.isView(value)) return __rawTyped(ctx, value, keys, ctor, tag, prefix);
-  return __rawOther(ctx, value, recurseTimes, keys, ctor, tag, prefix);
-}
-function __rawPrefix(ctor, tag) {
-  return (fallback, size) => {
-    let p = ctor === null ? `[${fallback}: null prototype] ` : `${ctor}${size} `;
-    if (typeof tag === 'string' && tag !== '' && tag !== (ctor || fallback)) p = `${p.slice(0, -1)} [${tag}] `;
-    return p;
-  };
-}
-function __rawAllKeys(value, showHidden) {
-  if (showHidden) return Reflect.ownKeys(value);
-  return Object.keys(value).concat(Object.getOwnPropertySymbols(value).filter((s) => Object.prototype.propertyIsEnumerable.call(value, s)));
-}
-function __rawCircularPrefix(ctx, value, res) {
-  if (ctx.circular === undefined) return res;
-  const index = ctx.circular.get(value);
-  if (index === undefined) return res;
-  return `${__sty(ctx, `<ref *${index}>`, 'special')} ${res}`;
-}
-// `sorted`: the entries by their text, an array's own only its extra keys
-function __inspectSort(sorted, output, { extrasType, keys }) {
-  if (sorted) output.push(...output.splice(extrasType === 0 ? 0 : output.length - keys.length).sort(sorted === true ? undefined : sorted));
-}
-function __formatRaw(ctx, value, recurseTimes, typedArray) {
-  void typedArray;
-  const ctor = __ctorName(value);
-  const tag = value[Symbol.toStringTag];
-  const prefix = __rawPrefix(ctor, tag);
-  const sp = __rawKind(ctx, value, recurseTimes, __rawAllKeys(value, ctx.showHidden), ctor, tag, prefix);
-  if (typeof sp === 'string') return sp;
-  if (recurseTimes > ctx.depth) {
-    const name = (ctor || tag || 'Object');
-    return __sty(ctx, Array.isArray(value) ? '[Array]' : `[${name}]`, 'special');
-  }
-  recurseTimes++;
-  ctx.seen.push(value);
-  ctx.currentDepth = recurseTimes;
-  // the entries are formatted one level down
-  const output = sp.formatter(recurseTimes);
-  for (const k of sp.keys) output.push(__formatProperty(ctx, value, recurseTimes, k, sp.extrasType));
-  __inspectSort(ctx.sorted, output, sp);
-  ctx.seen.pop();
-  const res = __reduceToSingleString(ctx, output, sp.base, sp.braces, sp.extrasType, recurseTimes, value);
-  return __rawCircularPrefix(ctx, value, res);
-}
+/* __TT_NODE_INSPECT_KINDS__ */
 // The options a [util.inspect.custom] method passes on to its inner inspect calls (Node's
 // `breakLength` 80 when the caller gives none).
-function __inspectCustomOpts(opts) {
-  const o = { breakLength: 80, colors: false };
-  if (!opts) return o;
-  if (typeof opts.breakLength === 'number') o.breakLength = opts.breakLength;
-  if (opts.compact !== undefined) o.compact = opts.compact;
-  if (opts.colors) o.colors = true;
-  if (typeof opts.depth === 'number' || opts.depth === null) o.depth = opts.depth;
-  return o;
-}
-function __nodeInspectDepth(opts) {
-  if (opts.depth === null) return Infinity;
-  if (typeof opts.depth === 'number') return opts.depth;
-  return undefined;
-}
+const __inspectCustomOpts = (opts) => ({ breakLength: 80, ...opts });
 // `given` are the options that are no defaults of inspect, for the custom methods
 function __nodeInspectCtx(opts) {
-  const ctx = { seen: [], indentationLvl: 0, currentDepth: 0, circular: undefined, given: undefined, ...__inspectDefaults };
+  const ctx = { options: opts, seen: [], indentationLvl: 0, currentDepth: 0, circular: undefined, given: undefined, ...__inspectDefaults };
   if (opts) for (const name of Object.keys(opts)) __inspectTake(ctx, name, opts[name]);
-  for (const name of ['depth', 'maxArrayLength', 'maxStringLength']) ctx[name] ??= Infinity;
+  for (const name of ['maxArrayLength', 'maxStringLength']) ctx[name] ??= Infinity;
   return ctx;
 }
 function __inspectTake(ctx, name, value) {
@@ -3894,8 +3640,8 @@ function __nodeFormat(...args) {
 // with its own (non-Object.prototype) toString is rendered via String(value) as Node does
 // (jest-each #449; preserves Node behaviour for Error / Date / RegExp, which keep inspect).
 function __formatSpecSObject(a, options) {
-  const tag = Object.prototype.toString.call(a);
-  if (tag === '[object Object]' && typeof a.toString === 'function' && a.toString !== Object.prototype.toString) return String(a);
+  const target = __behindProxies(a);
+  if (target && !__hasBuiltInToString(target)) return String(a);
   return __nodeInspect(a, { ...options, depth: 0, colors: false, compact: 3 });
 }
 function __formatSpecS(a, options) {
@@ -3916,14 +3662,34 @@ function __formatSpecNum(c, a, options) {
   if (typeof a === 'bigint') return __formatSpecDigits(a, options);
   return __formatSpecDigits(c === 'i' ? parseInt(a) : Number(a), options);
 }
-function __formatSpecJ(a) { try { return JSON.stringify(a); } catch (e) { return '[Circular]'; } }
+const __methodAt = (value, name) => {
+  for (let at = value; at !== null; at = Object.getPrototypeOf(at)) if (Object.hasOwn(at, name)) return at;
+};
+// whether the text of an object is only what a class of the language makes of it
+function __hasBuiltInToString(value) {
+  const names = ['toString', Symbol.toPrimitive].filter((name) => typeof value[name] === 'function');
+  const owners = names.map((name) => __methodAt(value, name));
+  if (owners.includes(value)) return false;
+  return owners.length === 0 || __isBuiltInPrototype(owners.find((owner) => owners.every((other) => other === owner || Object.prototype.isPrototypeOf.call(other, owner))));
+}
+const __behindProxies = (value) => {
+  let at = value;
+  while (at && globalThis.__ttIsProxy(at)) at = globalThis.__ttInspectParts(at)?.[0];
+  return at;
+};
+function __formatSpecJ(a) {
+  try { return JSON.stringify(a); } catch (error) {
+    if (error instanceof TypeError && error.message.startsWith('Converting circular structure')) return '[Circular]';
+    throw error;
+  }
+}
 const __NUM_SPECS = new Set(['d', 'i', 'f']);
 // one util.format specifier (sdifjoOc) applied to its argument
 function __formatSpec(c, a, options) {
   if (c === 's') return __formatSpecS(a, options);
   if (__NUM_SPECS.has(c)) return __formatSpecNum(c, a, options);
   if (c === 'j') return __formatSpecJ(a);
-  if (c === 'o') return __nodeInspect(a, { ...options, depth: 4, showHidden: true });
+  if (c === 'o') return __nodeInspect(a, { ...options, depth: 4, showHidden: true, showProxy: true });
   if (c === 'O') return __nodeInspect(a, options);
   return '';
 }
@@ -4020,7 +3786,7 @@ const __util = {
     if (arguments.length < 2) return __nodeInspect(value);
     if (typeof opts !== 'boolean') return __nodeInspect(value, opts);
     const [, showHidden, depth, colors] = arguments;
-    return __nodeInspect(value, { showHidden, depth, colors });
+    return __nodeInspect(value, { showHidden, ...(depth !== undefined && { depth }), ...(colors !== undefined && { colors }) });
   },
   format: (...a) => __nodeFormat(...a),
   formatWithOptions: (o, ...a) => __nodeFormatWith(o, ...a),
@@ -4720,7 +4486,7 @@ function __requireCacheEntry(path) {
   }
   return e;
 }
-const __requireCache = new Proxy({}, {
+const __requireCache = __standIn(new Proxy({}, {
   get: (_t, k) => (typeof k === 'string' ? __requireCacheEntry(k) : undefined),
   has: (_t, k) => typeof k === 'string' && __requireCacheEntry(k) !== undefined,
   set: (_t, k, v) => { if (typeof k === 'string') globalThis.__ttCache('set', k, v && v.exports); return true; },
@@ -4733,7 +4499,7 @@ const __requireCache = new Proxy({}, {
     const e = typeof k === 'string' ? __requireCacheEntry(k) : undefined;
     return e && { value: e, writable: true, enumerable: true, configurable: true };
   },
-});
+}));
 // an app ES module's namespace in vitest's order (turbo-test#141) -> the V8 namespace
 const __ttOrderedTargets = new WeakMap();
 const __ttOrderedViews = new WeakMap();
@@ -7182,7 +6948,7 @@ function __ttNodeNs(m) {
       set: (t, k, val) => Reflect.set(m, k, val),
       deleteProperty: (t, k) => Reflect.deleteProperty(m, k),
     });
-    __ttNodeViews.set(m, v);
+    __ttNodeViews.set(m, __standIn(v));
   }
   return v;
 }

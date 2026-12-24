@@ -179,7 +179,8 @@ function __webShows(type, shown, alone = false) {
     const { name } = this.constructor;
     if (this === type.prototype) return this;
     if (depth < 0) return `[${name}]`;
-    return (alone ? '' : `${name} `) + __nodeInspect(shown(this), { ...options, depth: options.depth == null ? null : options.depth - 1 });
+    if (alone) return __nodeInspect(shown(this), options);
+    return `${name} ${__nodeInspect(shown(this), { ...options, depth: options.depth == null ? null : options.depth - 1 })}`;
   }));
 }
 const __webFields = (names) => (object) => Object.fromEntries(names.split(' ').map((name) => [name, object[name]]));
@@ -205,7 +206,7 @@ for (const type of [CompressionStream, DecompressionStream]) __webShows(type, __
 Object.defineProperty(Request.prototype, 'attribute', { value: undefined, enumerable: true }); // a name that undici lists and does not have
 for (const name of ['isReloadNavigation', 'isHistoryNavigation']) Object.defineProperty(Request.prototype, name, { get() { return false; }, enumerable: true, configurable: true });
 // a Buffer prints and slices with methods of its own class
-__hideOn(Buffer.prototype, { subarray(...range) { return Uint8Array.prototype.subarray.apply(this, range); }, [__inspectCustom]() { return __rawBuffer(this, this.constructor.name); } });
+__hideOn(Buffer.prototype, { subarray(...range) { return Uint8Array.prototype.subarray.apply(this, range); }, [__inspectCustom](_, options) { return __rawBuffer(this, this.constructor.name, options); } });
 function __hideOn(target, values) { for (const name of Reflect.ownKeys(values)) if (!Object.hasOwn(target, name)) Object.defineProperty(target, name, __enumerableValue(values[name])); }
 
 // ---- the classes of crypto.subtle and of the global crypto ----

@@ -14077,6 +14077,18 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     bind_fn(
         scope,
         global,
+        "__ttInspectKind",
+        crate::inspect_kinds::native_kind,
+    );
+    bind_fn(
+        scope,
+        global,
+        "__ttInspectParts",
+        crate::inspect_kinds::native_parts,
+    );
+    bind_fn(
+        scope,
+        global,
         "__ttIsProxy",
         crate::node_compat::native_is_proxy,
     );

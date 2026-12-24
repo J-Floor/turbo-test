@@ -44,6 +44,7 @@ pub mod highlight;
 pub mod human;
 pub mod idna;
 pub mod import_glob;
+mod inspect_kinds;
 mod io_wait;
 mod ipc_codec;
 pub mod jos_run;

@@ -134,7 +134,7 @@ const __viteRunner = ((Promise) => { // (a test can replace the global one)
   }
 
   const ENV_BOOLEAN_KEYS = new Set(['DEV', 'PROD', 'SSR']);
-  const SHARED_ENV_PROXY = new Proxy(Object.create(null), {
+  const SHARED_ENV_PROXY = __standIn(new Proxy(Object.create(null), {
     get(_, key) {
       if (typeof key !== 'string') return;
       const val = globalThis.process.env[key];
@@ -151,7 +151,7 @@ const __viteRunner = ((Promise) => { // (a test can replace the global one)
       const desc = Object.getOwnPropertyDescriptor(globalThis.process.env, key);
       return desc ? { ...desc, configurable: true } : undefined;
     },
-  });
+  }));
 
   // The config's `define`, as Vitest's worker sets it before each file: a script that makes the names
   // global, and leaves those under `import.meta.` in metaDefines.

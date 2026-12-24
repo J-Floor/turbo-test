@@ -78,6 +78,10 @@ pub(crate) fn shared_runtime_source() -> String {
             ),
             ("/* __TT_NODE_JSON__ */", include_str!("node_json.js")),
             (
+                "/* __TT_NODE_INSPECT_KINDS__ */",
+                include_str!("node_inspect_kinds.js"),
+            ),
+            (
                 "/* __TT_NODE_DEEP_EQUAL__ */",
                 include_str!("node_deep_equal.js"),
             ),
