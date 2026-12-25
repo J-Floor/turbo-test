@@ -47,6 +47,16 @@ test('a Dir has what the folder holds at the first read', () => {
   expect(codeOf(() => fs.opendirSync(gone))).toBe('Error ENOENT');
 });
 
+test('a recursive Dir lists a link to a folder and does not follow it', () => {
+  fs.symlinkSync(dir, path.join(dir, 'sub', 'loop'));
+  const d = fs.opendirSync(dir, { recursive: true });
+  const seen = [];
+  for (let e = d.readSync(); e; e = d.readSync()) seen.push([e.name, e.parentPath, e.isDirectory()]);
+  d.closeSync();
+  const sub = path.join(dir, 'sub');
+  expect(seen.sort()).toEqual([['a.txt', dir, false], ['b.txt', dir, false], ['c.txt', sub, false], ['loop', sub, false], ['sub', dir, true]]);
+});
+
 test('a closed Dir throws ERR_DIR_CLOSED, sync and async', async () => {
   const d = fs.opendirSync(dir);
   d.closeSync();
@@ -89,9 +99,14 @@ test('a Dir closes with using: Symbol.dispose and Symbol.asyncDispose', async ()
   const e = fs.opendirSync(dir);
   await e[Symbol.asyncDispose]();
   expect(codeOf(() => e.readSync())).toBe('Error ERR_DIR_CLOSED');
-  await expect(e[Symbol.asyncDispose]()).rejects.toMatchObject({ code: 'ERR_DIR_CLOSED' });
+  // one that is closed already, by a loop for example
+  expect(e[Symbol.dispose]()).toBeUndefined();
+  expect(await e[Symbol.asyncDispose]()).toBeUndefined();
+  expect((await call((cb) => e.close(cb)))[0].code).toBe('ERR_DIR_CLOSED');
   const names = [];
   for await (const entry of fs.opendirSync(dir).entries()) names.push(entry.name);
+  const loop = async () => { const f = fs.opendirSync(dir); for await (const entry of f) { f.closeSync(); break; } };
+  await expect(loop()).rejects.toMatchObject({ code: 'ERR_DIR_CLOSED' });
   expect(names).toContain('a.txt');
 });
 
@@ -174,6 +189,10 @@ test('truncate errors, callback and promise forms', async () => {
   expect([error.code, error.syscall]).toEqual(['ENOENT', 'open']);
   expect(codeOf(() => fs.truncateSync(a, '1'))).toBe('TypeError ERR_INVALID_ARG_TYPE');
   expect(codeOf(() => fs.truncateSync(a, 1.5))).toBe('RangeError ERR_OUT_OF_RANGE');
+  expect(codeOf(() => fs.truncateSync(a, 2 ** 53))).toBe('RangeError ERR_OUT_OF_RANGE');
+  // the file comes first, but not in the callback form
+  expect(codeOf(() => fs.truncateSync(missing, '1'))).toBe('Error ENOENT');
+  expect(codeOf(() => fs.truncate(missing, '1', () => {}))).toBe('TypeError ERR_INVALID_ARG_TYPE');
   expect(codeOf(() => fs.truncateSync({}, 1))).toBe('TypeError ERR_INVALID_ARG_TYPE');
   expect(fs.readFileSync(a, 'utf8')).toBe('hello');
   expect(await call(fs.truncate, a, 3)).toEqual([null]);
@@ -218,6 +237,9 @@ test('the node environment has Node\'s navigator', () => {
   const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
   expect(navigator.language).toBe(locale);
   expect(navigator.languages).toEqual([locale]);
+  expect(navigator.languages).toBe(navigator.languages);
+  expect(Object.isFrozen(navigator.languages)).toBe(true);
+  expect(Object.keys(Navigator.prototype)).toEqual(expect.arrayContaining(['hardwareConcurrency', 'language', 'languages', 'platform', 'userAgent']));
   expect(navigator.hardwareConcurrency).toBe(os.availableParallelism());
   expect(navigator.hardwareConcurrency).toBeGreaterThan(0);
   expect(navigator.platform).toBe({ linux: 'Linux ' + ({ x64: 'x86_64' }[process.arch] || process.arch), darwin: 'MacIntel' }[process.platform]);
@@ -234,6 +256,8 @@ const DOM_CASE: &str = r#"// @vitest-environment jsdom
 import childProcess from 'node:child_process';
 test('a DOM environment keeps its own navigator', () => {
   expect(navigator.userAgent).toBe('turbo-test');
+  // no class of Node's behind the DOM's back
+  expect(typeof Navigator !== 'undefined').toBe(Object.hasOwn(globalThis, 'Navigator'));
   expect(process.getBuiltinModule('node:child_process')).toBe(childProcess);
   expect(navigator.platform).toBe('rust');
 });
@@ -265,7 +289,7 @@ fn fs_dir_link_truncate_match_node() {
         &[("fs.test.js", FS_CASES)],
         &[],
         &[],
-        11,
+        12,
     );
 }
 

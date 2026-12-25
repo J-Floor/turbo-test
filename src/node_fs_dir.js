@@ -27,15 +27,18 @@ class Dir {
     if (this.#closed) throw __dirClosed();
     this.#closed = true;
   }
-  close(callback) { return __dirCall(() => this.closeSync(), callback, __cbNone); }
-  // `using` (Node 22.17): closeSync / close
-  [Symbol.dispose]() { this.closeSync(); }
-  [Symbol.asyncDispose]() { return this.close(); }
+  close(callback) {
+    if (this.#closed && typeof callback === 'function') __fsLater(callback, [__dirClosed()]);
+    else return __dirCall(() => this.closeSync(), callback, __cbNone);
+  }
+  // `using` (Node 22.17) closes one that is still open
+  [Symbol.dispose]() { if (!this.#closed) this.closeSync(); }
+  async [Symbol.asyncDispose]() { if (!this.#closed) await this.close(); }
   async *[Symbol.asyncIterator]() {
     try {
       for (let entry = await this.read(); entry !== null; entry = await this.read()) yield entry;
     } finally {
-      if (!this.#closed) this.closeSync();
+      this.closeSync();
     }
   }
 }

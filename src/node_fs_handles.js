@@ -199,14 +199,16 @@ const __truncateLength = (len) => {
   if (len === undefined) return 0;
   if (typeof len !== 'number') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "len" argument must be of type number.' + __usageReceived(len));
   if (!Number.isInteger(len)) throw __fsArgumentError('ERR_OUT_OF_RANGE', `The value of "len" is out of range. It must be an integer. Received ${len}`, RangeError);
+  if (!Number.isSafeInteger(len)) throw __fsArgumentError('ERR_OUT_OF_RANGE', `The value of "len" is out of range. It must be >= -9007199254740991 && <= 9007199254740991. Received ${String(len).replace(/\B(?=(\d{3})+$)/g, '_')}`, RangeError);
   return Math.max(0, len);
 };
 const __truncateSync = (p, len) => {
-  const length = __truncateLength(len);
-  if (typeof p === 'number') { __fs.ftruncateSync(p, length); return; }
+  if (typeof p === 'number') { __fs.ftruncateSync(p, __truncateLength(len)); return; }
   const fd = __openSync(p, 'r+');
-  try { __fs.ftruncateSync(fd, length); } finally { __fs.closeSync(fd); }
+  try { __fs.ftruncateSync(fd, __truncateLength(len)); } finally { __fs.closeSync(fd); }
 };
+// the callback form looks at the length before it opens the file
+const __truncateChecked = (p, len) => { __truncateSync(p, __truncateLength(len)); };
 Object.assign(__fs, { linkSync: __linkSync, truncateSync: __truncateSync });
 Object.assign(__fs.promises, {
   access: __promised(__accessSync),

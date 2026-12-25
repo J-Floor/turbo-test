@@ -4582,18 +4582,20 @@ const __navigatorPlatforms = {
 const __navigatorToken = Symbol('navigator');
 // (an expression: a class declared here would hide a DOM environment's own `Navigator`)
 const __NodeNavigator = class Navigator {
+  #languages;
   constructor(token) {
     if (token !== __navigatorToken) throw Object.assign(new TypeError('Illegal constructor'), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
   }
   get hardwareConcurrency() { return __os.availableParallelism(); }
   get language() { return new Intl.DateTimeFormat().resolvedOptions().locale; }
-  get languages() { return [this.language]; }
+  get languages() { return (this.#languages ??= Object.freeze([this.language])); }
   get platform() {
     const known = __navigatorPlatforms[process.platform];
     return known ? known() : process.platform[0].toUpperCase() + process.platform.slice(1);
   }
   get userAgent() { return 'Node.js/' + process.version.slice(1).split('.')[0]; }
 };
+for (const name of ['hardwareConcurrency', 'language', 'languages', 'platform', 'userAgent']) Object.defineProperty(__NodeNavigator.prototype, name, { enumerable: true });
 const __navigator = new __NodeNavigator(__navigatorToken);
 Object.defineProperty(globalThis, 'Navigator', { value: __NodeNavigator, writable: true, configurable: true });
 Object.defineProperty(globalThis, 'navigator', { get: () => __navigator, enumerable: true, configurable: true });

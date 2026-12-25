@@ -71,7 +71,7 @@ function __fsInstallCallbacks() {
     read: [(fd, ...a) => __fdRead(__fdChecked(fd), ...a), __fsFdResult('bytesRead'), undefined, __fdReadWait], write: [(fd, ...a) => __fdWrite(__fdChecked(fd), ...a), __fsFdResult('bytesWritten'), undefined, __fdWriteWait],
     fstat: [__fs.fstatSync, __cbValue], ftruncate: [__fs.ftruncateSync, __cbNone], fsync: [__fs.fsyncSync, __cbNone],
     fdatasync: [__fs.fdatasyncSync, __cbNone], fchmod: [__fs.fchmodSync, __cbNone],
-    link: [__linkSync, __cbNone], truncate: [__truncateSync, __cbNone], opendir: [__opendirNamed, __cbValue, path],
+    link: [__linkSync, __cbNone], truncate: [__truncateChecked, __cbNone], opendir: [__opendirNamed, __cbValue, path],
     readlink: [__readlinkSync, __cbValue, path], statfs: [__statfsSync, __cbValue, path], utimes: [__utimesSync, __cbNone, path],
     lutimes: [__lutimesSync, __cbNone, path], futimes: [__futimesSync, __cbNone], chown: [__chownSync, __cbNone, path],
     lchown: [__lchownSync, __cbNone, path], fchown: [__fchownSync, __cbNone],
