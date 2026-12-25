@@ -141,20 +141,18 @@ Object.defineProperty(__fs.promises, 'mkdtempDisposable', __sinceNode(24, __mkdt
 // (open, write every byte, fsync, close); the plain call stays one native call
 const __isUtf8 = (encoding) => encoding === undefined || encoding === null || encoding === 'utf8' || encoding === 'utf-8';
 function __writeNeedsFd(options) {
-  if (typeof options === 'string') return !__isUtf8(options);
-  if (options === null || typeof options !== 'object') return false;
   return options.flag !== undefined || options.flush !== undefined || !__isUtf8(options.encoding);
 }
 function __writeFlush(options) {
-  if (options.flush === undefined || typeof options.flush === 'boolean') return options.flush;
+  if (options.flush === undefined || options.flush === null || typeof options.flush === 'boolean') return options.flush;
   throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "options.flush" property must be of type boolean.' + __usageReceived(options.flush));
 }
 function __writeThroughFd(p, data, append, options) {
-  const opts = typeof options === 'string' ? { encoding: options } : options;
-  const flush = __writeFlush(opts);
-  const fd = __openSync(p, opts.flag === undefined ? (append ? 'a' : 'w') : opts.flag, opts.mode);
+  const flush = __writeFlush(options);
+  const bytes = __bytesOf(data, options.encoding);
+  const fd = __openSync(p, options.flag || (append ? 'a' : 'w'), options.mode);
   try {
-    __fdWriteAll(fd, ArrayBuffer.isView(data) ? data : String(data), opts);
+    __fdWriteAll(fd, bytes);
     if (flush) __fdOp('fsync', fd);
   } finally { __fs.closeSync(fd); }
 }

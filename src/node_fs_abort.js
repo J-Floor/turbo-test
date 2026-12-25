@@ -23,10 +23,10 @@ async function __fsReadPieces(handle, { signal, encoding }) {
     pieces.push(bytesRead < __fsPiece / 2 ? Buffer.from(piece) : piece); // (a pipe gives small ones)
   }
   const all = Buffer.concat(pieces);
-  return encoding && encoding !== 'buffer' ? all.toString(encoding) : all;
+  return encoding ? all.toString(encoding) : all;
 }
 async function __fsWriteBytes(handle, data, { signal, encoding }) {
-  const bytes = __bytesOf(ArrayBuffer.isView(data) ? data : String(data), encoding);
+  const bytes = __bytesOf(data, encoding);
   let done = 0;
   do {
     __fsThrowAborted(signal);
@@ -34,26 +34,32 @@ async function __fsWriteBytes(handle, data, { signal, encoding }) {
   } while (done < bytes.byteLength);
 }
 async function __fsWritePieces(handle, data, options) {
-  if (!__fsPieces(data)) return __fsWriteBytes(handle, data, options);
-  for await (const piece of data) await __fsWriteBytes(handle, piece, options);
+  if (!__fsPieces(data)) { __fsCheckData(data); return __fsWriteBytes(handle, data, options); }
+  for await (const piece of data) await __fsWriteBytes(handle, ArrayBuffer.isView(piece) ? piece : Buffer.from(piece, options.encoding || 'utf8'), options);
   __fsThrowAborted(options.signal);
 }
-const __fsOptions = (options) => (typeof options === 'string' ? { encoding: options } : options ?? {});
 // What is wrong with the options is told at the call, and not when a wait is over.
 const __fsCheckEncoding = (encoding) => {
   if (!encoding || encoding === 'buffer' || Buffer.isEncoding(encoding)) return;
   throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received ${__util.inspect(encoding)}`);
 };
-const __fsCheckedOptions = (file, options) => {
-  const given = __fsOptions(options);
+// The options as an object: a string is the encoding, and a function (a callback) stands for none.
+const __fsGiven = (options) => {
+  if (options === undefined || options === null || typeof options === 'function') return {};
+  const given = typeof options === 'string' ? { encoding: options } : options;
   if (typeof given !== 'object') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be one of type string or object.' + __usageReceived(given));
   __fsCheckEncoding(given.encoding);
+  return given;
+};
+const __fsCheckedOptions = (file, options) => {
+  const given = __fsGiven(options);
   if (typeof file?.fd !== 'number') { __openFlags(given.flag); __fsFileMode(given.mode, 'mode'); }
   return given;
 };
 const __fsWriteInPieces = (flag) => (file, data, options) => {
   const given = __fsCheckedOptions(file, options);
-  const pieces = __fsPieces(data) ? data : __bytesOf(ArrayBuffer.isView(data) ? data : String(data), given.encoding);
+  if (!__fsPieces(data)) __fsCheckData(data);
+  const pieces = __fsPieces(data) ? data : __bytesOf(data, given.encoding);
   return __fsWithHandle(file, flag, given, async (handle) => {
     await __fsWritePieces(handle, pieces, given);
     if (given.flush) await handle.sync();
@@ -86,6 +92,7 @@ const __fsWritePromised = (name, plain) => (file, data, options) => {
     __fs[name] = function (...args) {
       const callback = args.at(-1);
       if (typeof callback !== 'function' || !__fsNeedsPieces(args[0], args[at])) return plain.apply(this, args);
+      if (at === 2) __fsCheckData(args[1]); // (only the promised forms take an iterable)
       const file = typeof args[0] === 'number' ? __fsBorrowed(args[0]) : args[0];
       const work = __fsInPieces[name](file, ...args.slice(1, -1));
       const tell = __finishing(callback);

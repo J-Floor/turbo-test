@@ -2542,8 +2542,8 @@ function __readdirDirents(entries, base, given, encoding) {
   });
 }
 const __readdir = (p, options) => {
-  const base = __fsPath(p), encoding = __encodingOf(options);
-  const { recursive, withFileTypes } = typeof options === 'object' && options !== null ? options : {};
+  const { recursive, withFileTypes, encoding } = __fsGiven(options);
+  const base = __fsPath(p);
   const entries = __readdirEntries(base, recursive);
   if (withFileTypes) return __readdirDirents(entries, base, p, encoding);
   const cut = base.length + (base.endsWith('/') ? 0 : 1);
@@ -2553,9 +2553,17 @@ const __readdir = (p, options) => {
 // with Node's errors and options (turbo-test#86): a string with an encoding, else a Buffer; no
 // implicit parent directories; mkdir `recursive`, rm `recursive` / `force`.
 const __encodingOf = (o) => (typeof o === 'string' ? o : o && o.encoding) || null;
+// A plain read is one native call; another flag than 'r' goes through a descriptor.
+const __readWithFlag = (p, given) => {
+  const fd = __openSync(p, given.flag);
+  try { return __fdReadAll(fd, given); } finally { __fs.closeSync(fd); }
+};
 const __readFile = (p, options) => {
-  if (typeof p === 'number') return __fdReadAll(__fdChecked(p), options);
-  const enc = __encodingOf(options);
+  const given = __fsGiven(options);
+  if (typeof p === 'number') return __fdReadAll(__fdChecked(p), given);
+  return (given.flag ?? 'r') === 'r' ? __readPlain(p, given.encoding) : __readWithFlag(p, given);
+};
+const __readPlain = (p, enc) => {
   const utf8 = enc === 'utf8' || enc === 'utf-8';
   const data = globalThis.__fs_readFile(__fsPath(p), utf8);
   if (utf8) return data;
@@ -2574,9 +2582,11 @@ const __fsHandleFd = (p) => {
   return p;
 };
 const __writeFile = (p, data, append, options) => {
-  if (typeof p === 'number') { __fdWriteAll(__fdChecked(p), ArrayBuffer.isView(data) ? data : String(data), options); return; }
-  if (__writeNeedsFd(options)) return __writeThroughFd(p, data, append, options);
-  return globalThis.__fs_writeFile(__fsPath(p), ArrayBuffer.isView(data) ? data : String(data), append, __writeMode(options));
+  const given = __fsGiven(options);
+  __fsCheckData(data);
+  if (typeof p === 'number') { __fdWriteAll(__fdChecked(p), data, given); return; }
+  if (__writeNeedsFd(given)) return __writeThroughFd(p, data, append, given);
+  return globalThis.__fs_writeFile(__fsPath(p), data, append, __writeMode(given));
 };
 // mkdir(path, mode) or mkdir(path, { recursive, mode })
 const __mkdirMode = (options) => __fsFileMode(options !== null && typeof options === 'object' ? options.mode : options, 'mode');
@@ -2775,7 +2785,10 @@ const __fs = {
   symlinkSync: (target, p) => globalThis.__fs_symlinkSync(__fsPathValue(target), __fsPath(p)),
   promises: {
     symlink: __promised((target, p) => __fs.symlinkSync(target, p)),
-    readFile: __promised((p, options) => __readFile(__fsHandleFd(p), options)),
+    readFile: __promised((p, options) => {
+      const { encoding, flag } = __fsGiven(options);
+      return __readFile(__fsHandleFd(p), { encoding, flag: flag || 'r' });
+    }),
     writeFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, false, options)),
     appendFile: __promised((p, data, options) => __writeFile(__fsHandleFd(p), data, true, options)),
     mkdir: __promised(__mkdir),

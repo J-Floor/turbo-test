@@ -30,14 +30,19 @@ const __renameSync = (from, to) => { __fsNative('__fs_rename', 'rename')(__fsChe
 const __linkSync = (existing, link) => { __fsNative('__fs_link', 'link')(__fsCheckedPath(existing, 'existingPath'), __fsCheckedPath(link, 'newPath')); };
 const __openFlags = (flags) => {
   if (flags === undefined || flags === null) return __fsNative('__fs_openFlags', 'open')('r');
-  if (typeof flags === 'number') return flags;
-  const value = __fsNative('__fs_openFlags', 'open')(String(flags));
-  if (value === undefined) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The argument 'flags' is invalid. Received '${flags}'`);
+  if (typeof flags === 'number') return __fsInteger(flags, 'flags', -(2 ** 31), 2 ** 31 - 1);
+  const value = typeof flags === 'string' ? __fsNative('__fs_openFlags', 'open')(flags) : undefined;
+  if (value === undefined) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The argument 'flags' is invalid. Received ${__util.inspect(flags)}`);
   return value;
 };
 // a call on a closed FileHandle: Node's EBADF 'file closed'
 const __fileClosed = (syscall) => Object.assign(new Error('file closed'), { code: 'EBADF', syscall });
 const __bytesOf = (data, encoding) => (typeof data === 'string' ? Buffer.from(data, encoding || 'utf8') : data);
+// What can be written: nothing else is made a string.
+const __fsCheckData = (data, name = 'data') => {
+  if (typeof data === 'string' || ArrayBuffer.isView(data)) return;
+  throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer, TypedArray, or DataView.` + __usageReceived(data));
+};
 // read(buffer, offset, length, position) / read(buffer, options) / read(options) / read()
 const __isOptions = (value) => value !== null && typeof value === 'object' && !ArrayBuffer.isView(value);
 // (offset, length, position) or an options object after the view; the length defaults to the rest
@@ -88,6 +93,7 @@ const __fdRead = (fd, ...args) => {
 };
 // write(buffer, offset, length, position) / write(buffer, options) / write(string, position, encoding)
 const __writeArgs = (data, offset, length, position) => {
+  __fsCheckData(data, 'buffer');
   if (typeof data !== 'string') {
     const args = __viewArgs(data, offset, length, position);
     return { ...args, view: data, position: __fsPosition(args.position) };
@@ -111,8 +117,16 @@ const __fdWriteAll = (fd, data, options) => {
   const bytes = __bytesOf(data, __encodingOf(options));
   for (let done = 0; done < bytes.byteLength;) done += __fdTransfer('__fs_write', fd, bytes, done, bytes.byteLength - done, -1);
 };
+// FileHandle.read takes null for a length that is not given; fs.read reads nothing then.
+const __handleReadArgs = (buffer, offset, length, position) => {
+  // (by name: options can inherit them)
+  const given = (options) => ({ buffer: options.buffer, offset: options.offset, length: options.length ?? undefined, position: options.position });
+  if (__isOptions(buffer)) return [given(buffer)];
+  return __isOptions(offset) ? [buffer, given(offset)] : [buffer, offset, length ?? undefined, position];
+};
 const __handleResult = (result) => ({ __proto__: null, ...result });
-const __fdReading = __fsPromiseForms(__fdReadWait, __fdRead, __handleResult);
+const __forHandle = (read) => (fd, ...args) => read(fd, ...__handleReadArgs(...args));
+const __fdReading = __fsPromiseForms(__forHandle(__fdReadWait), __forHandle(__fdRead), __handleResult);
 const __fdWriting = __fsPromiseForms(__fdWriteWait, __fdWrite, __handleResult);
 const __fdOp = (op, fd, value) => __fsNative('__fs_fdOp', op)(op, fd, value);
 class FileHandle extends __EventEmitter {
@@ -132,12 +146,13 @@ class FileHandle extends __EventEmitter {
   read(...args) { return this.#transfer('read', __fdReading, args); }
   write(...args) { return this.#transfer('write', __fdWriting, args); }
   readFile(options) {
-    if (__fsCanWait(this.#fd)) return this._using(() => __fsReadPieces(this, __fsOptions(options)));
-    return __promisedCall(() => __fdReadAll(this.#open('read'), options));
+    if (__fsCanWait(this.#fd)) return this._using(() => __fsReadPieces(this, __fsGiven(options)));
+    return __promisedCall(() => __fdReadAll(this.#open('read'), __fsGiven(options)));
   }
   writeFile(data, options) {
-    if (__fsCanWait(this.#fd)) return this._using(() => __fsWritePieces(this, data, __fsOptions(options)));
-    return __promisedCall(() => __fdWriteAll(this.#open('write'), data, options));
+    if (this.#fd < 0) return __promisedCall(() => this.#open('write'));
+    if (__fsCanWait(this.#fd) || __fsPieces(data)) return this._using(() => __fsWritePieces(this, data, __fsGiven(options)));
+    return __promisedCall(() => { __fsCheckData(data); __fdWriteAll(this.#open('write'), data, __fsGiven(options)); });
   }
   appendFile(data, options) { return this.writeFile(data, options); }
   stat(options) { return __promisedCall(() => __fdStat(this.#open('fstat'), options)); }

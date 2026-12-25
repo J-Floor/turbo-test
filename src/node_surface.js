@@ -354,6 +354,8 @@ function __globCallback(pattern, options, callback) {
 }
 async function* __globIterator(pattern, options) { yield* __fs.globSync(pattern, options); }
 __addMissing(__fs, { writevSync: __writevSync, readvSync: __readvSync, writev: __vectorCallback(__writevSync, __fdWritevWait), readv: __vectorCallback(__readvSync, __fdReadvWait), glob: __globCallback });
+// the names in what `util.promisify` gives for them
+for (const [name, ...names] of [['read', 'bytesRead', 'buffer'], ['write', 'bytesWritten', 'buffer'], ['readv', 'bytesRead', 'buffers'], ['writev', 'bytesWritten', 'buffer']]) __utilPromisifyArgs.set(__fs[name], names);
 __addMissing(__fs.promises, { glob: __globIterator });
 __addUnsupported(__assert, 'assert', 'CallTracker');
 __addUnsupported(__assertStrict, 'assert', 'CallTracker');
