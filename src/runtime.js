@@ -2721,7 +2721,7 @@ const __promised = (f) => (...a) => __promisedCall(() => f(...a));
 const __fsArgumentError = (code, message, Type = TypeError) => Object.assign(new Type(message), { code });
 const __fsCheckedPath = (value, name) => {
   const valid = typeof value === 'string' || __fsIsBytes(value) || value instanceof URL;
-  if (!valid) throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be a string, Buffer, or URL`);
+  if (!valid) throw __fsArgumentError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer or URL.` + __usageReceived(value));
   const path = __fsPath(value);
   if (path.includes('\0')) throw __fsArgumentError('ERR_INVALID_ARG_VALUE', `The "${name}" argument must not contain null bytes`);
   return path;

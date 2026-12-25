@@ -108,8 +108,9 @@ test('opendir callback and fs.promises.opendir', async () => {
   expect(d3.readSync().name).toBe('a.txt');
   d3.closeSync();
   const [err3] = await call(fs.opendir, path.join(dir, 'nope'));
-  expect([err3.code, err3.syscall]).toEqual(['ENOENT', 'opendir']);
-  await expect(fs.promises.opendir(path.join(dir, 'nope'))).rejects.toMatchObject({ code: 'ENOENT' });
+  const nope = path.join(dir, 'nope');
+  expect([err3.code, err3.syscall, err3.path]).toEqual(['ENOENT', 'opendir', nope]);
+  await expect(fs.promises.opendir(nope)).rejects.toMatchObject({ code: 'ENOENT', path: nope, message: `ENOENT: no such file or directory, opendir '${nope}'` });
 });
 
 test('opendirSync errors and options follow Node', () => {

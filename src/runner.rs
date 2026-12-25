@@ -15360,7 +15360,7 @@ fn file_type_bits(t: std::fs::FileType) -> u32 {
         .map_or(0, |k| k.1)
 }
 
-/// native fs.readdir(path[, 'opendir']) -> [name, S_IFMT bits][] in Node's (byte) order; a failure throws
+/// native fs.readdir(path[, 'opendir'[, named]]) -> [name, S_IFMT bits][] in Node's (byte) order; a failure throws
 /// Node's `scandir` (or the named syscall's) error (runtime.js builds names or Dirents from it).
 fn fs_readdir(
     scope: &mut v8::PinScope,
@@ -15368,11 +15368,13 @@ fn fs_readdir(
     mut rv: v8::ReturnValue,
 ) {
     let p = crate::fs_path::path(scope, args.get(0));
-    // fs.opendir names its own syscall, and Node's error for it carries no path
+    // fs.opendir names its own syscall, and Node's error for it carries the path in the async forms only
     let opendir = args.get(1).is_string();
+    let named = args.get(2).is_true();
     let entries = match std::fs::read_dir(&p) {
         Ok(entries) => entries,
-        Err(e) if opendir => return throw_fs_error_at(scope, &e, "opendir", None),
+        Err(e) if opendir && !named => return throw_fs_error_at(scope, &e, "opendir", None),
+        Err(e) if opendir => return throw_fs_error(scope, &e, "opendir", &p),
         Err(e) => return throw_fs_error(scope, &e, "scandir", &p),
     };
     let mut list: Vec<(std::ffi::OsString, u32)> = entries
