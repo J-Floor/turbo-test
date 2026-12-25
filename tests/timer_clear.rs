@@ -6,5 +6,5 @@ mod modes;
 #[test]
 fn cleared_timers_match_node() {
     let source = include_str!("data/timer-clear/clear.test.cjs");
-    modes::matches_node("timer-clear", &[("clear.test.cjs", source)], 4);
+    modes::matches_node("timer-clear", &[("clear.test.cjs", source)], 8);
 }

@@ -251,6 +251,8 @@ const __loop = {
   now: 0,          // logical (real) clock (ms)
   turn: 0,         // `now` when the running timer or immediate began
   inImmediate: false,
+  firing: undefined, // the real timer whose callback runs
+  fakeClock: 0, // counts the fake clocks that have ended
   fnow: 0,         // fake clock (ms): only vi.advanceTimersByTime / runAllTimers / ... move it
   gen: 0,          // file generation (isolate-reuse): timers from a prior file are dropped, unrun
   droppedGen: 0,   // last generation whose stale timers were purged
@@ -335,7 +337,7 @@ const __notReadyFor = (m) => (m.ready > 0 ? Math.max(0, Math.ceil(m.ready - __pr
 // async-hooks wrapper that replaces __schedule (node_async_hooks.js) still sees every timer.
 let __lastSpec = null;
 function __schedule(cb, delay, interval, fake, immediate, clamped) {
-  const spec = { id: __loop.seq++, cb: __captureAsyncContext(cb), delay, interval, fake, immediate, clamped, ref: true };
+  const spec = { id: __loop.seq++, cb: __captureAsyncContext(cb), delay, interval, fake, immediate, clamped, ref: true, clock: __loop.fakeClock };
   __arm(spec);
   __lastSpec = spec;
   return spec.id;
@@ -362,6 +364,9 @@ function __dropStaleTimers() {
 }
 function __clearTimer(id) {
   __loop.macro.remove(__loop.macro.withId(id));
+  __dropFakeTimer(id);
+}
+function __dropFakeTimer(id) {
   const at = __loop.fmacro.findIndex((timer) => timer.id === id);
   if (at >= 0) __loop.fmacro.splice(at, 1);
 }
@@ -390,7 +395,7 @@ const __realTick = () => new Promise((resolve) => __scheduleInternal(resolve, 0)
 // fire one fake timer at its due time (the fake clock moves there)
 function __fireFake(t) {
   __loop.fnow = Math.max(__loop.fnow, t.due);
-  if (t.interval == null) __clearTimer(t.id);
+  if (t.interval == null) __dropFakeTimer(t.id);
   else t.due = __loop.fnow + t.interval;
   // a callback's error goes to the advance call (sinon rethrows it, turbo-test#177)
   t.cb();
@@ -508,10 +513,12 @@ function __fireInternalTimer(it) {
 }
 function __fireMacroTimer(m) {
   __loop.turn = __loop.now = Math.max(__loop.now, m.due);
-  if (m.interval == null) { __clearTimer(m.id); __loop.macro.remove(m); }
+  if (m.interval == null) __loop.macro.remove(m);
   else { m.ord = m.due = __loop.now + m.interval; m.ready = __readyAt(m.interval); __loop.macro.moved(m); }
   __loop.inImmediate = m.immediate;
-  try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); } finally { __loop.inImmediate = false; }
+  const { firing } = __loop;
+  __loop.firing = m;
+  try { m.cb(); } catch (e) { __reportUncaught(e, m.cb); } finally { __loop.inImmediate = false; __loop.firing = firing; }
 }
 function __stepMacroPick(m, it) {
   if (!m && !it) return null;
@@ -798,13 +805,18 @@ const [__Timeout, __Immediate] = (() => {
     unref() { __handleSpecs.get(this).ref = false; return this; }
     hasRef() { return __handleSpecs.get(this).ref; }
   }
+  // `_onTimeout` and `_onImmediate` have the names of Node's fields. No two timers share the function,
+  // so no two handles are equal, which an assertion about one of them needs.
   class Timeout extends Handle {
+    constructor(spec) { super(spec); this._onTimeout = spec.cb; }
     // restarts the timer with the same delay
     refresh() { __refreshTimer(__handleSpecs.get(this)); return this; }
     close() { __cancelTimer(this); return this; }
     [Symbol.toPrimitive]() { return __handleSpecs.get(this).id; }
   }
-  class Immediate extends Handle {}
+  class Immediate extends Handle {
+    constructor(spec) { super(spec); this._onImmediate = spec.cb; }
+  }
   if (Symbol.dispose) {
     Timeout.prototype[Symbol.dispose] = function () { __cancelTimer(this); };
     Immediate.prototype[Symbol.dispose] = Timeout.prototype[Symbol.dispose];
@@ -815,20 +827,26 @@ const [__Timeout, __Immediate] = (() => {
 // and @sinonjs/fake-timers do: also one that already fired, or from inside its own callback. It
 // never goes through __clearTimer, which the async hooks wrap to destroy the resource. One that was
 // cleared stays so in Node; @sinonjs/fake-timers starts it again.
+// (a fake clock that has ended runs nothing more; a real timer that a loaded package keeps works in the next file)
+const __isOver = (s) => (s.fake ? s.clock !== __loop.fakeClock : s.cleared);
 function __refreshTimer(s) {
-  if (s.cleared && !s.fake) return;
+  if (__isOver(s)) return;
+  s.renew?.();
   if (s.fake) __loop.fmacro = __loop.fmacro.filter((t) => t.id !== s.id);
   else __loop.macro.remove(__loop.macro.withId(s.id));
   __arm(s);
 }
 // clearTimeout and the others: they take the handle, or its id as a number or a string
 function __cancelTimer(x) {
-  const handle = x !== null && typeof x === 'object' ? __handleSpecs.get(x) : undefined;
+  const handle = __isTimerObject(x) ? __handleSpecs.get(x) : undefined;
   if (handle) { handle.cleared = true; __clearTimer(handle.id); return; }
   const id = typeof x === 'string' ? Number(x) : x;
-  if (typeof id !== 'number') return;
-  const waiting = __loop.macro.withId(id);
-  if (waiting) waiting.spec.cleared = true;
+  if (typeof id === 'number') __cancelTimerById(id);
+}
+function __cancelTimerById(id) {
+  // (the one that runs now can still be refreshed)
+  const known = __loop.firing?.id === id ? __loop.firing : __loop.macro.withId(id);
+  if (known) known.spec.cleared = true;
   __clearTimer(id);
 }
 // Node leaves a timer alone that is cleared as one of the other kind (an immediate, or not); the fake
@@ -1149,6 +1167,7 @@ function __uninstallFake() {
   const wasFake = __loop.fake;
   __v5RestoreTemporal();
   __loop.fake = false;
+  __loop.fakeClock++;
   __loop.duringTick = false;
   __loop.dateMocked = false;
   __loop.dropFake();

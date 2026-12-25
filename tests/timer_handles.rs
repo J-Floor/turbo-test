@@ -108,6 +108,35 @@ test('fake refresh re-arms a fired timer, works in the callback and sorts after 
   vi.advanceTimersByTime(10)
   expect(log).toEqual(['b', 'a'])
 })
+test('an assertion about a handle is about that one', () => {
+  for (const use of [vi.useRealTimers, vi.useFakeTimers]) {
+    use()
+    const a = setTimeout(() => {}, 1000)
+    const b = setTimeout(() => {}, 1000)
+    const clear = vi.spyOn(globalThis, 'clearTimeout')
+    clearTimeout(b)
+    expect(clear).toHaveBeenCalledWith(b)
+    expect(clear).not.toHaveBeenCalledWith(a)
+    expect(a).toEqual(a)
+    expect(a).not.toEqual(b)
+    expect({ timer: a }).toMatchObject({ timer: a })
+    expect({ timer: a }).not.toMatchObject({ timer: b })
+    clear.mockRestore()
+    clearTimeout(a)
+  }
+})
+test('a handle of a fake clock that has ended starts nothing on the next one', () => {
+  vi.useFakeTimers()
+  let ran = 0
+  const t = setTimeout(() => { ran++ }, 10)
+  vi.useRealTimers()
+  t.refresh()
+  vi.useFakeTimers()
+  t.refresh()
+  expect(vi.getTimerCount()).toBe(0)
+  vi.advanceTimersByTime(50)
+  expect(ran).toBe(0)
+})
 test('fake timers return handles too', () => {
   vi.useFakeTimers()
   const log = []
@@ -200,7 +229,7 @@ fn node_timers_return_timeout_and_immediate_handles() {
             &[("TURBO_REUSE_ISOLATE", reuse)],
         );
         assert_eq!(run.code, Some(0), "reuse={reuse}\n{}", run.all());
-        assert_eq!(json_report(&run)["numPassedTests"], 7, "{}", run.all());
+        assert_eq!(json_report(&run)["numPassedTests"], 9, "{}", run.all());
     }
 }
 
@@ -228,4 +257,33 @@ fn refresh_keeps_the_async_hooks_resource() {
     let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
     assert_eq!(run.code, Some(0), "{}", run.all());
     assert_eq!(json_report(&run)["numPassedTests"], 1, "{}", run.all());
+}
+
+#[test]
+fn a_timer_that_a_shared_package_keeps_works_in_the_next_file() {
+    let p = Project::new("timer-handles-shared");
+    p.file("package.json", r#"{"name":"timer-handles-shared"}"#);
+    p.file(
+        "node_modules/later/package.json",
+        r#"{"name":"later","main":"index.js"}"#,
+    );
+    p.file(
+        "node_modules/later/index.js",
+        "let timer, waiting = []; exports.later = (run) => { waiting.push(run); if (timer) timer.refresh(); else timer = setTimeout(() => { for (const next of waiting.splice(0)) next(); }, 5); };",
+    );
+    for name in ["a", "b"] {
+        p.file(
+            &format!("{name}.test.js"),
+            "import { test } from 'vitest'\nimport { later } from 'later'\ntest('runs', () => new Promise((resolve) => later(resolve)), 2000)\n",
+        );
+    }
+    for reuse in ["0", "1"] {
+        let run = turbo_test(
+            &p.dir,
+            &["--jobs", "1", "--reporter", "json"],
+            &[("TURBO_REUSE_ISOLATE", reuse)],
+        );
+        assert_eq!(run.code, Some(0), "reuse={reuse}\n{}", run.all());
+        assert_eq!(json_report(&run)["numPassedTests"], 2, "{}", run.all());
+    }
 }
