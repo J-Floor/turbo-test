@@ -30,8 +30,8 @@ it('a value that the worker sends', async () => {
 const COUNT = 5000;
 const heardAtTimer = (source) => new Promise((resolve) => {
   let heard = 0;
-  source.on('message', () => { heard++; });
-  setTimeout(() => resolve(heard), 1);
+  // (from the first one on: on a busy machine a timer can be due before it)
+  source.on('message', () => { if (heard++ === 0) setTimeout(() => resolve(heard), 1); });
 });
 for (const way of ['the worker', 'a port']) {
   it(`the timers of the test run between the messages of ${way}`, async () => {
@@ -48,7 +48,7 @@ for (const way of ['the worker', 'a port']) {
 }
 it('the timers of the worker run between the messages of the test', async () => {
   const worker = start({}, `const { parentPort, workerData } = require('node:worker_threads'); Atomics.wait(workerData, 0, 0);
-    let heard = 0; parentPort.on('message', () => { heard++; }); setTimeout(() => parentPort.postMessage(heard), 1);`);
+    let heard = 0; parentPort.on('message', () => { if (heard++ === 0) setTimeout(() => parentPort.postMessage(heard), 1); });`);
   for (let i = 0; i < COUNT; i++) worker.postMessage(i);
   Atomics.store(cells, 0, 1); Atomics.notify(cells, 0);
   const heard = await new Promise((resolve) => worker.once('message', resolve));
