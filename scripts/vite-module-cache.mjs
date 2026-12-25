@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { forgetGlobs, globCalls, globNames, globsAreOwn, hasGlob, listenToGlobs } from "./vite-glob-folders.mjs";
 
 const FORMAT = "2"; // of the files
 const FOLDER = ".turbo-test-modules";
@@ -139,7 +140,7 @@ const isPartOfKey = ({ api }) => (api?.vitest?.ignoreFsModuleCache ?? api?.vites
 
 // What the transforms of an environment depend on, besides the module
 function settingsOf(environment, project) {
-  const { root, base, mode, consumer, resolve, define, esbuild, oxc, plugins, configFileDependencies } = environment.config;
+  const { root, base, mode, consumer, resolve, define, esbuild, oxc, plugins, configFileDependencies, experimental } = environment.config;
   const settings = {
     name: environment.name,
     ...{ root, base, mode, consumer, resolve, define, esbuild, oxc },
@@ -148,14 +149,31 @@ function settingsOf(environment, project) {
     // two projects can give the same plugin other options
     project: hasOwnPlugins(project) ? project.name : undefined,
     css: project.config.css,
+    globQueries: experimental?.importGlobRestoreExtension,
     nodeEnv: process.env.NODE_ENV,
   };
   const text = (_, value) => (typeof value === "function" || value instanceof RegExp ? String(value) : value);
   return digest(FORMAT, JSON.stringify(settings, text));
 }
 
-// Vite expands these to files that can come and go.
-const dependsOnFolders = (source) => source.includes("import.meta.glob") || /\b(?:import|new\s+URL)\s*\(\s*`[^`]*\$\{/.test(source);
+// Vite expands an import() or a URL with a computed part to files that can come and go.
+const isComputed = (source) => /\b(?:import|new\s+URL)\s*\(\s*`[^`]*\$\{/.test(source);
+
+// The names of the files that the source can ask for by a pattern, undefined when no one can tell
+function namesFor(source, { id, file }, root) {
+  if (isComputed(source)) return undefined;
+  if (!hasGlob(source)) return "";
+  const calls = id === file ? globCalls(source) : undefined;
+  return calls && globNames(calls, file, root, FOLDER);
+}
+
+// Are the globs of the module, as Vite has just expanded them, those that its key stands for?
+function areGlobsKnown(environment, { id, file }) {
+  const source = read(file) ?? "";
+  const known = globsAreOwn(environment, id, source, namesFor(source, { id, file }, environment.config.root));
+  forgetGlobs(environment, id);
+  return known;
+}
 
 const isInside = (folder, file) => file === folder || file.startsWith(folder.replace(/\/?$/, "/"));
 
@@ -199,17 +217,21 @@ function keysOf(project) {
   };
   return (environment, { id, file }, url) => {
     const sourceCode = file ? read(file) : undefined;
-    if (sourceCode == null || dependsOnFolders(sourceCode)) return undefined;
+    const names = sourceCode == null ? undefined : namesFor(sourceCode, { id, file }, environment.config.root);
+    if (names === undefined) return undefined;
     const added = (generators.get(project) ?? []).map((generate) => generate({ environment, id, sourceCode }));
     if (added.includes(false)) return undefined;
     // the code of an importer names the version of Vite's optimized packages, and a map the URL
     // of the first request
     const optimized = environment.depsOptimizer?.metadata.browserHash;
-    return digest(settingsFor(environment), id, url, sourceCode, ...[optimized, ...added].map(String));
+    return digest(settingsFor(environment), id, url, sourceCode, names, ...[optimized, ...added].map(String));
   };
 }
 
 const isKept = (project) => option(project, "fsModuleCache") === true && project.vite.config.plugins.every(isHeard);
+
+// module -> where it goes once it is transformed, or undefined: that of the request that began it
+const missing = new WeakMap();
 
 /** `{ get, set }` for the modules of a project, or undefined when they must not be kept. */
 export function moduleCache(project) {
@@ -218,21 +240,27 @@ export function moduleCache(project) {
   if (!folder) return undefined;
   const keyOf = keysOf(project);
   const asked = new Map(); // module -> the URL of its first request
-  const missing = new Map(); // module -> where it goes once it is transformed
+  listenToGlobs(Object.values(project.vite.environments ?? {}), (environment, id) => namesFor(read(id) ?? "", { id, file: id }, environment.config.root));
+  const pathOf = (environment, node) => {
+    const key = keyOf(environment, node, asked.get(node));
+    return key && join(folder, key);
+  };
   return {
     async get(environment, node, url) {
       if (!asked.has(node)) asked.set(node, url);
-      const key = keyOf(environment, node, asked.get(node));
-      if (!key) return undefined;
-      const path = join(folder, key);
-      const entry = attempt(() => parseEntry(readFileSync(path, "utf8")));
+      const path = pathOf(environment, node);
+      const entry = path && attempt(() => parseEntry(readFileSync(path, "utf8")));
       if (entry && (await isCurrent(environment, entry))) return entry;
-      missing.set(node, path);
+      if (!missing.has(node)) missing.set(node, path);
     },
     set(environment, node, code, map) {
       const path = missing.get(node);
+      missing.delete(node);
       const nodes = [...node.importedModules];
-      if (!path || nodes.some((imported) => needsAnalysis(environment, imported))) return;
+      const known = areGlobsKnown(environment, node);
+      // (a file can have come, gone or changed since)
+      if (!known || !path || path !== pathOf(environment, node)) return;
+      if (nodes.some((imported) => needsAnalysis(environment, imported))) return;
       const imports = nodes.filter((imported) => imported.id != null).map(({ url, id }) => [url, id]);
       attempt(() => writeEntry(path, { code, imports }, map));
     },

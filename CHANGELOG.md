@@ -214,6 +214,9 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   API of Vite. A project whose Vite or Vitest is too old is told which versions it needs. With Vitest's
   option `fsModuleCache`, transformed modules are kept in `node_modules/.turbo-test-modules`;
   `--clearCache` removes them.
+- A module with `import.meta.glob` is kept there too, until a file comes or goes that one of its patterns could
+  find. Patterns of names, `*`, `**` and `*.{ts,js}` are; others, `caseSensitive: false`, and globs that
+  another plugin changes are transformed in each run.
 - With `TURBO_VITE_MODULES=1`, the constants of `define` and the `VITE_` variables of `.env` files reach
   the modules, projects whose plugins have other options no longer share their output, and
   `server.deps.inline: true` and the dependency optimizer work.

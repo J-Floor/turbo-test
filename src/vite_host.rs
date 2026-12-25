@@ -22,6 +22,7 @@ const GLOBAL_SETUP: &str = include_str!("../scripts/vite-global-setup.mjs");
 /// Imported by the host, from the folder it is in.
 const MODULE_FETCH: &str = include_str!("../scripts/vite-module-fetch.mjs");
 const MODULE_CACHE: &str = include_str!("../scripts/vite-module-cache.mjs");
+const GLOB_FOLDERS: &str = include_str!("../scripts/vite-glob-folders.mjs");
 
 pub const CODE_DEFINITION: &str = "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{";
 pub const CODE_SUFFIX: &str = "\n}}";
@@ -38,6 +39,7 @@ fn node() -> String {
 /// Write the host's scripts under `out_dir` and return the path of the one to run.
 fn write_host(out_dir: &Path) -> Result<PathBuf, String> {
     for (name, source) in [
+        ("vite-glob-folders.mjs", GLOB_FOLDERS),
         ("vite-module-cache.mjs", MODULE_CACHE),
         ("vite-module-fetch.mjs", MODULE_FETCH),
         ("vite-global-setup.mjs", GLOBAL_SETUP),
