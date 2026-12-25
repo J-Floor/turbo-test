@@ -47,9 +47,14 @@ test('0.0.0.0 and one address of the host', async () => {
   }
 });
 when(v6, 'ipv6Only leaves the port of the other family free', async () => {
-  const server = await open({ port: 0, ipv6Only: true }), { port } = server.address();
-  assert.equal(server.address().address, '::');
-  const other = await open(port, '0.0.0.0');
+  // (another process can have the port of the other family: then with a new one)
+  let server, other, port;
+  for (let left = 5; !other; left -= 1) {
+    server = await open({ port: 0, ipv6Only: true });
+    ({ port } = server.address());
+    assert.equal(server.address().address, '::');
+    other = await open(port, '0.0.0.0').catch(async (error) => { await closing(server); if (left === 1) throw error; });
+  }
   assert.equal((await seen(port, '127.0.0.1'))[1], '127.0.0.1');
   assert.equal((await seen(port, '::1'))[1], '::1');
   await closing(other); await closing(server);
