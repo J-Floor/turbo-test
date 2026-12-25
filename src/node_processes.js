@@ -62,8 +62,12 @@ function __processShellOption(shell) {
 const __stdioModes = new Set(['pipe', 'ignore', 'inherit', 'ipc']);
 const __processInvalidStdio = (mode) => Object.assign(new TypeError(`The argument 'stdio' is invalid. Received ${__util.inspect(mode)}`), { code: 'ERR_INVALID_ARG_VALUE' });
 // The parent's descriptor behind a mode: a number, or a stream that has one.
+// A socket, or a pipe of another child, lends its own. The child is the one that reads it from then on.
+const __stdioLent = new WeakSet();
+const __stdioTake = (mode, at) => mode?._stdioTaken?.(at);
+const __stdioOf = (mode) => mode._stdioDescriptor?.() ?? mode.fd;
 function __stdioDescriptor(mode) {
-  const fd = mode !== null && typeof mode === 'object' ? mode.fd : mode;
+  const fd = mode !== null && typeof mode === 'object' ? __stdioOf(mode) : mode;
   if (!Number.isInteger(fd) || fd < 0) return undefined;
   try { __fdOp('fstat', fd); } catch { throw Object.assign(new Error('spawn EBADF'), { code: 'EBADF', errno: -9, syscall: 'spawn' }); }
   return fd;
@@ -87,7 +91,9 @@ function __processStdioModes(stdio) {
   if (stdio != null && typeof stdio !== 'string' && !Array.isArray(stdio)) throw __processInvalidStdio(stdio);
   const modes = Array.isArray(stdio) ? [...stdio] : [stdio, stdio, stdio];
   while (modes.length < 3) modes.push(undefined);
-  return modes.map(__processStdioMode);
+  const taken = modes.map(__processStdioMode);
+  modes.forEach(__stdioTake);
+  return taken;
 }
 function __processStdio(stdio) {
   const modes = __processStdioModes(stdio);

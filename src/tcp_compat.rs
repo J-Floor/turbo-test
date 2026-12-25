@@ -481,9 +481,8 @@ impl Lingering {
     /// True while there is something to wait for.
     fn drain(&mut self) -> bool {
         let mut bytes = [0; 16384];
-        let mut tcp: &TcpStream = &self.socket;
         for _ in 0..64 {
-            match tcp.read(&mut bytes) {
+            match tls::pipe::receive(&self.socket, &mut bytes) {
                 Ok(0) => return false,
                 Ok(_) => {}
                 Err(error) => return retryable(&error) && Instant::now() < self.deadline,
@@ -559,6 +558,20 @@ impl Transport {
         let id = self.id()?;
         self.add(id, connection);
         Ok(json!({"id":id}))
+    }
+    /// The descriptor, for a child to use as one of its own. Null for one that carries TLS.
+    #[cfg(unix)]
+    fn lend(&mut self, args: &Value) -> Result<Value> {
+        let connection = self.connection(args)?;
+        let tls::Socket::Plain(tcp) = &connection.socket else {
+            return Ok(Value::Null);
+        };
+        let blocking = flag(args, "blocking")?;
+        crate::child_stdio::lend(tcp, blocking).map_err(io_error)
+    }
+    #[cfg(not(unix))]
+    fn lend(&mut self, _: &Value) -> Result<Value> {
+        Ok(Value::Null)
     }
     fn send(&mut self, args: &Value) -> Result<Value> {
         let bytes = decoded_write(args)?;
@@ -1015,6 +1028,7 @@ const OPERATIONS: &[(&str, Operation)] = &[
     }),
     ("end", Transport::end),
     ("pause", Transport::pause),
+    ("lend", Transport::lend),
     ("setNoDelay", Transport::nodelay),
     ("setKeepAlive", Transport::keepalive),
     ("ref", Transport::reference),

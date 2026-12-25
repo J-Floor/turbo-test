@@ -33,6 +33,19 @@ fn owned(fd: i32) -> std::io::Result<OwnedFd> {
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
+/// The number of a socket or pipe of the parent that a child gets as one of its own. As in libuv, one
+/// that becomes stdin, stdout or stderr blocks from now on, because programs expect that.
+pub(crate) fn lend(from: &impl AsRawFd, blocking: bool) -> std::io::Result<Value> {
+    let fd = from.as_raw_fd();
+    if blocking {
+        // SAFETY: the descriptor is open; the calls take and give numbers only.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(fd.into())
+}
 /// A copy of `fd` with a number of at least `above`, closed when the child runs its program.
 pub(crate) fn reserve(fd: i32, above: i32) -> std::io::Result<OwnedFd> {
     owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, above) })

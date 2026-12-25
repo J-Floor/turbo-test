@@ -7,6 +7,7 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Added
 
+- `pauseOnConnect` of `net.createServer`, and a socket or a pipe of another child in the `stdio` of `spawn` (Unix).
 - `worker_threads.Worker` runs workers, each in a Node process of its own. A Worker that is created with a
   `SharedArrayBuffer` or a `MessagePort` in its `workerData` runs on a thread of the test process instead, so
   `Atomics` and ports work between the two. Sending either to a worker that was created without one throws,

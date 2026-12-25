@@ -756,8 +756,23 @@ impl Process {
                 Ok(Value::Null)
             }
             "pause" | "resume" | "closeOutput" => self.output_control(name, args),
+            "lend" => self.lend(args),
             _ => self.channel_control(name, args),
         }
+    }
+    /// A pipe of this child, for another child to use as one of its own; null when it is closed.
+    fn lend(&self, args: &Value) -> Result<Value> {
+        let fd = args["fd"].as_i64().unwrap_or(0);
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| i64::from(output.fd) == fd);
+        let pipe = match output {
+            Some(output) => Some(output.pipe.as_raw_fd()),
+            None => (self.input.as_ref().filter(|_| fd == 0)).map(AsRawFd::as_raw_fd),
+        };
+        let lent = pipe.map(|pipe| child_stdio::lend(&pipe, args["blocking"] == true));
+        lent.unwrap_or(Ok(Value::Null)).map_err(io_failure)
     }
     fn extra_control(&mut self, name: &str, fd: i32, args: &Value) -> Result<Value> {
         let maximum = self.maximum;

@@ -192,7 +192,7 @@ impl Socket {
         if let Some(wire) = self.wire() {
             return wire.is_quiet();
         }
-        let peeked = self.tcp().map(|tcp| tcp.peek(&mut [0]));
+        let peeked = self.tcp().map(pipe::peek);
         matches!(peeked, Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
     /// The runner's own descriptors: their flags and their other users stay as they are.
@@ -396,7 +396,7 @@ fn or_pipe(
     }
 }
 #[cfg(unix)]
-mod pipe {
+pub(crate) mod pipe {
     use std::io::{Error, Result};
     use std::net::TcpStream;
     use std::os::fd::AsRawFd;
@@ -406,6 +406,28 @@ mod pipe {
     }
     fn moved(count: isize) -> Result<usize> {
         usize::try_from(count).map_err(|_| Error::last_os_error())
+    }
+    /// A child that was given the socket has made it block, and the event loop must not.
+    pub fn receive(socket: &TcpStream, bytes: &mut [u8]) -> Result<usize> {
+        let (fd, flags) = (socket.as_raw_fd(), libc::MSG_DONTWAIT);
+        // SAFETY: the buffer is live and as long as told; `socket` owns the descriptor.
+        moved(unsafe { libc::recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags) })
+    }
+    /// Whether something has come, which stays there.
+    pub fn peek(socket: &TcpStream) -> Result<usize> {
+        let (fd, flags) = (socket.as_raw_fd(), libc::MSG_DONTWAIT | libc::MSG_PEEK);
+        let mut byte = 0u8;
+        // SAFETY: as in `receive`, for one byte.
+        moved(unsafe { libc::recv(fd, std::ptr::from_mut(&mut byte).cast(), 1, flags) })
+    }
+    pub fn send(socket: &TcpStream, bytes: &[u8]) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        const QUIET: i32 = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        const QUIET: i32 = 0; // (std has set SO_NOSIGPIPE)
+        let (fd, flags) = (socket.as_raw_fd(), libc::MSG_DONTWAIT | QUIET);
+        // SAFETY: as in `receive`.
+        moved(unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), flags) })
     }
     pub fn read(file: &TcpStream, bytes: &mut [u8]) -> Result<usize> {
         // SAFETY: the buffer is live and as long as told; `file` owns the descriptor.
@@ -417,12 +439,21 @@ mod pipe {
     }
 }
 #[cfg(not(unix))]
-mod pipe {
+pub(crate) mod pipe {
     use std::io::{Error, Result};
     use std::net::TcpStream;
 
     pub fn refused(_: &Error) -> bool {
         false
+    }
+    pub fn receive(mut socket: &TcpStream, bytes: &mut [u8]) -> Result<usize> {
+        std::io::Read::read(&mut socket, bytes)
+    }
+    pub fn peek(socket: &TcpStream) -> Result<usize> {
+        socket.peek(&mut [0])
+    }
+    pub fn send(mut socket: &TcpStream, bytes: &[u8]) -> Result<usize> {
+        std::io::Write::write(&mut socket, bytes)
     }
     pub fn read(_: &TcpStream, _: &mut [u8]) -> Result<usize> {
         Ok(0)
@@ -434,7 +465,7 @@ mod pipe {
 impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(tcp) => or_pipe(tcp.read(bytes), || pipe::read(tcp, bytes)),
+            Self::Plain(tcp) => or_pipe(pipe::receive(tcp, bytes), || pipe::read(tcp, bytes)),
             #[cfg(unix)]
             Self::Stdio(stdio) => stdio.read(bytes),
             Self::Secure(tls) => receive(&mut tls.conn, &mut tls.sock, bytes),
@@ -450,7 +481,7 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(tcp) => or_pipe(tcp.write(bytes), || pipe::write(tcp, bytes)),
+            Self::Plain(tcp) => or_pipe(pipe::send(tcp, bytes), || pipe::write(tcp, bytes)),
             #[cfg(unix)]
             Self::Stdio(stdio) => stdio.write(bytes),
             Self::Secure(tls) => send(&mut tls.conn, &mut tls.sock, bytes),

@@ -118,7 +118,17 @@ function __asyncChildDuplex(child, fd) {
   pipe.once('end', () => { if (!pipe.writableEnded) pipe.end(); });
   return pipe;
 }
-const __asyncChildEnd = (child, fd) => (fd > 2 ? __asyncChildDuplex(child, fd) : fd ? __asyncChildReadable(child, fd) : __asyncChildWritable(child));
+const __asyncChildMakeEnd = (child, fd) => (fd > 2 ? __asyncChildDuplex(child, fd) : fd ? __asyncChildReadable(child, fd) : __asyncChildWritable(child));
+function __asyncChildEnd(child, fd) {
+  const end = __asyncChildMakeEnd(child, fd);
+  const lend = (blocking) => __asyncChildControl(child, 'lend', { fd, blocking }) ?? undefined;
+  const taken = (at) => {
+    __stdioLent.add(end);
+    if (fd) { end.pause(); __asyncChildControl(child, 'pause', { fd }); }
+    if (at < 3) lend(true);
+  };
+  return Object.defineProperties(end, { _stdioDescriptor: { value: () => lend(false) }, _stdioTaken: { value: taken } });
+}
 // `stdio` belongs to the test, which may put a stream of its own there; the pipes stay in `_pipes`.
 function __asyncChildStreams(child, modes) {
   child._pipes = modes.map((mode, fd) => (mode === 'pipe' ? __asyncChildEnd(child, fd) : null));
@@ -140,7 +150,7 @@ function __asyncChildExit(child, event) {
   child.emit('exit', event.code, event.signal);
   child._unfollow?.();
   // what nobody reads must not hold up 'close'
-  for (const stream of child.stdio.slice(1)) if (stream?.readable) stream.resume();
+  for (const stream of child.stdio.slice(1)) if (stream?.readable && !__stdioLent.has(stream)) stream.resume();
 }
 function __asyncChildClose(child, event) {
   __asyncChildren.delete(child._id);

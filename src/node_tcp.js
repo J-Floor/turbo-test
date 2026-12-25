@@ -141,7 +141,7 @@ function __tcpArguments(args) {
 function __tcpValidateOptions(options) {
   if (options.path !== undefined && typeof options.path !== 'string') throw Object.assign(new TypeError('Unix socket path must be a string'), { code: 'ERR_INVALID_ARG_TYPE' });
   if (options.lookup !== undefined && typeof options.lookup !== 'function') throw __codecError(TypeError, 'ERR_INVALID_ARG_TYPE', `The "options.lookup" property must be of type function. Received ${__bufferReceived(options.lookup)}`);
-  const unsupported = [ 'fd', 'onread', 'reusePort', 'pauseOnConnect', 'blockList'];
+  const unsupported = [ 'fd', 'onread', 'reusePort', 'blockList'];
   for (const key of unsupported) if (options[key] !== undefined) throw __streamError('ERR_TCP_UNSUPPORTED_OPTION', `TCP option ${key} is unsupported`);
 }
 function __tcpKeepAliveDelay(value) {
@@ -240,6 +240,16 @@ class __TcpSocket extends __Duplex {
   _read() { if (!this._tcpHeld) this._tcpPause(false); }
   // An HTTP server does stop it at pause(): what the client does next waits until resume().
   _tcpHold(held) { this._tcpHeld = held; this._tcpPause(held); }
+  // The descriptor, for the `stdio` of a child.
+  _stdioDescriptor() {
+    if (this._tcpId === null || this._tcpNativeClosed) return undefined;
+    return __tcpNative('lend', { id: this._tcpId, blocking: false }) ?? undefined;
+  }
+  // The child gets it as its descriptor `fd`: a standard one blocks from now on.
+  _stdioTaken(fd) {
+    this.pause(); this._tcpPause(true);
+    if (fd < 3) __tcpNative('lend', { id: this._tcpId, blocking: true });
+  }
   _tcpPause(enabled) {
     if (this._tcpPaused === enabled || this._tcpId === null || this._tcpNativeClosed) return;
     this._tcpPaused = enabled;
@@ -438,6 +448,12 @@ function __tcpCheckTarget(target) {
   const shown = __nodeBuiltins.util.inspect(target);
   throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'options' ${fault}. Received ${shown.length > 128 ? `${shown.slice(0, 128)}...` : shown}`);
 }
+// `pauseOnConnect`: nothing is read until resume(), so that a child can take the socket over whole. A TLS
+// socket reads on for its handshake.
+function __tcpPauseNew(socket) {
+  socket.pause();
+  if (!socket.encrypted) socket._tcpPause(true);
+}
 class __TcpServer extends __EventEmitter {
   constructor(options = {}, listener) {
     super();
@@ -477,6 +493,7 @@ class __TcpServer extends __EventEmitter {
     if (event.kind === 'serverError') { this.emit('error', __tcpFailure(event.error)); return; }
     if (this._tcpConnections.size >= (this.maxConnections ?? Infinity)) { __tcpNative('close', { id: event.id }); this.emit('drop', event.address); return; }
     const socket = this._tcpAccepted(); __tcpResource(socket, 'TCPWRAP'); socket._tcpAttach(event.id);
+    if (this._tcpOptions.pauseOnConnect) __tcpPauseNew(socket);
     socket._tcpEnds = event.address ?? {}; Object.assign(socket, { server: this, _server: this }); this._tcpConnections.add(socket);
     socket.once('close', () => { this._tcpConnections.delete(socket); this._tcpCheckClosed(); });
     this.emit('connection', socket);

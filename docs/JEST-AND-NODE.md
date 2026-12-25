@@ -237,8 +237,8 @@ Binary Duplex reads and writes, half-close, backpressure, idle timeouts, `localA
 `setNoDelay`, `setKeepAlive` and referenced and unreferenced handles work. A connect never holds the
 event loop on Unix; other targets wait 250 ms at most for a connection, and have no `localAddress`,
 `ipv6Only` or keepalive options. Unix-domain stream sockets and HTTP `socketPath` clients are supported
-on Unix. The options `onread`, `reusePort`, `pauseOnConnect` and `blockList` and a listening `fd` report an
-explicit error.
+on Unix. A child process can take a socket, or a pipe of another child, as one of its `stdio` on Unix. The
+options `onread`, `reusePort` and `blockList` and a listening `fd` report an explicit error.
 
 `dns.lookup` and `dns.promises.lookup` ask the system's resolver, with the options and errors of Node.
 
@@ -452,6 +452,8 @@ The public filesystem surface remains a subset. `fs.readlink`, `statfs`, `utimes
   subtrees are pruned unless explicitly matched by a dot pattern; watcher options are
   validated before opening and abort listeners are detached on close.
 
+- A test file cannot import Vitest's own machinery: `vitest/node` (`BaseSequencer`, `startVitest` and the others),
+  because no Vitest runs the test. Such an import reports an error. Run a test of that kind of tooling in Vitest.
 - Some Vitest/Node-dependent features are approximated. The separate lenient e2e-helper
   path can stub unsupported heavy dependencies such as `@playwright/test`; this does not
   provide Playwright/browser execution or prove that the helper's operations ran.
