@@ -80,6 +80,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 - A server takes one new connection in a turn of the loop, as in Node. Many at once came before all else that was
   under way.
+- An async `fs` call that waits for somebody else, such as the opening of a named pipe or a read of a pipe, no longer
+  holds up the event loop. The program can now be the other end itself.
 - Immediates, due timers and finished work (a hash, a file) that are ready all run before the loop looks at its
   sockets again, so the reply to a request no longer overtakes them. The callbacks of `zlib`, file streams and
   `crypto.randomBytes` count as finished work too.

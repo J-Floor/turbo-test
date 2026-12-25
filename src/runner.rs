@@ -14041,6 +14041,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
         bind_fn(scope, global, "__fs_read", crate::fs_handles::native_read);
         bind_fn(scope, global, "__fs_write", crate::fs_handles::native_write);
         bind_fn(scope, global, "__fs_fdOp", crate::fs_handles::native_fd_op);
+        install_fs_waits(scope, global);
     }
     #[cfg(windows)]
     {
@@ -14392,6 +14393,19 @@ fn activate_backend(
     let global = scope.get_current_context().global(scope);
     install_backend_natives(scope, global);
     crate::runtime_profile::install_backend(scope);
+}
+
+/// The calls on pipes, sockets and terminals (src/fs_waits.rs).
+#[cfg(unix)]
+fn install_fs_waits(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
+    use crate::fs_waits as waits;
+    bind_fn(scope, global, "__ttFsCanWait", waits::native_can_wait);
+    bind_fn(scope, global, "__ttFsWaitOpen", waits::native_open);
+    bind_fn(scope, global, "__ttFsWaitRead", waits::native_read);
+    bind_fn(scope, global, "__ttFsWaitWrite", waits::native_write);
+    bind_fn(scope, global, "__ttFsWaitFinished", waits::native_finished);
+    bind_fn(scope, global, "__ttFsWaitNext", waits::native_next);
+    bind_fn(scope, global, "__ttFsWaitResult", waits::native_result);
 }
 
 fn reset_backend_transports() {
@@ -15951,13 +15965,20 @@ fn mock_externalizable(factory: &str) -> bool {
     !is_partial && !builds_react
 }
 
-pub fn run_test_file(entry: &Path) -> Result<TestReport, String> {
+/// No watch and no waiting call of one test file reaches the next.
+fn reset_files() {
     crate::fs_watch::reset();
+    #[cfg(unix)]
+    crate::fs_waits::reset();
+}
+
+pub fn run_test_file(entry: &Path) -> Result<TestReport, String> {
+    reset_files();
     LOAD_ERROR.with(|e| e.borrow_mut().take());
     struct FileGuard;
     impl Drop for FileGuard {
         fn drop(&mut self) {
-            crate::fs_watch::reset();
+            reset_files();
         }
     }
     let _file_guard = FileGuard;
@@ -17888,6 +17909,8 @@ struct Sources {
     /// Work of a native addon: it keeps the loop alive, as libuv's handles do.
     addon: bool,
     watchers: bool,
+    /// Calls on pipes, sockets and terminals that threads make.
+    files: bool,
     stdin: bool,
     children: bool,
     sockets: bool,
@@ -17899,6 +17922,10 @@ impl Sources {
         Sources {
             addon: crate::napi_host::keeps_loop_alive(scope),
             watchers: crate::fs_watch::has_pending_io(),
+            #[cfg(unix)]
+            files: crate::fs_waits::has_pending_io(),
+            #[cfg(not(unix))]
+            files: false,
             #[cfg(unix)]
             stdin: crate::stdin_compat::has_pending_io(),
             #[cfg(not(unix))]
@@ -17915,10 +17942,15 @@ impl Sources {
     fn none(&self) -> bool {
         !(self.addon
             || self.watchers
+            || self.files
             || self.stdin
             || self.children
             || self.sockets
             || self.threads)
+    }
+    /// These keep the loop alive also when they have nothing now.
+    fn can_come_at_any_time(&self) -> bool {
+        self.addon || self.watchers || self.files || self.threads
     }
     #[cfg(unix)]
     fn descriptors(&self) -> Vec<libc::pollfd> {
@@ -17962,9 +17994,14 @@ fn poll_handles(
     call_global_bool(scope, global, "__ttPaced");
     let timeout = crate::io_wait::timeout(delay);
     crate::loop_idle::during(|| crate::io_wait::wait(sources.descriptors(), timeout));
-    // an open watcher keeps the loop alive too: its next event can come at any time
-    let open = sources.addon || sources.watchers || sources.threads;
-    Some(pump_one(scope, global, &sources) || open)
+    Some(pump_one(scope, global, &sources) || sources.can_come_at_any_time())
+}
+
+fn has_file_results() -> bool {
+    #[cfg(unix)]
+    return crate::fs_waits::has_events();
+    #[cfg(not(unix))]
+    false
 }
 
 thread_local! {
@@ -17972,19 +18009,25 @@ thread_local! {
     static FIRST_PUMP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether a kind of handle can have something, and what hands it over.
+fn pump_of(kind: usize, sources: &Sources) -> (bool, &'static str) {
+    match kind {
+        0 => (crate::fs_watch::has_events(), "__ttFsWatchPump"),
+        1 => (worker_thread::has_events(), "__ttThreadPump"),
+        2 => (sources.children, "__ttAsyncProcessPump"),
+        3 => (has_file_results(), "__ttFsWaitPump"),
+        _ => (sources.sockets, "__ttTcpPump"),
+    }
+}
+
 /// Hands over what one kind of handle has: whether there was any. What its callbacks have made ready
 /// runs before the next kind, whose events they may have caused. Each kind has the first turn in time,
 /// so a busy one does not hold up the others.
 fn pump_one(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, sources: &Sources) -> bool {
-    const KINDS: usize = 4;
+    const KINDS: usize = 5;
     let first = FIRST_PUMP.get();
     for kind in (0..KINDS).map(|at| (first + at) % KINDS) {
-        let (due, pump) = match kind {
-            0 => (crate::fs_watch::has_events(), "__ttFsWatchPump"),
-            1 => (worker_thread::has_events(), "__ttThreadPump"),
-            2 => (sources.children, "__ttAsyncProcessPump"),
-            _ => (sources.sockets, "__ttTcpPump"),
-        };
+        let (due, pump) = pump_of(kind, sources);
         if due && call_global_bool(scope, global, pump) {
             FIRST_PUMP.set((kind + 1) % KINDS);
             // the next turn does not wait: the other kinds, or the rest of this one, may have something

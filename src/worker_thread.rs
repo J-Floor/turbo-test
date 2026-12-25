@@ -529,6 +529,8 @@ fn run(link: Arc<Link>, heap_mb: Option<usize>, zone: Option<String>) {
         link.detach();
         scope.cancel_terminate_execution();
         reset();
+        #[cfg(unix)]
+        crate::fs_waits::reset();
         clear_registry();
         turbo_dom_browser_env::browser_env::reset_isolate(scope);
     }

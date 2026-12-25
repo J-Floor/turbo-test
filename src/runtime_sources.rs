@@ -160,7 +160,10 @@ pub(crate) fn shared_runtime_source() -> String {
             ),
             (
                 "/* __TT_NODE_FS_HANDLES__ */",
-                include_str!("node_fs_handles.js"),
+                concat!(
+                    include_str!("node_fs_waits.js"),
+                    include_str!("node_fs_handles.js")
+                ),
             ),
             ("/* __TT_NODE_FS_DIR__ */", include_str!("node_fs_dir.js")),
             ("/* __TT_NODE_FS_MORE__ */", include_str!("node_fs_more.js")),

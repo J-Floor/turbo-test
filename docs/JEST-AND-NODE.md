@@ -414,6 +414,10 @@ The public filesystem surface remains a subset. `fs.readlink`, `statfs`, `utimes
 `lutimes`, `chown`, `fchown` and `lchown` (sync, callback and promise forms) and `fs.cp` /
 `fs.promises.cp` are available as in Node 22 (on Windows, as in libuv: `utimes` and `lutimes` set the file times, `statfs` reads the volume's cluster counts, `chown`, `fchown` and `lchown` succeed without doing anything, and `futimes` needs a descriptor, which this runtime does not open there); `fs.mkdtempDisposableSync` and
 `fs.promises.mkdtempDisposable` (Node 24.4) appear with `--node-features 24`.
+Async calls do their work at the call and tell it later. Only those that can wait for somebody else run on a
+thread, as in Node: `open`, `readFile`, `writeFile`, `appendFile`, `read`, `write`, `readv`, `writev`, a `FileHandle` and
+the file streams on a named pipe or a character device, and on the descriptor of a pipe, a socket or a terminal. A write
+to the descriptors 0 to 2 is done at the call. Copying a named pipe (`copyFile`, `cp`) still waits at the call.
 
 - Native HTML `document.write` streams support created documents and iframe documents.
   They reject scripts in browsing-context streams and reject template/custom-element markup.

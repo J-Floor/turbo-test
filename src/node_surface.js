@@ -315,7 +315,12 @@ __addMissing(__fs, {
   openAsBlob: async (path, options = {}) => new Blob([__fs.readFileSync(path)], { type: options.type || '' }),
 });
 // fs.writev / readv (Node 12.9 / 13.13): one buffer after the other, up to a short count
+const __checkBuffers = (buffers) => {
+  if (Array.isArray(buffers) && buffers.every((buffer) => ArrayBuffer.isView(buffer))) return;
+  throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an ArrayBufferView[].' + __usageReceived(buffers));
+};
 const __vectorSync = (one) => (fd, buffers, position) => {
+  __checkBuffers(buffers);
   let total = 0;
   for (const buffer of buffers) {
     const count = one(fd, buffer, 0, buffer.byteLength, typeof position === 'number' ? position + total : null);
@@ -324,8 +329,11 @@ const __vectorSync = (one) => (fd, buffers, position) => {
   }
   return total;
 };
-const __vectorCallback = (sync) => (fd, buffers, ...rest) => {
+const __vectorCallback = (sync, waiting) => (fd, buffers, ...rest) => {
   const callback = rest.pop();
+  __checkBuffers(buffers);
+  const wait = __fsCanWait(fd) && waiting(fd, buffers, rest[0]);
+  if (wait) { wait(__finishing((error, count) => (error ? callback(error) : callback(null, count, buffers)))); return; }
   __streamTick(() => {
     let count;
     try { count = sync(fd, buffers, rest[0]); } catch (error) { callback(error); return; }
@@ -344,7 +352,7 @@ function __globCallback(pattern, options, callback) {
   });
 }
 async function* __globIterator(pattern, options) { yield* __fs.globSync(pattern, options); }
-__addMissing(__fs, { writevSync: __writevSync, readvSync: __readvSync, writev: __vectorCallback(__writevSync), readv: __vectorCallback(__readvSync), glob: __globCallback });
+__addMissing(__fs, { writevSync: __writevSync, readvSync: __readvSync, writev: __vectorCallback(__writevSync, __fdWritevWait), readv: __vectorCallback(__readvSync, __fdReadvWait), glob: __globCallback });
 __addMissing(__fs.promises, { glob: __globIterator });
 __addUnsupported(__assert, 'assert', 'CallTracker');
 __addUnsupported(__assertStrict, 'assert', 'CallTracker');

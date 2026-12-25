@@ -72,13 +72,14 @@ const __fdRead = (fd, ...args) => {
   return { bytesRead: __fdTransfer('__fs_read', fd, buffer, offset, length, position), buffer };
 };
 // write(buffer, offset, length, position) / write(buffer, options) / write(string, position, encoding)
-const __fdWrite = (fd, data, offset, length, position) => {
-  if (typeof data === 'string') {
-    const bytes = Buffer.from(data, length || 'utf8');
-    return { bytesWritten: __fdTransfer('__fs_write', fd, bytes, 0, bytes.length, offset), buffer: data };
-  }
-  const args = __viewArgs(data, offset, length, position);
-  return { bytesWritten: __fdTransfer('__fs_write', fd, data, args.offset, args.length, args.position), buffer: data };
+const __writeArgs = (data, offset, length, position) => {
+  if (typeof data !== 'string') return { view: data, ...__viewArgs(data, offset, length, position) };
+  const view = Buffer.from(data, length || 'utf8');
+  return { view, offset: 0, length: view.length, position: offset };
+};
+const __fdWrite = (fd, data, ...rest) => {
+  const { view, offset, length, position } = __writeArgs(data, ...rest);
+  return { bytesWritten: __fdTransfer('__fs_write', fd, view, offset, length, position), buffer: data };
 };
 // the rest of the file from the current position
 const __fdReadAll = (fd, options) => {
@@ -92,16 +93,34 @@ const __fdWriteAll = (fd, data, options) => {
   const bytes = __bytesOf(data, __encodingOf(options));
   for (let done = 0; done < bytes.byteLength;) done += __fdTransfer('__fs_write', fd, bytes, done, bytes.byteLength - done, null);
 };
+const __handleResult = (result) => ({ __proto__: null, ...result });
+const __fdReading = __fsPromiseForms(__fdReadWait, __fdRead, __handleResult);
+const __fdWriting = __fsPromiseForms(__fdWriteWait, __fdWrite, __handleResult);
 const __fdOp = (op, fd, value) => __fsNative('__fs_fdOp', op)(op, fd, value);
 class FileHandle extends __EventEmitter {
   #fd; #uses = 1; #closing; #settle;
   constructor(fd) { super(); this.#fd = fd; }
   get fd() { return this.#fd; }
   #open(syscall) { if (this.#fd < 0) throw __fileClosed(syscall); return this.#fd; }
-  read(...args) { return __promisedCall(() => ({ __proto__: null, ...__fdRead(this.#open('read'), ...args) })); }
-  write(...args) { return __promisedCall(() => ({ __proto__: null, ...__fdWrite(this.#open('write'), ...args) })); }
-  readFile(options) { return __promisedCall(() => __fdReadAll(this.#open('read'), options)); }
-  writeFile(data, options) { return __promisedCall(() => __fdWriteAll(this.#open('write'), data, options)); }
+  // As Node: close() waits for the calls that still use the descriptor.
+  async _using(work) {
+    this._retain();
+    try { return await work(); } finally { this._release(); }
+  }
+  #transfer(syscall, { now, waited }, args) {
+    if (__fsCanWait(this.#fd)) return this._using(() => waited(this.#fd, ...args));
+    return this.#fd < 0 ? __promisedCall(() => this.#open(syscall)) : now(this.#fd, ...args);
+  }
+  read(...args) { return this.#transfer('read', __fdReading, args); }
+  write(...args) { return this.#transfer('write', __fdWriting, args); }
+  readFile(options) {
+    if (__fsCanWait(this.#fd)) return this._using(() => __fsReadPieces(this, __fsOptions(options)));
+    return __promisedCall(() => __fdReadAll(this.#open('read'), options));
+  }
+  writeFile(data, options) {
+    if (__fsCanWait(this.#fd)) return this._using(() => __fsWritePieces(this, data, __fsOptions(options)));
+    return __promisedCall(() => __fdWriteAll(this.#open('write'), data, options));
+  }
   appendFile(data, options) { return this.writeFile(data, options); }
   stat(options) { return __promisedCall(() => __fdStat(this.#open('fstat'), options)); }
   truncate(len) { return __promisedCall(() => { __fdOp('ftruncate', this.#open('ftruncate'), len || 0); }); }
@@ -128,7 +147,6 @@ class FileHandle extends __EventEmitter {
   [Symbol.asyncDispose]() { return this.close(); }
 }
 const __openSync = (p, flags, mode) => __fsNative('__fs_open', 'open')(__fsCheckedPath(p, 'path'), __openFlags(flags), __fsFileMode(mode, 'mode', 0o666));
-const __openOperation = (p, flags, mode) => new FileHandle(__openSync(p, flags, mode));
 Object.assign(__fs, { accessSync: __accessSync, chmodSync: __chmodSync, renameSync: __renameSync });
 // the descriptor *Sync forms (turbo-test#433)
 Object.assign(__fs, {
@@ -162,7 +180,7 @@ Object.assign(__fs.promises, {
   chmod: __promised(__chmodSync),
   rename: __promised(__renameSync),
   realpath: __promised(__realpathNative),
-  open: __promised(__openOperation),
+  open: __fsPromised(__fsPromiseForms(__openWait, __openSync, (fd) => new FileHandle(fd))),
   link: __promised(__linkSync),
   truncate: __promised(__truncateSync),
 });

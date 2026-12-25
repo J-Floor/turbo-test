@@ -47,18 +47,39 @@ function __fsStreamHandle(stream, handle) {
   };
   handle.once('close', () => stream.close());
 }
+// A call of a stream on a file that can wait for somebody else (src/node_fs_waits.js). As in Node, the
+// descriptor of a destroyed stream closes when the call that uses it is over.
+const __kFsStreamCall = Symbol('kIsPerformingIO');
+const __fsStreamCanWait = (stream) => (stream._canWait ??= __fsCanWait(stream.fd));
+function __fsStreamWait(stream, wait, tell) {
+  const call = stream[__kFsStreamCall] = { over: undefined };
+  wait(__finishing((error, result) => {
+    stream[__kFsStreamCall] = undefined;
+    const failure = tell(error, result);
+    call.over?.(failure);
+  }));
+}
 function __fsStreamConstruct(callback) {
-  __whenFinished(() => __fsStreamOpen(this, callback));
+  if (this.fd === null && __fsCanWait(this.path)) {
+    __openWait(this.path, this.flags, this.mode)(__finishing((error, fd) => __fsStreamOpened(this, error, fd, callback)));
+  } else __whenFinished(() => __fsStreamOpen(this, callback));
 }
 function __fsStreamOpen(stream, callback) {
   if (stream.fd !== null) { callback(); return; }
-  try { stream.fd = __fs.openSync(stream.path, stream.flags, stream.mode); }
-  catch (error) { callback(error); return; }
+  let error = null, fd;
+  try { fd = __fs.openSync(stream.path, stream.flags, stream.mode); } catch (failure) { error = failure; }
+  __fsStreamOpened(stream, error, fd, callback);
+}
+function __fsStreamOpened(stream, error, fd, callback) {
+  if (error) { callback(error); return; }
+  stream.fd = fd;
   stream.emit('open', stream.fd);
   stream.emit('ready');
   callback();
 }
 function __fsStreamDestroy(error, callback) {
+  const call = this[__kFsStreamCall];
+  if (call) { call.over = (failure) => __fsStreamDestroy.call(this, error || failure, callback); return; }
   const fd = this.fd;
   this.fd = null;
   if (fd !== null) {
@@ -93,22 +114,42 @@ class __FsReadStream extends __Readable {
   get pending() { return this.fd === null; }
   get autoClose() { return this._autoDestroy; }
   set autoClose(value) { this._autoDestroy = Boolean(value); }
-  _read(size) { __whenFinished(() => __fsStreamRead(this, size)); }
+  _read(size) {
+    if (__fsStreamCanWait(this)) __fsStreamReadWait(this, size);
+    else __whenFinished(() => __fsStreamRead(this, size));
+  }
   _destroy(error, callback) { __fsStreamDestroy.call(this, error, callback); }
   close(callback) { __fsStreamClose.call(this, callback); }
 }
+function __fsStreamLength(stream, size) {
+  const position = stream.pos === null ? stream.bytesRead : stream.pos;
+  return Math.min(Math.max(1, size), 65536, stream.end - position + 1);
+}
+function __fsStreamReadWait(stream, size) {
+  const length = __fsStreamLength(stream, size);
+  if (length <= 0) { stream.push(null); return; }
+  const buffer = Buffer.allocUnsafeSlow(length);
+  __fsStreamWait(stream, __fdReadWait(stream.fd, buffer, 0, length, stream.pos), (error, read) => {
+    if (stream.destroyed) return error;
+    if (error) stream.destroy(error);
+    else __fsStreamPush(stream, Buffer.from(buffer.subarray(0, read.bytesRead)), read.bytesRead);
+    return undefined;
+  });
+}
 function __fsStreamRead(stream, size) {
   if (stream.destroyed) return;
-  const position = stream.pos === null ? stream.bytesRead : stream.pos;
-  const length = Math.min(Math.max(1, size), 65536, stream.end - position + 1);
+  const length = __fsStreamLength(stream, size);
   if (length <= 0) { stream.push(null); return; }
   const buffer = Buffer.allocUnsafe(length);
   let count;
   try { count = __fs.readSync(stream.fd, buffer, 0, length, stream.pos); }
   catch (error) { stream.destroy(error); return; }
+  __fsStreamPush(stream, buffer.subarray(0, count), count);
+}
+function __fsStreamPush(stream, bytes, count) {
   stream.bytesRead += count;
   if (stream.pos !== null) stream.pos += count;
-  stream.push(count ? buffer.subarray(0, count) : null);
+  stream.push(count ? bytes : null);
 }
 class __FsWriteStream extends __Writable {
   constructor(path, options) {
@@ -131,19 +172,36 @@ function __fsWriteStreamClose(stream, callback) {
   stream.once('finish', () => stream.destroy());
   stream.end();
 }
+const __fsWriteDestroyed = () => __streamError('ERR_STREAM_DESTROYED', 'Cannot write after destroy');
 function __fsStreamWrite(stream, chunk, offset, callback) {
-  __whenFinished(() => __fsStreamWriteTurn(stream, chunk, offset, callback));
+  const wait = __fsStreamCanWait(stream) && __fdWriteWait(stream.fd, chunk, offset, chunk.length - offset, stream.pos);
+  if (wait) {
+    __fsStreamWait(stream, wait, (error, written) => {
+      const failure = error || (stream.destroyed ? __fsWriteDestroyed() : null);
+      if (failure) callback(failure);
+      else __fsStreamWrote(stream, chunk, offset, written.bytesWritten, callback);
+      return failure;
+    });
+  } else __whenFinished(() => __fsStreamWriteTurn(stream, chunk, offset, callback));
 }
 function __fsStreamWriteTurn(stream, chunk, offset, callback) {
-  if (stream.destroyed) { callback(__streamError('ERR_STREAM_DESTROYED', 'Cannot write after destroy')); return; }
+  if (stream.destroyed) { callback(__fsWriteDestroyed()); return; }
   if (offset === chunk.length) { callback(); return; }
   let count;
   try { count = __fs.writeSync(stream.fd, chunk, offset, Math.min(65536, chunk.length - offset), stream.pos); }
   catch (error) { callback(error); return; }
   if (!count) { callback(__streamError('EIO', 'File write made no progress')); return; }
+  __fsStreamCount(stream, count);
+  __fsStreamWrite(stream, chunk, offset + count, callback);
+}
+function __fsStreamWrote(stream, chunk, offset, count, callback) {
+  __fsStreamCount(stream, count);
+  if (offset + count < chunk.length) __fsStreamWrite(stream, chunk, offset + count, callback);
+  else callback();
+}
+function __fsStreamCount(stream, count) {
   stream.bytesWritten += count;
   if (stream.pos !== null) stream.pos += count;
-  __fsStreamWrite(stream, chunk, offset + count, callback);
 }
 Object.assign(__fs, {
   ReadStream: __FsReadStream,

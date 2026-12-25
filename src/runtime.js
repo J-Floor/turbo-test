@@ -2670,10 +2670,11 @@ function __handOver() {
 function __dropHanding() { __loop.handing = []; __loop.handed = 0; }
 // Callbacks that Node's pool calls and that are still to come.
 let __poolCalls = 0;
-const __poolBusy = () => __fsSettling.length + __computed.length + __loop.handing.length + __poolCalls > 0;
+const __poolBusy = () => __fsSettling.length + __computed.length + __loop.handing.length + __poolCalls + __fsWaiting.size > 0;
 function __poolReset() {
   __fsSettling = []; __computed = []; __poolCalls = 0; __loop.phase = null;
   __dropHanding();
+  __fsWaiting.clear();
 }
 // The file operations and hashes that a test left running settle before the file's result is told, so that an
 // error of theirs counts. The bounds are for a program that never stops starting new ones: a loop
