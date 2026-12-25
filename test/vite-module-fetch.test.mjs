@@ -278,6 +278,22 @@ test('an import outside the root that has moved is found again', async () => {
   assert.match((await run(inApp)).reply.code, /shared\/size\/index\.ts/);
 });
 
+test('an import through a link is found again when the link has changed', async () => {
+  for (const name of ['v1', 'v2']) {
+    fs.mkdirSync(path.join(root, 'versions', name), { recursive: true });
+    write(`versions/${name}/a.js`, '');
+  }
+  write('versions/uses.js', "import './cur/a'\n");
+  const link = path.join(root, 'versions/cur');
+  fs.symlinkSync(path.join(root, 'versions/v1'), link);
+  const uses = { url: '/versions/uses.js' };
+  await run(uses);
+  assert.deepEqual((await run(uses)).transforms, []);
+  fs.unlinkSync(link);
+  fs.symlinkSync(path.join(root, 'versions/v2'), link);
+  assert.match((await run(uses)).reply.code, /versions\/v2\/a\.js/);
+});
+
 const cacheRoot = () => path.join(root, 'node_modules/.turbo-test-modules');
 const entries = () =>
   fs.readdirSync(cacheRoot(), { recursive: true }).map((name) => path.join(cacheRoot(), name)).filter((file) => /[0-9a-f]{40}$/.test(file) && fs.statSync(file).isFile());

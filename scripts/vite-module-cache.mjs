@@ -2,7 +2,7 @@
 // `fsModuleCache`. Vitest has no public way to its own cache, so this one is beside it, with the same
 // rules: a plugin that reads other files for a module says so with `defineCacheKeyGenerator`.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { forgetGlobs, globCalls, globNames, globsAreOwn, hasGlob, listenToGlobs } from "./vite-glob-folders.mjs";
 
@@ -175,6 +175,12 @@ function areGlobsKnown(environment, { id, file }) {
   return known;
 }
 
+// Where the folders of its relative imports are: one on the way there can be a link, which can change
+function placesFor(source, file) {
+  const folders = new Set([...source.matchAll(/["'`](\.\.?\/[^"'`\n]*)["'`]/g)].map(([, path]) => dirname(join(dirname(file), path))));
+  return [...folders].map((folder) => attempt(() => realpathSync.native(folder))).join("\0");
+}
+
 const isInside = (folder, file) => file === folder || file.startsWith(folder.replace(/\/?$/, "/"));
 
 // Vite serves a file outside `server.fs.allow` only after it has analysed a module that imports it.
@@ -224,7 +230,7 @@ function keysOf(project) {
     // the code of an importer names the version of Vite's optimized packages, and a map the URL
     // of the first request
     const optimized = environment.depsOptimizer?.metadata.browserHash;
-    return digest(settingsFor(environment), id, url, sourceCode, names, ...[optimized, ...added].map(String));
+    return digest(settingsFor(environment), id, url, sourceCode, names, placesFor(sourceCode, file), ...[optimized, ...added].map(String));
   };
 }
 
