@@ -70,7 +70,7 @@ __crypto.randomFill = function randomFill(buffer, ...rest) {
   const callback = rest.pop();
   __operatorFunction('callback', callback);
   __randomFillSync(buffer, ...rest);
-  __realTimers.setImmediate(() => callback(null, buffer));
+  __whenFinished(() => callback(null, buffer), 'RANDOMBYTESREQUEST');
 };
 
 // crypto.randomInt([min, ]max[, callback]): 48 random bits, drawn again when they would favour the
@@ -110,5 +110,5 @@ __crypto.randomInt = function randomInt(from, to, done) {
   const ready = __randomIntDrawn();
   if (callback === undefined) return drawn;
   if (ready) __realJobs.nextTick(() => callback(undefined, drawn));
-  else __realTimers.setImmediate(() => callback(undefined, drawn));
+  else __whenFinished(() => callback(undefined, drawn), 'RANDOMBYTESREQUEST');
 };

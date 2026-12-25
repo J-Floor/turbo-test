@@ -8,10 +8,20 @@ function __fsCallbackArg(args) {
   if (typeof callback !== 'function') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.' + __usageReceived(callback));
   return callback;
 }
-function __fsLater(callback, args) {
-  const run = __captureAsyncContext(() => callback(...args));
+const __fsLater = (callback, args) => __whenFinished(() => callback(...args));
+// Work that is done at the call here, and on another thread in Node: the loop tells it as finished work,
+// so what the callback makes ready comes before the next look at the sockets.
+function __whenFinished(tell, type = 'FSREQCALLBACK') {
+  const run = __captureAsyncContext(tell);
+  const resource = __runtimeTaskResource(type);
   __poolCalls++;
-  __scheduleInternal(() => { __poolCalls--; try { run(); } finally { __loop.drainNextTicks(); } }, 0);
+  __scheduleInternal(() => {
+    __poolCalls--;
+    // an error is told before the ticks and jobs of the callback run (`run` knows the test that it belongs to)
+    try { resource.runInAsyncScope(run); } catch (error) { __reportUncaught(error, run); }
+    resource.emitDestroy();
+    __loop.drainNextTicks();
+  }, 0);
 }
 // Node validates arguments before the operation starts: those errors throw synchronously; an
 // ERR_FS_* (rm's EISDIR) is an operation result

@@ -264,6 +264,6 @@ for (const [name, { value }] of Object.entries(__backendSlots)) {
 }
 __runtimeTaskCapture = __captureBackendAsyncContext;
 const __runtimePortResourceClass = __AsyncResource;
-__runtimeTaskResource = () => new __runtimePortResourceClass('MESSAGEPORT');
+__runtimeTaskResource = (type = 'MESSAGEPORT') => new __runtimePortResourceClass(type);
 __runtimeBackendResets.push(__resetAsyncHooks, __resetAsyncContext, __httpReset, __asyncProcessReset, __workerReset, __tcpReset, __dnsReset, () => globalThis.__ttZlibClose());
 __runtimeBackendInstalled = true;

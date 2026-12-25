@@ -48,7 +48,7 @@ function __fsStreamHandle(stream, handle) {
   handle.once('close', () => stream.close());
 }
 function __fsStreamConstruct(callback) {
-  __realTimers.setImmediate(() => __fsStreamOpen(this, callback));
+  __whenFinished(() => __fsStreamOpen(this, callback));
 }
 function __fsStreamOpen(stream, callback) {
   if (stream.fd !== null) { callback(); return; }
@@ -93,7 +93,7 @@ class __FsReadStream extends __Readable {
   get pending() { return this.fd === null; }
   get autoClose() { return this._autoDestroy; }
   set autoClose(value) { this._autoDestroy = Boolean(value); }
-  _read(size) { __realTimers.setImmediate(() => __fsStreamRead(this, size)); }
+  _read(size) { __whenFinished(() => __fsStreamRead(this, size)); }
   _destroy(error, callback) { __fsStreamDestroy.call(this, error, callback); }
   close(callback) { __fsStreamClose.call(this, callback); }
 }
@@ -132,7 +132,7 @@ function __fsWriteStreamClose(stream, callback) {
   stream.end();
 }
 function __fsStreamWrite(stream, chunk, offset, callback) {
-  __realTimers.setImmediate(() => __fsStreamWriteTurn(stream, chunk, offset, callback));
+  __whenFinished(() => __fsStreamWriteTurn(stream, chunk, offset, callback));
 }
 function __fsStreamWriteTurn(stream, chunk, offset, callback) {
   if (stream.destroyed) { callback(__streamError('ERR_STREAM_DESTROYED', 'Cannot write after destroy')); return; }

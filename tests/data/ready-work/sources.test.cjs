@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
+const { randomBytes } = require('node:crypto');
 const { MessageChannel, Worker } = require('node:worker_threads');
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,6 +50,17 @@ test('after WebAssembly has been compiled, next to timers', () => order((act) =>
   for (let run = 0; run < 30; run += 1) setTimeout(() => {}, 1 + (run % 6));
   return WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(act);
 }));
+test('after a text has been packed', () => order((act) => new Promise((resolve) => zlib.gzip('x', () => { act(); resolve(); }))));
+test('after a piece of a file stream', () => order((act) => told(fs.createReadStream(__filename), 'data', act)));
+test('after a piece has been written to a file stream', async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ready-')), 'out');
+  const stream = fs.createWriteStream(file);
+  await once(stream, 'open');
+  await order((act) => new Promise((resolve) => stream.write('x', () => { act(); resolve(); })));
+  await new Promise((resolve) => stream.end(resolve));
+  fs.rmSync(path.dirname(file), { recursive: true });
+});
+test('after random bytes', () => order((act) => new Promise((resolve) => randomBytes(8, () => { act(); resolve(); }))));
 test('after a change that fs.watch tells', async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'ready-'));
   let heard = () => {};

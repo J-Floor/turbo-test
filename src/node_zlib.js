@@ -177,7 +177,7 @@ function __zlibProcess(stream, chunk, flush, callback) {
   // Native bytes are ready now; Node delivers zlib completion after current promise jobs.
   const result = __zlibStep(stream, (handle) => globalThis.__ttZlibWrite(handle, chunk, flush, stream._chunkSize));
   if (!result.error) stream._zlibUnread = () => __zlibStep(stream, (handle) => globalThis.__ttZlibRead(handle, stream._chunkSize));
-  __realTimers.setImmediate(() => __zlibDeliver(stream, chunk.length, result, callback));
+  __whenFinished(() => __zlibDeliver(stream, chunk.length, result, callback), 'ZLIB');
 }
 function __zlibDeliver(stream, size, result, callback) {
   if (stream.destroyed) { if (!result.error) callback(); return; }
@@ -195,7 +195,7 @@ function __zlibGoOn(stream, callback) {
   if (stream.destroyed) { callback(); return; }
   const next = stream._zlibUnread();
   if (!next.error && next.output === undefined) { callback(); return; }
-  __realTimers.setImmediate(() => __zlibDeliver(stream, 0, next, callback));
+  __whenFinished(() => __zlibDeliver(stream, 0, next, callback), 'ZLIB');
 }
 const __zlibFlushKind = (kind) => __zlibRange(kind, 'kind', 0, 5, 3);
 // Node: after end() a flush callback waits for 'end', or runs at once when already finished.

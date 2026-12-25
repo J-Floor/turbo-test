@@ -79,7 +79,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 ### Fixed
 
 - Immediates, due timers and finished work (a hash, a file) that are ready all run before the loop looks at its
-  sockets again, so the reply to a request no longer overtakes them.
+  sockets again, so the reply to a request no longer overtakes them. The callbacks of `zlib`, file streams and
+  `crypto.randomBytes` count as finished work too.
+- `async_hooks` lead from the callback of an `fs` call back to its caller, and in a Jest project an error in such a
+  callback fails its test.
 - A run with Bun in the place of Node (`bunx --bun`) starts where Vite serves the project. `provide` then takes what
   JSON can hold, and a `globalSetup` that never settles is not noticed.
 - The output of a child process arrives in the order in which it was written: stderr before stdout, if the

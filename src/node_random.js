@@ -12,5 +12,5 @@ function __secureRandomBytes(size, callback) {
   __secureRandomSize(size);
   if (callback === undefined) return Buffer.from(globalThis.__ttRandomBytes(size));
   if (typeof callback !== 'function') throw new TypeError('callback must be a function');
-  __realTimers.setImmediate(() => __secureRandomCallback(size, callback));
+  __whenFinished(() => __secureRandomCallback(size, callback), 'RANDOMBYTESREQUEST');
 }
