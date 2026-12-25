@@ -754,15 +754,13 @@ impl Transport {
             Err(_) => crate::udp_compat::too_many(),
         }
     }
+    /// One new connection: as in Node, the next one comes in the next round, after all else that is
+    /// ready by then.
     fn accept(&mut self, server: u64, events: &mut Vec<Value>) -> Result<()> {
-        for _ in 0..64 {
-            let result = io_result(crate::unix_socket::accept(&self.listeners[&server].socket))?;
-            match result {
-                Some(socket) => self.accepted(server, socket, events)?,
-                None => return Ok(()),
-            }
+        match io_result(crate::unix_socket::accept(&self.listeners[&server].socket))? {
+            Some(socket) => self.accepted(server, socket, events),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn accepted(&mut self, server: u64, socket: TcpStream, events: &mut Vec<Value>) -> Result<()> {
         let address = connection_address(&socket)?;
@@ -2036,7 +2034,7 @@ mod tests {
         assert_eq!(next, u64::MAX);
     }
     #[test]
-    fn accept_budget_and_error_events_are_bounded_and_preserve_listener_identity() {
+    fn one_connection_is_accepted_at_a_time_and_errors_preserve_listener_identity() {
         let mut table = Transport::default();
         let id = table.listen(&json!({"host":"127.0.0.1","port":0})).unwrap()["id"]
             .as_u64()
@@ -2046,9 +2044,11 @@ mod tests {
             .map(|_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap())
             .collect();
         let mut events = Vec::new();
-        table.accept(id, &mut events).unwrap();
-        assert_eq!(events.len(), 64);
-        assert_eq!(table.connections.len(), 64);
+        for count in 1..=64 {
+            table.accept(id, &mut events).unwrap();
+            assert_eq!(events.len(), count);
+            assert_eq!(table.connections.len(), count);
+        }
         assert!(events
             .iter()
             .all(|event| event["kind"] == "accept" && event["server"] == id));

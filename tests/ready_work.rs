@@ -45,3 +45,9 @@ fn an_error_in_the_callback_of_finished_work_fails_its_test_in_a_jest_project() 
     assert_eq!(report["numFailedTests"], 4, "{}", r.all());
     assert_eq!(report["numPassedTests"], 1, "{}", r.all());
 }
+
+#[test]
+fn a_server_takes_one_connection_in_a_turn() {
+    let file = include_str!("data/ready-work/accept.test.cjs");
+    modes::matches_node("ready-accept", &[("accept.test.cjs", file)], 3);
+}

@@ -78,6 +78,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- A server takes one new connection in a turn of the loop, as in Node. Many at once came before all else that was
+  under way.
 - Immediates, due timers and finished work (a hash, a file) that are ready all run before the loop looks at its
   sockets again, so the reply to a request no longer overtakes them. The callbacks of `zlib`, file streams and
   `crypto.randomBytes` count as finished work too.
