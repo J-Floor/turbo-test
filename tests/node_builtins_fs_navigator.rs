@@ -306,12 +306,12 @@ fn builtin_module_and_navigator_match_node() {
 
 #[test]
 fn dom_environment_keeps_its_own_navigator() {
-    for reuse in ["0", "1"] {
+    for reuse in ["TURBO_NO_REUSE", "TURBO_REUSE_ISOLATE"] {
         let files = [
             ("a_node.test.js", BUILTIN_CASES),
             ("b_dom.test.js", DOM_CASE),
         ];
-        let env = [("TURBO_REUSE_ISOLATE", reuse)];
+        let env = [(reuse, "1")];
         run(
             &format!("dom-navigator-{reuse}"),
             &files,
@@ -329,8 +329,8 @@ fn window_snapshot_dom_keeps_its_own_navigator() {
     let names: Vec<String> = (0..8).map(|i| format!("b_dom{i}.test.js")).collect();
     let mut files = vec![("a_node.test.js", BUILTIN_CASES)];
     files.extend(names.iter().map(|name| (name.as_str(), DOM_CASE)));
-    for reuse in ["0", "1"] {
-        let env = [("TURBO_REUSE_ISOLATE", reuse)];
+    for reuse in ["TURBO_NO_REUSE", "TURBO_REUSE_ISOLATE"] {
+        let env = [(reuse, "1")];
         run(
             &format!("window-snapshot-navigator-{reuse}"),
             &files,

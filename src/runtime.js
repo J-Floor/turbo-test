@@ -90,7 +90,7 @@ globalThis.process = {
   argv0: 'node',
   execArgv: [],
   title: 'node',
-  get execPath() { return globalThis.__ttNodeExecutable; },
+  execPath: undefined, // (of the run, see process_compat::identity_js)
   cwd: () => globalThis.__ttProcessCwd || globalThis.__cwd || '/',
   chdir: (directory) => __processChdir(directory),
   dlopen: (module, filename) => __ttProcessDlopen(module, filename),
@@ -285,6 +285,8 @@ let __uptimeAtOrigin = 0;
 // seconds since the origin: by Date until a run starts (the snapshot is made without natives), then
 // the native, kept because `document.open()` empties the window it is on
 let __uptime = () => (__loop.realNow() - __perfOrigin) / 1000;
+// What is worked out when it is read is a plain property in Node: a test can put its own in the place.
+const __overwrite = (owner, name, value) => Object.defineProperty(owner, name, { value, writable: true, enumerable: true, configurable: true });
 globalThis.__ttRunStart = (started) => {
   __loop.lastWall = __loop.realNow();
   __perfOrigin = started ?? __loop.lastWall;
@@ -4376,7 +4378,9 @@ const __buffer = {
   atob: (s) => globalThis.atob(s),
   btoa: (s) => globalThis.btoa(s),
   get Blob() { return globalThis.Blob; },
+  set Blob(value) { __overwrite(this, 'Blob', value); },
   get File() { return globalThis.File; },
+  set File(value) { __overwrite(this, 'File', value); },
 };
 Object.defineProperty(__buffer, 'constants', {
   value: Object.defineProperties({}, {

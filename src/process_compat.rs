@@ -461,13 +461,17 @@ pub fn native_spawn_sync(
 /// As in a Vitest worker, argv[0] and argv0 are Node's absolute path and argv[1] is the absolute
 /// path of the program that runs the tests: this binary.
 pub(crate) fn identity_js() -> String {
-    let node = node_executable().unwrap_or_else(|| "node".into());
+    let executable = node_executable();
+    let exec_path = executable
+        .as_ref()
+        .map_or("undefined".into(), |path| json!(path).to_string());
+    let node = executable.unwrap_or_else(|| "node".into());
     let program = std::env::current_exe()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
     format!(
-        "{{ const p = globalThis.process; p.argv0 = {node}; p.argv.splice(0, p.argv.length, {node}, {program}); }}{version}",
+        "{{ const p = globalThis.process; p.execPath = {exec_path}; p.argv0 = {node}; p.argv.splice(0, p.argv.length, {node}, {program}); }}{version}",
         node = json!(node),
         program = json!(program),
         version = version_js(reported_node_version()),

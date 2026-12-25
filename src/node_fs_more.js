@@ -95,7 +95,15 @@ const __mkdtempDisposable = async (prefix, options) => {
   const removeLater = async () => remove();
   return { path, remove: removeLater, [Symbol.asyncDispose]: removeLater };
 };
-const __sinceNode = (version, value) => ({ enumerable: true, configurable: true, get: () => (globalThis.__ttNodeFeatures >= version ? value : undefined) });
+// (plain properties, as in Node, which get their value when a run has set the version)
+const __newerNames = [];
+const __sinceNode = (version, owner, name, value) => {
+  owner[name] = undefined;
+  __newerNames.push({ version, owner, name, value });
+};
+globalThis.__ttNodeFeaturesSet = () => {
+  for (const { version, owner, name, value } of __newerNames) owner[name] = globalThis.__ttNodeFeatures >= version ? value : undefined;
+};
 
 // the async cp: its own walker, so the filter runs per entry while the copy goes on (the parent
 // exists and the earlier siblings are copied before a child's filter is called), as in Node
@@ -134,8 +142,8 @@ Object.assign(__fs.promises, {
   readlink: __promised(__readlinkPromised), statfs: __promised(__statfsSync), utimes: __promised(__utimesSync),
   lutimes: __promised(__lutimesSync), chown: __promised(__chownSync), lchown: __promised(__lchownSync), cp: __cpAsync,
 });
-Object.defineProperty(__fs, 'mkdtempDisposableSync', __sinceNode(24, __mkdtempDisposableSync));
-Object.defineProperty(__fs.promises, 'mkdtempDisposable', __sinceNode(24, __mkdtempDisposable));
+__sinceNode(24, __fs, 'mkdtempDisposableSync', __mkdtempDisposableSync);
+__sinceNode(24, __fs.promises, 'mkdtempDisposable', __mkdtempDisposable);
 
 // writeFile / appendFile with a `flag`, `flush` or a non-UTF-8 `encoding` go through a descriptor
 // (open, write every byte, fsync, close); the plain call stays one native call

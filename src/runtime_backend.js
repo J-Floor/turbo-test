@@ -184,6 +184,7 @@ const __inspector = {
   close: () => {},
   waitForDebugger: () => { throw __inspectorError('ERR_INSPECTOR_NOT_ACTIVE', 'Inspector is not active'); },
   get console() { return globalThis.console; },
+  set console(value) { __overwrite(this, 'console', value); },
   Session: class Session extends __EventEmitter {
     connect() { __unavailable('inspector.Session.connect', 'the test isolate exposes no inspector')(); }
     connectToMainThread() { __unavailable('inspector.Session.connectToMainThread', 'the test isolate exposes no inspector')(); }

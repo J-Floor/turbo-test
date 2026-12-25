@@ -329,6 +329,14 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   descriptor no longer cuts it.
 - The event loop waits once for all open sockets, child processes, watchers and addon work, and does not
   wait while a timer or an immediate is due. Each turn beside an open socket took 1 ms or more before.
+- `process.execPath`, `fs.mkdtempDisposableSync`, `fs.promises.mkdtempDisposable`, `buffer.Blob` and `File`,
+  `inspector.console` and `async_hooks.asyncWrapProviders` can be replaced by a test, as in Node.
+- Two timers are never equal, so `toHaveBeenCalledWith(timer)` and `toEqual` no longer pass for another
+  timer. `refresh()` of a timer follows Node for async hooks and after a fake clock has ended.
+- `fs` refuses the data, flags and encodings that Node refuses: `writeFile` made a string of numbers and
+  objects, and `readFile` ignored its `flag`.
+- `using` and `await using` of an `fs.Dir` that is closed already do nothing, and the errors of the async
+  `opendir` name the path.
 
 ## [0.8.11] — 2026-12-19 — Opt-in compatibility
 

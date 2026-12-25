@@ -115,7 +115,7 @@ function __threadFlags({ resourceLimits, execArgv }) {
 }
 function __threadStart(start, transferList) {
   const options = { ...start.options, execArgv: __threadFlags(start.options) };
-  return new __ThreadPacked({ ...start, options, cwd: process.cwd(), execPath: process.execPath }, Array.from(transferList));
+  return new __ThreadPacked({ ...start, options, cwd: process.cwd(), execPath: globalThis.__ttNodeExecutable }, Array.from(transferList));
 }
 // Takes the place of a Node process and of the channel to it in the state of a Worker.
 function __threadSpawn(worker, state) {

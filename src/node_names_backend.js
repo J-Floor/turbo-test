@@ -16,6 +16,7 @@ Object.defineProperty(__async_hooks, 'asyncWrapProviders', {
       + 'KEYEXPORTREQUEST ARGON2REQUEST CIPHERREQUEST DERIVEBITSREQUEST HASHREQUEST RANDOMBYTESREQUEST RANDOMPRIMEREQUEST SCRYPTREQUEST SIGNREQUEST TLSWRAP VERIFYREQUEST';
     return Object.freeze(Object.assign(Object.create(null), Object.fromEntries(names.split(' ').map((name, id) => [name, id]))));
   },
+  set(value) { __overwrite(this, 'asyncWrapProviders', value); },
   enumerable: true, configurable: true,
 });
 // `using scope = storage.withScope(value)`: the value until the end of the block

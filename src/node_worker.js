@@ -173,9 +173,10 @@ function __workerLost(worker, state, code, signal) {
 
 // ---- the process ----
 function __workerSpawn(worker, state) {
-  if (!process.execPath) throw __workerUnsupported('running without Node', 'no Node executable was found; set TURBO_NODE_EXECUTABLE');
+  const node = globalThis.__ttNodeExecutable;
+  if (!node) throw __workerUnsupported('running without Node', 'no Node executable was found; set TURBO_NODE_EXECUTABLE');
   // The program goes through stdin: with `-e` it would show in the worker's process.execArgv.
-  const child = __spawnAsync(process.execPath, [...process.execArgv, '-'], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+  const child = __spawnAsync(node, [...process.execArgv, '-'], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
   state.child = child;
   state.channel = __workerChannel((message, done) => __asyncChildWrite(child, 'send', { message }, done));
   child.stdin.on('error', () => {});

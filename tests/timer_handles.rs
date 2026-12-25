@@ -222,12 +222,8 @@ fn node_timers_return_timeout_and_immediate_handles() {
     let p = Project::new("timer-handles-node");
     p.file("package.json", r#"{"name":"timer-handles-node"}"#);
     p.file("handles.test.js", NODE_FILE);
-    for reuse in ["0", "1"] {
-        let run = turbo_test(
-            &p.dir,
-            &["--reporter", "json"],
-            &[("TURBO_REUSE_ISOLATE", reuse)],
-        );
+    for reuse in ["TURBO_NO_REUSE", "TURBO_REUSE_ISOLATE"] {
+        let run = turbo_test(&p.dir, &["--reporter", "json"], &[(reuse, "1")]);
         assert_eq!(run.code, Some(0), "reuse={reuse}\n{}", run.all());
         assert_eq!(json_report(&run)["numPassedTests"], 9, "{}", run.all());
     }
@@ -277,11 +273,11 @@ fn a_timer_that_a_shared_package_keeps_works_in_the_next_file() {
             "import { test } from 'vitest'\nimport { later } from 'later'\ntest('runs', () => new Promise((resolve) => later(resolve)), 2000)\n",
         );
     }
-    for reuse in ["0", "1"] {
+    for reuse in ["TURBO_NO_REUSE", "TURBO_REUSE_ISOLATE"] {
         let run = turbo_test(
             &p.dir,
             &["--jobs", "1", "--reporter", "json"],
-            &[("TURBO_REUSE_ISOLATE", reuse)],
+            &[(reuse, "1")],
         );
         assert_eq!(run.code, Some(0), "reuse={reuse}\n{}", run.all());
         assert_eq!(json_report(&run)["numPassedTests"], 2, "{}", run.all());

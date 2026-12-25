@@ -14128,6 +14128,7 @@ fn install_natives(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned());
     for (name, value) in [
         ("__ttProcessCwd", cwd.ok()),
+        // the runner's own: a test can replace `process.execPath`
         (
             "__ttNodeExecutable",
             crate::process_compat::node_executable(),
@@ -14591,7 +14592,7 @@ fn install_runtime_flags(scope: &mut v8::PinScope) {
     };
     compile_and_run(
         scope,
-        &format!("globalThis.__ttNodeFeatures={node_features};"),
+        &format!("globalThis.__ttNodeFeatures={node_features};globalThis.__ttNodeFeaturesSet();"),
     );
     if std::env::var("TURBO_STACK").is_ok() {
         compile_and_run(scope, "globalThis.__TT_STACK=true");

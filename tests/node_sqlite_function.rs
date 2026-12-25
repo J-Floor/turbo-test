@@ -17,7 +17,7 @@ fn a_file_can_leave_a_query_with_a_function_open() {
         "sqlite-function-open",
         &[("a.test.cjs", body), ("b.test.cjs", body)],
     );
-    for reuse in ["0", "1"] {
-        modes::passes_in(&p, &[("TURBO_REUSE_ISOLATE", reuse)], 2);
+    for reuse in ["TURBO_NO_REUSE", "TURBO_REUSE_ISOLATE"] {
+        modes::passes_in(&p, &[(reuse, "1")], 2);
     }
 }

@@ -96,7 +96,7 @@ function __processReport() {
   return {
     header: { glibcVersionRuntime: globalThis.__ttGlibc || undefined },
     get sharedObjects() {
-      __nodeSharedObjects ??= __execFileSync(process.execPath, ['-p', __NODE_SHARED_OBJECTS], { env: {}, encoding: 'utf8' });
+      __nodeSharedObjects ??= __execFileSync(globalThis.__ttNodeExecutable, ['-p', __NODE_SHARED_OBJECTS], { env: {}, encoding: 'utf8' });
       return JSON.parse(__nodeSharedObjects);
     },
   };

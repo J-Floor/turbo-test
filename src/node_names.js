@@ -89,7 +89,7 @@ Object.defineProperty(__module, 'globalPaths', {
   get() {
     const home = process.env.HOME;
     const own = home ? [__path.resolve(home, '.node_modules'), __path.resolve(home, '.node_libraries')] : [];
-    return [...own, __path.resolve(process.execPath, '..', '..', 'lib', 'node')];
+    return [...own, __path.resolve(globalThis.__ttNodeExecutable, '..', '..', 'lib', 'node')];
   },
   set(value) { Object.defineProperty(__module, 'globalPaths', __enumerableValue(value)); },
   enumerable: true, configurable: true,
