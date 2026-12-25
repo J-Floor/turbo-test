@@ -82,6 +82,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
   under way.
 - An async `fs` call that waits for somebody else, such as the opening of a named pipe or a read of a pipe, no longer
   holds up the event loop. The program can now be the other end itself.
+- `fs.write(fd, text, 'utf8')` and the other forms of `write` no longer take what is no position for the start of the
+  file: they write at the current position. A `read` refuses such a position.
 - Immediates, due timers and finished work (a hash, a file) that are ready all run before the loop looks at its
   sockets again, so the reply to a request no longer overtakes them. The callbacks of `zlib`, file streams and
   `crypto.randomBytes` count as finished work too.

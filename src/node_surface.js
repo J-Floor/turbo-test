@@ -321,9 +321,10 @@ const __checkBuffers = (buffers) => {
 };
 const __vectorSync = (one) => (fd, buffers, position) => {
   __checkBuffers(buffers);
+  const start = __fsPosition(position);
   let total = 0;
   for (const buffer of buffers) {
-    const count = one(fd, buffer, 0, buffer.byteLength, typeof position === 'number' ? position + total : null);
+    const count = one(fd, buffer, 0, buffer.byteLength, start < 0 ? null : start + total);
     total += count;
     if (count < buffer.byteLength) break;
   }

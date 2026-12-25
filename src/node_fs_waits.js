@@ -26,14 +26,14 @@ const __bytesPart = (view, offset, length) => {
 const __fdReadWait = (fd, ...args) => {
   const { buffer, offset, length, position } = __readArgs(...args);
   const part = __bytesPart(buffer, offset, length);
-  return __fsWait(() => globalThis.__ttFsWaitRead(fd, part.length, __fsPosition(position)), (bytesRead) => ({ bytesRead, buffer }), part);
+  return __fsWait(() => globalThis.__ttFsWaitRead(fd, part.length, position), (bytesRead) => ({ bytesRead, buffer }), part);
 };
 // None for the runner's own three descriptors: a write to them takes its place among the lines of the report.
 const __fdWriteWait = (fd, data, ...rest) => {
   if (fd <= 2) return undefined;
   const { view, offset, length, position } = __writeArgs(data, ...rest);
   const part = __bytesPart(view, offset, length);
-  return __fsWait(() => globalThis.__ttFsWaitWrite(fd, part, __fsPosition(position)), (bytesWritten) => ({ bytesWritten, buffer: data }));
+  return __fsWait(() => globalThis.__ttFsWaitWrite(fd, part, position), (bytesWritten) => ({ bytesWritten, buffer: data }));
 };
 // readv and writev: one call for all the buffers
 const __fdReadvWait = (fd, buffers, position) => {

@@ -49,9 +49,24 @@ const __viewArgs = (view, offset, length, position) => {
 const __readArgs = (buffer, ...rest) => {
   if (__isOptions(buffer)) return __readArgs(buffer.buffer, buffer);
   if (buffer === undefined) buffer = Buffer.alloc(16384);
-  return { buffer, ...__viewArgs(buffer, ...rest) };
+  const { offset, length, position } = __viewArgs(buffer, ...rest);
+  return { buffer, offset, length, position: __fsReadPosition(position, length) };
 };
-const __fsPosition = (position) => (position === null || position === undefined ? -1 : Number(position));
+// Where a write, a readv or a writev goes: only a whole number of 0 or more is a place in the file, and
+// anything else (such as the encoding of write(fd, string, encoding)) is the current position, -1.
+const __fsPosition = (position) => (Number.isSafeInteger(position) && position >= 0 ? position : -1);
+// A read refuses what is no position.
+const __fsReadPosition = (position, length) => {
+  if (position === null || position === undefined) return -1;
+  if (typeof position === 'bigint') return __fsBigPosition(position, 2n ** 63n - 1n - BigInt(Math.trunc(length) || 0));
+  if (typeof position === 'number') return __fsInteger(position, 'position', -1, Number.MAX_SAFE_INTEGER);
+  throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "position" argument must be of type bigint or integer.' + __usageReceived(position));
+};
+const __fsBigPosition = (position, last) => {
+  if (position >= -1n && position <= last) return Number(position);
+  const received = String(position).replace(/\B(?=(\d{3})+$)/g, '_');
+  throw __fsArgumentError('ERR_OUT_OF_RANGE', `The value of "position" is out of range. It must be >= -1 && <= ${last}. Received ${received}n`, RangeError);
+};
 const __checkRange = (view, offset, length) => {
   if (!(offset >= 0 && length >= 0 && offset + length <= view.byteLength)) throw __fsArgumentError('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
 };
@@ -65,7 +80,7 @@ const __fdChecked = (fd) => {
 // the descriptor calls shared by FileHandle, the *Sync forms and the callback API (turbo-test#433)
 const __fdTransfer = (native, fd, view, offset, length, position) => {
   __checkRange(view, offset, length);
-  return __fsNative(native, 'read')(fd, __bytesView(view), offset, length, __fsPosition(position));
+  return __fsNative(native, 'read')(fd, __bytesView(view), offset, length, position);
 };
 const __fdRead = (fd, ...args) => {
   const { buffer, offset, length, position } = __readArgs(...args);
@@ -73,9 +88,12 @@ const __fdRead = (fd, ...args) => {
 };
 // write(buffer, offset, length, position) / write(buffer, options) / write(string, position, encoding)
 const __writeArgs = (data, offset, length, position) => {
-  if (typeof data !== 'string') return { view: data, ...__viewArgs(data, offset, length, position) };
+  if (typeof data !== 'string') {
+    const args = __viewArgs(data, offset, length, position);
+    return { ...args, view: data, position: __fsPosition(args.position) };
+  }
   const view = Buffer.from(data, length || 'utf8');
-  return { view, offset: 0, length: view.length, position: offset };
+  return { view, offset: 0, length: view.length, position: __fsPosition(offset) };
 };
 const __fdWrite = (fd, data, ...rest) => {
   const { view, offset, length, position } = __writeArgs(data, ...rest);
@@ -84,14 +102,14 @@ const __fdWrite = (fd, data, ...rest) => {
 // the rest of the file from the current position
 const __fdReadAll = (fd, options) => {
   const chunks = [];
-  for (let chunk = Buffer.alloc(65536), n; (n = __fdTransfer('__fs_read', fd, chunk, 0, chunk.length, null)) > 0; chunk = Buffer.alloc(65536)) chunks.push(chunk.subarray(0, n));
+  for (let chunk = Buffer.alloc(65536), n; (n = __fdTransfer('__fs_read', fd, chunk, 0, chunk.length, -1)) > 0; chunk = Buffer.alloc(65536)) chunks.push(chunk.subarray(0, n));
   const all = Buffer.concat(chunks), encoding = __encodingOf(options);
   return encoding ? all.toString(encoding) : all;
 };
 // every byte, at the current position (the end in append mode)
 const __fdWriteAll = (fd, data, options) => {
   const bytes = __bytesOf(data, __encodingOf(options));
-  for (let done = 0; done < bytes.byteLength;) done += __fdTransfer('__fs_write', fd, bytes, done, bytes.byteLength - done, null);
+  for (let done = 0; done < bytes.byteLength;) done += __fdTransfer('__fs_write', fd, bytes, done, bytes.byteLength - done, -1);
 };
 const __handleResult = (result) => ({ __proto__: null, ...result });
 const __fdReading = __fsPromiseForms(__fdReadWait, __fdRead, __handleResult);
