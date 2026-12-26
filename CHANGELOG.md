@@ -7,6 +7,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Added
 
+- With `--node-features 24`, what Node 24 does with keys: the callback of `crypto.diffieHellman` and encoded keys as its
+  arguments, the `context` of an Ed25519 signature, and its checks of JWK and of points of small order.
 - `pauseOnConnect` of `net.createServer`, and a socket or a pipe of another child in the `stdio` of `spawn` (Unix).
 - `worker_threads.Worker` runs workers, each in a Node process of its own. A Worker that is created with a
   `SharedArrayBuffer` or a `MessagePort` in its `workerData` runs on a thread of the test process instead, so
@@ -78,6 +80,10 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- The key functions of `node:crypto` check their arguments as Node does, in its order and with its codes. They read
+  PKCS#8 of version 2, a PEM with text around it, an `ArrayBuffer` and a text with an `encoding`, and
+  `generateKeyPair` writes JWK. An error of `sign` or `verify` goes to their callback. `crypto.diffieHellman` throws
+  when it gets a callback that it would not call, which is without `--node-features 24`.
 - The errors of `node:crypto` and the other modules name a wrong value as Node does: a long text is shortened to its
   first 25 characters, and of a buffer or another object only the kind is shown.
 - Test tags follow Vitest: a test has one mode (only, then skip, then todo) of the merged options of its describes,

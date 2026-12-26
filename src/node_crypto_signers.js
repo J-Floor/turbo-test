@@ -39,21 +39,21 @@ function __signNatively({ record, digest, der }) {
 }
 // how a key signs: by the RSA code of the part, or by the native operation `name`
 function __signPlan(input, record, algorithm) {
-  const encoding = __keyDsaEncoding(input, record);
-  if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return { operation: (name) => name }; }
+  const encoding = __keyDsaEncoding(input) === 'ieee-p1363' && record.algorithm === 'ec' ? '-p1363' : '';
+  if (__okpIs(record.algorithm)) { __okpCheckSigning(record.algorithm, algorithm); return { operation: (name) => name }; }
   const pss = __signPss(input, record), digest = __signDigest(algorithm, `Invalid digest: ${__shownText(algorithm)}`);
   if (record.algorithm === 'rsa' && (pss || !__keyHashName(digest))) return { rsa: true, digest, pss };
   return { operation: (name) => __signNatively({ record, digest, der: name + encoding }) };
 }
-function __signBytes(input, record, algorithm, data) {
+function __signBytes(input, record, algorithm, data, context) {
   const { rsa, digest, pss, operation } = __signPlan(input, record, algorithm);
   if (rsa) return __part('crypto').rsaSign(record, digest, data, pss);
-  return Buffer.from(__keyBackend(record.algorithm)(operation('sign'), data, record.der));
+  return Buffer.from(__keyBackend(record.algorithm)(operation('sign'), data, record.der, context));
 }
-function __verifyBytes(input, record, algorithm, data, signature) {
+function __verifyBytes(input, record, algorithm, data, signature, context) {
   const { rsa, digest, pss, operation } = __signPlan(input, record, algorithm);
   if (rsa) return __part('crypto').rsaVerify(record, digest, data, signature, pss);
-  return __keyBackend(record.algorithm)(operation('verify'), data, record.der, signature);
+  return __keyBackend(record.algorithm)(operation('verify'), data, record.der, signature, context);
 }
 // the result of `compute`, or with a callback its outcome from the event loop
 function __cryptoResult(callback, compute) {
@@ -65,20 +65,49 @@ function __cryptoResult(callback, compute) {
 function __cryptoOptionalCallback(callback) {
   if (callback !== undefined && typeof callback !== 'function') throw __usageTypeError('callback', 'argument', 'function', callback);
 }
-const __signOneShot = function signOneShot(algorithm, data, key, callback) {
+// The `context` of a key argument, which Node has from version 24 on; one of no bytes is none.
+function __signContext(input) {
+  const context = __keysOfNode24() ? input?.context : undefined;
+  if (context === undefined) return undefined;
+  if (!ArrayBuffer.isView(context)) throw __keyArgType('options.context', 'an instance of Buffer, TypedArray, or DataView', context);
+  if (context.byteLength > 255) throw __codecError(RangeError, 'ERR_OUT_OF_RANGE', 'context string must be at most 255 bytes');
+  return context.byteLength ? new Uint8Array(__keyData(context)) : undefined;
+}
+// What sign and verify check in Node's order, before the key is read. An error of the signature itself
+// comes later: with a callback, to the callback.
+function __signStart(algorithm, callback, data) {
   if (algorithm != null) __cryptoText('algorithm', algorithm);
   __cryptoOptionalCallback(callback);
-  const bytes = new Uint8Array(__cryptoBytes('data', data)), record = __signKey(key, 'key');
-  __signPlan(key, record, algorithm);
-  return __cryptoResult(callback, () => __signBytes(key, record, algorithm, bytes));
+  return new Uint8Array(__cryptoBytes('data', data));
+}
+function __signOptions(key) {
+  __keyDsaEncoding(key);
+  for (const name of ['padding', 'saltLength']) __signInteger(key, name);
+  return __signContext(key);
+}
+function __signCheckDigest(algorithm) {
+  if (algorithm != null) __signDigest(algorithm, `Invalid digest: ${__shownText(algorithm)}`);
+}
+function __signCheckContext(record, context) {
+  if (context && record.algorithm !== 'ed25519') throw __codecError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'Context parameter is unsupported');
+}
+const __signOneShot = function signOneShot(algorithm, data, key, callback) {
+  const bytes = __signStart(algorithm, callback, data), context = __signOptions(key);
+  const record = __signKey(key, 'key');
+  __signCheckDigest(algorithm);
+  return __cryptoResult(callback, () => {
+    __signCheckContext(record, context);
+    return __signBytes(key, record, algorithm, bytes, context);
+  });
 };
 const __verifyOneShot = function verifyOneShot(algorithm, data, key, signature, callback) {
-  if (algorithm != null) __cryptoText('algorithm', algorithm);
-  __cryptoOptionalCallback(callback);
-  const bytes = new Uint8Array(__cryptoBytes('data', data)), given = new Uint8Array(__cryptoBytes('signature', signature));
-  const record = __publicRecord(__keyArgument(key));
-  __signPlan(key, record, algorithm);
-  return __cryptoResult(callback, () => __verifyBytes(key, record, algorithm, bytes, given));
+  const bytes = __signStart(algorithm, callback, data), context = __signOptions(key);
+  const given = new Uint8Array(__cryptoBytes('signature', signature)), record = __publicRecord(__keyArgument(key));
+  __signCheckDigest(algorithm);
+  return __cryptoResult(callback, () => {
+    __signCheckContext(record, context);
+    return __verifyBytes(key, record, algorithm, bytes, given, context);
+  });
 };
 
 // what a Sign or Verify has got so far

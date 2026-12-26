@@ -35,10 +35,10 @@ function __webOkpRawDer(spec, type, bytes) {
   return __okpWrap(spec.curve, type, bytes);
 }
 function __webOkpEncodedDer(spec, type, bytes) {
-  const curve = __okpMatch(bytes, type);
-  if (!curve) __webOkpFail('Invalid keyData');
-  if (curve !== spec.curve) __webOkpFail('Invalid key type');
-  return Buffer.from(bytes);
+  const found = __okpRead(bytes, type);
+  if (!found) __webOkpFail('Invalid keyData');
+  if (found.algorithm !== spec.curve) __webOkpFail('Invalid key type');
+  return __okpWrap(found.algorithm, type, found.raw);
 }
 const __WEB_OKP_FORMATS = {
   raw: ['public', __webOkpRawDer],

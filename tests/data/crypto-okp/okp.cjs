@@ -127,7 +127,7 @@ testCase('a private key stands in for the public key and equals compares key byt
   const a = crypto.generateKeyPairSync('x25519'); const b = crypto.generateKeyPairSync('x25519');
   const viaPublic = crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey });
   assert.equal(crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.privateKey }).equals(viaPublic), true);
-  assert.equal(crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey }, () => {}).equals(viaPublic), true);
+  assert.equal(crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey }, undefined).equals(viaPublic), true);
   assert.equal(a.publicKey.equals(crypto.createPublicKey(a.privateKey)), true);
   assert.equal(a.publicKey.equals(b.publicKey), false);
   assert.equal(a.publicKey.equals(a.privateKey), false);
