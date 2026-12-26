@@ -50,6 +50,14 @@ test('after WebAssembly has been compiled, next to timers', () => order((act) =>
   for (let run = 0; run < 30; run += 1) setTimeout(() => {}, 1 + (run % 6));
   return WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(act);
 }));
+// more finished modules than one turn of the loop takes
+test('after one of many WebAssembly modules has been compiled, next to timers', () => order((act) => {
+  for (let run = 0; run < 6; run += 1) setTimeout(() => {}, 1 + run);
+  const modules = Array.from({ length: 400 }, () => WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])));
+  const start = performance.now();
+  while (performance.now() - start < 8);
+  return Promise.all([...modules, modules[200].then(act)]);
+}));
 test('after a text has been packed', () => order((act) => new Promise((resolve) => zlib.gzip('x', () => { act(); resolve(); }))));
 test('after a piece of a file stream', () => order((act) => told(fs.createReadStream(__filename), 'data', act)));
 test('after a piece has been written to a file stream', async () => {

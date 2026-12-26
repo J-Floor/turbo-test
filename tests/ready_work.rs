@@ -18,7 +18,7 @@ fn a_wait_counts_once() {
 #[test]
 fn it_comes_before_the_sockets_after_other_events_too() {
     let file = include_str!("data/ready-work/sources.test.cjs");
-    modes::matches_node("ready-sources", &[("sources.test.cjs", file)], 16);
+    modes::matches_node("ready-sources", &[("sources.test.cjs", file)], 17);
 }
 
 #[test]

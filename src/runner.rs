@@ -17886,6 +17886,19 @@ fn run_v8_tasks(mut next: impl FnMut() -> bool) -> V8Tasks {
     ran
 }
 
+thread_local! {
+    /// V8 may have more tasks: the handles have their turn before those.
+    static OWES_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Hands over what the open handles have now. What that has made ready comes before the next look.
+fn look_without_wait(scope: &mut v8::PinScope, global: v8::Local<v8::Object>) {
+    if poll_handles(scope, global, Some(0.0)) == Some(true) {
+        drain_microtasks(scope, global);
+    }
+    call_global_bool(scope, global, "__ttLooked");
+}
+
 /// Run one macrotask: a pending native-addon callback for this thread first, else what the sources
 /// of `pace_backend_io` have, and the runtime's `__stepMacro`. Returns `true` when something ran and the outer
 /// loop should spin again, `false` when nothing was pending.
@@ -17897,18 +17910,15 @@ fn step_macrotask(
     if call_global_bool(scope, global, "__ttTimerPhase") {
         return call_global_bool(scope, global, "__stepMacro");
     }
-    let tasks = pump_v8_platform(scope);
-    if tasks == V8Tasks::All || crate::napi_host::run_native_task(scope) {
-        call_global_bool(scope, global, "__ttFinished");
+    if OWES_LOOK.take() {
+        look_without_wait(scope, global);
         return true;
     }
-    // no wait for a timer or a handle while V8 has tasks: only what is due now has its turn
-    if tasks == V8Tasks::Some && call_global_number(scope, global, "__ttNextWait") != 0.0 {
-        if poll_handles(scope, global, Some(0.0)) == Some(true) {
-            drain_microtasks(scope, global);
-        }
-        // what that has made ready comes before the next look
-        call_global_bool(scope, global, "__ttLooked");
+    let tasks = pump_v8_platform(scope);
+    OWES_LOOK.set(tasks == V8Tasks::Some);
+    let native = tasks != V8Tasks::All && crate::napi_host::run_native_task(scope);
+    if tasks != V8Tasks::None || native {
+        call_global_bool(scope, global, "__ttFinished");
         return true;
     }
     let progressed = pace_backend_io(scope, global);
