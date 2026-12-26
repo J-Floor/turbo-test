@@ -39,6 +39,12 @@ export interface TestOptions {
   retry?: number;
   repeats?: number;
   concurrent?: boolean;
+  skip?: boolean;
+  only?: boolean;
+  todo?: boolean;
+  fails?: boolean;
+  /** Merged into `task.meta` over the enclosing describes'. */
+  meta?: Record<string, unknown>;
 }
 
 // `it.each` typing — lifted verbatim from vitest (`@vitest/runner`'s `ExtractEachCallbackArgs` /
@@ -112,7 +118,10 @@ export interface TestAPI {
   override(fixtures: Record<string,unknown>): void;
   only: TestAPI;
   skip: TestAPI;
-  todo: (name: string, fn?: TestFunction) => void;
+  todo: {
+    (name: string, fn?: TestFunction): void;
+    (name: string, options: TestOptions, fn?: TestFunction): void;
+  };
   concurrent: TestAPI;
   fails: TestAPI;
   failing: FailingAPI;

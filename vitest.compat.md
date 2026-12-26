@@ -23,7 +23,7 @@ imports are supported. See [CLI and discovery](docs/CLI.md), [configuration](doc
 
 | Area | Tested scope |
 | --- | --- |
-| Tests and hooks | Nested suites, selection, parameterized tests, retries, skip/fail modes, task context, and supported `aroundEach`/`aroundAll` lifecycle forms. |
+| Tests and hooks | Nested suites, selection, parameterized tests, test options (also of describes, inherited by their tests), retries, skip/fail modes, task context, and supported `aroundEach`/`aroundAll` lifecycle forms. |
 | Assertions | Chai-backed expect, custom/soft assertions, independent local expect state, assertion counts, awaited promise assertions and failure tracking for unawaited assertions. |
 | Polling | Hard deadlines, timeout cancellation and cancellation context. A late successful callback does not erase a timeout. |
 | Fixtures | Dependency injection, test/worker scope, automatic fixtures, option tuples and setup/body/cleanup lifetimes. Unsupported forms fail explicitly. |

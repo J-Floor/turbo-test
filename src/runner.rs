@@ -13230,6 +13230,8 @@ pub struct TestCase {
     pub note: String,
     /// Its `ctx.annotate()` calls, in order (turbo-test#96).
     pub annotations: Vec<Annotation>,
+    /// Its `task.meta` as JSON (vitest's JSON `meta`); empty for none.
+    pub meta: String,
 }
 
 /// A test annotation (`ctx.annotate(message, type)`): where it was made in the test file
@@ -14971,6 +14973,7 @@ fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Objec
         logs: pairs_of(scope, o, "logs"),
         errors: errors_of(scope, o),
         note: text(scope, "note"),
+        meta: text(scope, "meta"),
         annotations: string_tuples(scope, o, "annotations")
             .into_iter()
             .map(|a| {

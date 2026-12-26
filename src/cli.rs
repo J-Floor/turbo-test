@@ -1016,6 +1016,13 @@ fn snapshot_summary(files: &[PathBuf], res: &[FileResult], did_update: bool) -> 
     )
 }
 
+/// A test's `meta` object, as JSON.
+fn meta_json(t: &TestCase) -> &str {
+    Some(t.meta.as_str())
+        .filter(|meta| !meta.is_empty())
+        .unwrap_or("{}")
+}
+
 /// One `assertionResults` entry, in vitest 4.1.12's key order (`duration` only for a test that
 /// ran, `location` only under `includeTaskLocation`).
 fn assertion_result(t: &TestCase) -> String {
@@ -1033,7 +1040,7 @@ fn assertion_result(t: &TestCase) -> String {
         String::new()
     };
     format!(
-        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{{}},\"tags\":[]}}",
+        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{},\"tags\":[]}}",
         json_strs(&t.ancestors),
         json_str(&full.join(" ")),
         json_str(&t.status),
@@ -1046,6 +1053,7 @@ fn assertion_result(t: &TestCase) -> String {
                 .collect();
             format!("[{}]", items.join(","))
         },
+        meta_json(t),
     )
 }
 

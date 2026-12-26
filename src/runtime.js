@@ -9765,6 +9765,11 @@ function __eachCases(cases, targs) {
   }
   return rows;
 }
+// one row's task; without a handler it has no function (vitest: a todo)
+function __registerRow(register, title, opts, handler, fn) {
+  if (typeof handler === 'function') register(title, fn, opts);
+  else register(title, opts);
+}
 // `.each`: one task per row, the row spread into the handler when every row is an array. A file
 // with Jest's behaviour (a Jest project, or `--compat jest`) gets jest-each's instead.
 function __each(register, cases, targs) {
@@ -9783,8 +9788,7 @@ function __each(register, cases, targs) {
       const items = Array.isArray(row) ? row : [row];
       const args = spread ? items : [row];
       // the handler gets the row only, never the test context (vitest)
-      const fn = () => (typeof handler === 'function' ? handler(...args) : undefined);
-      register(__formatTitle(title, items, idx), fn, opts);
+      __registerRow(register, __formatTitle(title, items, idx), opts, handler, () => handler(...args));
     });
     __inEach = outer;
   };
@@ -9801,8 +9805,8 @@ function __for(register, cases, targs, isSuite) {
     const handler = fnFirst ? a : b;
     const opts = fnFirst ? b : a;
     cases.forEach((item, idx) => {
-      const fn = (ctx) => (typeof handler !== 'function' ? undefined : isSuite ? handler(item) : handler(item, ctx));
-      register(__formatTitle(title, item == null ? [] : Array.isArray(item) ? item : [item], idx), fn, opts);
+      const fn = isSuite ? () => handler(item) : (ctx) => handler(item, ctx);
+      __registerRow(register, __formatTitle(title, item == null ? [] : Array.isArray(item) ? item : [item], idx), opts, handler, fn);
     });
   };
 }
@@ -9967,9 +9971,25 @@ globalThis.__ttScopeBind = (file, get, set) => {
 const root = { name: '', tasks: [], suite: true, hooks: { be: [], ae: [], ba: [], aa: [] }, parent: null };
 let current = root;
 
+const __defined = (o) => Object.fromEntries(Object.entries(o).filter(([, value]) => value !== undefined));
+// A test's options (vitest's `task`): its describes', then its own, which the call's chain (`chain`:
+// `{ skip: true }` for it.skip) comes before. `meta` merges.
+function __testOptions(o, chain) {
+  const parent = __parentOpts(current);
+  return { ...parent, ...chain, ...__defined(o), meta: { ...parent.meta, ...o.meta } };
+}
+// the one mode of a test: `only`, then `skip`, then `todo` (also a test without a function; Jest's
+// runs)
+function __testMode(options, fn) {
+  if (options.only) return 'only';
+  if (options.skip) return 'skip';
+  return options.todo || !(fn || globalThis.__ttJestProject) ? 'todo' : 'run';
+}
+
 // A describe's options object (`describe(name, { repeats }, fn)`) is merged over its enclosing
 // suite's, and its tests inherit them (vitest's createSuite / createTest).
-const __suiteOptions = (a, b) => (a && typeof a === 'object' ? a : b && typeof b === 'object' ? b : {});
+// (Jest's describe has no timeout)
+const __suiteOptions = (a, b) => (a && typeof a === 'object' ? a : __normTestOptsForFn(globalThis.__ttJestProject ? undefined : b));
 // `.concurrent` / `.sequential` (turbo-test#256): the modifier of the call being made (vitest's
 // chainable context), read by describe / the test collector (not inside a describe's body)
 let __chain = '';
@@ -9998,21 +10018,31 @@ const __parentOpts = (s) => s.opts || (globalThis.__TT_SEQUENCE_CONCURRENT ? { c
 // Suite is concurrent per own/chain/sequential=false; dual for __suiteSelfSeq.
 function __suiteSelfCon(own, chain) { return !!own.concurrent || chain === 'concurrent' || own.sequential === false; }
 function __suiteSelfSeq(own, chain) { return !!own.sequential || chain === 'sequential' || own.concurrent === false; }
+const __inheritOptions = (parent, own) => ({ ...parent, ...__defined(own), meta: { ...parent.meta, ...own.meta } });
 function __suiteOpts(parent, own, chain) {
   const cs = __suiteSelfCon(own, chain);
   const ss = __suiteSelfSeq(own, chain);
-  const o = { ...__parentOpts(parent), ...own };
+  const o = __inheritOptions(__parentOpts(parent), own);
   const isC = !!(cs || (o.concurrent && !ss));
   const isS = !!(ss || (o.sequential && !cs));
   o.concurrent = isC && !isS;
   o.sequential = isS && !isC;
   return o;
 }
-function describe(name, a, b) {
+// a describe's one mode, from the call's chain (`chained`) or its options: `only`, `skip`, `todo`
+function __setSuiteMode(suite, chained) {
+  const mode = ['only', 'skip', 'todo'].find((m) => m === chained || suite.opts[m]);
+  if (mode === 'only') suite.only = __tt.hasOnly = true;
+  else if (mode) suite.mode = mode;
+}
+function describe(name, a, b) { return __describe(name, a, b); }
+function __describe(name, a, b, chained) {
   const chain = __chain;
   const fn = typeof a === 'function' ? a : (typeof b === 'function' ? b : () => {});
-  const opts = __suiteOpts(current, __suiteOptions(a, b), chain);
+  const own = __suiteOptions(a, b);
+  const opts = __suiteOpts(current, own, chain);
   const suite = { name, tasks: [], suite: true, hooks: { be: [], ae: [], ba: [], aa: [] }, parent: current, opts, concurrent: opts.concurrent };
+  __setSuiteMode(suite, chained);
   current.tasks.push(suite);
   const prev = current;
   current = suite;
@@ -10024,25 +10054,25 @@ function describe(name, a, b) {
 // found in file" check (see __tt.run) — count it so such a file is not reported as empty.
 // describe.skip / describe.todo collect their block (vitest runs the callback at collection) in
 // `skip` / `todo` mode: its tests are reported skipped / todo and nothing in it runs (#63).
-describe.skip = (name, a, b) => { describe(name, a, b).mode = 'skip'; };
-describe.only = (name, a, b) => { __tt.hasOnly = true; describe(name, a, b).only = true; };
-describe.todo = (name, a, b) => { describe(name, a, b).mode = 'todo'; };
+describe.skip = (name, a, b) => { __describe(name, a, b, 'skip'); };
+describe.only = (name, a, b) => { __describe(name, a, b, 'only'); };
+describe.todo = (name, a, b) => { __describe(name, a, b, 'todo'); };
 describe.skipIf = (cond) => (cond ? describe.skip : describe);
 describe.runIf = (cond) => (cond ? describe : describe.skip);
 describe.each = (cases, ...targs) => __each(describe, cases, targs);
 describe.only.each = (cases, ...targs) => __each(describe.only, cases, targs);
 describe.skip.each = (cases, ...targs) => __each(describe.skip, cases, targs);
 describe.for = (cases, ...targs) => __for(describe, cases, targs, true);
+describe.skip.for = (cases, ...targs) => __for(describe.skip, cases, targs, true);
 // Supports both vitest signatures: it(name, fn, opts) and it(name, opts, fn).
 function __normTestOptsForFn(b) {
   if (typeof b === 'object' && b) return b;
   if (typeof b === 'number') return { timeout: b };
   return {};
 }
-function __normTest(a, b) {
+function __normTestArgs(a, b) {
   if (typeof a === 'function') return { fn: a, o: __normTestOptsForFn(b) };
-  if (typeof a === 'object' && a) return { fn: typeof b === 'function' ? b : () => {}, o: a };
-  return { fn: typeof b === 'function' ? b : () => {}, o: {} };
+  return { fn: typeof b === 'function' ? b : undefined, o: typeof a === 'object' && a ? a : {} };
 }
 // Default per-test timeout (ms): `--testTimeout` (host → globalThis.__TT_DEFAULT_TIMEOUT) else
 // vitest's 5000ms default. A test's own `{ timeout }` overrides this in runSuite.
@@ -10063,47 +10093,63 @@ function __defaultTimeout() {
 let __inEach = false;
 // whether a test runs concurrently (vitest's createTest): `.concurrent` / `.sequential`, else
 // its own / its suite's `concurrent`, else not `sequential` under `sequence.concurrent`
-function __testConcurrent(own, chain) {
+function __testConcurrent(o, chain) {
   if (chain) return chain === 'concurrent';
-  const o = { ...__parentOpts(current), ...own };
   return o.concurrent != null ? !!o.concurrent : !o.sequential && !!globalThis.__TT_SEQUENCE_CONCURRENT;
 }
+// a test that has to run (`only`) without a function fails, as vitest's; Jest's passes
+const __noTestFn = () => {
+  if (!globalThis.__ttJestProject) throw new Error('Test function is not found. Did you add it using `setFn`?');
+};
+// (`wrap`: test.extend's, with the fixtures)
+const __testFn = (fn, wrap) => (fn && wrap ? wrap(fn, current) : fn || __noTestFn);
 let __testSeq = 0;
-function __addTest(t) {
-  t.seq = __testSeq++;
-  if (globalThis.__TT_TASK_LOCATION) t.location = globalThis.__ttCallSite();
-  // where it was registered: a timeout's stack (vitest's `STACK_TRACE_ERROR`, turbo-test#102)
-  t.stackTrace = new Error('STACK_TRACE_ERROR');
-  if (__inEach) t.each = true;
-  // `repeats` from the enclosing describe's options (turbo-test#257)
-  if (t.repeats === undefined && current.opts) t.repeats = current.opts.repeats;
-  t.concurrent = __testConcurrent(t.own || {}, __chain);
+function __addTest(name, a, b, chain, { wrap, failing } = {}) {
+  const { fn, o } = __normTestArgs(a, b);
+  const options = __testOptions(o, chain);
+  const mode = __testMode(options, fn);
+  const { retry, repeats, timeout, meta } = options;
+  const t = {
+    name, fn: __testFn(fn, wrap), retry, repeats, timeout, meta, failing,
+    skip: mode === 'skip' || mode === 'todo', todo: mode === 'todo', only: mode === 'only', fails: !!options.fails,
+    concurrent: __testConcurrent(options, __chain), seq: __testSeq++,
+    // where it was registered: a timeout's stack (vitest's `STACK_TRACE_ERROR`, turbo-test#102)
+    stackTrace: new Error('STACK_TRACE_ERROR'),
+  };
+  __noteTest(t);
   current.tasks.push(t);
 }
-function it(name, a, b) {
-  const { fn, o } = __normTest(a, b);
-  __addTest({ name, fn, skip: false, only: false, retry: o.retry || 0, repeats: o.repeats, own: o, timeout: o.timeout });
+function __noteTest(t) {
+  if (globalThis.__TT_TASK_LOCATION) t.location = globalThis.__ttCallSite();
+  if (__inEach) t.each = true;
+  if (t.only) __tt.hasOnly = true;
 }
-it.skip = (name, a, b) => __addTest({ name, fn: __normTest(a, b).fn, skip: true });
-it.todo = (name) => __addTest({ name, fn: () => {}, skip: true, todo: true });
-it.only = (name, a, b) => { __tt.hasOnly = true; const { fn, o } = __normTest(a, b); __addTest({ name, fn, skip: false, only: true, retry: o.retry || 0, repeats: o.repeats, own: o, timeout: o.timeout }); };
+function it(name, a, b) { __addTest(name, a, b); }
+it.skip = (name, a, b) => __addTest(name, a, b, { skip: true });
+it.todo = (name, a, b) => __addTest(name, a, b, { todo: true });
+it.only = (name, a, b) => __addTest(name, a, b, { only: true });
 it.each = (cases, ...targs) => __each(it, cases, targs);
 it.only.each = (cases, ...targs) => __each(it.only, cases, targs);
 it.skip.each = (cases, ...targs) => __each(it.skip, cases, targs);
 it.for = (cases, ...targs) => __for(it, cases, targs);
-it.skipIf = (cond) => (name, fn) => __addTest({ name, fn, skip: !!cond, only: false, retry: 0 });
-it.runIf = (cond) => (name, fn) => __addTest({ name, fn, skip: !cond, only: false, retry: 0 });
+// skipIf / runIf take the same arguments as `it` (options with timeout, retry included)
+const __conditionalTest = (skip) => (name, a, b) => __addTest(name, a, b, { skip });
+// the chain goes on as `it` does: `.each` / `.for` tables of the skipIf / runIf test
+function __conditionalChain(skip) {
+  const register = __conditionalTest(skip);
+  register.each = (cases, ...targs) => __each(register, cases, targs);
+  register.for = (cases, ...targs) => __for(register, cases, targs);
+  return register;
+}
+it.skipIf = (cond) => __conditionalChain(!!cond);
+it.runIf = (cond) => __conditionalChain(!cond);
 // it.fails: the test PASSES iff its body throws (runSuite inverts the outcome via `fails`).
-it.fails = (name, a, b) => { const { fn, o } = __normTest(a, b); __addTest({ name, fn, skip: false, only: false, retry: o.retry || 0, repeats: o.repeats, own: o, fails: true }); };
+it.fails = (name, a, b) => __addTest(name, a, b, { fails: true });
 // Jest's test.failing / test.only.failing / test.skip.failing and their `.each` (jest-circus
 // bindFailing, turbo-test#402): unlike it.fails, only the BODY is inverted (`failing`, see
 // __runFailingBody) — a throwing beforeEach / afterEach still fails the test, as in Jest.
 function __failing(mode) {
-  const failing = (name, a, b) => {
-    const { fn, o } = __normTest(a, b);
-    if (mode === 'only') __tt.hasOnly = true;
-    __addTest({ name, fn, skip: mode === 'skip', only: mode === 'only', retry: o.retry || 0, repeats: o.repeats, own: o, timeout: o.timeout, failing: true });
-  };
+  const failing = (name, a, b) => __addTest(name, a, b, mode && { [mode]: true }, { failing: true });
   failing.each = (cases, ...targs) => __each(failing, cases, targs);
   return failing;
 }
@@ -10135,9 +10181,9 @@ function __v5Extend(fixtures,parent) {
   // suite is the describe block the test was registered in (null for root); scoped overrides
   // registered on that suite or any ancestor take precedence (turbo-test#276).
   const wrap = (userFn, suite) => __v5FixtureWrapper(userFn,suite,base,ext);
-  const ext = (name, a, b) => { const { fn, o } = __normTest(a, b); __addTest({ name, fn: wrap(fn, current), skip: false, only: false, retry: o.retry || 0, repeats: o.repeats, own: o }); };
-  ext.skip = (name, a, b) => __addTest({ name, fn: wrap(__normTest(a, b).fn, current), skip: true });
-  ext.only = (name, a, b) => { __tt.hasOnly = true; const { fn, o } = __normTest(a, b); __addTest({ name, fn: wrap(fn, current), skip: false, only: true, retry: o.retry || 0, repeats: o.repeats, own: o }); };
+  const add = (chain) => (name, a, b) => __addTest(name, a, b, chain, { wrap });
+  const ext = add();
+  for (const mode of ['skip', 'only', 'todo', 'fails']) ext[mode] = add({ [mode]: true });
   ext.each = (cases, ...targs) => __each(ext, cases, targs);
   ext.for = (cases, ...targs) => __for(ext, cases, targs);
   ext.extend = (more) => __v5Extend(more,base);
@@ -10439,6 +10485,11 @@ function __printDiffOrStringify(received, expected) {
   }
   return __vdiff(expected, received, true) || '';
 }
+// a test's `meta` as JSON, with what the test itself put on its task; '' for none
+function __metaJson(t) {
+  const meta = t.task ? t.task.meta : t.meta;
+  try { return Object.keys(meta).length ? JSON.stringify(meta) : ''; } catch { return ''; }
+}
 function __testRecord(t, chain, status, extra) {
   return {
     name: chain.map((s) => s.name).filter(Boolean).concat(t.name).join(' > '),
@@ -10448,6 +10499,7 @@ function __testRecord(t, chain, status, extra) {
     status,
     duration_ms: 0,
     location: t.location,
+    meta: __metaJson(t),
     // its ctx.annotate() calls: [type, message, line, column] (turbo-test#96)
     annotations: t.task ? t.task.annotations.map((a) => [String(a.type), String(a.message), String(a.location ? a.location.line : 0), String(a.location ? a.location.column : 0)]) : [],
     ...extra,
@@ -10489,15 +10541,22 @@ function __suiteTaskOf(s, chain) {
   const parent = chain[chain.length - 1];
   const names = chain.slice(1).map((x) => x.name).concat(s.name);
   const up = chain.length > 1 ? __suiteTaskOf(parent, chain.slice(0, -1)) : undefined;
-  const task = { type: 'suite', name: s.name, id: `${(up || file).id}_${parent.tasks.indexOf(s)}`, mode: s.mode || 'run', file, suite: up, fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: Object.create(null), each: undefined, concurrent: undefined, shuffle: undefined, tags: [], result: undefined };
+  const task = { type: 'suite', name: s.name, id: `${(up || file).id}_${parent.tasks.indexOf(s)}`, mode: s.mode || 'run', file, suite: up, fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __taskMeta(s.opts), each: undefined, concurrent: undefined, shuffle: undefined, tags: [], result: undefined };
   Object.defineProperty(task, 'tasks', { enumerable: true, get: () => s.tasks.map((c) => (c.suite ? __suiteTaskOf(c, [...chain, s]) : __testTaskOf(c, [...chain, s]))) });
   s.task = task;
   return task;
 }
+// the `meta` that the options of a test or describe give its task
+const __taskMeta = (o) => Object.assign(Object.create(null), o.meta);
 // A test's task (`ctx.task`), created once (it outlives retries).
 function __taskTimeout(t) {
   return typeof t.timeout === 'number' ? t.timeout : __defaultTimeout();
 }
+// (vitest sets `concurrent` on a concurrent test only)
+const __taskOptions = (t) => ({
+  each: t.each || undefined, fails: t.fails || undefined, retry: t.retry || undefined, repeats: t.repeats,
+  ...(t.concurrent && { concurrent: true }),
+});
 function __testTaskOf(t, chain) {
   if (t.task) return t.task;
   const file = __fileTaskOf();
@@ -10506,8 +10565,8 @@ function __testTaskOf(t, chain) {
   const names = chain.slice(1).map((x) => x.name).concat(t.name);
   t.task = {
     type: 'test', name: t.name, id: `${(up || file).id}_${parent.tasks.indexOf(t)}`, mode: 'run', file, suite: up,
-    fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: Object.create(null),
-    each: t.each || undefined, fails: t.fails || undefined, retry: t.retry || undefined, repeats: t.repeats,
+    fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __taskMeta(t),
+    ...__taskOptions(t),
     timeout: __taskTimeout(t), shuffle: undefined,
     tags: [], annotations: [], artifacts: [], benchmarks: [], result: undefined,
   };
@@ -10784,8 +10843,10 @@ function __suiteHookError(suite, summary, suiteErrors, hook, e) {
 function __skipTestWhy(t, todo, skipAll, hookFailed, filtered) {
   return todo || hookFailed || skipAll || filtered || t.skip || t.notOnly;
 }
+// (a skipped test of a describe.todo stays skipped)
 function __computeTodo(t, hookFailed, skipAll, filtered) {
-  return !hookFailed && (skipAll === 'todo' || (!filtered && !!t.todo));
+  if (hookFailed) return false;
+  return t.todo ? !filtered : skipAll === 'todo' && !t.skip;
 }
 function __skipTest(t, chain, summary, label, skipAll, hookFailed, filtered) {
   const todo = __computeTodo(t, hookFailed, skipAll, filtered);
@@ -10845,9 +10906,9 @@ function __failAsJestHook(t, chain, summary, label, hookFailed) {
   summary.tests.push(__testRecord(t, chain, 'failed', { message: msg, failure_messages: [__failureMessage(e)], errors: [__errorInfo(e)] }));
   return true;
 }
-// retry: per-test `{ retry }` wins; else the global default (--retry → __TT_DEFAULT_RETRY).
+// retry: per-test `{ retry }` (0 too) wins; else the global default (--retry → __TT_DEFAULT_RETRY).
 function __testRetry(t) {
-  if (t.retry != null && t.retry > 0) return t.retry;
+  if (typeof t.retry === 'number') return Math.max(t.retry, 0);
   // jest.retryTimes(n) sets a per-file override; cleared in __ttResetForNextFile.
   if (typeof globalThis.__TT_JEST_RETRY === 'number' && globalThis.__TT_JEST_RETRY > 0) return globalThis.__TT_JEST_RETRY;
   return Number(globalThis.__TT_DEFAULT_RETRY) > 0 ? Number(globalThis.__TT_DEFAULT_RETRY) : 0;
