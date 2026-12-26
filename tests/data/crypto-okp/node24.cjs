@@ -23,6 +23,10 @@ testCase('Ed25519 signs with a context', async () => {
   assert.deepEqual([verify(plain, ''), verify(plain, 'foo')], [true, false]);
   assert.deepEqual(crypto.sign(null, text, { key: ed, context: Buffer.alloc(0) }), plain);
   assert.equal(verify(crypto.sign(null, text, { key: ed, context: Buffer.alloc(255) }), Buffer.alloc(255)), true);
+  // with a context the digest is not looked at
+  assert.deepEqual(crypto.sign('sha256', text, { key: ed, context: Buffer.from('foo') }), foo);
+  assert.equal(crypto.verify('sha512', text, { key, context: Buffer.from('foo') }, foo), true);
+  assert.match(failure(() => crypto.sign('sha256', text, { key: ed, context: Buffer.alloc(0) })), /ERR_OSSL_INVALID_DIGEST/);
 });
 
 testCase('a context is checked, and other keys have none', () => {
@@ -35,6 +39,8 @@ testCase('a context is checked, and other keys have none', () => {
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   assert.equal(sign(privateKey, Buffer.from('c')), 'Error ERR_CRYPTO_OPERATION_FAILED: Context parameter is unsupported');
   assert.equal(sign(privateKey, Buffer.alloc(0)), 'no error');
+  assert.equal(failure(() => crypto.createSign('sha256').update('a').sign({ key: privateKey, context: Buffer.from('c') })), 'no error');
+  assert.equal(failure(() => crypto.createSign('sha256').update('a').sign({ key: privateKey, context: 'c' })), 'no error');
 });
 
 testCase('no signature with a point of small order is valid', () => {
@@ -73,3 +79,16 @@ testCase('diffieHellman takes a callback and encoded keys', async () => {
   const zero = crypto.createPublicKey({ key: hex('302a300506032b656e032100' + '00'.repeat(32)), format: 'der', type: 'spki' });
   await assert.rejects(util.promisify(crypto.diffieHellman)({ privateKey: a.privateKey, publicKey: zero }), /failed during derivation/);
 });
+
+// Node 24 has the raw formats and turbo-test does not: it does not call them invalid.
+if (globalThis.__ttNodeFeatures) {
+  testCase('the raw key formats are named as not supported', () => {
+    for (const format of ['raw-public', 'raw-private', 'raw-seed']) {
+      const expected = `Error undefined: turbo-test: Key format ${format} is not supported`;
+      assert.equal(failure(() => ed.export({ format })), expected);
+      assert.equal(failure(() => crypto.createPrivateKey({ key: Buffer.alloc(32), format, asymmetricKeyType: 'ed25519' })), expected);
+      assert.equal(failure(() => crypto.generateKeyPairSync('ed25519', { publicKeyEncoding: { format } })), expected);
+    }
+    assert.match(failure(() => ed.export({ format: 'zz' })), /ERR_INVALID_ARG_VALUE/);
+  });
+}

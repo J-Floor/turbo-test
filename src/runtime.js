@@ -2922,7 +2922,7 @@ function __subtleHmacHash(algorithm) {
   const name = (typeof hash === 'string' ? hash : hash && hash.name || '').toUpperCase();
   const mapped = __subtleHmacHashes[name];
   if (mapped) return mapped;
-  throw new DOMException(`Unsupported HMAC hash: ${name || hash}`, 'NotSupportedError');
+  throw new DOMException(`Unsupported HMAC hash: ${__shownText(name || hash)}`, 'NotSupportedError');
 }
 function __subtleSecret(algorithm, extractable, usages, material) {
   return __subtleMakeKey('secret', algorithm, extractable, usages, material);
@@ -2996,13 +2996,13 @@ const __subtleCrypto = {
     const bytes = __subtleBytes(data);
     const hash = __subtleHmacHashes[name];
     if (hash) return __subtleCryptoBufferOf(__hashDigest(hash, bytes));
-    throw new DOMException(`Unrecognized algorithm name: ${name}`, 'NotSupportedError');
+    throw new DOMException(`Unrecognized algorithm name: ${__shownText(name)}`, 'NotSupportedError');
   },
   async importKey(format, keyData, algorithm, extractable, usages) {
     const name = __subtleAlgoName(algorithm);
     const backend = __subtleBackendOf(name);
     if (backend) return backend.importKey(format, keyData, name, extractable, usages, algorithm);
-    if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
+    if (format !== 'raw') throw new DOMException(`Unsupported key format: ${__shownText(format)}`, 'NotSupportedError');
     return __subtleSecretImport(name, __subtleBytes(keyData), algorithm, extractable, usages);
   },
   async generateKey(algorithm, extractable, usages) {
@@ -3011,7 +3011,7 @@ const __subtleCrypto = {
     if (backend) return backend.generate(name, extractable, usages, algorithm);
     if (name === 'HMAC') return __subtleGenerateHmac(algorithm, extractable, usages);
     if (__subtleAesNames.includes(name)) return __subtleGenerateAes(algorithm, extractable, usages);
-    throw new DOMException(`Unsupported key generation algorithm: ${name}`, 'NotSupportedError');
+    throw new DOMException(`Unsupported key generation algorithm: ${__shownText(name)}`, 'NotSupportedError');
   },
   async deriveBits(algorithm, key, length) { return __subtleKeyBits(algorithm, key, length, 'deriveBits'); },
   deriveKey: __subtleDeriveKey,

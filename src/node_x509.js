@@ -8,7 +8,7 @@ function __x509Input(input) {
 function __x509Der(input) {
   const bytes = __x509Input(input);
   if (bytes[0] === 0x30) return bytes;
-  const match = /-----BEGIN ((?:X509 |TRUSTED )?CERTIFICATE)-----\s+([A-Za-z0-9+/=\s]+)-----END \1-----/.exec(new TextDecoder().decode(bytes));
+  const match = /-----BEGIN ((?:X509 |TRUSTED )?CERTIFICATE)-----(\s[A-Za-z0-9+/=\s]+)-----END \1-----/.exec(new TextDecoder().decode(bytes));
   return match ? Buffer.from(match[2].replace(/\s/g, ''), 'base64') : bytes;
 }
 // Node reports a certificate it cannot read as text without a PEM header

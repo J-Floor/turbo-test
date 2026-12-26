@@ -158,7 +158,7 @@ function __ecdhSpki(name, bytes, code, message) {
 function __ecdhPeer(name, bytes) {
   return __ecdhSpki(name, bytes, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve');
 }
-function __ecdhInput(value, encoding) { return __keyBufferSource(typeof value === 'string' ? Buffer.from(value, encoding) : value); }
+function __ecdhInput(value, encoding) { return __keyBufferSource(typeof value === 'string' ? __keyText(value, encoding) : value); }
 // the uncompressed point that `value` encodes
 function __ecdhConverted(name, value, encoding) {
   const spki = __ecdhSpki(name, __ecdhInput(value, encoding), 'ERR_CRYPTO_OPERATION_FAILED', 'Failed to convert Buffer to EC_POINT');

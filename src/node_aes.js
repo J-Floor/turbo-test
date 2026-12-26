@@ -180,9 +180,9 @@ function __cipherOpen(cipher, name, key, iv, options, decrypt) {
 }
 function __cipherText(cipher, bytes, encoding, step) {
   if (!encoding || encoding === 'buffer') return bytes;
-  const decoder = cipher._decoder ??= new __StringDecoder(encoding);
   const wanted = __hashEncoding(encoding);
   if (wanted === undefined) throw __codecError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${__shownText(encoding)}`);
+  const decoder = cipher._decoder ??= new __StringDecoder(encoding);
   if (decoder.encoding !== wanted) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' cannot be changed from '${decoder.encoding}'. Received ${__shownValue(encoding)}`);
   return decoder[step](bytes);
 }

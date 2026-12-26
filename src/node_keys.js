@@ -27,10 +27,16 @@ function __keyExportCipher(cipher) {
   throw Object.assign(new Error('Unknown cipher'), { code: 'ERR_CRYPTO_UNKNOWN_CIPHER' });
 }
 const __keyIsData = (value) => typeof value === 'string' || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof SharedArrayBuffer;
+// The bytes of a text. An error shows the start of an unknown encoding only, where Buffer.from shows it all.
+function __keyText(text, encoding) {
+  const known = typeof encoding !== 'string' || ['', 'buffer'].includes(encoding) || Buffer.isEncoding(encoding);
+  if (!known) throw __codecError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${__shownText(encoding)}`);
+  return Buffer.from(text, encoding === 'buffer' ? 'utf8' : encoding);
+}
 // the bytes of a key or a passphrase
 function __keyData(value, encoding) {
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  return typeof value === 'string' ? Buffer.from(value, encoding) : new Uint8Array(value);
+  return typeof value === 'string' ? __keyText(value, encoding) : new Uint8Array(value);
 }
 function __keyIncompatible(encoding, reason) {
   return __codecError(Error, 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS', `The selected key encoding ${encoding} ${reason}.`);
@@ -52,6 +58,11 @@ function __keyNoSec1Encryption({ format }) {
   if (format === 'der') throw __keyIncompatible('sec1', 'does not support encryption');
   __keyUnsupported('Encrypted key export');
 }
+// the raw formats of Node 24 are not offered here
+function __keyWrongFormat(name, format) {
+  if (__keysOfNode24() && ['raw-public', 'raw-private', 'raw-seed'].includes(format)) __keyUnsupported('Key format ' + format);
+  throw __keyInvalidOption(name, format);
+}
 const __KEY_EXPORT_TYPES = { private: ['pkcs8', 'sec1', 'pkcs1'], public: ['spki', 'pkcs1'] };
 const __KEY_TYPE_OWNERS = { pkcs1: 'rsa', sec1: 'ec' };
 function __keyExportType(type, encoding, algorithm, at) {
@@ -63,7 +74,7 @@ function __keyExportType(type, encoding, algorithm, at) {
 // the encryption of an export (null for a plain one), after checking its options
 function __keyExportOptions(type, options, algorithm, at = '') {
   __keyOptions(options);
-  if (!['pem', 'der', 'jwk'].includes(options.format)) throw __keyInvalidOption(at + 'format', options.format);
+  if (!['pem', 'der', 'jwk'].includes(options.format)) __keyWrongFormat(at + 'format', options.format);
   if (options.format !== 'jwk' || options.type !== undefined) __keyExportType(type, options.type, algorithm, at);
   return type === 'private' ? __keyExportEncryption(options, at) : null;
 }
@@ -125,7 +136,7 @@ function __keyExportSecret(bytes, options) {
   throw __keyInvalidOption('format', format, "must be one of: undefined, 'buffer', 'jwk'");
 }
 function __keySecretBytes(key, encoding) {
-  if (typeof key === 'string') return Buffer.from(key, encoding);
+  if (typeof key === 'string') return __keyText(key, encoding);
   if (ArrayBuffer.isView(key)) return Buffer.from(__hashBytes(key));
   if (key instanceof ArrayBuffer) return Buffer.from(new Uint8Array(key));
   throw __keyArgType('key', 'an instance of ArrayBuffer, Buffer, TypedArray, or DataView', key);
@@ -145,9 +156,9 @@ function __keyToCryptoKey(record, algorithm, extractable, usages) {
   if (!backend) throw new DOMException('Unsupported key conversion: ' + __shownText(name), 'NotSupportedError');
   return backend.importKey(record.type === 'private' ? 'pkcs8' : 'spki', record.der, name, extractable, usages, algorithm);
 }
-// The first PEM block with one of the labels, with any text around it. A public key is looked for before
-// a private one, which holds it too.
-const __keyPemBlock = (labels) => new RegExp(`(?:^|\\n)[ \\t]*-----BEGIN (${labels})-----\\s+([A-Za-z0-9+/=\\s]+)-----END \\1-----`);
+// The first PEM block with one of the labels, with any text around it (the file may begin with a byte
+// order mark). A public key is looked for before a private one, which holds it too.
+const __keyPemBlock = (labels) => new RegExp(`(?:^(?:\\xEF\\xBB\\xBF)?|\\n)[ \\t]*-----BEGIN (${labels})-----(\\s[A-Za-z0-9+/=\\s]+)-----END \\1-----`);
 const __KEY_PEM_PRIVATE = __keyPemBlock('ENCRYPTED PRIVATE KEY|PRIVATE KEY|EC PRIVATE KEY');
 const __KEY_PEM_BLOCKS = { private: [__KEY_PEM_PRIVATE], public: [__keyPemBlock('PUBLIC KEY'), __KEY_PEM_PRIVATE] };
 function __keyNotPem(text) {
@@ -170,7 +181,7 @@ function __keyDecodeDer(der, type, context) {
 function __keyDecodeFormat(descriptor, context) {
   const { key, format = 'pem', type, encoding } = descriptor;
   if (format === 'jwk') return __keyDecodeJwk(key, context);
-  if (format !== 'pem' && format !== 'der') throw __keyInvalidOption('format', format);
+  if (format !== 'pem' && format !== 'der') __keyWrongFormat('format', format);
   return format === 'pem' ? __keyDecodePem(__keyData(key, encoding), context) : __keyDecodeDer(__keyData(key, encoding), type, context);
 }
 // a JWK's key type. Node 24 reads it natively, with errors of its own.

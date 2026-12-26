@@ -46,12 +46,12 @@ function __signPlan(input, record, algorithm) {
   return { operation: (name) => __signNatively({ record, digest, der: name + encoding }) };
 }
 function __signBytes(input, record, algorithm, data, context) {
-  const { rsa, digest, pss, operation } = __signPlan(input, record, algorithm);
+  const { rsa, digest, pss, operation } = __signPlan(input, record, context ? undefined : algorithm);
   if (rsa) return __part('crypto').rsaSign(record, digest, data, pss);
   return Buffer.from(__keyBackend(record.algorithm)(operation('sign'), data, record.der, context));
 }
 function __verifyBytes(input, record, algorithm, data, signature, context) {
-  const { rsa, digest, pss, operation } = __signPlan(input, record, algorithm);
+  const { rsa, digest, pss, operation } = __signPlan(input, record, context ? undefined : algorithm);
   if (rsa) return __part('crypto').rsaVerify(record, digest, data, signature, pss);
   return __keyBackend(record.algorithm)(operation('verify'), data, record.der, signature, context);
 }

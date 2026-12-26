@@ -45,7 +45,7 @@ fn key_functions_check_their_arguments_like_node() {
 fn what_node_24_does_with_keys_needs_its_level() {
     let p = project("node24", include_str!("data/crypto-okp/node24.cjs"));
     node_passes(&p, "node24.test.cjs");
-    passes(&p, "24", 5);
+    passes(&p, "24", 6);
     let p = project("node22", include_str!("data/crypto-okp/node22.cjs"));
-    passes(&p, "22", 3);
+    passes(&p, "22", 4);
 }

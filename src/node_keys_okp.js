@@ -91,7 +91,7 @@ function __okpGenerateKeyPair(type, options = {}) {
   return __keyGenerated([privateDer, __okpDerive(type, privateDer)], type, options);
 }
 // Node's order: a digest that it does not know, a key that does not sign, and any digest with Ed25519, which
-// hashes by itself
+// hashes by itself (Node 24 does not look at the digest when there is a context)
 function __okpCheckSigning(algorithm, digest) {
   if (algorithm !== 'ed25519') __okpUnsupportedKeyType();
   if (digest === null || digest === undefined) return;

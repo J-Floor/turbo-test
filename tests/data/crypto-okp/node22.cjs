@@ -2,6 +2,7 @@
 const testCase = globalThis.test || require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { inspect } = require('node:util');
 const failure = (fn) => { try { fn(); } catch (error) { return `${error.name} ${error.code}: ${error.message}`; } return 'no error'; };
 const message = Buffer.from('message');
 const ed = crypto.generateKeyPairSync('ed25519'), x = crypto.generateKeyPairSync('x25519');
@@ -23,12 +24,12 @@ testCase('diffieHellman refuses a callback that it would never call', () => {
 });
 
 // Node shows up to 128 characters of a wrong value. Here a text is always cut after 25, and of an object the kind is shown.
-testCase('an error message has no more than the start of a key', () => {
+testCase('an error message has no more than the start of a key', async () => {
   const jwk = ed.privateKey.export({ format: 'jwk' }), seed = der.subarray(-32), body = pem.split('\n')[1];
   const bytes = seed.toString('hex').match(/../g);
   // what comes after the first 25 characters of the key as a text, in every form that a message could have it
-  const secrets = [body.slice(-20), jwk.d.slice(-15), bytes.slice(-8).join(''), bytes.slice(-8).join(' '), ...['latin1', 'utf8'].map((encoding) => seed.toString(encoding).slice(-8)), seed.toString('base64').slice(-15)];
-  const values = [pem, der, seed, new Uint8Array(seed), jwk, { key: pem }, { key: seed }, [pem], body, jwk.d, seed.toString('hex'), Object.assign(Object.create(null), { key: pem }), Object.assign(() => {}, { key: pem }), Object.create(null), Symbol('q')];
+  const secrets = [body.slice(-20), jwk.d.slice(-15), bytes.slice(-8).join(''), bytes.slice(-8).join(' '), ...['latin1', 'utf8'].map((encoding) => seed.toString(encoding).slice(-8)), seed.toString('base64').slice(-15), seed.subarray(-6).join()];
+  const values = [pem, der, seed, new Uint8Array(seed), jwk, { key: pem }, { key: seed }, [pem], body, jwk.d, seed.toString('hex'), Object.assign(Object.create(null), { key: pem }), Object.assign(() => {}, { key: pem }), Object.create(null), Symbol('q'), [[...seed]], { [inspect.custom]: () => pem }, { toString: () => pem }];
   const curve = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey;
   const calls = {
     equals: (value) => ed.privateKey.equals(value),
@@ -56,6 +57,11 @@ testCase('an error message has no more than the start of a key', () => {
     'sign dsaEncoding': (value) => crypto.sign('sha256', message, { key: curve, dsaEncoding: value }),
     'sign padding': (value) => crypto.sign('sha256', message, { key: curve, padding: value }),
     'sign callback': (value) => crypto.sign('sha256', message, curve, value),
+    'import encoding': (value) => crypto.createPrivateKey({ key: pem, encoding: value }),
+    'import passphrase encoding': (value) => crypto.createPrivateKey({ key: pem, passphrase: 'pw', encoding: value }),
+    'secret encoding': (value) => crypto.createSecretKey('a', value),
+    'ecdh encoding': (value) => crypto.createECDH('prime256v1').setPrivateKey('a', value),
+    'cipher encoding': (value) => crypto.createCipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12)).update('a', 'utf8', value),
     createSign: (value) => crypto.createSign(value),
     createHmac: (value) => crypto.createHmac(value, 'key'),
     createHash: (value) => crypto.createHash(value),
@@ -67,7 +73,33 @@ testCase('an error message has no more than the start of a key', () => {
       for (const secret of secrets) assert.equal(text.includes(secret), false, name);
     }
   }
+  const { subtle } = crypto.webcrypto, hmac = { name: 'HMAC', hash: 'SHA-256' };
+  const later = {
+    'importKey format': (value) => subtle.importKey(value, seed, hmac, true, ['sign']),
+    'importKey algorithm': (value) => subtle.importKey('raw', seed, value, true, ['sign']),
+    'importKey hash': (value) => subtle.importKey('raw', seed, { name: 'HMAC', hash: value }, true, ['sign']),
+    'generateKey algorithm': (value) => subtle.generateKey(value, true, ['sign']),
+    'generateKey hash': (value) => subtle.generateKey({ name: 'HMAC', hash: value }, true, ['sign']),
+    digest: (value) => subtle.digest(value, message),
+  };
+  const folded = secrets.map((secret) => secret.toLowerCase());
+  for (const [name, call] of Object.entries(later)) {
+    for (const value of values) {
+      const text = await call(value).then(() => '', (error) => String(error.message).toLowerCase());
+      for (const secret of folded) assert.equal(text.includes(secret), false, name);
+    }
+  }
   for (const name of ['equals', 'diffieHellman privateKey', 'jwk kty', 'jwk crv', 'import format', 'export type', 'sign dsaEncoding']) {
     for (const value of [Object.create(null), Symbol('q')]) assert.match(failure(() => calls[name](value)), /^TypeError ERR_INVALID_ARG_(TYPE|VALUE): /, name);
   }
+});
+
+testCase('a text that only begins like a PEM is refused at once', () => {
+  const start = Date.now();
+  for (const text of ['-----BEGIN PRIVATE KEY-----' + ' '.repeat(200000), '-----BEGIN PUBLIC KEY-----\n' + '\n'.repeat(200000) + '!', '\n'.repeat(200000)]) {
+    assert.equal(failure(() => crypto.createPrivateKey(text)).startsWith('Error ERR_OSSL_UNSUPPORTED'), true);
+    assert.equal(failure(() => crypto.createPublicKey(text)).startsWith('Error ERR_OSSL_UNSUPPORTED'), true);
+    assert.notEqual(failure(() => new crypto.X509Certificate(text.replace(/P[A-Z]+ KEY/, 'CERTIFICATE'))), 'no error');
+  }
+  assert.equal(Date.now() - start < 3000, true);
 });

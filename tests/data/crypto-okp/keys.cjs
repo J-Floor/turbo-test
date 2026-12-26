@@ -104,8 +104,8 @@ testCase('a key is read from any kind of bytes, and a PEM with text around it', 
   for (const key of [bytes, bytes.buffer, new DataView(bytes.buffer), { key: bytes.buffer }, { key: Buffer.from(pem).toString('hex'), encoding: 'hex' }]) assert.equal(same(key), true);
   for (const key of [der, der.buffer, new DataView(der.buffer)]) assert.equal(same({ key, format: 'der', type: 'pkcs8' }), true);
   assert.equal(same({ key: plain.toString('hex'), encoding: 'hex', format: 'der', type: 'pkcs8' }), true);
-  for (const text of ['Subject: a test\n' + pem, pem + 'the end\n', pem.trimEnd(), pem.replaceAll('\n', '\r\n'), publicPem + pem, pem + pem]) assert.equal(same(text), true, text);
-  for (const text of [publicPem, pem, publicPem + publicPem, pem + publicPem]) assert.equal(crypto.createPublicKey(text).equals(edPublic), true, text);
+  for (const text of ['Subject: a test\n' + pem, pem + 'the end\n', pem.trimEnd(), pem.replaceAll('\n', '\r\n'), publicPem + pem, pem + pem, '\uFEFF' + pem]) assert.equal(same(text), true, text);
+  for (const text of [publicPem, pem, publicPem + publicPem, pem + publicPem, '\uFEFF' + publicPem]) assert.equal(crypto.createPublicKey(text).equals(edPublic), true, text);
 });
 
 testCase('what is not a key fails with the codes of Node', () => {

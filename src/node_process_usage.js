@@ -15,11 +15,17 @@ function __shownText(text) {
 }
 function __usageReceived(value) { return ' Received ' + __bufferReceived(value); }
 // What an ERR_INVALID_ARG_VALUE shows of a value: like Node's inspect, but a long text shortened, and of
-// an object its kind and not its contents (the value may be a key).
+// an object its kind and not its contents or what it says of itself (the value may be a key).
+function __shownObject(value) {
+  if (Array.isArray(value)) return value.length ? '[Array]' : '[]';
+  const empty = Reflect.ownKeys(value).length === 0, prototype = Object.getPrototypeOf(value);
+  if (prototype === null) return '[Object: null prototype]' + (empty ? ' {}' : '');
+  if (prototype !== Object.prototype) return __bufferReceived(value);
+  return empty ? '{}' : '[Object]';
+}
 function __shownValue(value) {
-  if (typeof value === 'string') return __util.inspect(__shownText(value));
-  const other = typeof value === 'object' && value !== null && !Array.isArray(value) && ![null, Object.prototype].includes(Object.getPrototypeOf(value));
-  return other ? __bufferReceived(value) : __util.inspect(value, { depth: -1 });
+  if (typeof value === 'object' && value !== null) return __shownObject(value);
+  return __util.inspect(typeof value === 'string' ? __shownText(value) : value, { depth: -1 });
 }
 function __usageTypeError(name, kind, type, value) {
   const message = `The "${name}" ${kind} must be of type ${type}.` + __usageReceived(value);
