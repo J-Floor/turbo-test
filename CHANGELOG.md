@@ -80,6 +80,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- An open `MessagePort` stays until it closes, as in Node. A garbage collection could take one that only waited for
+  messages: what was sent to it was lost, and its peer closed.
 - The key functions of `node:crypto` check their arguments as Node does, in its order and with its codes. They read
   PKCS#8 of version 2, a PEM with text around it, an `ArrayBuffer` and a text with an `encoding`, and
   `generateKeyPair` writes JWK. An error of `sign` or `verify` goes to their callback. `crypto.diffieHellman` throws
