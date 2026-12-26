@@ -6,7 +6,7 @@ use common::{json_report, turbo_test, Project};
 #[test]
 fn it_comes_before_the_reply_that_follows_it() {
     let file = include_str!("data/ready-work/ready.test.cjs");
-    modes::matches_node("ready-work", &[("ready.test.cjs", file)], 7);
+    modes::matches_node("ready-work", &[("ready.test.cjs", file)], 8);
 }
 
 #[test]

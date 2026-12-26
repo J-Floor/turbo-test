@@ -3,6 +3,7 @@ const assert = require('node:assert');
 const { once } = require('node:events');
 const { createServer, get } = require('node:http');
 const net = require('node:net');
+const { Worker } = require('node:worker_threads');
 
 async function order(work) {
   const seen = [];
@@ -81,4 +82,20 @@ test('an answer to an upload that is not over arrives', async () => {
     assert.strictEqual(text, 'too large');
   }
   server.close();
+});
+
+test('many WebAssembly modules at once are compiled next to a server and a worker', async () => {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const worker = new Worker('setInterval(() => {}, 1e6)', { eval: true });
+  await once(worker, 'online');
+  const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  let going = true;
+  const chains = Array.from({ length: 1000 }, async () => { while (going) await WebAssembly.compile(empty); });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  going = false;
+  const late = new Promise((resolve) => setTimeout(resolve, 3000, 'late'));
+  assert.notStrictEqual(await Promise.race([Promise.all(chains), late]), 'late');
+  server.close();
+  await worker.terminate();
 });

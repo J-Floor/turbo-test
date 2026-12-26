@@ -93,10 +93,19 @@ async function __wasmBytes(source) {
 }
 // V8 ends a compilation in a task of the event loop, which would sleep until something else is due.
 // Meanwhile a turn is a millisecond of real time: a clock that jumps would run into the test's timeout.
+// One interval for all of them: with one each, some would always be due, and V8's tasks never had a turn.
+let __wasmTurns;
+function __wasmStarted() {
+  const { gen } = __loop;
+  if (__loop.compiling++ === 0) __wasmTurns = __realTimers.setInterval(__noop, 1);
+  return () => {
+    // (one of an earlier file is not counted any more)
+    if (gen === __loop.gen && --__loop.compiling === 0) __realTimers.clearInterval(__wasmTurns);
+  };
+}
 function __wasmAwaited(name, length, run) {
   const awaited = { [name](...args) {
-    const turns = __realTimers.setInterval(__noop, 1), done = () => { __loop.compiling = Math.max(0, __loop.compiling - 1); __realTimers.clearInterval(turns); };
-    __loop.compiling++;
+    const done = __wasmStarted();
     const result = run(...args);
     result.then(done, done);
     return result;
