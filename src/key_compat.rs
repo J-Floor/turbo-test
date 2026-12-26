@@ -2,11 +2,15 @@
 //! and raw Ed25519 seed/public-key operations. P-256 keys are generated from OS entropy here.
 //! Key bytes live with the JS KeyObject; there is no persistent host key registry.
 use crate::ec_curves::{Public, Secret};
+use crate::ed25519_context;
 use p256::elliptic_curve::zeroize::Zeroizing;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use p256::{PublicKey, SecretKey};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
+
+/// What an operation gets, private keys among them: cleared when it is done.
+type Inputs = [Zeroizing<Vec<u8>>; 3];
 
 enum Output {
     Bytes(Vec<u8>),
@@ -115,7 +119,7 @@ fn from_name(
 }
 
 /// The operations that build a key from parts: a point or a scalar of a named curve, or SEC1.
-fn key_from_parts(name: &str, inputs: &[Vec<u8>; 3]) -> Result<Output, String> {
+fn key_from_parts(name: &str, inputs: &Inputs) -> Result<Output, String> {
     match name {
         "point" => from_name(&inputs[0], &inputs[1], |curve, point| {
             Public::from_point(curve, point)?.der()
@@ -145,26 +149,40 @@ fn ed_verify(data: &[u8], public: &[u8], signature: &[u8]) -> Result<Output, Str
     Ok(Output::Verified(key.verify(data, signature).is_ok()))
 }
 
-fn x_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
-    bytes
-        .try_into()
-        .map_err(|_| "X25519 values must be 32 bytes".to_string())
+fn ed_sign_context(input: &[u8], seed: &[u8]) -> Result<Output, String> {
+    let input = ed25519_context::Input::read(input)?;
+    Ok(Output::Bytes(ed25519_context::sign(&input, seed)?))
+}
+
+fn ed_verify_context(input: &[u8], public: &[u8], signature: &[u8]) -> Result<Output, String> {
+    let input = ed25519_context::Input::read(input)?;
+    let valid = ed25519_context::verify(&input, public, signature);
+    Ok(Output::Verified(valid))
+}
+
+fn x_bytes(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut out = Zeroizing::new([0; 32]);
+    if bytes.len() != out.len() {
+        return Err("X25519 values must be 32 bytes".into());
+    }
+    out.copy_from_slice(bytes);
+    Ok(out)
 }
 
 fn x_public(seed: &[u8]) -> Result<Output, String> {
-    let secret = StaticSecret::from(x_bytes(seed)?);
+    let secret = StaticSecret::from(*x_bytes(seed)?);
     Ok(Output::Bytes(XPublicKey::from(&secret).as_bytes().to_vec()))
 }
 
 /// X25519 agreement; the caller rejects an all-zero (low-order) result like OpenSSL does.
 fn x_agree(seed: &[u8], point: &[u8]) -> Result<Output, String> {
-    let secret = StaticSecret::from(x_bytes(seed)?);
-    let shared = secret.diffie_hellman(&XPublicKey::from(x_bytes(point)?));
+    let secret = StaticSecret::from(*x_bytes(seed)?);
+    let shared = secret.diffie_hellman(&XPublicKey::from(*x_bytes(point)?));
     Ok(Output::Bytes(shared.as_bytes().to_vec()))
 }
 
 /// `name` is an operation, after `<digest>:` for a signature over another digest than SHA-256.
-fn operation(name: &str, inputs: &[Vec<u8>; 3]) -> Result<Output, String> {
+fn operation(name: &str, inputs: &Inputs) -> Result<Output, String> {
     let (hash, name) = name.split_once(':').unwrap_or(("sha256", name));
     match name {
         "generate" => generate_on(&inputs[0]),
@@ -181,15 +199,17 @@ fn operation(name: &str, inputs: &[Vec<u8>; 3]) -> Result<Output, String> {
         "ed-public" => ed_public(&inputs[0]),
         "ed-sign" => ed_sign(&inputs[0], &inputs[1]),
         "ed-verify" => ed_verify(&inputs[0], &inputs[1], &inputs[2]),
+        "ed-sign-context" => ed_sign_context(&inputs[0], &inputs[1]),
+        "ed-verify-context" => ed_verify_context(&inputs[0], &inputs[1], &inputs[2]),
         _ => key_from_parts(name, inputs),
     }
 }
 
-fn bytes(value: v8::Local<v8::Value>) -> Vec<u8> {
+fn bytes(value: v8::Local<v8::Value>) -> Zeroizing<Vec<u8>> {
     let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
-        return Vec::new();
+        return Zeroizing::default();
     };
-    let mut bytes = vec![0; view.byte_length()];
+    let mut bytes = Zeroizing::new(vec![0; view.byte_length()]);
     view.copy_contents(&mut bytes);
     bytes
 }

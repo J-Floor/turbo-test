@@ -26,6 +26,7 @@ pub mod dns_compat;
 #[cfg(feature = "dom-raster")]
 mod dom_raster;
 mod ec_curves;
+mod ed25519_context;
 pub mod encrypted_pkcs8;
 pub(crate) mod error_stack;
 pub mod esbuild_path;

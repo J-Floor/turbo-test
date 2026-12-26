@@ -1,6 +1,10 @@
 use super::*;
 use p256::pkcs8::DecodePrivateKey;
 
+fn operation(name: &str, inputs: &[Vec<u8>; 3]) -> Result<Output, String> {
+    super::operation(name, &inputs.clone().map(Zeroizing::new))
+}
+
 fn generated() -> (Vec<u8>, Vec<u8>) {
     let output = generate_with_entropy(|bytes| {
         bytes.fill(0);
