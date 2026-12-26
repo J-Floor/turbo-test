@@ -693,6 +693,25 @@ mod tests {
     fn args(id: u64) -> Value {
         json!({"id":id})
     }
+    /// The port is free, so a test on another thread may have it for a moment.
+    fn can_listen_again(address: SocketAddr) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while TcpListener::bind(address).is_err() {
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+    /// An address that refuses connections: the port of a client, where nothing listens. The open
+    /// connection keeps the port, so no other test can listen there in the meantime.
+    fn refusing_address() -> ((TcpListener, TcpStream), SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let address = client.local_addr().unwrap();
+        ((listener, client), address)
+    }
     fn pair(table: &mut Transport, host: &str) -> (u64, u64, u64) {
         let listening = table.listen(&json!({"host":host,"port":0})).unwrap();
         let server = listening["id"].as_u64().unwrap();
@@ -841,8 +860,7 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             server["address"]["port"].as_u64().unwrap() as u16,
         );
-        let rebound = TcpListener::bind(address).unwrap();
-        drop(rebound);
+        assert!(can_listen_again(address));
         let next = operation("listen", &json!({"host":"127.0.0.1","port":0})).unwrap()["id"]
             .as_u64()
             .unwrap();
@@ -857,9 +875,7 @@ mod tests {
     }
     #[test]
     fn refused_connections_emit_failure_and_release_native_handle() {
-        let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserved.local_addr().unwrap();
-        drop(reserved);
+        let (_connection, address) = refusing_address();
         let mut table = Transport::default();
         let id = table
             .connect(&json!({"host":"127.0.0.1","port":address.port()}))
@@ -876,9 +892,7 @@ mod tests {
     #[test]
     fn peer_failure_prefers_authoritative_socket_error_after_connect_state_changes() {
         use std::os::fd::AsRawFd;
-        let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserved.local_addr().unwrap();
-        drop(reserved);
+        let (_connection, address) = refusing_address();
         let socket = connect_socket(address).unwrap();
         let mut descriptor = libc::pollfd {
             fd: socket.as_raw_fd(),
