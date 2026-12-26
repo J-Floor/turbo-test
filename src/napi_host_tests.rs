@@ -81,6 +81,18 @@ fn is_locked() -> bool {
         .unwrap()
 }
 
+/// The lock is one for the process, so a test on another thread may hold it for a moment.
+fn is_let_go() -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_locked() {
+        if std::time::Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
 #[test]
 fn addon_lock_is_reentrant_per_thread_and_exclusive_across_threads() {
     std::thread::spawn(|| {
@@ -94,7 +106,7 @@ fn addon_lock_is_reentrant_per_thread_and_exclusive_across_threads() {
             let _js = InJs::enter();
             assert!(is_locked());
         }
-        assert!(!is_locked());
+        assert!(is_let_go());
     })
     .join()
     .unwrap();
@@ -106,12 +118,12 @@ fn js_that_starts_a_worker_lets_the_addon_lock_go_until_the_addon_goes_on() {
         let outer = InAddon::enter();
         let js = InJs::enter();
         let_addon_lock_go(); // as the start of a worker does
-        assert!(!is_locked());
+        assert!(is_let_go());
         {
             let _inner = InAddon::enter();
             assert!(is_locked());
         }
-        assert!(!is_locked());
+        assert!(is_let_go());
         let panic = std::panic::catch_unwind(|| {
             let _js = InJs::enter();
             panic!("JS panicked");
@@ -120,7 +132,7 @@ fn js_that_starts_a_worker_lets_the_addon_lock_go_until_the_addon_goes_on() {
         drop(js);
         assert!(is_locked());
         drop(outer);
-        assert!(!is_locked());
+        assert!(is_let_go());
     })
     .join()
     .unwrap();
