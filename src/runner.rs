@@ -3759,11 +3759,25 @@ fn set_mock_prepass(scope: &mut v8::PinScope, on: bool) {
     }
 }
 
+/// Remove the node environment's `navigator` and `Navigator`, so the DOM installs its own
+/// (the DOM keeps a `navigator` it finds).
+fn drop_node_navigator(scope: &mut v8::PinScope) {
+    run_js(
+        scope,
+        "delete globalThis.navigator; delete globalThis.Navigator;",
+    );
+}
+
 /// Set up the DOM environment in the current context: bind the all-Rust DOM (rtdom) natively so
 /// document/window exist before the test evaluates. (The legacy JS turbo-dom bootstrap —
 /// installGlobals + the `.node` parser — was removed in v0.3.0; rtdom is the only DOM now.)
 fn setup_dom(scope: &mut v8::PinScope, entry: &Path) {
     crate::runtime_profile::install_dom(scope);
+    // the DOM environment brings its own navigator, not the node environment's; a window
+    // snapshot's DOM has it already (the snapshot dropped the node one before the DOM was built)
+    if !window_snapshot_enabled() {
+        drop_node_navigator(scope);
+    }
     turbo_dom_browser_env::browser_env::install(scope);
     // The test host supplies its URL; a browser document starts at about:blank.
     let global = scope.get_current_context().global(scope);
@@ -11366,6 +11380,8 @@ fn window_framework_prelude(scope: &mut v8::PinScope) {
         previous
     });
     if phase == 1 {
+        // the DOM is built from here and keeps a navigator it finds
+        drop_node_navigator(scope);
         crate::runtime_profile::install_dom(scope);
     }
 }
