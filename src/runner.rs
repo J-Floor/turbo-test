@@ -892,7 +892,7 @@ fn cjs_first_project(entry: &Path) -> bool {
 
 /// Whether `entry` runs with Jest's behaviour where Jest and vitest differ (`.each` titles,
 /// `toThrow`, …): `TURBO_TEST_COMPAT=jest|vitest` (`--compat`) when set, else detected.
-fn jest_project(entry: &Path) -> bool {
+pub(crate) fn jest_project(entry: &Path) -> bool {
     compat_override().unwrap_or_else(|| jest_config_governs(entry))
 }
 
@@ -14668,6 +14668,12 @@ fn append_tag_globals(prelude: &mut String) {
             json_string(&defs)
         ));
     }
+    if let Ok(fault) = std::env::var(crate::cli::TAGS_FAULT_ENV) {
+        prelude.push_str(&format!(
+            "globalThis.__TT_TAGS_FAULT={};",
+            json_string(&fault)
+        ));
+    }
     if let Ok(filter) = std::env::var(crate::cli::TAGS_FILTER_ENV) {
         let expressions: Vec<&str> = filter.split('\u{1f}').collect();
         prelude.push_str(&format!(
@@ -15725,6 +15731,8 @@ pub struct TestCase {
     pub annotations: Vec<Annotation>,
     /// Its tags (the file's, its describes' and its own): vitest's JSON `tags`.
     pub tags: Vec<String>,
+    /// Its `task.meta` as JSON (vitest's JSON `meta`); empty for none.
+    pub meta: String,
 }
 
 /// A test annotation (`ctx.annotate(message, type)`): where it was made in the test file
@@ -16460,16 +16468,23 @@ fn reset_hoisted_idx(scope: &mut v8::PinScope) {
     }
 }
 
-/// The file's `@module-tag` docblock tags (vitest's test tags) for its collection: set before
-/// the module runs, for every file (so isolate reuse never keeps the last file's).
-fn set_file_tags(scope: &mut v8::PinScope, entry_abs: &Path) {
+/// The file's `@module-tag` docblock tags (vitest's test tags) for its collection: set before any
+/// of its code runs, for every file (so isolate reuse never keeps the last file's). A tag that the
+/// config does not define is the file's load error.
+fn set_file_tags(scope: &mut v8::PinScope, entry_abs: &Path) -> Result<(), String> {
     let tags = std::fs::read_to_string(entry_abs)
         .map(|src| crate::tags_config::module_tags(&src))
         .unwrap_or_default();
-    compile_and_run(
-        scope,
-        &format!("globalThis.__ttFileTags={};", serde_json::json!(tags)),
-    );
+    let call = format!("globalThis.__ttSetFileTags({});", serde_json::json!(tags));
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let code = v8::String::new(tc, &call).ok_or("the file's tags are too long")?;
+    v8::Script::compile(tc, code, None).and_then(|script| script.run(tc));
+    let Some(error) = tc.exception() else {
+        return Ok(());
+    };
+    note_load_error(tc, Some(error));
+    Err(error.to_rust_string_lossy(tc))
 }
 
 /// Load + run the test module (its mocks already registered), then drive its tests.
@@ -16479,7 +16494,6 @@ fn load_and_drive_entry(
     entry_abs: &Path,
     load_target: &Path,
 ) -> Result<TestReport, String> {
-    set_file_tags(scope, entry_abs);
     // Module-runner: load the entry as CJS (native oxc or esbuild --format=cjs transform);
     // its body (describe/it + inline vi.mock) runs in-realm via the CJS wrapper, with the
     // require-graph loaded per-module (live bindings, shared react). No ESM bundle.
@@ -16691,25 +16705,15 @@ fn eval_vite_promise(
     let code = v8::String::new(tc, call).ok_or("runFile call")?;
     let value = v8::Script::compile(tc, code, None).and_then(|s| s.run(tc));
     match value.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok()) {
-        Some(promise) => run_patient_loop(tc, global, promise, (2_000_000, FILE_PATIENCE))
-            .and_then(|()| {
-                if promise.state() == v8::PromiseState::Rejected {
-                    let error = promise.result(tc);
-                    note_load_error(tc, Some(error));
-                    let message = error
-                        .to_object(tc)
-                        .and_then(|o| {
-                            let key = v8::String::new(tc, "stack")?;
-                            o.get(tc, key.into())
-                        })
-                        .filter(|v| !v.is_undefined())
-                        .unwrap_or(error)
-                        .to_rust_string_lossy(tc);
-                    Err(message)
-                } else {
-                    Ok(())
-                }
-            }),
+        Some(promise) => {
+            let settled = run_patient_loop(tc, global, promise, (2_000_000, FILE_PATIENCE));
+            if promise.state() != v8::PromiseState::Rejected {
+                return settled;
+            }
+            let error = promise.result(tc);
+            note_load_error(tc, Some(error));
+            Err(error.to_rust_string_lossy(tc))
+        }
         None => {
             Err(caught_message(tc, "runFile failed").unwrap_or_else(|| "runFile failed".into()))
         }
@@ -16743,6 +16747,7 @@ fn run_vite_file(
     entry_abs: &Path,
 ) -> Result<TestReport, String> {
     apply_runtime_config(scope, entry_abs);
+    set_file_tags(scope, entry_abs)?;
     run_js(scope, "globalThis.__ttTurnBetweenTasks = true;");
     let (project, vite_environment) = vite_env_for(entry_abs)?;
     let setup: Vec<String> = project
@@ -16802,6 +16807,7 @@ fn run_vite_reused_file(
     if let Some(e) = REUSE_SETUP_ERROR.with(|e| e.borrow().clone()) {
         return Err(e);
     }
+    set_file_tags(scope, entry_abs)?;
     let entry_call = format!(
         "globalThis.__viteRunner.runEntry({}, {}, {}, {})",
         json_string(&entry_abs.to_string_lossy()),
@@ -16859,6 +16865,7 @@ fn prepare_fresh_env(
     //     mock / stub switches (turbo-test#183), for the setup files too (a literal that
     //     does not evaluate is left out, as vitest would fail earlier)
     apply_runtime_config(scope, entry_abs);
+    set_file_tags(scope, entry_abs)?;
     crate::plugin_matchers::install(scope)?;
     crate::plugin_canvas_axe::install(scope)?;
     if jest_inject_globals_false(entry_abs) {
@@ -17003,6 +17010,7 @@ fn run_reused_file(
     if let Some(e) = REUSE_SETUP_ERROR.with(|e| e.borrow().clone()) {
         return Err(e);
     }
+    set_file_tags(scope, entry_abs)?;
     run_entry_mocks(scope, entry_abs)?;
     reset_hoisted_idx(scope);
     load_and_drive_entry(scope, global, entry_abs, plan.load_target)
@@ -18172,6 +18180,7 @@ pub(crate) fn test_case_of<'s>(
         errors,
         note: text(scope, "note"),
         tags: string_array(scope, o, "tags"),
+        meta: text(scope, "meta"),
         annotations: string_tuples(scope, o, "annotations")
             .into_iter()
             .map(|a| {
@@ -18493,8 +18502,13 @@ fn note_load_error(scope: &mut v8::PinScope, exc: Option<v8::Local<v8::Value>>) 
                 info.source = Some(module);
             }
         }
-        LOAD_ERROR.with(|e| *e.borrow_mut() = Some(info));
+        set_load_error(Some(info));
     }
+}
+
+/// Put back the error of the attempt that is reported, for `take_load_error`.
+pub(crate) fn set_load_error(error: Option<crate::failure::ErrorInfo>) {
+    LOAD_ERROR.with(|e| *e.borrow_mut() = error);
 }
 
 /// The error the last file run on this thread failed to load with, if any.

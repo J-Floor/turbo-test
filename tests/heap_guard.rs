@@ -114,6 +114,25 @@ fn a_file_past_the_heap_limit_fails_and_the_run_goes_on_with_a_fresh_isolate() {
     assert_eq!(r.all().matches("SEEN=1").count(), 2, "{}", r.all());
 }
 
+/// The guard stops a file while it loads: its error is the guard's, not what the stopped script
+/// left (`null`).
+#[test]
+fn a_file_past_the_heap_limit_while_it_loads_has_the_guards_message() {
+    let p = Project::new("hg-load");
+    p.file("package.json", r#"{"name":"hg-load"}"#);
+    p.file(
+        "a-oom.test.js",
+        "const keep = []; for (;;) keep.push(new Array(100000).fill(keep.length));\n",
+    );
+    for reuse in ["0", "1"] {
+        let env = [("TURBO_REUSE_ISOLATE", reuse), ("TURBO_MAX_HEAP_MB", "64")];
+        let r = turbo_test(&p.dir, &["--reporter", "json"], &env);
+        assert_eq!(r.code, Some(1), "{}", r.all());
+        let expected = [("a-oom.test.js".to_string(), OOM_64.to_string())];
+        assert_eq!(messages(&r.stdout), expected, "{}", r.all());
+    }
+}
+
 #[test]
 fn without_the_log_switch_there_are_no_heap_lines() {
     let p = heap_project("hg-nolog");

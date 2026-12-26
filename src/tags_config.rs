@@ -1,13 +1,14 @@
 //! Vitest's test tags, read from the config: `test.tags` (the tag definitions),
-//! `test.tagsFilter` and `test.strictTags`. The config is parsed (oxc), not evaluated: the
-//! values must be written as literals, and a `tags` or `tagsFilter` that is not is an error,
-//! never silently ignored.
+//! `test.tagsFilter` and `test.strictTags` of the exported config and of its inline
+//! `test.projects`. The config is parsed (oxc), not evaluated. What cannot be read is a fault,
+//! never a guess: unread definitions and an unread `strictTags` fail the tests that have a tag
+//! which is not among the known ones, an unread `tagsFilter` stops the run.
 
+use crate::config_export::{is_undefined, node_span, Config, Gap, Node, Slot, TestTags};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::UnaryOperator;
-use oxc_ast::ast::{Expression, ObjectProperty, ObjectPropertyKind};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, UnaryOperator};
 use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use std::path::Path;
 
@@ -24,60 +25,22 @@ const FILTER_NOT_ARRAY: &str =
 /// What the config says about tags.
 #[derive(Debug, Default, PartialEq)]
 pub struct TagsConfig {
-    /// `test.tags` as a JSON array, when the config has it.
+    /// `test.tags` as a JSON array, when there are any.
     pub definitions: Option<String>,
+    /// Why there may be definitions that are not in `definitions`.
+    pub fault: Option<String>,
     /// `test.tagsFilter`: the expressions.
     pub filter: Vec<String>,
+    /// Why `filter` may not be the one that applies.
+    pub filter_fault: Option<String>,
     /// `test.strictTags: false`.
     pub strict_off: bool,
+    /// Why `strict_off` may not be what applies.
+    pub strict_fault: Option<String>,
 }
 
-/// The first `tags`, `tagsFilter` and `strictTags` properties of the config, as they are met.
-struct Finder<'s> {
-    source: &'s str,
-    config: TagsConfig,
-    error: Option<String>,
-    seen: [bool; 3],
-}
-
-impl Finder<'_> {
-    /// Keep the first error; `set` stores a value that was read.
-    fn take<T>(&mut self, read: Result<T, String>, set: impl FnOnce(&mut TagsConfig, T)) {
-        match read {
-            Ok(value) => set(&mut self.config, value),
-            Err(error) => {
-                self.error.get_or_insert(error);
-            }
-        }
-    }
-
-    /// Mark property `index` (0 tags, 1 tagsFilter, 2 strictTags) as met; false when it was.
-    fn first(&mut self, index: usize) -> bool {
-        !std::mem::replace(&mut self.seen[index], true)
-    }
-}
-
-impl<'a> Visit<'a> for Finder<'_> {
-    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        let name = it.key.static_name();
-        match name.as_deref() {
-            Some("tags") if self.first(0) => {
-                self.take(definitions(it, self.source), |c, defs| {
-                    c.definitions = Some(defs)
-                });
-            }
-            Some("tagsFilter") if self.first(1) => {
-                self.take(filter(&it.value), |c, filter| c.filter = filter);
-            }
-            Some("strictTags") if self.first(2) => {
-                self.config.strict_off = is_false(&it.value);
-            }
-            _ => walk::walk_object_property(self, it),
-        }
-    }
-}
-
-/// Read the tag settings of the config `text` (the file at `path`).
+/// Read the tag settings of the config `text` (the file at `path`). An error is one that Vitest
+/// has too.
 pub fn read(text: &str, path: &Path) -> Result<TagsConfig, String> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -93,22 +56,233 @@ pub fn read(text: &str, path: &Path) -> Result<TagsConfig, String> {
             Ok(TagsConfig::default())
         };
     }
-    let mut finder = Finder {
-        source: text,
-        config: TagsConfig::default(),
-        error: None,
-        seen: [false; 3],
+    let program = allocator.alloc(parsed.program);
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let reader = Reader {
+        config: Config::new(&semantic),
+        text,
+        file: path.file_name().unwrap_or_default().to_string_lossy(),
     };
-    finder.visit_program(&parsed.program);
-    match finder.error {
-        Some(error) => Err(error),
-        None => Ok(finder.config),
+    let (root, projects) = reader.config.tests(program);
+    reader.settings(&root, &projects)
+}
+
+struct Reader<'s, 'a> {
+    config: Config<'s, 'a>,
+    text: &'a str,
+    file: std::borrow::Cow<'s, str>,
+}
+
+impl<'a> Reader<'_, 'a> {
+    fn settings(
+        &self,
+        root: &TestTags<'a>,
+        projects: &[TestTags<'a>],
+    ) -> Result<TagsConfig, String> {
+        let mut config = TagsConfig::default();
+        let mut lists = Vec::new();
+        for test in [root].into_iter().chain(projects) {
+            let list = self.definitions(&test.tags, &mut config.fault)?;
+            lists.push(list);
+        }
+        config.definitions = share(lists, &mut config.fault);
+        self.filter(&root.filter, &mut config)?;
+        self.strict(&root.strict, &mut config);
+        for project in projects {
+            self.project(project, &mut config);
+        }
+        Ok(config)
+    }
+
+    /// `file:line:column` of an offset.
+    fn place(&self, at: u32) -> String {
+        let before = &self.text[..at as usize];
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        format!("{}:{line}:{column}", self.file)
+    }
+
+    fn unseen(&self, gap: Gap) -> String {
+        let why = match gap.imported {
+            true => "comes from another module, which this runner does not read",
+            false => "is code that this runner does not follow (it parses the config and does not run it)",
+        };
+        format!("{} {why}", self.place(gap.at))
+    }
+
+    /// `why` with the place of `node`.
+    fn at(&self, node: Node<'a>, why: &str) -> String {
+        format!("{} {why}", self.place(node_span(node).start))
+    }
+
+    /// The definitions of a `test.tags` that can be read; `fault` says why there may be more.
+    fn definitions(
+        &self,
+        slot: &Slot<'a>,
+        fault: &mut Option<String>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let lists = slot.values.iter().map(|value| self.definition_list(*value));
+        let gap = slot.gap.map(|gap| Err(self.unseen(gap)));
+        readable(lists.flatten().chain(gap), fault)
+    }
+
+    fn definition_list(&self, value: Node<'a>) -> Vec<Result<serde_json::Value, String>> {
+        let list = match self.config.settle(value) {
+            Ok(Node::Value(Expression::ArrayExpression(list))) => list,
+            Ok(node) if is_undefined(node) => return Vec::new(),
+            Ok(node) => {
+                let why = unsupported_definitions("not an array literal");
+                return vec![Err(self.at(node, &why))];
+            }
+            Err(gap) => return vec![Err(self.unseen(gap))],
+        };
+        let defs = list.elements.iter().enumerate().map(|(index, element)| {
+            let node = element.as_expression().map(Node::Value);
+            let place = self.place(element.span().start);
+            let def = self.definition(index, node);
+            def.map_err(|why| format!("{place} {why}"))
+        });
+        defs.collect()
+    }
+
+    /// One tag definition (`{ name: 'slow', timeout: 30000 }`) as JSON.
+    fn definition(
+        &self,
+        index: usize,
+        node: Option<Node<'a>>,
+    ) -> Result<serde_json::Value, String> {
+        let node = node.and_then(|node| self.config.settle(node).ok());
+        let Some(Node::Value(Expression::ObjectExpression(object))) = node else {
+            return Err(unsupported_definitions(
+                "a tag definition must be an object literal",
+            ));
+        };
+        let tag = tag_label(index, object);
+        let mut raw = serde_json::Map::new();
+        for property in &object.properties {
+            definition_property(&mut raw, property, self.text, &tag)?;
+        }
+        tag_definition(index, &raw.into())
+    }
+
+    /// Why a gap may set `key`: one of this file only when the file names the setting.
+    fn may_set(&self, slot: &Slot, key: &'static str) -> Option<String> {
+        let gap = slot
+            .gap
+            .filter(|gap| !gap.imported && self.config.names(key))?;
+        Some(self.unseen(gap))
+    }
+
+    /// `test.tagsFilter`: an array of expression strings, as Vitest requires (a string is an
+    /// error there).
+    fn filter(&self, slot: &Slot<'a>, config: &mut TagsConfig) -> Result<(), String> {
+        config.filter_fault = self.may_set(slot, "tagsFilter");
+        for value in &slot.values {
+            match self.expressions(*value)? {
+                Ok(filter) => config.filter.extend(filter),
+                Err(why) => config.filter_fault = Some(why),
+            }
+        }
+        Ok(())
+    }
+
+    /// The expressions of one `tagsFilter`, or why they are not known.
+    fn expressions(&self, value: Node<'a>) -> Result<Result<Vec<String>, String>, String> {
+        let node = match self.config.settle(value) {
+            Err(gap) => return Ok(Err(self.unseen(gap))),
+            Ok(node) if is_undefined(node) => return Ok(Ok(Vec::new())),
+            Ok(node) => node,
+        };
+        if matches!(node, Node::Value(value) if string_value(value).is_some()) {
+            return Err(FILTER_NOT_ARRAY.to_string());
+        }
+        Ok(strings(node).ok_or_else(|| self.at(node, "is not an array of string literals")))
+    }
+
+    /// `test.strictTags`: the last value counts.
+    fn strict(&self, slot: &Slot<'a>, config: &mut TagsConfig) {
+        let values = slot.values.iter().map(|value| self.config.settle(*value));
+        let last = values.filter(|value| !value.is_ok_and(is_undefined)).last();
+        match last {
+            Some(Ok(Node::Value(Expression::BooleanLiteral(strict)))) => {
+                config.strict_off = !strict.value;
+                let later = slot.gap.filter(|_| slot.gap_is_last);
+                config.strict_fault = later.map(|gap| self.unseen(gap));
+            }
+            Some(Ok(node)) => {
+                config.strict_fault = Some(self.at(node, "is not true or false"));
+            }
+            Some(Err(gap)) => config.strict_fault = Some(self.unseen(gap)),
+            None => config.strict_fault = self.may_set(slot, "strictTags"),
+        }
+    }
+
+    /// The filter and the strictness hold for the whole run: a project cannot have its own.
+    fn project(&self, project: &TestTags<'a>, config: &mut TagsConfig) {
+        for (slot, key, fault) in [
+            (&project.filter, "tagsFilter", &mut config.filter_fault),
+            (&project.strict, "strictTags", &mut config.strict_fault),
+        ] {
+            let own = slot.values.first().map(|value| {
+                let why = format!("is of one project, and this runner has one {key} for all");
+                self.at(*value, &why)
+            });
+            if let Some(why) = own.or_else(|| self.may_set(slot, key)) {
+                note(fault, why);
+            }
+        }
     }
 }
 
-/// Whether `expr` is the literal `false`.
-fn is_false(expr: &Expression) -> bool {
-    matches!(expr.get_inner_expression(), Expression::BooleanLiteral(b) if !b.value)
+/// The definitions that could be read, with Vitest's checks; `fault` says why not all could.
+fn readable(
+    all: impl Iterator<Item = Result<serde_json::Value, String>>,
+    fault: &mut Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut defs = Vec::new();
+    for def in all {
+        match def {
+            Ok(def) => defs.push(def),
+            Err(why) => note(fault, why),
+        }
+    }
+    check_names(&defs)?;
+    Ok(defs)
+}
+
+/// Keep the first reason.
+fn note(fault: &mut Option<String>, why: String) {
+    fault.get_or_insert(why);
+}
+
+/// Vitest gives every project the tags of the others. The definitions apply to the whole run
+/// here: a tag with different ones is left out, with a fault.
+fn share(lists: Vec<Vec<serde_json::Value>>, fault: &mut Option<String>) -> Option<String> {
+    let mut shared: Vec<serde_json::Value> = Vec::new();
+    let mut different = Vec::new();
+    for tag in lists.into_iter().flatten() {
+        match shared.iter().find(|known| known["name"] == tag["name"]) {
+            None => shared.push(tag),
+            Some(known) if *known == tag => {}
+            Some(_) => different.push(tag["name"].clone()),
+        }
+    }
+    if let Some(name) = different.first() {
+        note(fault, format!("the projects define the tag {name} differently, and this runner has one definition for all"));
+    }
+    shared.retain(|tag| !different.contains(&tag["name"]));
+    (!shared.is_empty()).then(|| serde_json::Value::Array(shared).to_string())
+}
+
+/// The strings of an array literal.
+fn strings(node: Node) -> Option<Vec<String>> {
+    let Node::Value(Expression::ArrayExpression(list)) = node else {
+        return None;
+    };
+    let strings = list.elements.iter();
+    strings
+        .map(|element| element.as_expression().and_then(string_value))
+        .collect()
 }
 
 /// The value of a string literal, or of a template literal without substitutions.
@@ -143,7 +317,7 @@ fn literal_json(expr: &Expression) -> Option<serde_json::Value> {
 }
 
 /// An object literal as JSON, when every property is a plain `key: literal`.
-fn object_json(object: &oxc_ast::ast::ObjectExpression) -> Option<serde_json::Value> {
+fn object_json(object: &ObjectExpression) -> Option<serde_json::Value> {
     let mut map = serde_json::Map::new();
     for property in &object.properties {
         let ObjectPropertyKind::ObjectProperty(p) = property else {
@@ -264,6 +438,9 @@ fn definition_property(
             "a tag definition property must be `key: value`",
         ));
     };
+    if is_undefined(Node::Value(&p.value)) {
+        return Ok(());
+    }
     let Some(value) = literal_json(&p.value) else {
         let text = &source[p.value.span().start as usize..p.value.span().end as usize];
         return Err(format!("test.tags: tag `{tag}` option `{key}` is `{text}`, which this runner cannot evaluate (it parses the config and does not run it); write a literal value"));
@@ -273,7 +450,7 @@ fn definition_property(
 }
 
 /// The `name` of the tag definition `object`, when it is a string literal (for messages).
-fn tag_label(index: usize, object: &oxc_ast::ast::ObjectExpression) -> String {
+fn tag_label(index: usize, object: &ObjectExpression) -> String {
     object
         .properties
         .iter()
@@ -288,112 +465,95 @@ fn tag_label(index: usize, object: &oxc_ast::ast::ObjectExpression) -> String {
         .unwrap_or_else(|| format!("#{}", index + 1))
 }
 
-/// One tag definition (`{ name: 'slow', timeout: 30000 }`) as JSON.
-fn definition(index: usize, expr: &Expression, source: &str) -> Result<serde_json::Value, String> {
-    let Expression::ObjectExpression(object) = expr.get_inner_expression() else {
-        return Err(unsupported_definitions(
-            "a tag definition must be an object literal",
-        ));
-    };
-    let tag = tag_label(index, object);
-    let mut raw = serde_json::Map::new();
-    for property in &object.properties {
-        definition_property(&mut raw, property, source, &tag)?;
-    }
-    tag_definition(index, &raw.into())
-}
-
 /// The error for a `test.tags` of a shape this runner does not read.
 pub fn unsupported_definitions(why: &str) -> String {
     format!("test.tags must be an array of object literals ({why}); this runner reads only literal tag definitions")
 }
 
-/// `test.tags` as a JSON array of checked definitions.
-fn definitions(property: &ObjectProperty, source: &str) -> Result<String, String> {
-    let Expression::ArrayExpression(list) = property.value.get_inner_expression() else {
-        let why = if property.shorthand {
-            "a shorthand property"
-        } else {
-            "not an array literal"
-        };
-        return Err(unsupported_definitions(why));
-    };
-    let mut defs = Vec::new();
-    for (index, element) in list.elements.iter().enumerate() {
-        let Some(expr) = element.as_expression() else {
-            return Err(unsupported_definitions(
-                "a tag definition must be an object literal",
+/// Vitest's checks of the names and priorities, with its messages (startup errors there).
+fn check_names(defs: &[serde_json::Value]) -> Result<(), String> {
+    for (index, def) in defs.iter().enumerate() {
+        let name = def["name"].as_str().unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!(
+                "Each tag defined in \"test.tags\" must have a \"name\" property, received: {def}"
             ));
-        };
-        defs.push(definition(index, expr, source)?);
+        }
+        if defs[..index].iter().any(|before| before["name"] == name) {
+            return Err(format!("Tag name \"{name}\" is already defined in \"test.tags\". Tag names must be unique."));
+        }
+        if let Some(why) = name_fault(name) {
+            return Err(format!(
+                "Tag name \"{name}\" is invalid. Tag names cannot {why}."
+            ));
+        }
+        if def["priority"].as_f64().is_some_and(|n| n < 0.0) {
+            return Err(format!(
+                "Tag \"{name}\": priority must be a non-negative number."
+            ));
+        }
     }
-    Ok(serde_json::Value::Array(defs).to_string())
+    Ok(())
 }
 
-/// The tag settings of a resolved config's projects (`tags`, `tagsFilter`, `strictTags`), checked
-/// as `read` checks a config file: every definition goes through `tag_definition`. The settings
-/// are run-wide, so the projects that set one must agree on it.
+/// What a tag name cannot do that `name` does: the filter expressions could not name it.
+fn name_fault(name: &str) -> Option<&'static str> {
+    if name.contains(char::is_whitespace) {
+        return Some("contain spaces");
+    }
+    if name.contains(['!', '(', ')', '*', '|', '&']) {
+        return Some(r#"contain "!", "*", "&", "|", "(", or ")""#);
+    }
+    ["and", "or", "not"]
+        .contains(&name.to_ascii_lowercase().as_str())
+        .then_some(r#"be a logical operator like "and", "or", "not""#)
+}
+
+/// The tag settings of a resolved config's projects, with the faults of `read`.
 pub fn read_resolved<'a>(
     projects: impl Iterator<Item = &'a serde_json::Value> + Clone,
 ) -> Result<TagsConfig, String> {
-    let shared = |key: &str| -> Result<Option<&'a serde_json::Value>, String> {
-        let mut values: Vec<&serde_json::Value> = Vec::new();
-        for value in projects.clone().filter_map(|p| p.get(key)) {
-            if !values.contains(&value) {
-                values.push(value);
-            }
-        }
-        if values.len() > 1 {
-            return Err(format!("resolved projects differ in {key}; unsupported"));
-        }
-        Ok(values.first().copied())
-    };
     let mut config = TagsConfig::default();
-    if let Some(tags) = shared("tags")? {
-        let list = tags
-            .as_array()
-            .ok_or_else(|| unsupported_definitions("not an array literal"))?;
-        let defs = list
-            .iter()
-            .enumerate()
-            .map(|(index, raw)| tag_definition(index, raw))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !defs.is_empty() {
-            config.definitions = Some(serde_json::Value::Array(defs).to_string());
-        }
+    let mut lists = Vec::new();
+    for project in projects.clone() {
+        lists.push(resolved_definitions(&project["tags"], &mut config.fault)?);
     }
-    if let Some(filter) = shared("tagsFilter")? {
-        let list = filter
-            .as_array()
-            .ok_or_else(|| FILTER_NOT_ARRAY.to_string())?;
-        config.filter = list
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| "test.tagsFilter must hold string literals".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-    }
-    config.strict_off = shared("strictTags")?.is_some_and(|v| v == &serde_json::Value::Bool(false));
+    config.definitions = share(lists, &mut config.fault);
+    let differ = |key: &str| {
+        let mut values = projects.clone().map(|project| &project[key]);
+        let first = values.next();
+        let differs = values.any(|value| Some(value) != first);
+        differs.then(|| format!("the projects differ in {key}, and this runner has one for all"))
+    };
+    config.filter_fault = differ("tagsFilter");
+    config.strict_fault = differ("strictTags");
+    let first = projects.clone().next().unwrap_or(&serde_json::Value::Null);
+    config.filter = resolved_filter(&first["tagsFilter"])?;
+    config.strict_off = first["strictTags"] == false;
     Ok(config)
 }
 
-/// `test.tagsFilter`: an array of expression strings, as Vitest requires (a string is an
-/// error there).
-fn filter(value: &Expression) -> Result<Vec<String>, String> {
-    let Expression::ArrayExpression(list) = value.get_inner_expression() else {
-        return Err(FILTER_NOT_ARRAY.to_string());
-    };
-    list.elements
-        .iter()
-        .map(|element| {
-            element
-                .as_expression()
-                .and_then(string_value)
-                .ok_or_else(|| "test.tagsFilter must hold string literals".to_string())
-        })
-        .collect()
+fn resolved_definitions(
+    tags: &serde_json::Value,
+    fault: &mut Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    if tags.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = tags.as_array();
+    let list = list.ok_or_else(|| unsupported_definitions("not an array literal"))?;
+    let defs = list.iter().enumerate();
+    readable(defs.map(|(index, raw)| tag_definition(index, raw)), fault)
+}
+
+fn resolved_filter(filter: &serde_json::Value) -> Result<Vec<String>, String> {
+    if filter.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = filter.as_array().ok_or(FILTER_NOT_ARRAY)?;
+    let strings = list.iter().map(|item| item.as_str().map(String::from));
+    let strings: Option<_> = strings.collect();
+    strings.ok_or_else(|| "test.tagsFilter must hold string literals".to_string())
 }
 
 /// `\w` of a JavaScript regular expression.

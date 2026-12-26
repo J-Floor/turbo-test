@@ -1244,30 +1244,62 @@ fn plan_forwards_the_config_tags_to_the_runner_env() {
     );
     assert_eq!(env_of(&p, "TURBO_TEST_TAGS_FILTER"), Some("db\u{1f}!slow"));
     assert_eq!(env_of(&p, "TURBO_TEST_STRICT_TAGS"), Some("0"));
-    // a non-literal tags or a string tagsFilter fails the plan with a message
-    for (name, config, message) in [
-        (
-            "tags",
-            "{ test: { tags: base } }",
-            "test.tags must be an array of object literals",
-        ),
-        (
-            "filter",
-            "{ test: { tagsFilter: 'db' } }",
-            "test.tagsFilter must be an array",
-        ),
-    ] {
-        let t = Tmp::new(&format!("plan-bad-{name}"));
-        t.file("a.test.ts", T);
-        t.file("vitest.config.ts", &format!("export default {config}"));
-        let p = run_plan(&t, &[]);
-        assert_eq!(p.outcome, Err(1), "{name}");
-        assert!(
-            p.messages[0].starts_with("turbo-test: ") && p.messages[0].contains(message),
-            "{:?}",
-            p.messages
-        );
+    // definitions and a strictness that cannot be read go to the runtime; a filter stops the plan,
+    // unless the command line has its own
+    let t = Tmp::new("plan-tags-fault");
+    t.file("a.test.ts", T);
+    t.file(
+        "vitest.config.ts",
+        "export default { test: { tags: base } }",
+    );
+    let p = run_plan(&t, &[]);
+    assert!(env_of(&p, "TURBO_TEST_TAGS_FAULT")
+        .unwrap()
+        .starts_with("vitest.config.ts:1:32 is code"));
+    let write = |setting: &str| {
+        let config = format!("export default {{ test: {{ {setting}: base }} }}");
+        t.file("vitest.config.ts", &config);
+    };
+    write("tagsFilter");
+    let p = run_plan(&t, &[]);
+    assert_eq!(p.outcome, Err(1));
+    let start = "turbo-test: cannot read test.tagsFilter from the config: vitest.config.ts:1:";
+    assert!(p.messages[0].starts_with(start), "{:?}", p.messages);
+    assert!(
+        p.messages[0].contains("Pass --tagsFilter "),
+        "{:?}",
+        p.messages
+    );
+    for flag in ["--tagsFilter=a", "--tags-filter=a"] {
+        assert_ne!(run_plan(&t, &[flag]).outcome, Err(1), "{flag}");
     }
+    write("strictTags");
+    let p = run_plan(&t, &[]);
+    assert_ne!(p.outcome, Err(1));
+    let fault = env_of(&p, "TURBO_TEST_TAGS_FAULT").unwrap();
+    assert!(
+        fault.starts_with("test.strictTags: vitest.config.ts:1:"),
+        "{fault}"
+    );
+    for flag in [
+        "--strictTags",
+        "--strict-tags=false",
+        "--no-strictTags",
+        "--no-strict-tags",
+    ] {
+        let p = run_plan(&t, &[flag]);
+        assert_eq!(env_of(&p, "TURBO_TEST_TAGS_FAULT"), None, "{flag}");
+    }
+    t.file(
+        "vitest.config.ts",
+        "export default { test: { tagsFilter: 'db' } }",
+    );
+    let p = run_plan(&t, &["--tagsFilter=a"]);
+    assert!(
+        p.messages[0].contains("test.tagsFilter must be an array"),
+        "{:?}",
+        p.messages
+    );
     // no config: nothing is set
     let t = Tmp::new("plan-no-tags");
     t.file("a.test.ts", T);

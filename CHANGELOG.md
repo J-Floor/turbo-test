@@ -78,6 +78,11 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- Test tags follow Vitest: a test has one mode (only, then skip, then todo) of the merged options of its describes,
+  its tags and its own, which also reach `test.extend` tests, `it.fails` and `it.todo`. `meta` is inherited and in the
+  JSON report. A file with an undefined `@module-tag` is not imported. Tags are read from `test` of the exported config
+  only, and only where it is certain what applies: definitions or a `strictTags` that cannot be read are an error of the
+  tests that have an unknown tag, and a `tagsFilter` that cannot be read stops the run until `--tagsFilter` replaces it.
 - A server takes one new connection in a turn of the loop, as in Node. Many at once came before all else that was
   under way.
 - An async `fs` call that waits for somebody else, such as the opening of a named pipe or a read of a pipe, no longer

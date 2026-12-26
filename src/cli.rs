@@ -373,6 +373,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I, default_jobs: usize) 
 pub(crate) const STRICT_TAGS_ENV: &str = "TURBO_TEST_STRICT_TAGS";
 /// Env var carrying the config's tag definitions (a JSON array).
 pub(crate) const TAGS_ENV: &str = "TURBO_TEST_TAGS";
+/// Env var saying why a tag that is not in `TAGS_ENV` may be defined or allowed.
+pub(crate) const TAGS_FAULT_ENV: &str = "TURBO_TEST_TAGS_FAULT";
 /// Env var carrying the tags filter expressions, joined with the unit separator `\u{1f}`.
 pub(crate) const TAGS_FILTER_ENV: &str = "TURBO_TEST_TAGS_FILTER";
 
@@ -816,18 +818,28 @@ fn execute_file_once(engine: &Engine, file: &Path) -> FileOutcome {
 fn retry_best(first: bool, mut attempt: impl FnMut() -> FileOutcome) -> FileOutcome {
     let mut attempt = || {
         crate::live_report::begin_attempt(first);
-        attempt()
+        let r = attempt();
+        // (taken in any case: it must not reach the next attempt or file)
+        let thrown = runner::take_load_error().filter(|_| !is_runner_error(&r));
+        (r, thrown)
     };
-    let mut r = attempt();
+    let (mut r, mut thrown) = attempt();
     let mut tries = 0;
     while looks_transient(&r) && tries < 2 {
         tries += 1;
-        let r2 = attempt();
+        let (r2, thrown2) = attempt();
         if score(&r2) > score(&r) {
-            r = r2;
+            (r, thrown) = (r2, thrown2);
         }
     }
+    runner::set_load_error(thrown);
     r
+}
+
+/// Whether the runner stopped the file, so that what its code threw is not the error: the value of
+/// a terminated script is `null`.
+fn is_runner_error(r: &FileOutcome) -> bool {
+    matches!(r, Err(e) if crate::heap_guard::is_oom(e) || e.starts_with("panicked"))
 }
 
 /// How the runtime words vitest's file-level error for a file that collected no test or suite at
@@ -1188,6 +1200,15 @@ pub(crate) fn file_message(error_msg: &str) -> String {
     m.to_string()
 }
 
+/// The JSON `message` of a file that did not load: its error's own message. Jest puts the name
+/// of the error before it.
+fn load_error_message(r: &FileResult, file: &Path) -> String {
+    match &r.load_error_info {
+        Some(error) if error.no_name || !runner::jest_project(file) => error.message.clone(),
+        _ => file_message(&r.error_msg),
+    }
+}
+
 /// vitest's `snapshot` summary block: the files' snapshot results added up as @vitest/snapshot's
 /// `addSnapshotResult` does; `didUpdate` is whether `-u` / `--update` was given.
 fn snapshot_summary(files: &[PathBuf], res: &[FileResult], did_update: bool) -> String {
@@ -1241,7 +1262,7 @@ fn assertion_result(t: &TestCase) -> String {
         String::new()
     };
     format!(
-        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{{}},\"tags\":{}}}",
+        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{},\"tags\":{}}}",
         json_strs(&t.ancestors),
         json_str(&full.join(" ")),
         json_str(&t.status),
@@ -1254,6 +1275,7 @@ fn assertion_result(t: &TestCase) -> String {
                 .collect();
             format!("[{}]", items.join(","))
         },
+        if t.meta.is_empty() { "{}" } else { &t.meta },
         json_strs(&t.tags),
     )
 }
@@ -1345,7 +1367,7 @@ fn render_json_state(
                 js_num(end),
                 if r.failed_file { "failed" } else { "passed" },
                 json_str(&if r.load_error {
-                    file_message(&r.error_msg)
+                    load_error_message(r, &files[r.idx])
                 } else {
                     r.file_message.clone()
                 }),

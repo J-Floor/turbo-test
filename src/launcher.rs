@@ -2686,7 +2686,10 @@ fn plan_files(
         push_opts_env(&opts, proc_cwd, &mut env);
         let files = resolved.files();
         if let Err(error) = resolved_config_env(resolved, &mut env, &mut forward)
-            .and_then(|()| push_resolved_tags_env(resolved, &mut env))
+            .and_then(|()| {
+                crate::tags_config::read_resolved(resolved.projects.iter().map(|p| &p.raw))
+            })
+            .and_then(|tags| push_tags(tags, &forward, &mut env))
             .and_then(|()| check_resolved_environments(resolved, &files))
         {
             messages.push(format!("turbo-test: {error}"));
@@ -2698,7 +2701,7 @@ fn plan_files(
         }
         Ok(files)
     } else {
-        if let Err(error) = push_config_literals(&cwd, forced.as_deref(), &mut env) {
+        if let Err(error) = push_config_literals(&cwd, forced.as_deref(), &forward, &mut env) {
             return Plan {
                 env,
                 messages: vec![error],
@@ -3638,19 +3641,20 @@ fn push_config_env(
 fn push_config_literals(
     cwd: &Path,
     forced: Option<&Path>,
+    forward: &[String],
     env: &mut Vec<(&'static str, String)>,
 ) -> Result<(), String> {
     push_ts_jest_mapper(cwd, forced, env)?;
-    push_tags_env(cwd, forced, env).map_err(|error| format!("turbo-test: {error}"))
+    push_tags_env(cwd, forced, forward, env).map_err(|error| format!("turbo-test: {error}"))
 }
 
 /// Vitest's test tags from the config: `test.tags` (the definitions), `test.tagsFilter` and
 /// `test.strictTags: false`. The `--tagsFilter` / `--strictTags` flags set the same variables
-/// later (`cli::apply_cli_prelude`), so the command line wins over the config. A `tags` or
-/// `tagsFilter` that is not literal is an error.
+/// later (`cli::apply_cli_prelude`), so the command line wins over the config.
 fn push_tags_env(
     cwd: &Path,
     forced: Option<&Path>,
+    forward: &[String],
     env: &mut Vec<(&'static str, String)>,
 ) -> Result<(), String> {
     let Some(config) = find_config(cwd, forced) else {
@@ -3660,31 +3664,54 @@ fn push_tags_env(
         .source
         .as_deref()
         .unwrap_or(Path::new("vitest.config.ts"));
-    let tags = crate::tags_config::read(&config.text, path)?;
-    push_tags(tags, env);
-    Ok(())
+    push_tags(crate::tags_config::read(&config.text, path)?, forward, env)
 }
 
-/// The same tag settings from a resolved configuration, which is already evaluated.
-fn push_resolved_tags_env(
-    resolved: &crate::resolved_config::Resolved,
+const STRICT_FLAGS: [&str; 4] = [
+    "--strictTags",
+    "--strict-tags",
+    "--no-strictTags",
+    "--no-strict-tags",
+];
+
+/// The settings that were read. The runtime reports the fault when a test has a tag that is not
+/// among the known ones: a strictness that was not read matters only then. A filter that may not
+/// be the right one stops the run. What the command line has is not asked of the config.
+fn push_tags(
+    tags: crate::tags_config::TagsConfig,
+    forward: &[String],
     env: &mut Vec<(&'static str, String)>,
 ) -> Result<(), String> {
-    let tags = crate::tags_config::read_resolved(resolved.projects.iter().map(|p| &p.raw))?;
-    push_tags(tags, env);
+    let given = |names: &[&str]| {
+        let mut flags = forward.iter().filter_map(|flag| flag.split('=').next());
+        flags.any(|flag| names.contains(&flag))
+    };
+    let filter = tags.filter_fault;
+    if let Some(why) = filter.filter(|_| !given(&["--tagsFilter", "--tags-filter"])) {
+        return Err(format!("cannot read test.tagsFilter from the config: {why}. Pass --tagsFilter on the command line instead"));
+    }
+    let strict = tags.strict_fault.filter(|_| !given(&STRICT_FLAGS));
+    let strict = strict.map(|why| {
+        format!("test.strictTags: {why}. Pass --strictTags or --no-strictTags on the command line instead")
+    });
+    let values = [
+        (crate::cli::TAGS_ENV, tags.definitions),
+        (crate::cli::TAGS_FAULT_ENV, tags.fault.or(strict)),
+        (
+            crate::cli::TAGS_FILTER_ENV,
+            (!tags.filter.is_empty()).then(|| tags.filter.join("\u{1f}")),
+        ),
+        (
+            crate::cli::STRICT_TAGS_ENV,
+            tags.strict_off.then(|| "0".to_string()),
+        ),
+    ];
+    env.extend(
+        values
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
     Ok(())
-}
-
-fn push_tags(tags: crate::tags_config::TagsConfig, env: &mut Vec<(&'static str, String)>) {
-    if let Some(definitions) = tags.definitions {
-        env.push((crate::cli::TAGS_ENV, definitions));
-    }
-    if !tags.filter.is_empty() {
-        env.push((crate::cli::TAGS_FILTER_ENV, tags.filter.join("\u{1f}")));
-    }
-    if tags.strict_off {
-        env.push((crate::cli::STRICT_TAGS_ENV, "0".to_string()));
-    }
 }
 
 fn push_global_selection(

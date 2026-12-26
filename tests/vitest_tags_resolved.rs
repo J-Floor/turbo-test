@@ -173,11 +173,15 @@ fn without_the_vite_host_a_non_literal_tag_option_is_an_error() {
     assert_eq!(run.code, Some(1), "{}", run.all());
     assert!(!ran(&p, "ran-live"), "the live test ran: {}", run.all());
     assert!(!ran(&p, "ran-host"), "{}", run.all());
+    let message = &json_report(&run)["testResults"][0]["message"];
+    let message = message.as_str().unwrap();
     assert!(
-        run.all()
-            .contains("option `skip` is `!LIVE`, which this runner cannot evaluate"),
-        "{}",
-        run.all()
+        message.starts_with("Cannot read the tag \"live\" from the config: vitest.config.ts:3:"),
+        "{message}"
+    );
+    assert!(
+        message.contains("option `skip` is `!LIVE`, which this runner cannot evaluate"),
+        "{message}"
     );
 }
 
@@ -195,5 +199,35 @@ fn the_host_evaluates_the_config_named_inline() {
     for flag in ["--config=other.config.ts", "-c=other.config.ts"] {
         let (_, names, all) = passed(&p, &[flag]);
         assert_eq!(names, ["slow one"], "{flag}\n{all}");
+    }
+}
+
+#[test]
+fn a_tag_that_projects_define_differently_is_an_error_where_a_test_has_it() {
+    let config = "export default { test: { projects: [
+  { test: { name: 'one', include: ['a.test.ts'], tags: [{ name: 'fast', retry: 1 }] } },
+  { test: { name: 'two', include: ['b.test.ts'], tags: [{ name: 'fast', retry: 2 }] } },
+] } }\n";
+    let p = project("resolved-tags-differ", config);
+    let plain = "import { it } from 'vitest'\nit('plain', () => {})\n";
+    let tagged = "import { it } from 'vitest'\nit('plain', { tags: ['fast'] }, () => {})\n";
+    p.file("a.test.ts", plain);
+    p.file("b.test.ts", plain);
+    let (code, names, output) = passed(&p, &[]);
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(names, ["plain", "plain"]);
+    p.file("b.test.ts", tagged);
+    for flags in [&[][..], &["--no-strictTags"]] {
+        let run = live_run(&p, flags, &[]);
+        assert_eq!(run.code, Some(1), "{}", run.all());
+        assert_eq!(
+            statuses(&run),
+            [("plain".to_string(), "passed".to_string())]
+        );
+        assert!(
+            run.all().contains("the projects define the tag"),
+            "{}",
+            run.all()
+        );
     }
 }

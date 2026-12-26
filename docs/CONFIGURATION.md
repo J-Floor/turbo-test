@@ -164,8 +164,29 @@ turbo-test reads your project's `vitest.config.ts` for `setupFiles`, `environmen
 `repeats`, `concurrent`, `skip`, `only`, `todo`, `fails`, `meta`, `description`, `priority`),
 `test.tagsFilter` (an array of strings, as in Vitest) and `test.strictTags: false` are read from the
 config too; see [test tags](CLI.md#test-tags). The options of a tag apply to the tests that carry it,
-below the test's own options; the lowest `priority` number wins when tags disagree. A value that is
-not a literal stops the run with an error.
+below the test's own options; the lowest `priority` number wins when tags disagree.
+
+The config is parsed, not run, and the tag settings are read only where it is certain what applies. The
+default export (or `module.exports =`) is followed through object literals and their spreads, names with
+one definition, `defineConfig`, `defineProject`, `mergeConfig`, and functions whose only `return` is their
+last statement. The values must be literals. Everything else is unknown: a condition, several `return`s, a
+call of another function, another module, a value that comes before the spread of an unknown one, a `var`
+that may not be set yet, and a name that the file does anything else with than read it into the config
+(it could change it there).
+
+- Unknown `tags`: a test with a tag that is not among the known ones is an error, also with
+  `strictTags: false`. Tests without tags run.
+- Unknown `strictTags`: the same error. Pass `--strictTags` or `--no-strictTags` to replace the setting.
+- Unknown `tagsFilter`: the run stops, if the config file names the setting (a comment does not count).
+  Pass `--tagsFilter` to replace it.
+
+A `tagsFilter` that this file does not name is not seen, and gives no error: one that is only in another
+module, also when a plugin of another module sets it. Nor is one that the `config()` hook of a plugin sets.
+`TURBO_VITE_HOST=1` and `TURBO_VITE_MODULES=1` run the config with Vite, so they know every value.
+
+Tag settings hold for the whole run, not for one of `test.projects` as in Vitest. The projects share their
+tags; a tag that they define differently counts as unknown, and so does a `tagsFilter` or `strictTags` of
+one project.
 
 An explicit `--config path` selects the supported static settings from that Jest/Vitest
 config for the entire run, including environments, setup files, aliases, runtime flags

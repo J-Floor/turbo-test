@@ -771,6 +771,41 @@ fn load_error_retries_keep_the_best_attempt() {
     assert_eq!(s.calls(), (3, 0));
 }
 
+/// The thrown error that is reported is the one of the reported attempt, and there is none when
+/// the runner itself stopped the file.
+#[test]
+fn the_thrown_error_belongs_to_the_reported_attempt() {
+    let oom = crate::heap_guard::oom_message(256 << 20);
+    for (first, expected) in [
+        ("load", Some("load")),
+        (oom.as_str(), None),
+        ("panic", None),
+    ] {
+        let calls = AtomicUsize::new(0);
+        let run = |_: &Path| -> FileOutcome {
+            let message = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => first,
+                _ => "later",
+            };
+            runner::set_load_error(Some(crate::failure::ErrorInfo {
+                message: message.to_string(),
+                ..Default::default()
+            }));
+            assert_ne!(message, "panic");
+            Err(message.to_string())
+        };
+        let engine = Engine {
+            run: &run,
+            forget_registry: &|| (),
+            reuse_enabled: &|| false,
+            ..Engine::v8()
+        };
+        execute_file(&engine, Path::new("p.test.ts")).unwrap_err();
+        let thrown = runner::take_load_error().map(|error| error.message);
+        assert_eq!(thrown.as_deref(), expected, "{first}");
+    }
+}
+
 #[test]
 fn load_error_retried_then_reported() {
     let s = Script::new(vec![Err("graph load failed".into())], vec![], false);

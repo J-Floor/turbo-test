@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 mod common;
+mod modes;
 use common::{json_report, turbo_test, Project, Run};
 use serde_json::Value;
 
@@ -404,34 +405,13 @@ extended.skip('extended skipped', { tags: ['fast'] }, () => {})
 }
 
 #[test]
-fn a_config_tags_filter_must_be_an_array_and_tags_must_be_literal() {
-    let source = "import { it } from 'vitest'\nit('a', () => {})\n";
-    for (name, config, message) in [
-        (
-            "string",
-            "export default { test: { tags: [{ name: 'a' }], tagsFilter: 'a' } }\n",
-            "test.tagsFilter must be an array of expression strings",
-        ),
-        (
-            "ident",
-            "const tags = [{ name: 'a' }]\nexport default { test: { tags } }\n",
-            "test.tags must be an array of object literals",
-        ),
-        (
-            "spread",
-            "export default { test: { tags: [...base] } }\n",
-            "test.tags must be an array of object literals",
-        ),
-    ] {
-        let p = project(
-            &format!("tags-config-{name}"),
-            config,
-            &[("a.test.ts", source)],
-        );
-        let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
-        assert_eq!(run.code, Some(1), "{name}: {}", run.all());
-        assert!(run.all().contains(message), "{name}: {}", run.all());
-    }
+fn a_config_tags_filter_must_be_an_array() {
+    let config = "export default { test: { tags: [{ name: 'a' }], tagsFilter: 'a' } }\n";
+    let p = project("tags-config-string", config, &[("a.test.ts", UNTAGGED)]);
+    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.all());
+    let message = "test.tagsFilter must be an array of expression strings";
+    assert!(run.all().contains(message), "{}", run.all());
 }
 
 #[test]
@@ -556,7 +536,7 @@ it('solo one', { tags: ['solo'] }, () => {})
 }
 
 #[test]
-fn tag_definitions_the_config_reader_cannot_evaluate_stop_the_run() {
+fn a_tag_whose_definition_cannot_be_read_is_an_error_of_its_tests() {
     let source = "import { it } from 'vitest'\nit('live', { tags: ['live'] }, () => {})\n";
     for (name, config, message) in [
         (
@@ -576,9 +556,15 @@ fn tag_definitions_the_config_reader_cannot_evaluate_stop_the_run() {
         ),
     ] {
         let p = project(&format!("tags-unreadable-{name}"), config, &[("l.test.ts", source)]);
-        let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
-        assert_eq!(run.code, Some(1), "{name}: {}", run.all());
-        assert!(run.all().contains(message), "{name}: {}", run.all());
+        for flags in [&[][..], &["--no-strictTags"]] {
+            let error = load_error(&p, flags);
+            assert!(error.starts_with("Cannot read the tag \"live\" from the config: vitest.config.ts:"), "{error}");
+            assert!(error.contains(message), "{name}: {error}");
+        }
+        let error = load_error(&p, &["--tagsFilter=live"]);
+        assert!(error.starts_with("Cannot read the tag"), "{error}");
+        p.file("l.test.ts", UNTAGGED);
+        assert_eq!(passed(&p, &[]), ["plain"], "{name}");
     }
 }
 
@@ -611,5 +597,651 @@ fn definitions_from_the_environment_skip_or_run_the_tagged_tests() {
         assert_eq!(run.code, Some(0), "{}", run.all());
         assert_eq!(report["numPassedTests"], expected_passed, "skip {skip}");
         assert_eq!(report["numPendingTests"], expected_skipped, "skip {skip}");
+    }
+}
+
+/// `config` and `tests` (`a.test.ts`), run in every way a project is loaded: each report.
+fn in_every_mode(name: &str, config: &str, tests: &str) -> Vec<Value> {
+    in_every_mode_with(name, config, tests, &[])
+}
+
+fn in_every_mode_with(name: &str, config: &str, tests: &str, flags: &[&str]) -> Vec<Value> {
+    let args = [&["--reporter", "json"], flags].concat();
+    let files = [("vitest.config.ts", config), ("a.test.ts", tests)];
+    let p = modes::project(name, &files);
+    let reports = modes::MODES.iter().map(|env| {
+        let run = turbo_test(&p.dir, &args, env);
+        json_report(&run)
+    });
+    reports.collect()
+}
+
+/// `(fullName, status)` of the tests of a report.
+fn outcomes(report: &Value) -> Vec<(&str, &str)> {
+    let files = report["testResults"].as_array().unwrap().iter();
+    files
+        .flat_map(|file| file["assertionResults"].as_array().unwrap())
+        .map(|t| {
+            (
+                t["fullName"].as_str().unwrap(),
+                t["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+const MODE_CONFIG: &str = "export default { test: { tags: [
+  { name: 'off', skip: true }, { name: 'on', skip: false }, { name: 'later', todo: true },
+  { name: 'solo', only: true }, { name: 'inv', fails: true }, { name: 'plain' },
+] } }\n";
+
+#[test]
+fn a_test_has_one_mode_from_its_merged_options() {
+    let tests = "import { describe, it } from 'vitest'
+const fail = () => { throw new Error('ran') }
+it('skip and todo', { skip: true, todo: true }, fail)
+it('off and later', { tags: ['off', 'later'] }, fail)
+it.skip('chain skip, tag on', { tags: ['on'] }, fail)
+it.skip('chain skip, own false', { skip: false }, () => {})
+it.fails('chain fails, own false', { fails: false }, () => {})
+it.todo('todo', { tags: ['plain'] })
+it('no function', { tags: ['plain'] })
+describe('skipped', { skip: true }, () => { it('on', { tags: ['on'] }, fail); it('bare', fail) })
+describe('failing', { fails: true }, () => { it('bare', fail) })
+describe('later', { todo: true }, () => { it('bare', fail) })
+";
+    for report in in_every_mode("tags-one-mode", MODE_CONFIG, tests) {
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("skip and todo", "skipped"),
+                ("off and later", "skipped"),
+                ("chain skip, tag on", "skipped"),
+                ("chain skip, own false", "passed"),
+                ("chain fails, own false", "passed"),
+                ("todo", "todo"),
+                ("no function", "todo"),
+                ("skipped on", "skipped"),
+                ("skipped bare", "skipped"),
+                ("failing bare", "passed"),
+                ("later bare", "todo"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn only_beats_skip_and_todo() {
+    let tests = "import { describe, it } from 'vitest'
+it('plain', () => {})
+it.skip('chain skip', { tags: ['solo'] }, () => {})
+it('off', { tags: ['off', 'solo'] }, () => {})
+it('later', { tags: ['later', 'solo'] }, () => {})
+it.todo('todo', { tags: ['solo'] })
+it('own only false', { tags: ['solo'], only: false }, () => {})
+it.only('chain only', { tags: ['off'] }, () => {})
+describe('suite', { only: true }, () => { it('inner', () => {}) })
+";
+    for report in in_every_mode("tags-only-first", MODE_CONFIG, tests) {
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("plain", "skipped"),
+                ("chain skip", "passed"),
+                ("off", "passed"),
+                ("later", "passed"),
+                ("todo", "failed"),
+                ("own only false", "skipped"),
+                ("chain only", "passed"),
+                ("suite inner", "passed"),
+            ]
+        );
+        let todo = &report["testResults"][0]["assertionResults"][4];
+        let message = todo["failureMessages"][0].as_str().unwrap();
+        assert!(
+            message.starts_with("Error: Test function is not found. Did you add it using `setFn`?"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_timeout_applies_to_every_kind_of_test() {
+    let config = "export default { test: { tags: [{ name: 'fast', timeout: 50 }] } }\n";
+    let tests = "import { describe, it } from 'vitest'
+const sleep = () => new Promise((r) => setTimeout(r, 300))
+const extended = it.extend({ page: 1 })
+extended('extended tag', { tags: ['fast'] }, async ({ page }) => { await sleep() })
+extended('extended own', { timeout: 50 }, async ({ page }) => { await sleep() })
+extended.fails('extended fails', { tags: ['fast'] }, async ({ page }) => { await sleep() })
+extended.todo('extended todo', { tags: ['fast'] })
+it.fails('fails tag', { tags: ['fast'] }, sleep)
+it.fails('fails own', { timeout: 50 }, sleep)
+describe('suite', { timeout: 50 }, () => { it('inherits', sleep) })
+function body() { it('test', sleep) }
+describe('number', body, 50)
+describe.each([1])('each %i', body, 50)
+describe.for([1])('for %i', body, 50)
+";
+    for report in in_every_mode("tags-timeouts", config, tests) {
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("extended tag", "failed"),
+                ("extended own", "failed"),
+                ("extended fails", "passed"),
+                ("extended todo", "todo"),
+                ("fails tag", "passed"),
+                ("fails own", "passed"),
+                ("suite inherits", "failed"),
+                ("number test", "failed"),
+                ("each 1 test", "failed"),
+                ("for 1 test", "failed"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_retry_of_0_beats_the_runs() {
+    let config = "export default { test: { tags: [{ name: 'once', retry: 0 }] } }\n";
+    let tests = "import { describe, it } from 'vitest'
+const flaky = () => { let runs = 0; return () => { if (runs++ < 1) throw new Error('first') } }
+it('default', flaky())
+it('tag', { tags: ['once'] }, flaky())
+it('own', { retry: 0 }, flaky())
+it('own over tag', { tags: ['once'], retry: 1 }, flaky())
+describe('suite', { retry: 0 }, () => { it('inherits', flaky()) })
+";
+    for report in in_every_mode_with("tags-retry-0", config, tests, &["--retry=1"]) {
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("default", "passed"),
+                ("tag", "failed"),
+                ("own", "failed"),
+                ("own over tag", "passed"),
+                ("suite inherits", "failed"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_test_without_a_function_is_a_todo_and_a_skipped_one_stays_skipped() {
+    let tests = "import { describe, it } from 'vitest'
+it.each([1])('each %i')
+it.for([1])('for %i', { tags: ['plain'] })
+it.skip.each([1])('skip each %i')
+it.skipIf(false).each([1])('if each %i')
+it.extend({}).for([1])('extended for %i')
+describe('option', { todo: true }, () => {
+  it.skip('skip', () => {})
+  it('run', () => {})
+  describe('nested', () => { it.skip('skip', () => {}) })
+})
+describe.todo('chain', () => {
+  it.skip('skip', () => {})
+  it('run', () => {})
+  it.todo('todo')
+})
+";
+    for report in in_every_mode("tags-no-function", MODE_CONFIG, tests) {
+        assert_eq!(
+            outcomes(&report),
+            [
+                ("each 1", "todo"),
+                ("for 1", "todo"),
+                ("skip each 1", "skipped"),
+                ("if each 1", "todo"),
+                ("extended for 1", "todo"),
+                ("option skip", "skipped"),
+                ("option run", "todo"),
+                ("option nested skip", "skipped"),
+                ("chain skip", "skipped"),
+                ("chain run", "todo"),
+                ("chain todo", "todo"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_message_of_a_load_error_is_its_own() {
+    for (index, (source, message)) in [
+        (
+            "class MyErr extends Error { name = 'MyErr' }\nthrow new MyErr('custom')",
+            "custom",
+        ),
+        ("throw new Error('FooError: nested')", "FooError: nested"),
+        ("throw { message: 'plain', code: 5 }", "plain"),
+        ("throw { code: 5 }", ""),
+        ("throw 'text: x'", "text: x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for report in in_every_mode(&format!("tags-load-error-{index}"), CONFIG, source) {
+            let file = &report["testResults"][0];
+            assert_eq!(file["message"], message, "{source}");
+            assert_eq!(file["status"], "failed", "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_todo_test_has_its_tags_and_they_are_checked() {
+    let tests = "import { it } from 'vitest'\nit.todo('later', { tags: ['fast'] })\n";
+    let p = project("tags-todo", CONFIG, &[("a.test.ts", tests)]);
+    let (_, report) = run_json(&p, &[]);
+    let test = &report["testResults"][0]["assertionResults"][0];
+    assert_eq!(test["status"], "todo");
+    assert_eq!(test["tags"], serde_json::json!(["fast"]));
+    // left out by a filter it is skipped
+    let (_, report) = run_json(&p, &["--tagsFilter=slow"]);
+    assert_eq!(named(&report, "skipped"), ["later"]);
+    p.file("a.test.ts", &tests.replace("fast", "ghost"));
+    let error = load_error(&p, &[]);
+    assert!(
+        error.starts_with("The tag \"ghost\" is not defined"),
+        "{error}"
+    );
+}
+
+#[test]
+fn meta_comes_from_the_tags_then_the_describes_then_the_test() {
+    let config =
+        "export default { test: { tags: [{ name: 'm', meta: { a: 'tag', b: 'tag', c: 'tag' } }, \
+        { name: 'n', meta: { a: 'low', d: [1] }, priority: 2 }] } }\n";
+    let tests = "import { describe, expect, it } from 'vitest'
+it('none', () => {})
+it('tags', { tags: ['m', 'n'] }, () => {})
+describe('outer', { meta: { b: 'outer', c: 'outer' } }, () => {
+  describe('inner', { meta: { c: 'inner' } }, () => {
+    it('all', { tags: ['m'], meta: { own: true } }, ({ task }) => {
+      expect({ ...task.suite.meta }).toEqual({ b: 'outer', c: 'inner' })
+      task.meta.late = 'set by the test'
+    })
+    it.skip('skipped', () => {})
+  })
+})
+";
+    for report in in_every_mode("tags-meta", config, tests) {
+        let tests = report["testResults"][0]["assertionResults"].as_array();
+        let meta: Vec<&Value> = tests.unwrap().iter().map(|t| &t["meta"]).collect();
+        assert_eq!(
+            meta,
+            [
+                &serde_json::json!({}),
+                &serde_json::json!({ "a": "low", "b": "tag", "c": "tag", "d": [1] }),
+                &serde_json::json!({ "a": "tag", "b": "outer", "c": "inner", "own": true, "late": "set by the test" }),
+                &serde_json::json!({ "b": "outer", "c": "inner" }),
+            ]
+        );
+        assert_eq!(report["numPassedTests"], 3);
+    }
+}
+
+#[test]
+fn an_undefined_tag_has_vitests_message_and_an_undefined_module_tag_stops_the_import() {
+    let config =
+        "export default { test: { setupFiles: ['./setup.ts'], tags: [{ name: 'fast' }] } }\n";
+    let mark = "import { appendFileSync } from 'node:fs'\nappendFileSync('ran.log', 'x')\n";
+    let message =
+        "The tag \"ghost\" is not defined in the configuration. Available tags are:\n- fast";
+    let module = format!("// @module-tag ghost\n{mark}");
+    let test = "import { it } from 'vitest'\nit('bad', { tags: ['ghost'] }, () => {})\n";
+    for (name, source, imported) in [("module", module.as_str(), false), ("test", test, true)] {
+        let files = [
+            ("vitest.config.ts", config),
+            ("setup.ts", mark),
+            ("a.test.ts", source),
+        ];
+        let p = modes::project(&format!("tags-undefined-{name}"), &files);
+        for env in modes::MODES {
+            let run = turbo_test(&p.dir, &["--reporter", "json"], env);
+            let report = json_report(&run);
+            assert_eq!(run.code, Some(1), "{name} {env:?}: {}", run.all());
+            assert_eq!(report["testResults"][0]["message"], message, "{env:?}");
+            let ran = std::fs::remove_file(p.path("ran.log")).is_ok();
+            assert_eq!(ran, imported, "{name} {env:?}");
+        }
+    }
+}
+
+#[test]
+fn only_the_test_options_of_the_exported_config_hold_tags() {
+    let source = "import { it } from 'vitest'\nit('plain', () => {})\n";
+    for (name, config) in [
+        ("plugin", "const story = (o: any) => ({ name: 'story' })\n\
+            export default { plugins: [story({ tags: { only: ['x'] }, tagsFilter: 'x' })], test: {} }"),
+        ("provide", "export default { test: { provide: { tags: 'x' } } }"),
+        ("define", "export default { define: { META: { tags: ['x'] } }, test: {} }"),
+        ("constant", "const meta = { tags: ['x'] }\nexport default { define: { M: JSON.stringify(meta) } }"),
+        ("undefined", "export default { test: { tags: undefined, tagsFilter: undefined } }"),
+    ] {
+        let p = project(&format!("tags-elsewhere-{name}"), config, &[("a.test.ts", source)]);
+        assert_eq!(passed(&p, &[]), ["plain"], "{name}");
+    }
+    // and one elsewhere does not hide the real ones
+    let config = "const p = (o: any) => ({ name: 'p' })\n\
+        export default { plugins: [p({ tags: [{ name: 'other' }], strictTags: false })], test: { tags: [{ name: 'a' }] } }";
+    let tagged = "import { it } from 'vitest'\nit('t', { tags: ['a'] }, () => {})\n";
+    let p = project("tags-elsewhere-too", config, &[("a.test.ts", tagged)]);
+    assert_eq!(passed(&p, &[]), ["t"]);
+    p.file("a.test.ts", &tagged.replace("'a'", "'other'"));
+    assert!(load_error(&p, &[]).starts_with("The tag \"other\" is not defined"));
+}
+
+#[test]
+fn wrong_tag_definitions_are_startup_errors() {
+    let source = "import { it } from 'vitest'\nit('plain', () => {})\n";
+    let cases = [
+        ("{ name: 'a' }, { name: 'a' }", "Tag name \"a\" is already defined in \"test.tags\". Tag names must be unique."),
+        ("{ name: '' }", "Each tag defined in \"test.tags\" must have a \"name\" property, received: {\"name\":\"\"}"),
+        ("{ name: 'a b' }", "Tag name \"a b\" is invalid. Tag names cannot contain spaces."),
+        ("{ name: 'a*' }", "Tag name \"a*\" is invalid. Tag names cannot contain \"!\", \"*\", \"&\", \"|\", \"(\", or \")\"."),
+        ("{ name: 'and' }", "Tag name \"and\" is invalid. Tag names cannot be a logical operator like \"and\", \"or\", \"not\"."),
+        ("{ name: 'a', priority: -1 }", "Tag \"a\": priority must be a non-negative number."),
+    ];
+    for (index, (tags, message)) in cases.into_iter().enumerate() {
+        let config = format!("export default {{ test: {{ tags: [{tags}] }} }}");
+        let name = format!("tags-wrong-{index}");
+        let p = project(&name, &config, &[("a.test.ts", source)]);
+        let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+        assert_eq!(run.code, Some(1), "{tags}: {}", run.all());
+        assert!(run.all().contains(message), "{tags}: {}", run.all());
+        assert!(!run.all().contains("numTotalTests"), "{}", run.all());
+    }
+}
+
+#[test]
+fn strict_tags_takes_a_value_and_list_tags_does_not_run_the_tests() {
+    let source = "import { it } from 'vitest'\nit('bad', { tags: ['ghost'] }, () => {})\n";
+    let p = project("tags-flags", CONFIG, &[("a.test.ts", source)]);
+    for flag in ["--strictTags=false", "--strict-tags=false"] {
+        assert_eq!(passed(&p, &[flag]), ["bad"]);
+    }
+    load_error(&p, &["--strictTags=true"]);
+    for flag in ["--list-tags", "--listTags", "--list-tags=json"] {
+        let run = turbo_test(&p.dir, &[flag], &[]);
+        assert_eq!(run.code, Some(1), "{flag}");
+        assert!(run.all().contains("does not support"), "{}", run.all());
+        assert!(!run.all().contains("Test Files"), "{}", run.all());
+    }
+}
+
+const TAGGED: &str = "import { it } from 'vitest'
+it('t', { tags: ['a'] }, () => {})
+it('plain', () => {})
+";
+const UNTAGGED: &str = "import { it } from 'vitest'\nit('plain', () => {})\n";
+
+/// What a config that this runner only parses must give.
+enum Expected {
+    /// The same tests pass as in Vitest.
+    Passes(&'static [&'static str]),
+    /// The run does not start: another `tagsFilter` may apply.
+    Stops,
+    /// The test with a tag is an error.
+    TagFault,
+}
+use Expected::{Passes, Stops, TagFault};
+
+const BOTH: &[&str] = &["t", "plain"];
+const SMOKE: &str = "{ test: { tags: [{ name: 'a' }, { name: 'smoke' }], tagsFilter: ['smoke'] } }";
+const TAGS: &str = "{ test: { tags: [{ name: 'a' }, { name: 'smoke' }] } }";
+const HELPERS: &str = "import { defineConfig, mergeConfig } from 'vitest/config'\n";
+
+/// Run each `(name, config, x.ts, tests, expected)`; `SMOKE` and `TAGS` stand for the constants.
+fn check_configs(cases: &[(&str, &str, &str, &str, Expected)]) {
+    for (name, config, imported, tests, expected) in cases {
+        let config = config.replace("SMOKE", SMOKE).replace("TAGS", TAGS);
+        let config = config.replace("HELPERS;", HELPERS);
+        let imported = imported.replace("TAGS", TAGS);
+        let files = [("a.test.ts", *tests), ("x.ts", imported.as_str())];
+        let p = project(&format!("tags-parsed-{name}"), &config, &files);
+        match expected {
+            Passes(names) => assert_eq!(passed(&p, &[]), *names, "{name}"),
+            Stops => {
+                let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+                assert_eq!(run.code, Some(1), "{name}: {}", run.all());
+                let message = "cannot read test.tagsFilter from the config: vitest.config.ts:";
+                assert!(run.all().contains(message), "{name}: {}", run.all());
+                assert!(
+                    run.all().contains("Pass --tagsFilter "),
+                    "{name}: {}",
+                    run.all()
+                );
+            }
+            TagFault => {
+                let error = load_error(&p, &[]);
+                let start = "Cannot read the tag \"a\" from the config: vitest.config.ts:";
+                assert!(error.starts_with(start), "{name}: {error}");
+            }
+        }
+    }
+}
+
+/// (`Passes` is what vitest 5.1.2 gives. It passes every test of the others too, and stops at
+/// none of them.)
+#[test]
+fn a_part_that_is_not_followed_never_leaves_a_test_out() {
+    let none = "export default {}\n";
+    check_configs(&[
+        // several returns
+        ("er-filter", "HELPERS;export default defineConfig(({ mode }) => { if (mode !== 'smoke') return {}; return SMOKE })", none, UNTAGGED, Stops),
+        ("er-tagged", "HELPERS;const common = { define: {} }; export default defineConfig(({ mode }) => { if (mode !== 'smoke') return common; return SMOKE })", none, TAGGED, Stops),
+        ("er-import", "HELPERS;import x from './x'; export default defineConfig(({ mode }) => { if (mode !== 'smoke') return x; return SMOKE })", "export default TAGS", TAGGED, Stops),
+        ("er-importskip", "HELPERS;import x from './x'; export default defineConfig(({ mode }) => { if (mode !== 'smoke') return x; return { test: { tags: [{ name: 'a', skip: true }] } } })", "export default TAGS", TAGGED, TagFault),
+        ("er-strict", "HELPERS;import x from './x'; export default defineConfig(({ mode }) => { if (mode !== 'smoke') return x; return { test: { strictTags: false } } })", none, TAGGED, TagFault),
+        ("innerfn", "HELPERS;export default defineConfig(({ mode }) => { function smoke() { return SMOKE }; if (mode === 'smoke') return smoke(); return {} })", none, UNTAGGED, Stops),
+        ("loop", "HELPERS;export default defineConfig(({ mode }) => { for (const m of ['smoke']) { if (m !== mode) continue; return SMOKE } return {} })", none, UNTAGGED, Stops),
+        // calls of other functions
+        ("pick", "const pick = (m: string, o: any) => { if (m === 'smoke') return o; return {} }; export default pick('x', SMOKE)", none, UNTAGGED, Stops),
+        ("pickimp", "import x from './x'; export default x('x', SMOKE)", "export default (m: string, o: any) => m === 'smoke' ? o : {}", UNTAGGED, Stops),
+        // something imported after the value
+        ("imp-aftercfg", "import x from './x'; export default { ...SMOKE, ...x }", "export default TAGS", TAGGED, Stops),
+        ("imp-after", "import x from './x'; export default { test: { ...SMOKE.test, ...x } }", "export default { tagsFilter: ['a'] }", TAGGED, Stops),
+        ("imp-skiptag", "import x from './x'; export default { test: { tags: [{ name: 'a', skip: true }], ...x } }", "export default TAGS.test", TAGGED, TagFault),
+        ("imp-strict", "import x from './x'; export default { test: { strictTags: false, ...x } }", "export default { strictTags: true }", TAGGED, TagFault),
+        // conditions
+        ("and", "export default { test: { ...TAGS.test, ...(process.env.NOPE && { tagsFilter: ['smoke'] }) } }", none, TAGGED, Stops),
+        ("ternary", "export default { test: { tags: [{ name: 'a' }], ...(process.env.NOPE ? { strictTags: false } : {}) } }", none, TAGGED, TagFault),
+        ("split", "export default { test: { tags: [{ name: 'smoke' }], tagsFilter: process.env.NOPE?.split(',') } }", none, UNTAGGED, Stops),
+        // a change after the definition
+        ("change", "const c: any = SMOKE; delete c.test.tagsFilter; export default c", none, TAGGED, Stops),
+    ]);
+}
+
+#[test]
+fn a_config_that_is_followed_gives_what_vitest_does() {
+    let none = "export default {}\n";
+    check_configs(&[
+        ("let", "let config = { test: { tags: [{ name: 'a' }], tagsFilter: ['a'] } }; export default config", none, TAGGED, Passes(&["t"])),
+        ("asdefault", "const config = { test: { tags: [{ name: 'a' }], tagsFilter: ['a'] } }; export { config as default }", none, TAGGED, Passes(&["t"])),
+        ("iife", "export default (() => { const y = 1; return { test: { tags: [{ name: 'a' }], tagsFilter: ['a'] } } })()", none, TAGGED, Passes(&["t"])),
+        ("names", "const tags = [{ name: 'a' }], f = ['a']; export default { test: { tags, tagsFilter: f } }", none, TAGGED, Passes(&["t"])),
+        ("alias", "import { mergeConfig as m } from 'vitest/config'; export default m({ define: {} }, TAGS)", none, TAGGED, Passes(BOTH)),
+        // the filter of another config, or of an overridden one, does not count
+        ("other", "HELPERS;import x from './x'; export const lib = SMOKE; export default mergeConfig(x, TAGS)", none, TAGGED, Passes(BOTH)),
+        ("base", "HELPERS;import x from './x'; const base = SMOKE; export default mergeConfig(x, { ...base, ...TAGS })", none, TAGGED, Passes(BOTH)),
+    ]);
+}
+
+/// A `var` is `undefined` until its line runs, if it runs at all.
+#[test]
+fn a_var_is_read_only_where_it_is_certainly_set() {
+    let none = "export default {}\n";
+    check_configs(&[
+        ("varblock", "if (process.env.NOPE) { var extra: any = SMOKE.test } export default { test: { ...TAGS.test, ...extra } }", none, TAGGED, Stops),
+        ("varblockfn", "HELPERS;export default defineConfig(({ mode }) => { if (mode === 'smoke') { var extra: any = SMOKE.test } return { test: { ...TAGS.test, ...extra } } })", none, TAGGED, Stops),
+        ("varfor", "for (const m of [] as any[]) { var extra: any = SMOKE.test } export default { test: { ...TAGS.test, ...extra } }", none, TAGGED, Stops),
+        ("vartry", "try { null!.x; var extra: any = SMOKE.test } catch {} export default { test: { ...TAGS.test, ...extra } }", none, TAGGED, Stops),
+        ("varlate", "const c = { test: { ...TAGS.test, ...late } }; var late: any = SMOKE.test; export default c", none, TAGGED, Stops),
+        ("varhoisted", "const c = { test: { ...TAGS.test, ...get() } }; var late: any = SMOKE.test; function get() { return { ...late } } export default c", none, TAGGED, Stops),
+        ("varskip", "if (process.env.NOPE) { var t: any = [{ name: 'a', skip: true }] } export default { test: { strictTags: false, tags: t } }", none, TAGGED, TagFault),
+        ("varstrict", "if (process.env.NOPE) { var s: any = { strictTags: false } } export default { test: { tags: [{ name: 'b' }], ...s } }", none, TAGGED, TagFault),
+        ("varok", "var extra: any = { tagsFilter: ['a'] }; export default { test: { ...TAGS.test, ...extra } }", none, TAGGED, Passes(&["t"])),
+    ]);
+}
+
+/// What the file does with a part of the config but read it may change it.
+#[test]
+fn a_config_that_is_used_elsewhere_is_unknown() {
+    let changes = [
+        ("alias", "const t = c.test; t.tagsFilter = ['a']"),
+        ("object", "const o = { c }; o.c.test.tagsFilter = ['a']"),
+        ("copy", "const o = { ...c }; o.test.tagsFilter = ['a']"),
+        (
+            "returned",
+            "const get = () => c; get().test.tagsFilter = ['a']",
+        ),
+        (
+            "mutfn",
+            "const off = (o: any) => { o.test.tagsFilter = undefined }; off(c)",
+        ),
+        (
+            "foreach",
+            "[c].forEach((o) => { delete o.test.tagsFilter })",
+        ),
+        ("destrmut", "const { test } = c; test.tagsFilter = ['a']"),
+        (
+            "condmut",
+            "(process.env.NOPE ? {} as any : c).test.tagsFilter = ['a']",
+        ),
+        ("forofmut", "for (c.test.tagsFilter of [['a']]) {}"),
+    ];
+    let configs = changes.map(|(name, change)| {
+        (
+            name,
+            format!("const c: any = SMOKE; {change}; export default c"),
+        )
+    });
+    let cases: Vec<_> = configs
+        .iter()
+        .map(|(name, config)| (*name, config.as_str(), "", TAGGED, Stops))
+        .collect();
+    check_configs(&cases);
+}
+
+#[test]
+fn a_filter_named_in_a_string_stops_the_run() {
+    check_configs(&[
+        ("compkey", "const k = 'tagsFilter'; export default { test: { ...TAGS.test, [k]: ['a'] } }", "", UNTAGGED, Stops),
+        ("fromentries", "export default { test: { ...TAGS.test, ...Object.fromEntries([['tagsFilter', ['a']]]) } }", "", UNTAGGED, Stops),
+        ("jsonparse", "export default { test: { ...TAGS.test, ...JSON.parse('{\"tagsFilter\":[\"a\"]}') } }", "", UNTAGGED, Stops),
+        ("defprop", "const t: any = TAGS.test; Object.defineProperty(t, 'tagsFilter', { value: ['a'], enumerable: true }); export default { test: t }", "", UNTAGGED, Stops),
+    ]);
+}
+
+#[test]
+fn a_generator_does_not_return_its_config() {
+    check_configs(&[
+        ("gen", "function* g() { return SMOKE.test } export default { test: { ...TAGS.test, ...g() } }", "", TAGGED, Stops),
+        ("genexpr", "const g = function* () { return SMOKE.test }; export default { test: { ...TAGS.test, ...g() } }", "", TAGGED, Stops),
+    ]);
+}
+
+#[test]
+fn only_merge_config_takes_a_second_config() {
+    check_configs(&[(
+        "merge2nd",
+        "HELPERS;export default (defineConfig as any)(TAGS, SMOKE)",
+        "",
+        TAGGED,
+        Passes(BOTH),
+    )]);
+}
+
+/// Whether undefined tags are allowed matters only to a test that has one.
+#[test]
+fn an_unread_strictness_is_an_error_of_the_tests_with_an_undefined_tag() {
+    let ghost = TAGGED.replace("'a'", "'ghost'");
+    for (name, config) in [
+        ("value", "const S = !!process.env.NOPE\nexport default { test: { tags: [{ name: 'a' }], strictTags: S } }"),
+        ("project", "export default { test: { tags: [{ name: 'a' }], projects: [{ test: { name: 'one', include: ['a.test.ts'], strictTags: false } }] } }"),
+        ("spread", "const more = [{ test: { name: 'one', include: ['a.test.ts'], strictTags: false } }]\nexport default { test: { tags: [{ name: 'a' }], projects: [...more] } }"),
+    ] {
+        let p = project(&format!("tags-strictness-{name}"), config, &[("a.test.ts", TAGGED)]);
+        assert_eq!(passed(&p, &[]), BOTH, "{name}");
+        p.file("a.test.ts", &ghost);
+        let error = load_error(&p, &[]);
+        assert!(error.starts_with("Cannot read the tag \"ghost\" from the config: "), "{name}: {error}");
+        if name != "spread" {
+            assert!(error.contains("test.strictTags: vitest.config.ts:"), "{name}: {error}");
+            assert_eq!(passed(&p, &["--no-strictTags"]), BOTH, "{name}");
+            let error = load_error(&p, &["--strictTags"]);
+            assert!(error.starts_with("The tag \"ghost\" is not defined"), "{name}: {error}");
+        }
+    }
+}
+
+/// The definitions are only needed by a test with a tag, wherever the tag was written.
+#[test]
+fn unread_definitions_are_an_error_of_the_tests_with_a_tag() {
+    let config =
+        "const T = process.env.T; export default { test: { tags: [{ name: 'a', skip: !T }] } }";
+    let imported = "import { it } from 'vitest'\nexport const slow = (n: string, f: any) => it(n, { tags: ['a'] }, f)\n";
+    check_configs(&[
+        (
+            "use-import",
+            config,
+            imported,
+            "import { slow } from './x'\nslow('t', () => {})\n",
+            TagFault,
+        ),
+        (
+            "use-spread",
+            config,
+            imported,
+            "import { it } from 'vitest'\nconst o = { tags: ['a'] }\nit('t', { ...o }, () => {})\n",
+            TagFault,
+        ),
+        (
+            "use-comment",
+            config,
+            imported,
+            "// @module-tag a\nimport { it } from 'vitest'\nit('t', () => {})\n",
+            TagFault,
+        ),
+        ("use-none", config, imported, UNTAGGED, Passes(&["plain"])),
+        (
+            "use-none-map",
+            "export default { test: { tags: ['a'].map((name) => ({ name })) } }",
+            imported,
+            UNTAGGED,
+            Passes(&["plain"]),
+        ),
+    ]);
+}
+
+#[test]
+fn the_command_line_replaces_a_setting_that_cannot_be_read() {
+    let config = "export default ({ mode }: any) => { if (mode === 'x') return { test: { tagsFilter: ['smoke'], strictTags: false } }; return {} }";
+    let p = project("tags-parsed-flags", config, &[("a.test.ts", UNTAGGED)]);
+    let run = turbo_test(&p.dir, &["--reporter", "json"], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.all());
+    assert!(run.all().contains("cannot read test."), "{}", run.all());
+    let run = turbo_test(&p.dir, &["--tagsFilter=!nope*"], &[]);
+    assert!(!run.all().contains("cannot read test."), "{}", run.all());
+}
+
+#[test]
+fn a_jest_load_error_has_the_name_of_the_error() {
+    let p = Project::new("tags-jest-load-error");
+    p.file(
+        "jest.config.js",
+        "module.exports = { testEnvironment: 'node' }\n",
+    );
+    let class = "class M extends Error { constructor(m) { super(m); this.name = 'My' } }";
+    for (source, message) in [
+        (format!("{class}\nthrow new M('cust')\n"), "My: cust"),
+        ("throw { message: 'plain' }\n".to_string(), "plain"),
+        ("throw 'str'\n".to_string(), "str"),
+    ] {
+        p.file("a.test.js", &source);
+        let (_, report) = run_json(&p, &[]);
+        assert_eq!(report["testResults"][0]["message"], message, "{source}");
     }
 }
