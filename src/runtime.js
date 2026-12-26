@@ -2872,6 +2872,7 @@ const __fs = {
 };
 /* __TT_NODE_FS_WALK__ */
 /* __TT_NODE_FS_HANDLES__ */
+/* __TT_NODE_FS_DIR__ */
 /* __TT_NODE_FS_CALLBACKS__ */
 const __module = {
   // a require(): the `require` export condition (turbo-test#134)
