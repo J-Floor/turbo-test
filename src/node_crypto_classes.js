@@ -41,7 +41,7 @@ function __cryptoBytes(name, value, encoding) {
   if (!ArrayBuffer.isView(value)) throw __usageTypeError(name, name.includes('.') ? 'property' : 'argument', __cryptoBytesType, value);
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 }
-const __cryptoInvalid = (name, value) => __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The ${name.includes('.') ? 'property' : 'argument'} '${name}' is invalid. Received ${__util.inspect(value)}`);
+const __cryptoInvalid = (name, value) => __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The ${name.includes('.') ? 'property' : 'argument'} '${name}' is invalid. Received ${__shownValue(value)}`);
 const __cryptoText = (name, value) => { if (typeof value !== 'string') throw __usageTypeError(name, name.includes('.') ? 'property' : 'argument', 'string', value); };
 function __cryptoSecretBytes(key, encoding) {
   const bytes = __cryptoKeyInput(key);
@@ -160,8 +160,8 @@ Object.assign(__crypto, {
     if (typeof input !== 'string' && !ArrayBuffer.isView(input)) throw __usageTypeError('input', 'argument', 'string or an instance of Buffer, TypedArray, or DataView', input);
     const given = __hashOneShotOptions(options), encoding = __cryptoOneShotEncoding(given.outputEncoding);
     const name = __cryptoHashFind(algorithm);
-    if (!name) throw new Error(`Digest method ${algorithm} is not supported`);
-    __hashLength(name, given, (length) => new Error(`Output length ${length} is invalid for ${algorithm}, which does not support XOF`));
+    if (!name) throw new Error(`Digest method ${__shownText(algorithm)} is not supported`);
+    __hashLength(name, given, (length) => new Error(`Output length ${length} is invalid for ${__shownText(algorithm)}, which does not support XOF`));
     return __hashOutput(__hashDigest(name, __hashBytes(input)), encoding);
   },
 });

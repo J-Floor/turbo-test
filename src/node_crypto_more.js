@@ -523,8 +523,8 @@ function secretBytes(type, options) {
   checkOptions(options);
   const { length } = options;
   if (type === 'hmac') return __integerWithin('options.length', length, 8, 2147483647) >> 3;
-  if (type !== 'aes') throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'type' must be a supported key type. Received ${__util.inspect(type)}`);
-  if (![128, 192, 256].includes(length)) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.length' must be one of: 128, 192, 256. Received ${__util.inspect(length)}`);
+  if (type !== 'aes') throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'type' must be a supported key type. Received ${__shownValue(type)}`);
+  if (![128, 192, 256].includes(length)) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.length' must be one of: 128, 192, 256. Received ${__shownValue(length)}`);
   return length / 8;
 }
 const generateKeySync = (type, options) => __createSecretKey(__secureRandomBytes(secretBytes(type, options)));
@@ -694,7 +694,7 @@ function checkBundle(bytes, passphrase) {
 function bundlePassphrase({ passphrase }) {
   if (passphrase === undefined) return '';
   const text = Buffer.from(__cryptoBytes('options.passphrase', passphrase, 'utf8')).toString();
-  if (text.includes('\0')) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.passphrase' must not contain null bytes. Received ${__util.inspect(passphrase)}`);
+  if (text.includes('\0')) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.passphrase' must not contain null bytes. Received ${__shownValue(passphrase)}`);
   return text;
 }
 function openBundle(bytes, passphrase) {

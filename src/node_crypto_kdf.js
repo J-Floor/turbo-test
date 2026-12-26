@@ -46,8 +46,8 @@ function __cryptoHkdfDigest(digest) {
   if (typeof digest !== 'string') throw __cryptoHkdfError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "digest" argument must be of type string. Received type ' + typeof digest);
   const name = digest.toLowerCase();
   if (name in __cryptoHkdfHashLengths) return name;
-  if (__cryptoHkdfNodeOnlyDigests.test(name)) throw __cryptoHkdfError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'hkdf digest ' + digest + ' is not supported by this runtime (md5, sha1, sha256, sha384 and sha512 only)');
-  throw __cryptoHkdfError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', 'Invalid digest: ' + digest);
+  if (__cryptoHkdfNodeOnlyDigests.test(name)) throw __cryptoHkdfError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'hkdf digest ' + __shownText(digest) + ' is not supported by this runtime (md5, sha1, sha256, sha384 and sha512 only)');
+  throw __cryptoHkdfError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', 'Invalid digest: ' + __shownText(digest));
 }
 function __cryptoHkdfSync(digest, ikm, salt, info, keylen) {
   const algorithm = __cryptoHkdfDigest(digest);

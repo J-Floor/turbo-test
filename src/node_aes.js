@@ -10,7 +10,7 @@ const __aesAddError = () => new Error('Trying to add data in unsupported state')
 const __aesGcmName = /^(?:id-aes|aes-)(128|192|256)-gcm$/i;
 function __aesTagLength(value) {
   if (value === undefined || [4, 8, 12, 13, 14, 15, 16].includes(value)) return value;
-  throw __aesError(`Invalid authentication tag length: ${value}`, 'ERR_CRYPTO_INVALID_AUTH_TAG', TypeError);
+  throw __aesError(`Invalid authentication tag length: ${__shownText(value)}`, 'ERR_CRYPTO_INVALID_AUTH_TAG', TypeError);
 }
 function __aesNonce(iv) {
   if (iv === null || iv.length === 0) throw __aesError('Invalid initialization vector', 'ERR_CRYPTO_INVALID_IV', TypeError);
@@ -182,8 +182,8 @@ function __cipherText(cipher, bytes, encoding, step) {
   if (!encoding || encoding === 'buffer') return bytes;
   const decoder = cipher._decoder ??= new __StringDecoder(encoding);
   const wanted = __hashEncoding(encoding);
-  if (wanted === undefined) throw __codecError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
-  if (decoder.encoding !== wanted) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' cannot be changed from '${decoder.encoding}'. Received ${__util.inspect(encoding)}`);
+  if (wanted === undefined) throw __codecError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${__shownText(encoding)}`);
+  if (decoder.encoding !== wanted) throw __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' cannot be changed from '${decoder.encoding}'. Received ${__shownValue(encoding)}`);
   return decoder[step](bytes);
 }
 const __cipherMethods = {

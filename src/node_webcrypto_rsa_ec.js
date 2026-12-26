@@ -20,12 +20,12 @@ function __webRequired(value, name) {
 function __webHash(hash) {
   __webRequired(hash, 'hash');
   const name = String(typeof hash === 'string' ? hash : hash?.name).toUpperCase();
-  if (!Object.hasOwn(__webHashes, name)) __webOkpFail('Unrecognized hash: ' + name, 'NotSupportedError');
+  if (!Object.hasOwn(__webHashes, name)) __webOkpFail('Unrecognized hash: ' + __shownText(name), 'NotSupportedError');
   return name;
 }
 function __webCurve(name) {
   __webRequired(name, 'namedCurve');
-  if (!Object.hasOwn(__EC_CURVES, name)) __webOkpFail(`Unsupported named curve: ${name}`, 'NotSupportedError');
+  if (!Object.hasOwn(__EC_CURVES, name)) __webOkpFail(`Unsupported named curve: ${__shownText(name)}`, 'NotSupportedError');
   return __EC_CURVES[name];
 }
 // runs a native step, whose failure WebCrypto reports under `name`
@@ -137,7 +137,7 @@ const __WEB_RSA_EC_FORMATS = {
 function __webRsaEcImport(format, keyData, name, extractable, usages, algorithm) {
   const spec = __WEB_RSA_EC[name];
   const kind = __webKeyKind(spec, algorithm);
-  if (!Object.hasOwn(__WEB_RSA_EC_FORMATS, format)) __webOkpFail(`Unsupported key format: ${format}`, 'NotSupportedError');
+  if (!Object.hasOwn(__WEB_RSA_EC_FORMATS, format)) __webOkpFail(`Unsupported key format: ${__shownText(format)}`, 'NotSupportedError');
   const given = Array.from(usages);
   const [type, der] = __WEB_RSA_EC_FORMATS[format](spec, kind, keyData, extractable, given);
   __webOkpCheckUsages(spec, spec[type], given);

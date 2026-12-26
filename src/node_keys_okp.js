@@ -77,18 +77,8 @@ function __keyExportJwk(record, options) {
   if (record.algorithm === 'rsa') return JSON.parse(Buffer.from(globalThis.__ttRsa('export-jwk-' + record.type, record.der)).toString());
   return __okpJwk(record);
 }
-// Node's "Received ..." tail of an argument error
-function __keyReceivedObject(value) {
-  return 'an instance of ' + ((value.constructor && value.constructor.name) || 'Object');
-}
-function __keyReceived(value) {
-  if (value === undefined || value === null) return String(value);
-  if (typeof value === 'function') return 'function ' + value.name;
-  if (typeof value === 'object') return __keyReceivedObject(value);
-  return 'type ' + typeof value + ' (' + (typeof value === 'string' ? "'" + value + "'" : String(value)) + ')';
-}
 function __keyArgType(name, expected, value) {
-  return Object.assign(new TypeError('The "' + name + '" ' + (name.includes('.') ? 'property' : 'argument') + ' must be ' + expected + '. Received ' + __keyReceived(value)), { code: 'ERR_INVALID_ARG_TYPE' });
+  return Object.assign(new TypeError('The "' + name + '" ' + (name.includes('.') ? 'property' : 'argument') + ' must be ' + expected + '. Received ' + __bufferReceived(value)), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 function __jwkString(value, name) {
   if (typeof value !== 'string') throw __keyArgType(name, 'of type string', value);
@@ -96,7 +86,7 @@ function __jwkString(value, name) {
 function __jwkOneOf(value, name, allowed) {
   if (allowed.includes(value)) return;
   const list = allowed.map((entry) => "'" + entry + "'").join(', ');
-  throw Object.assign(new TypeError("The property '" + name + "' must be one of: " + list + '. Received ' + (typeof value === 'string' ? "'" + value + "'" : String(value))), { code: 'ERR_INVALID_ARG_VALUE' });
+  throw Object.assign(new TypeError("The property '" + name + "' must be one of: " + list + '. Received ' + __shownValue(value)), { code: 'ERR_INVALID_ARG_VALUE' });
 }
 function __okpUnsupported(what) {
   return Object.assign(new Error('turbo-test: ' + what + ' is not supported'), { code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION' });
@@ -124,7 +114,7 @@ function __okpRejectAccumulated(record) {
   if (__okpIs(record.algorithm)) __okpUnsupportedKeyType();
 }
 function __dhKey(value, name) {
-  if (!__keyRecords.has(value)) throw Object.assign(new TypeError("The property 'options." + name + "' is invalid. Received " + (typeof value === 'string' ? "'" + value + "'" : String(value))), { code: 'ERR_INVALID_ARG_VALUE' });
+  if (!__keyRecords.has(value)) throw __keyInvalidOption(name, value);
   return __keyRecords.get(value);
 }
 function __dhOptions(options) {

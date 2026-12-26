@@ -83,7 +83,7 @@ function __webOkpFromJwk(spec, jwk, extractable, usages) {
 function __webOkpImport(format, keyData, name, extractable, usages) {
   const spec = __WEB_OKP[name];
   if (format === 'jwk') return __webOkpFromJwk(spec, keyData, extractable, usages);
-  if (!Object.hasOwn(__WEB_OKP_FORMATS, format)) __webOkpFail(`Unsupported key format: ${format}`, 'NotSupportedError');
+  if (!Object.hasOwn(__WEB_OKP_FORMATS, format)) __webOkpFail(`Unsupported key format: ${__shownText(format)}`, 'NotSupportedError');
   const [type, decode] = __WEB_OKP_FORMATS[format];
   return __webOkpImported(spec, type, decode(spec, type, __subtleBytes(keyData)), extractable, usages);
 }
@@ -99,7 +99,7 @@ function __webExportType(format, key) {
 }
 function __webOkpExport(format, material, key) {
   if (format === 'jwk') return __webOkpJwkOf(material, key);
-  if (!Object.hasOwn(__WEB_OKP_FORMATS, format)) __webOkpFail(`Unsupported key format: ${format}`, 'NotSupportedError');
+  if (!Object.hasOwn(__WEB_OKP_FORMATS, format)) __webOkpFail(`Unsupported key format: ${__shownText(format)}`, 'NotSupportedError');
   __webExportType(format, key);
   if (format === 'raw' && key.type !== 'public') __webOkpFail(`Unable to export ${material.okp} ${key.type} key using ${format} format`, 'NotSupportedError');
   return __subtleCryptoBufferOf(format === 'raw' ? __okpRaw(material.der) : material.der);

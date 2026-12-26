@@ -78,6 +78,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- The errors of `node:crypto` and the other modules name a wrong value as Node does: a long text is shortened to its
+  first 25 characters, and of a buffer or another object only the kind is shown.
 - Test tags follow Vitest: a test has one mode (only, then skip, then todo) of the merged options of its describes,
   its tags and its own, which also reach `test.extend` tests, `it.fails` and `it.todo`. `meta` is inherited and in the
   JSON report. A file with an undefined `@module-tag` is not imported. Tags are read from `test` of the exported config

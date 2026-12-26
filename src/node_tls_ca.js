@@ -37,7 +37,7 @@ function __setDefaultCACertificates(certs) {
 const __tlsKinds = { default: () => __tlsOwnRoots ?? __tlsDefault(), bundled: __tlsBundled, system: __tlsSystem, extra: __tlsExtra };
 function __getCACertificates(type = 'default') {
   if (typeof type !== 'string') throw Object.assign(new TypeError('The "type" argument must be of type string.' + __usageReceived(type)), { code: 'ERR_INVALID_ARG_TYPE' });
-  if (!Object.hasOwn(__tlsKinds, type)) throw Object.assign(new TypeError("The argument 'type' is invalid. Received '" + type + "'"), { code: 'ERR_INVALID_ARG_VALUE' });
+  if (!Object.hasOwn(__tlsKinds, type)) throw Object.assign(new TypeError("The argument 'type' is invalid. Received " + __shownValue(type)), { code: 'ERR_INVALID_ARG_VALUE' });
   return __tlsKinds[type]();
 }
 Object.defineProperty(__tls, 'rootCertificates', { get: __tlsBundled, enumerable: true, configurable: true });

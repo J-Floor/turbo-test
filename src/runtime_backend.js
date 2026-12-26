@@ -29,7 +29,7 @@ __crypto.constants = Object.assign(Object.create(null), {
 });
 Object.assign(__constants, __crypto.constants);
 function __cryptoCheckCallback(callback) {
-  if (typeof callback !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
+  if (typeof callback !== 'function') throw __usageTypeError('callback', 'argument', 'function', callback);
 }
 function __cryptoComplete(callback, values) {
   __fsLater(callback, values); // from the event loop, as the result of Node's pool

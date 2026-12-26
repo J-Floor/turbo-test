@@ -135,7 +135,7 @@ const __ecdhFormats = {
 };
 function __ecdhPoint(point, format) {
   const name = format || 'uncompressed';
-  if (!Object.hasOwn(__ecdhFormats, name)) throw Object.assign(new TypeError('Invalid ECDH format: ' + name), { code: 'ERR_CRYPTO_ECDH_INVALID_FORMAT' });
+  if (!Object.hasOwn(__ecdhFormats, name)) throw Object.assign(new TypeError('Invalid ECDH format: ' + __shownText(name)), { code: 'ERR_CRYPTO_ECDH_INVALID_FORMAT' });
   return __ecdhFormats[name](point);
 }
 function __ecdhKeep(ecdh, privateDer) {

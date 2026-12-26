@@ -20,7 +20,7 @@ function __signDigest(algorithm, invalid = 'Invalid digest') {
   __cryptoText('algorithm', algorithm);
   const name = __keyHashName(algorithm) ?? __cryptoHashFind(algorithm);
   if (name !== undefined) return name;
-  if (/sha3|shake|blake|ripemd|rmd|sm3|md4|whirlpool/i.test(algorithm)) __keyUnsupported('Signing digest ' + algorithm);
+  if (/sha3|shake|blake|ripemd|rmd|sm3|md4|whirlpool/i.test(algorithm)) __keyUnsupported('Signing digest ' + __shownText(algorithm));
   throw __codecError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', invalid);
 }
 const __keyInputTypes = 'string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, CryptoKey, or URL';
@@ -41,7 +41,7 @@ function __signNatively({ record, digest, der }) {
 function __signPlan(input, record, algorithm) {
   const encoding = __keyDsaEncoding(input, record);
   if (__okpIs(record.algorithm)) { __okpCheckDigest(algorithm); return { operation: (name) => name }; }
-  const pss = __signPss(input, record), digest = __signDigest(algorithm, `Invalid digest: ${algorithm}`);
+  const pss = __signPss(input, record), digest = __signDigest(algorithm, `Invalid digest: ${__shownText(algorithm)}`);
   if (record.algorithm === 'rsa' && (pss || !__keyHashName(digest))) return { rsa: true, digest, pss };
   return { operation: (name) => __signNatively({ record, digest, der: name + encoding }) };
 }
@@ -156,7 +156,7 @@ Object.assign(__crypto, {
   setEngine: function setEngine(id, flags) {
     __cryptoText('id', id);
     if (flags) __integerWithin('flags', flags, 0, 4294967295);
-    throw __codecError(Error, 'ERR_CRYPTO_ENGINE_UNKNOWN', `Engine "${id}" was not found`);
+    throw __codecError(Error, 'ERR_CRYPTO_ENGINE_UNKNOWN', `Engine "${__shownText(id)}" was not found`);
   },
 });
 Object.defineProperty(__crypto, 'fips', { get: () => 0, set: (value) => __crypto.setFips(value) });

@@ -6,9 +6,8 @@ function __keyOptions(options) {
   return options;
 }
 // Node's ERR_INVALID_ARG_VALUE for an export option
-function __keyInvalidOption(name, value, reason) {
-  const shown = typeof value === 'string' ? "'" + value + "'" : String(value);
-  return Object.assign(new TypeError("The property 'options." + name + "' " + reason + '. Received ' + shown), { code: 'ERR_INVALID_ARG_VALUE' });
+function __keyInvalidOption(name, value, reason = 'is invalid') {
+  return __codecError(TypeError, 'ERR_INVALID_ARG_VALUE', `The property 'options.${name}' ${reason}. Received ${__shownValue(value)}`);
 }
 // the ciphers an encrypted PKCS#8 export takes (OpenSSL names and aliases, any case), as the
 // canonical name __ttEncryptPkcs8 knows
@@ -22,7 +21,7 @@ function __keyExportCipher(cipher) {
   const name = cipher.toLowerCase();
   if (Object.hasOwn(__KEY_EXPORT_CIPHERS, name)) return __KEY_EXPORT_CIPHERS[name];
   // another OpenSSL cipher family: real in Node, not offered here
-  if (/^(aes|aria|bf|blowfish|camellia|cast|chacha20|des|idea|rc2|rc4|seed|sm4)/.test(name)) __keyUnsupported('Encrypted key export with cipher ' + cipher);
+  if (/^(aes|aria|bf|blowfish|camellia|cast|chacha20|des|idea|rc2|rc4|seed|sm4)/.test(name)) __keyUnsupported('Encrypted key export with cipher ' + __shownText(cipher));
   throw Object.assign(new Error('Unknown cipher'), { code: 'ERR_CRYPTO_UNKNOWN_CIPHER' });
 }
 // a private key export's encryption (Node's parseKeyEncoding): none, or the cipher and the
@@ -131,7 +130,7 @@ function __keyToCryptoKey(record, algorithm, extractable, usages) {
   const name = __subtleAlgoName(algorithm);
   if (record.type === 'secret') return __subtleSecretImport(name, new Uint8Array(record.der), algorithm, extractable, usages);
   const backend = __subtleBackendOf(name);
-  if (!backend) throw new DOMException('Unsupported key conversion: ' + name, 'NotSupportedError');
+  if (!backend) throw new DOMException('Unsupported key conversion: ' + __shownText(name), 'NotSupportedError');
   return backend.importKey(record.type === 'private' ? 'pkcs8' : 'spki', record.der, name, extractable, usages, algorithm);
 }
 function __keyDecodePem(input) {

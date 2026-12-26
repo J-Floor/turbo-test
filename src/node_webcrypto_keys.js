@@ -73,7 +73,7 @@ function __subtleSecretImport(name, bytes, algorithm, extractable, usages) {
   if (__subtleAesNames.includes(name)) return __subtleAesKey(name, bytes, extractable, usages);
   if (name === 'HKDF') return __subtleHkdfKey(bytes, extractable, usages);
   if (name === 'PBKDF2') return __subtlePbkdf2Key(bytes, extractable, usages);
-  throw new DOMException(`Unsupported import algorithm: ${name}`, 'NotSupportedError');
+  throw new DOMException(`Unsupported import algorithm: ${__shownText(name)}`, 'NotSupportedError');
 }
 function __subtleKeyBits(algorithm, key, length, usage) {
   const name = __subtleAlgoName(algorithm);
@@ -97,7 +97,7 @@ async function __subtleDeriveKey(algorithm, baseKey, derived, extractable, usage
   return __subtleSecretImport(__subtleAlgoName(derived), new Uint8Array(bits), derived, extractable, usages);
 }
 function __subtleExportSecret(format, material) {
-  if (format !== 'raw') throw new DOMException(`Unsupported key format: ${format}`, 'NotSupportedError');
+  if (format !== 'raw') throw new DOMException(`Unsupported key format: ${__shownText(format)}`, 'NotSupportedError');
   return __subtleCryptoBufferOf(material.bytes);
 }
 async function __subtleExportKey(format, key) {

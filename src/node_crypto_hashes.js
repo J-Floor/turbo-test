@@ -25,7 +25,7 @@ function __cryptoHashBytes(value, encoding) {
 function __cryptoHashAlgorithm(algorithm) {
   if (typeof algorithm !== 'string') throw new TypeError('algorithm must be a string');
   const name = __cryptoHashFind(algorithm);
-  if (!name) throw Object.assign(new TypeError('Invalid digest: ' + algorithm), { code: 'ERR_CRYPTO_INVALID_DIGEST' });
+  if (!name) throw Object.assign(new TypeError('Invalid digest: ' + __shownText(algorithm)), { code: 'ERR_CRYPTO_INVALID_DIGEST' });
   return name;
 }
 // The encoding that crypto.hash() writes, hex by default.
