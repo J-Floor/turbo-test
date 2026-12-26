@@ -43,6 +43,8 @@ export interface TestOptions {
   only?: boolean;
   todo?: boolean;
   fails?: boolean;
+  /** Tags of the test (or of every test in the describe), filtered by `--tagsFilter`. */
+  tags?: string | string[];
   /** Merged into `task.meta` over the enclosing describes'. */
   meta?: Record<string, unknown>;
 }

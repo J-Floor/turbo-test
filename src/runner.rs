@@ -12389,10 +12389,38 @@ fn runtime_prelude() -> String {
         }
     }
     append_boolean_flags(&mut prelude);
+    append_tag_globals(&mut prelude);
     append_fetch_mock_flag(&mut prelude);
     append_serializer_compat_flag(&mut prelude);
     crate::plugin_matchers::append_capture_flag(&mut prelude);
     prelude
+}
+
+/// Vitest's test tags (cli.rs / launcher.rs set the env): `__TT_TAGS` (the config's tag
+/// definitions), `__TT_TAGS_FILTER` (the filter expressions) and `__TT_STRICT_TAGS=false`.
+fn append_tag_globals(prelude: &mut String) {
+    if let Ok(defs) = std::env::var(crate::cli::TAGS_ENV) {
+        prelude.push_str(&format!(
+            "globalThis.__TT_TAGS=JSON.parse({});",
+            json_string(&defs)
+        ));
+    }
+    if let Ok(fault) = std::env::var(crate::cli::TAGS_FAULT_ENV) {
+        prelude.push_str(&format!(
+            "globalThis.__TT_TAGS_FAULT={};",
+            json_string(&fault)
+        ));
+    }
+    if let Ok(filter) = std::env::var(crate::cli::TAGS_FILTER_ENV) {
+        let expressions: Vec<&str> = filter.split('\u{1f}').collect();
+        prelude.push_str(&format!(
+            "globalThis.__TT_TAGS_FILTER={};",
+            serde_json::json!(expressions)
+        ));
+    }
+    if std::env::var(crate::cli::STRICT_TAGS_ENV).as_deref() == Ok("0") {
+        prelude.push_str("globalThis.__TT_STRICT_TAGS=false;");
+    }
 }
 
 fn append_serializer_compat_flag(prelude: &mut String) {
@@ -13230,6 +13258,8 @@ pub struct TestCase {
     pub note: String,
     /// Its `ctx.annotate()` calls, in order (turbo-test#96).
     pub annotations: Vec<Annotation>,
+    /// Its tags (the file's, its describes' and its own): vitest's JSON `tags`.
+    pub tags: Vec<String>,
     /// Its `task.meta` as JSON (vitest's JSON `meta`); empty for none.
     pub meta: String,
 }
@@ -13801,6 +13831,25 @@ fn reset_hoisted_idx(scope: &mut v8::PinScope) {
     }
 }
 
+/// The file's `@module-tag` docblock tags (vitest's test tags) for its collection: set before any
+/// of its code runs, for every file (so isolate reuse never keeps the last file's). A tag that the
+/// config does not define is the file's load error.
+fn set_file_tags(scope: &mut v8::PinScope, entry_abs: &Path) -> Result<(), String> {
+    let tags = std::fs::read_to_string(entry_abs)
+        .map(|src| crate::module_tags::module_tags(&src))
+        .unwrap_or_default();
+    let call = format!("globalThis.__ttSetFileTags({});", serde_json::json!(tags));
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let code = v8::String::new(tc, &call).ok_or("the file's tags are too long")?;
+    v8::Script::compile(tc, code, None).and_then(|script| script.run(tc));
+    let Some(error) = tc.exception() else {
+        return Ok(());
+    };
+    note_load_error(tc, Some(error));
+    Err(error.to_rust_string_lossy(tc))
+}
+
 /// Load + run the test module (its mocks already registered), then drive its tests.
 fn load_and_drive_entry(
     scope: &mut v8::PinScope,
@@ -14009,6 +14058,7 @@ fn prepare_fresh_env(
     //     mock / stub switches (turbo-test#183), for the setup files too (a literal that
     //     does not evaluate is left out, as vitest would fail earlier)
     apply_runtime_config(scope, entry_abs);
+    set_file_tags(scope, entry_abs)?;
     crate::plugin_matchers::install(scope)?;
     crate::plugin_canvas_axe::install(scope)?;
     if jest_inject_globals_false(entry_abs) {
@@ -14139,6 +14189,7 @@ fn run_reused_file(
     if let Some(e) = REUSE_SETUP_ERROR.with(|e| e.borrow().clone()) {
         return Err(e);
     }
+    set_file_tags(scope, entry_abs)?;
     run_entry_mocks(scope, entry_abs)?;
     reset_hoisted_idx(scope);
     load_and_drive_entry(scope, global, entry_abs, plan.load_target)
@@ -14973,6 +15024,7 @@ fn test_case_of<'s>(scope: &mut v8::PinScope<'s, '_>, o: v8::Local<'s, v8::Objec
         logs: pairs_of(scope, o, "logs"),
         errors: errors_of(scope, o),
         note: text(scope, "note"),
+        tags: string_array(scope, o, "tags"),
         meta: text(scope, "meta"),
         annotations: string_tuples(scope, o, "annotations")
             .into_iter()

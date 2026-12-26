@@ -9971,12 +9971,71 @@ globalThis.__ttScopeBind = (file, get, set) => {
 const root = { name: '', tasks: [], suite: true, hooks: { be: [], ae: [], ba: [], aa: [] }, parent: null };
 let current = root;
 
+// ---- test tags (vitest's `tags` option, `tagsFilter` and `strictTags`) ----
+// Config → host → globals: `__TT_TAGS` (the config's tag definitions), `__TT_TAGS_FILTER` (the
+// filter expressions, every one must match), `__TT_TAGS_FAULT` (why the config may define more
+// tags), `__TT_STRICT_TAGS` (false: undefined tags allowed), `__ttFileTags` (the file's
+// `@module-tag` docblock tags). A task's tags are its file's, its describes' and its own, without
+// repeats (vitest's createSuiteCollector).
+const __tagList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+const __tagDefs = () => globalThis.__TT_TAGS || [];
+function __noTagsError(tag, prefix) {
+  if (globalThis.__TT_TAGS_FAULT) return new Error(`Cannot read the ${prefix} "${tag}" from the config: ${globalThis.__TT_TAGS_FAULT}`);
+  const defs = __tagDefs();
+  if (!defs.length) return new Error(`The Vitest config doesn't define any "tags", cannot apply "${tag}" ${prefix} for this test. See: https://vitest.dev/guide/test-tags`);
+  return new Error(`The ${prefix} "${tag}" is not defined in the configuration. Available tags are:\n${defs.map((d) => `- ${d.name}${d.description ? `: ${d.description}` : ''}`).join('\n')}`);
+}
+function __validateTags(tags) {
+  // a definition that could not be read may skip the test: an error also without strictTags
+  if (!tags.length || (globalThis.__TT_STRICT_TAGS === false && !globalThis.__TT_TAGS_FAULT)) return;
+  const known = new Set(__tagDefs().map((d) => d.name));
+  for (const tag of tags) if (!known.has(tag)) throw __noTagsError(tag, 'tag');
+}
+const __fileTags = () => globalThis.__ttFileTags || [];
+// The runner sets a file's tags before any of its code runs: an undefined one throws here, and the
+// file is not imported (vitest's collectTests).
+globalThis.__ttSetFileTags = (tags) => {
+  globalThis.__ttFileTags = tags;
+  __validateTags(tags);
+};
+// a task object's own copy of the tags of its collected test / describe `x`
+const __taskTags = (x) => (x.tags || []).slice();
+// the tags the next task inherits: the enclosing describe's, at the top level the file's
+const __parentTags = () => (current === root ? __fileTags() : current.tags);
+// a describe's or test's tags: the inherited ones plus its own `tags` option (validated);
+// compiling the filter here reports a bad expression as the file's load error
+function __ownTags(own) {
+  const tags = __tagList(own && own.tags);
+  __validateTags(tags);
+  __tt.tagsFilter;
+  return [...new Set([...__parentTags(), ...tags])];
+}
+// A tag's test options (vitest's TestTagDefinition: timeout, retry, repeats, concurrent, skip,
+// only, todo, fails, meta) apply to its tests: the lowest `priority` number last, so it wins; a
+// test's own options beat them all, and they beat its describes'.
+const __TAG_NUMBER_KEYS = ['timeout', 'retry', 'repeats'];
+const __TAG_FLAG_KEYS = ['concurrent', 'skip', 'only', 'todo', 'fails'];
+const __tagPriority = (def) => (def.priority === undefined ? Infinity : Number(def.priority));
+function __tagOptions(tags) {
+  const defs = tags.map((name) => __tagDefs().find((d) => d.name === name)).filter(Boolean);
+  const options = {};
+  for (const def of defs.sort((a, b) => __tagPriority(b) - __tagPriority(a))) __assignTagDef(options, def);
+  return options;
+}
+// one tag definition's options over `options` (a defined value replaces, `meta` merges)
+function __assignTagDef(options, def) {
+  for (const key of __TAG_NUMBER_KEYS) if (def[key] !== undefined) options[key] = Number(def[key]);
+  for (const key of __TAG_FLAG_KEYS) if (def[key] !== undefined) options[key] = !!def[key];
+  if (def.meta) options.meta = { ...options.meta, ...def.meta };
+}
 const __defined = (o) => Object.fromEntries(Object.entries(o).filter(([, value]) => value !== undefined));
-// A test's options (vitest's `task`): its describes', then its own, which the call's chain (`chain`:
-// `{ skip: true }` for it.skip) comes before. `meta` merges.
+// A test's options (vitest's `task`): its describes', then its tags', then its own, which the call's
+// chain (`chain`: `{ skip: true }` for it.skip) comes before. `meta` merges: tags, describes, own.
 function __testOptions(o, chain) {
+  const tags = __ownTags(o);
   const parent = __parentOpts(current);
-  return { ...parent, ...chain, ...__defined(o), meta: { ...parent.meta, ...o.meta } };
+  const tagged = __tagOptions(tags);
+  return { ...parent, ...tagged, ...chain, ...__defined(o), tags, meta: { ...tagged.meta, ...parent.meta, ...o.meta } };
 }
 // the one mode of a test: `only`, then `skip`, then `todo` (also a test without a function; Jest's
 // runs)
@@ -9985,6 +10044,95 @@ function __testMode(options, fn) {
   if (options.skip) return 'skip';
   return options.todo || !(fn || globalThis.__ttJestProject) ? 'todo' : 'run';
 }
+// The filter expression language: `&&` / `and`, `||` / `or`, `!` / `not`, parentheses and `*`
+// wildcards in a tag. A lone `&` or `|` is an error here (vitest's tokenizer never returns).
+const __TAG_OPERATORS = [
+  [/^\(/, 'LPAREN'], [/^\)/, 'RPAREN'], [/^!/, 'NOT'], [/^&&/, 'AND'], [/^\|\|/, 'OR'],
+  [/^and(?=\s|\)|$)/i, 'AND'], [/^or(?=\s|\)|$)/i, 'OR'], [/^not(?=\s)/i, 'NOT'],
+];
+const __TAG_TOKEN_NAMES = { AND: 'and', OR: 'or', NOT: 'not', LPAREN: '(', RPAREN: ')', EOF: 'end of expression' };
+const __tagShow = (token) => (token.type === 'TAG' ? token.value : __TAG_TOKEN_NAMES[token.type]);
+function __tagTokenAt(rest) {
+  for (const [re, type] of __TAG_OPERATORS) {
+    const m = re.exec(rest);
+    if (m) return { type, len: m[0].length };
+  }
+  const word = /^[^ \t()!&|]+/.exec(rest);
+  return word && { type: 'TAG', value: word[0], len: word[0].length };
+}
+function __tagTokens(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] === ' ' || expr[i] === '\t') { i++; continue; }
+    const token = __tagTokenAt(expr.slice(i));
+    if (!token) throw new Error(`Invalid tags expression: unexpected "${expr[i]}" in "${expr}"`);
+    tokens.push(token);
+    i += token.len;
+  }
+  tokens.push({ type: 'EOF' });
+  return tokens;
+}
+const __tagInvalid = (s, message) => new Error(`Invalid tags expression: ${message} in "${s.expr}"`);
+function __tagUnexpected(s) {
+  const token = s.tokens[s.pos];
+  return __tagInvalid(s, token.type === 'EOF' ? 'unexpected end of expression' : `unexpected "${__tagShow(token)}"`);
+}
+function __tagMatcher(pattern) {
+  const defs = __tagDefs();
+  if (!pattern.includes('*')) {
+    if (!defs.some((d) => d.name === pattern)) throw __noTagsError(pattern, 'tag pattern');
+    return (tags) => tags.includes(pattern);
+  }
+  const re = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+  if (!defs.some((d) => re.test(d.name))) throw __noTagsError(pattern, 'tag pattern');
+  return (tags) => tags.some((tag) => re.test(tag));
+}
+function __tagExpectClose(s) {
+  const token = s.tokens[s.pos++];
+  if (token.type === 'RPAREN') return;
+  throw __tagInvalid(s, token.type === 'EOF' ? 'missing closing ")"' : `expected ")" but got "${__tagShow(token)}"`);
+}
+function __tagPrimary(s) {
+  const token = s.tokens[s.pos];
+  if (token.type === 'TAG') { s.pos++; return __tagMatcher(token.value); }
+  if (token.type !== 'LPAREN') throw __tagUnexpected(s);
+  s.pos++;
+  const inner = __tagOr(s);
+  __tagExpectClose(s);
+  return inner;
+}
+function __tagUnary(s) {
+  if (s.tokens[s.pos].type !== 'NOT') return __tagPrimary(s);
+  s.pos++;
+  const operand = __tagUnary(s);
+  return (tags) => !operand(tags);
+}
+function __tagBinary(s, type, operand, combine) {
+  let left = operand(s);
+  while (s.tokens[s.pos].type === type) {
+    s.pos++;
+    left = combine(left, operand(s));
+  }
+  return left;
+}
+const __tagAnd = (s) => __tagBinary(s, 'AND', __tagUnary, (l, r) => (tags) => l(tags) && r(tags));
+const __tagOr = (s) => __tagBinary(s, 'OR', __tagAnd, (l, r) => (tags) => l(tags) || r(tags));
+function __tagExpression(expr) {
+  const s = { tokens: __tagTokens(expr), pos: 0, expr };
+  const matcher = __tagOr(s);
+  if (s.tokens[s.pos].type !== 'EOF') throw __tagUnexpected(s);
+  return matcher;
+}
+function __compileTagsFilter() {
+  const expressions = globalThis.__TT_TAGS_FILTER;
+  if (!expressions || !expressions.length) return null;
+  const matchers = expressions.map(__tagExpression);
+  return (tags) => matchers.every((matches) => matches(tags));
+}
+// whether the tags filter leaves out test `t` (the name pattern's twin; a left-out test is skipped)
+const __testFiltered = (t, fullName) => (__tt.namePattern && !__tt.namePattern.test(fullName)) || __tagsFilteredOut(t);
+const __tagsFilteredOut = (t) => { const filter = __tt.tagsFilter; return !!filter && !filter(t.tags); };
 
 // A describe's options object (`describe(name, { repeats }, fn)`) is merged over its enclosing
 // suite's, and its tests inherit them (vitest's createSuite / createTest).
@@ -10041,7 +10189,7 @@ function __describe(name, a, b, chained) {
   const fn = typeof a === 'function' ? a : (typeof b === 'function' ? b : () => {});
   const own = __suiteOptions(a, b);
   const opts = __suiteOpts(current, own, chain);
-  const suite = { name, tasks: [], suite: true, hooks: { be: [], ae: [], ba: [], aa: [] }, parent: current, opts, concurrent: opts.concurrent };
+  const suite = { name, tasks: [], suite: true, hooks: { be: [], ae: [], ba: [], aa: [] }, parent: current, opts, concurrent: opts.concurrent, tags: __ownTags(own) };
   __setSuiteMode(suite, chained);
   current.tasks.push(suite);
   const prev = current;
@@ -10108,9 +10256,9 @@ function __addTest(name, a, b, chain, { wrap, failing } = {}) {
   const { fn, o } = __normTestArgs(a, b);
   const options = __testOptions(o, chain);
   const mode = __testMode(options, fn);
-  const { retry, repeats, timeout, meta } = options;
+  const { retry, repeats, timeout, tags, meta } = options;
   const t = {
-    name, fn: __testFn(fn, wrap), retry, repeats, timeout, meta, failing,
+    name, fn: __testFn(fn, wrap), retry, repeats, timeout, tags, meta, failing,
     skip: mode === 'skip' || mode === 'todo', todo: mode === 'todo', only: mode === 'only', fails: !!options.fails,
     concurrent: __testConcurrent(options, __chain), seq: __testSeq++,
     // where it was registered: a timeout's stack (vitest's `STACK_TRACE_ERROR`, turbo-test#102)
@@ -10132,7 +10280,8 @@ it.each = (cases, ...targs) => __each(it, cases, targs);
 it.only.each = (cases, ...targs) => __each(it.only, cases, targs);
 it.skip.each = (cases, ...targs) => __each(it.skip, cases, targs);
 it.for = (cases, ...targs) => __for(it, cases, targs);
-// skipIf / runIf take the same arguments as `it` (options with timeout, retry included)
+// skipIf / runIf take the same arguments as `it` (options with tags, timeout, retry included)
+// (a chain's `skip: false` is a defined option: it beats a tag's)
 const __conditionalTest = (skip) => (name, a, b) => __addTest(name, a, b, { skip });
 // the chain goes on as `it` does: `.each` / `.for` tables of the skipIf / runIf test
 function __conditionalChain(skip) {
@@ -10499,6 +10648,7 @@ function __testRecord(t, chain, status, extra) {
     status,
     duration_ms: 0,
     location: t.location,
+    tags: t.tags,
     meta: __metaJson(t),
     // its ctx.annotate() calls: [type, message, line, column] (turbo-test#96)
     annotations: t.task ? t.task.annotations.map((a) => [String(a.type), String(a.message), String(a.location ? a.location.line : 0), String(a.location ? a.location.column : 0)]) : [],
@@ -10528,7 +10678,7 @@ function __fileTaskOf() {
   if (__fileTask && __fileTask.filepath === globalThis.__ttFile) return __fileTask;
   const name = globalThis.__ttFileName || '';
   const identity = globalThis.__ttJestProject ? name : [name, __ttConfig.name || '', '', ''].join('\0');
-  const file = { type: 'suite', name, fullName: name, filepath: globalThis.__ttFile, id: __taskHash(identity), mode: 'run', meta: Object.create(null), projectName: __ttConfig.name || '', tags: [], result: undefined };
+  const file = { type: 'suite', name, fullName: name, filepath: globalThis.__ttFile, id: __taskHash(identity), mode: 'run', meta: Object.create(null), projectName: __ttConfig.name || '', tags: __fileTags().slice(), result: undefined };
   file.file = file;
   Object.defineProperty(file, 'tasks', { enumerable: true, get: () => root.tasks.map((c) => (c.suite ? __suiteTaskOf(c, [root]) : __testTaskOf(c, [root]))) });
   __fileTask = file;
@@ -10541,7 +10691,7 @@ function __suiteTaskOf(s, chain) {
   const parent = chain[chain.length - 1];
   const names = chain.slice(1).map((x) => x.name).concat(s.name);
   const up = chain.length > 1 ? __suiteTaskOf(parent, chain.slice(0, -1)) : undefined;
-  const task = { type: 'suite', name: s.name, id: `${(up || file).id}_${parent.tasks.indexOf(s)}`, mode: s.mode || 'run', file, suite: up, fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __taskMeta(s.opts), each: undefined, concurrent: undefined, shuffle: undefined, tags: [], result: undefined };
+  const task = { type: 'suite', name: s.name, id: `${(up || file).id}_${parent.tasks.indexOf(s)}`, mode: s.mode || 'run', file, suite: up, fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __taskMeta(s.opts), each: undefined, concurrent: undefined, shuffle: undefined, tags: __taskTags(s), result: undefined };
   Object.defineProperty(task, 'tasks', { enumerable: true, get: () => s.tasks.map((c) => (c.suite ? __suiteTaskOf(c, [...chain, s]) : __testTaskOf(c, [...chain, s]))) });
   s.task = task;
   return task;
@@ -10568,7 +10718,7 @@ function __testTaskOf(t, chain) {
     fullName: [file.name, ...names].join(' > '), fullTestName: names.join(' > '), meta: __taskMeta(t),
     ...__taskOptions(t),
     timeout: __taskTimeout(t), shuffle: undefined,
-    tags: [], annotations: [], artifacts: [], benchmarks: [], result: undefined,
+    tags: __taskTags(t), annotations: [], artifacts: [], benchmarks: [], result: undefined,
   };
   return t.task;
 }
@@ -10812,9 +10962,13 @@ function __testFilterName(parts) { return parts.join(globalThis.__ttJestProject 
 function __runnable(suite, chain) {
   if (suite.mode) return false;
   const inner = [...chain, suite];
-  return suite.tasks.some((t) => (t.suite
-    ? __runnable(t, inner)
-    : !t.skip && !t.todo && !t.notOnly && !(__tt.namePattern && !__tt.namePattern.test(__testFilterName(inner.slice(1).map((s) => s.name).concat(t.name))))));
+  return suite.tasks.some((t) => (t.suite ? __runnable(t, inner) : __testRunnable(t, inner)));
+}
+// whether test `t` of the suite chain `inner` is neither skipped, todo, left out by `.only`, nor
+// filtered by -t or the tags filter
+function __testRunnable(t, inner) {
+  if (t.skip || t.todo || t.notOnly || __tagsFilteredOut(t)) return false;
+  return !(__tt.namePattern && !__tt.namePattern.test(__testFilterName(inner.slice(1).map((s) => s.name).concat(t.name))));
 }
 
 // runSuite: a describe without tasks (failing, or a describe.todo / .skip one) is a TAP task of
@@ -11255,7 +11409,7 @@ function __runSuiteForbiddenOnly(t, chain, summary, label) {
 function __runSuiteTest(t, chain, summary, skipAll, hookFailed, suiteTask) {
   const label = chain.map((s) => s.name).filter(Boolean).concat(t.name).join(' > ');
   const fullName = __testFilterName(chain.slice(1).map((s) => s.name).concat(t.name));
-  const filtered = !skipAll && __tt.namePattern && !__tt.namePattern.test(fullName);
+  const filtered = !skipAll && __testFiltered(t, fullName);
   if (__runSuiteOnlyUnderSkip(t, chain, summary, skipAll, label)) return false;
   // jest project (turbo-test#440): a beforeAll failure in an enclosing describe fails this test
   if (__failAsJestHook(t, chain, summary, label, hookFailed)) return true;
@@ -11507,6 +11661,11 @@ globalThis.__tt = {
   hasOnly: false,
   // Skipped/todo describe blocks seen in this file (they register nothing in `root`).
   // Compiled lazily from globalThis.__TT_NAME_PATTERN (set by the host from -t/--testNamePattern).
+  // the compiled `--tagsFilter` / `test.tagsFilter` predicate (null: no filter); throws on a bad one
+  get tagsFilter() {
+    if (this._tf === undefined) this._tf = __compileTagsFilter();
+    return this._tf;
+  },
   get namePattern() {
     if (this._np !== undefined) return this._np;
     const src = globalThis.__TT_NAME_PATTERN;

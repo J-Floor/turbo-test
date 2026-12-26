@@ -48,7 +48,7 @@ pub const VITEST_CONFIG_FILES: [&str; 12] = [
 /// Runner flags that take a following value (so a file arg isn't mistaken for the value, and the
 /// value isn't mistaken for a file). Mirrors the value-flag set cli.js forwarded with their arg.
 /// `cli::parse_args` also accepts each `--` one in its inline `--flag=value` form.
-pub(crate) const VALUE_FLAGS: [&str; 25] = [
+pub(crate) const VALUE_FLAGS: [&str; 27] = [
     "-j",
     "--compat",
     "--node-features",
@@ -60,6 +60,8 @@ pub(crate) const VALUE_FLAGS: [&str; 25] = [
     "--output-file",
     "-t",
     "--testNamePattern",
+    "--tagsFilter",
+    "--tags-filter",
     "--testTimeout",
     "--hookTimeout",
     "--maxConcurrency",
@@ -1847,6 +1849,10 @@ Options:
   -r, --root <path>                   Root path (test files are named relative to it)
   --dir <path>                        Base directory to scan for the test files
   -t, --testNamePattern <pattern>     Run tests with full names matching the specified regexp pattern
+  --tagsFilter <expression>           Run only tests with the specified tags (&&, ||, !, and, or,
+                                      not, * wildcards); repeat the flag to require every one
+  --strictTags / --no-strictTags      Whether a test tag missing from the config is an error
+                                      (default: true)
   -u, --update                        Update snapshots
   --reporter <name>                   Reporter: default, verbose, dot, json, junit, tap, tap-flat
   --outputFile <path>                 Write the reporter's output to a file
@@ -2012,7 +2018,7 @@ fn plan_files(
             outcome: Err(1),
         };
     }
-    if let Err(error) = push_ts_jest_mapper(&cwd, forced.as_deref(), &mut env) {
+    if let Err(error) = push_config_literals(&cwd, forced.as_deref(), &forward, &mut env) {
         return Plan {
             env,
             messages: vec![error],
@@ -2456,6 +2462,84 @@ fn push_config_env(
     if find_config(cwd, forced).is_some_and(|c| config_true(&c.text, "includeTaskLocation")) {
         env.push(("TURBO_TASK_LOCATION", "1".to_string()));
     }
+}
+
+/// The config reads that can reject the run: the ts-jest mapper, and the test tags (their
+/// errors are worded as the CLI prints them).
+fn push_config_literals(
+    cwd: &Path,
+    forced: Option<&Path>,
+    forward: &[String],
+    env: &mut Vec<(&'static str, String)>,
+) -> Result<(), String> {
+    push_ts_jest_mapper(cwd, forced, env)?;
+    push_tags_env(cwd, forced, forward, env).map_err(|error| format!("turbo-test: {error}"))
+}
+
+/// Vitest's test tags from the config: `test.tags` (the definitions), `test.tagsFilter` and
+/// `test.strictTags: false`. The `--tagsFilter` / `--strictTags` flags set the same variables
+/// later (`cli::apply_cli_prelude`), so the command line wins over the config.
+fn push_tags_env(
+    cwd: &Path,
+    forced: Option<&Path>,
+    forward: &[String],
+    env: &mut Vec<(&'static str, String)>,
+) -> Result<(), String> {
+    let Some(config) = find_config(cwd, forced) else {
+        return Ok(());
+    };
+    let path = config
+        .source
+        .as_deref()
+        .unwrap_or(Path::new("vitest.config.ts"));
+    push_tags(crate::tags_config::read(&config.text, path)?, forward, env)
+}
+
+const STRICT_FLAGS: [&str; 4] = [
+    "--strictTags",
+    "--strict-tags",
+    "--no-strictTags",
+    "--no-strict-tags",
+];
+
+/// The settings that were read. The runtime reports the fault when a test has a tag that is not
+/// among the known ones: a strictness that was not read matters only then. A filter that may not
+/// be the right one stops the run. What the command line has is not asked of the config.
+fn push_tags(
+    tags: crate::tags_config::TagsConfig,
+    forward: &[String],
+    env: &mut Vec<(&'static str, String)>,
+) -> Result<(), String> {
+    let given = |names: &[&str]| {
+        let mut flags = forward.iter().filter_map(|flag| flag.split('=').next());
+        flags.any(|flag| names.contains(&flag))
+    };
+    let filter = tags.filter_fault;
+    if let Some(why) = filter.filter(|_| !given(&["--tagsFilter", "--tags-filter"])) {
+        return Err(format!("cannot read test.tagsFilter from the config: {why}. Pass --tagsFilter on the command line instead"));
+    }
+    let strict = tags.strict_fault.filter(|_| !given(&STRICT_FLAGS));
+    let strict = strict.map(|why| {
+        format!("test.strictTags: {why}. Pass --strictTags or --no-strictTags on the command line instead")
+    });
+    let values = [
+        (crate::cli::TAGS_ENV, tags.definitions),
+        (crate::cli::TAGS_FAULT_ENV, tags.fault.or(strict)),
+        (
+            crate::cli::TAGS_FILTER_ENV,
+            (!tags.filter.is_empty()).then(|| tags.filter.join("\u{1f}")),
+        ),
+        (
+            crate::cli::STRICT_TAGS_ENV,
+            tags.strict_off.then(|| "0".to_string()),
+        ),
+    ];
+    env.extend(
+        values
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    Ok(())
 }
 
 fn push_global_selection(

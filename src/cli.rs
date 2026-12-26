@@ -200,7 +200,12 @@ fn takes_inline_value(key: &str) -> bool {
     key.starts_with("--")
         && (crate::launcher::VALUE_FLAGS.contains(&key)
             || IGNORED_VALUE_FLAGS.contains(&key)
-            || key == "--dangerouslyIgnoreUnhandledErrors")
+            || [
+                "--dangerouslyIgnoreUnhandledErrors",
+                "--strictTags",
+                "--strict-tags",
+            ]
+            .contains(&key))
 }
 
 /// Parse the runner flags + test files (the launcher already consumed its own flags and resolved
@@ -292,6 +297,19 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I, default_jobs: usize) 
             "-t" | "--testNamePattern" => {
                 push_optional_env(&mut o.env, "TURBO_TEST_NAME_PATTERN", value());
             }
+            // `--tagsFilter <expr>` (also `--tags-filter`, repeatable: every expression must
+            // match) — run only the tests whose tags satisfy it. Plumbed via env →
+            // `globalThis.__TT_TAGS_FILTER`; the runtime parses it (vitest's test tags).
+            "--tagsFilter" | "--tags-filter" => push_tags_filter(&mut o.env, value()),
+            // `--strictTags` / `--no-strictTags` (also kebab-case): whether a test tag the
+            // config does not define is an error (vitest's default: it is).
+            "--strictTags" | "--strict-tags" => {
+                let strict = inline.take().as_deref() != Some("false");
+                o.env.push((STRICT_TAGS_ENV, u8::from(strict).to_string()))
+            }
+            "--no-strictTags" | "--no-strict-tags" => {
+                o.env.push((STRICT_TAGS_ENV, "0".to_string()))
+            }
             // `--includeTaskLocation`: record each test's location (`location` in the JSON report).
             "--includeTaskLocation" => o.env.push(("TURBO_TASK_LOCATION", "1".to_string())),
             // `-u` / `--update` — write missing/changed snapshots instead of failing (vitest
@@ -356,6 +374,27 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I, default_jobs: usize) 
         }
     }
     o
+}
+
+/// Env var carrying vitest's `strictTags` (`0` = tags the config does not define are allowed).
+pub(crate) const STRICT_TAGS_ENV: &str = "TURBO_TEST_STRICT_TAGS";
+/// Env var carrying the config's tag definitions (a JSON array).
+pub(crate) const TAGS_ENV: &str = "TURBO_TEST_TAGS";
+/// Env var saying why a tag that is not in `TAGS_ENV` may be defined or allowed.
+pub(crate) const TAGS_FAULT_ENV: &str = "TURBO_TEST_TAGS_FAULT";
+/// Env var carrying the tags filter expressions, joined with the unit separator `\u{1f}`.
+pub(crate) const TAGS_FILTER_ENV: &str = "TURBO_TEST_TAGS_FILTER";
+
+/// `--tagsFilter <expr>`: a repeated flag adds an expression to the one env value.
+fn push_tags_filter(env: &mut Vec<(&'static str, String)>, v: Option<String>) {
+    let Some(v) = v else { return };
+    match env.iter_mut().find(|(key, _)| *key == TAGS_FILTER_ENV) {
+        Some((_, joined)) => {
+            joined.push('\u{1f}');
+            joined.push_str(&v);
+        }
+        None => env.push((TAGS_FILTER_ENV, v)),
+    }
 }
 
 fn push_optional_env(env: &mut Vec<(&'static str, String)>, key: &'static str, v: Option<String>) {
@@ -1040,7 +1079,7 @@ fn assertion_result(t: &TestCase) -> String {
         String::new()
     };
     format!(
-        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{},\"tags\":[]}}",
+        "{{\"ancestorTitles\":{},\"fullName\":{},\"status\":{},\"title\":{},{duration}\"failureMessages\":{}{location},\"meta\":{},\"tags\":{}}}",
         json_strs(&t.ancestors),
         json_str(&full.join(" ")),
         json_str(&t.status),
@@ -1054,6 +1093,7 @@ fn assertion_result(t: &TestCase) -> String {
             format!("[{}]", items.join(","))
         },
         meta_json(t),
+        json_strs(&t.tags),
     )
 }
 
@@ -2443,10 +2483,13 @@ fn record_run_dependencies(
             }
         }
     }
+    // (a name pattern or a tags filter, also the config's, selects a subset of each file: not a
+    // full record of it)
     let partial = opts
         .env
         .iter()
-        .any(|(key, _)| *key == "TURBO_TEST_NAME_PATTERN");
+        .any(|(key, _)| *key == "TURBO_TEST_NAME_PATTERN")
+        || std::env::var_os(TAGS_FILTER_ENV).is_some();
     crate::run_history::record(root, files, results, partial, graph_failed);
 }
 
