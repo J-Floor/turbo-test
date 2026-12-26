@@ -333,17 +333,16 @@ fn missing_current_directory(root: &Path) {
 
 #[cfg(unix)]
 fn fake_process_outputs(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_program::write;
     let executable = root.join("node-test-protocol");
-    std::fs::write(&executable, "#!/bin/sh\nprintf '\\377'\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&executable, "#!/bin/sh\nprintf '\\377'\n");
     std::env::set_var("TURBO_NODE_EXECUTABLE", &executable);
     assert!(evaluated_mapper(root, None).unwrap_err().contains("utf-8"));
-    std::fs::write(&executable, "#!/bin/sh\nprintf 'not-json'\n").unwrap();
+    write(&executable, "#!/bin/sh\nprintf 'not-json'\n");
     assert!(evaluated_mapper(root, None)
         .unwrap_err()
         .contains("not JSON"));
-    std::fs::write(&executable, "#!/bin/sh\nprintf '{}'\n").unwrap();
+    write(&executable, "#!/bin/sh\nprintf '{}'\n");
     assert!(evaluated_mapper(root, None)
         .unwrap_err()
         .contains("Missing evaluated moduleNameMapper"));

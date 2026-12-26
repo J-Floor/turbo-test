@@ -44,8 +44,8 @@ test('identity', () => {
 #[test]
 fn version_follows_the_node_executable_override() {
     let p = Project::new("process-version");
-    let node = p.file("fake-node", "#!/bin/sh\necho v24.9.0\n");
-    std::fs::set_permissions(&node, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let node = p.path("fake-node");
+    common::program::write(&node, "#!/bin/sh\necho v24.9.0\n");
     passes(
         &p,
         r#"

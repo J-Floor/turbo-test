@@ -369,10 +369,8 @@ fn stdio_modes_apply_per_descriptor_and_only_piped_output_is_captured() {
 }
 
 fn fake_node(name: &str, output: &str) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
     let path = std::env::temp_dir().join(format!("tt-fake-node-{name}-{}", std::process::id()));
-    std::fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write(&path, &format!("#!/bin/sh\necho '{output}'\n"));
     path.into_os_string()
 }
 

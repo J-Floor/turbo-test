@@ -2,7 +2,6 @@
 #![cfg(unix)]
 mod common;
 use common::{json_report, turbo_test, Project};
-use std::os::unix::fs::PermissionsExt;
 
 /// Two projects side by side, each with an esbuild that writes the project's name when it runs.
 fn projects() -> Project {
@@ -10,12 +9,9 @@ fn projects() -> Project {
     for name in ["one", "two"] {
         let bin = format!("{name}/node_modules/.pnpm/node_modules/.bin/esbuild");
         let log = p.path("log");
-        p.file(
-            &bin,
-            &format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", log.display()),
-        );
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(p.path(&bin), mode).unwrap();
+        p.file(&bin, "");
+        let script = format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", log.display());
+        common::program::write(&p.path(&bin), &script);
         p.file(&format!("{name}/a.test.js"), "import { sep } from 'node:path';\nvi.mock('node:path', () => ({ sep: 'mock' }));\nit('runs', () => { expect(sep).toBe('mock'); });\n");
         p.file(&format!("{name}/package.json"), r#"{"type":"module"}"#);
     }

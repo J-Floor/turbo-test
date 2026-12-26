@@ -11,6 +11,8 @@
 //! profiles; tarpaulin.toml's `objects` maps them back to source.
 #![allow(dead_code)]
 
+pub mod program;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};

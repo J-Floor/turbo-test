@@ -262,13 +262,11 @@ fn assert_compiler_protocol_failure(mode: &str, component: &Path) {
 }
 
 fn protocol_compiler(dir: &Path, mode: &str, payload: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(format!("protocol-{mode}.sh"));
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = '--eval' ] || exit 17\n/bin/cat >/dev/null\n/bin/cat <<'TT_VUE_PROTOCOL'\n{payload}\nTT_VUE_PROTOCOL\n"
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write(&path, &script);
     path
 }
 
