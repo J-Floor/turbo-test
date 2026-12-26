@@ -80,6 +80,7 @@ globalThis.process = {
   cwd: () => globalThis.__ttProcessCwd || globalThis.__cwd || '/',
   chdir: (directory) => __processChdir(directory),
   nextTick: (fn, ...a) => __loop.nextTicks.push(__captureAsyncContext(() => fn(...a))),
+  getBuiltinModule: (id) => __getBuiltinModule(id),
   // the real clock (real time plus the drive loop's jumps) since the runtime started
   // (turbo-test#178; it was a constant [0, 0])
   hrtime: __realHrtime,
@@ -4563,6 +4564,15 @@ globalThis.__nodeBuiltins = {
   string_decoder: { StringDecoder: __StringDecoder },
   constants: __constants,
 };
+
+// process.getBuiltinModule(id) (Node 22.3 and 20.16): the module `require` returns for a builtin
+// name, spelled with or without `node:`; undefined for any other id.
+function __getBuiltinModule(id) {
+  if (typeof id !== 'string') throw __fsArgumentError('ERR_INVALID_ARG_TYPE', 'The "id" argument must be of type string.' + __usageReceived(id));
+  const name = id.startsWith('node:') ? id.slice(5) : id;
+  const known = !name.startsWith('node:') && Object.hasOwn(globalThis.__nodeBuiltins, name);
+  return known ? globalThis.__nodeBuiltins[name] : undefined;
+}
 
 // Module imports fail explicitly instead of initializing backend code in a DOM context.
 for (const name of ['child_process', 'http', 'https', 'net', 'tls', 'zlib', 'tty', 'dns', 'http2', 'dgram', 'readline', 'v8', 'async_hooks', 'vm', 'inspector']) {
