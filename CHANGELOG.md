@@ -80,6 +80,8 @@ All notable changes to `@miaskiewicz/turbo-test`. Format based on
 
 ### Fixed
 
+- The end of a socket or of a child's `stdin`, and what was written to a child just before, goes out before the next
+  `setImmediate`, as in Node. After I/O it came later, so a child that was then stopped with a signal had not seen its end.
 - An open `MessagePort` stays until it closes, as in Node. A garbage collection could take one that only waited for
   messages: what was sent to it was lost, and its peer closed.
 - The key functions of `node:crypto` check their arguments as Node does, in its order and with its codes. They read

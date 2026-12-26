@@ -595,11 +595,24 @@ __loop.stepMacro = function () {
   __firePicked(pick, m, it);
   return true;
 };
+// What a stream has to send off, a last write or its end. In Node it goes before the immediates of the
+// same turn. What an immediate itself ends goes before those that are set after it.
+__loop.toSend = new Map();
+const __sendsSoon = (key, send) => { __loop.toSend.set(key, { send, after: __loop.inImmediate ? __loop.seq : 0 }); };
+// One that makes the next one due does not hold up the immediates: they come after 8, as with libuv.
+__loop.sentInRow = 0;
+function __sendOff(before) {
+  const due = __loop.sentInRow < 8 ? [...__loop.toSend].filter(([, { after }]) => after <= before) : [];
+  __loop.sentInRow = due.length ? __loop.sentInRow + 1 : 0;
+  for (const [key, { send }] of due) { __loop.toSend.delete(key); send(); }
+  return due.length > 0;
+}
 function __firePicked({ useInternal }, timer, work) {
   if (useInternal) __fireInternalTimer(work);
   else __fireInPhase(timer);
 }
 function __fireInPhase(m) {
+  if (m.immediate && __sendOff(m.seq)) return;
   if (!m.immediate) __loop.phase ??= { end: __loop.now, seq: __loop.seq };
   __fireMacroTimer(m);
 }
@@ -12431,6 +12444,7 @@ globalThis.__ttResetForNextFile = () => {
   __loop.outside = false;
   __loop.compiling = 0;
   __loop.waited = 0;
+  __loop.toSend.clear();
   __resetProcessWarnings();
   __runtimeResetBackend();
   __portReset();

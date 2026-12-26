@@ -66,8 +66,12 @@ function __asyncChildControl(child, name, args = {}) {
 function __asyncChildWrite(child, name, args, callback) {
   const serial = ++__asyncChildSerial;
   child._callbacks.set(serial, { fd: args.fd ?? 0, kind: name, callback: __asyncChildCapture(callback) });
+  if (child._callbacks.get(serial).fd === 0) __sendsSoon(child, () => __asyncChildSendOff(child));
   try { return Boolean(__asyncChildNative(name, { id: child._id, serial, ...args })); }
   catch (error) { __asyncChildLater(() => __asyncChildComplete(child, serial, error)); return false; }
+}
+function __asyncChildSendOff(child) {
+  for (const event of __asyncChildControl(child, 'sendOff') ?? []) __deliverHostEvent(() => child._dispatch(event));
 }
 function __asyncChildComplete(child, serial, error) {
   const entry = child._callbacks.get(serial);
